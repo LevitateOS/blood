@@ -20,9 +20,21 @@ import time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RUST_DIR = os.environ.get("RUST_DIR", os.path.join(ROOT, "target", "release"))
 BLOOD_DIR = os.environ.get("BLOOD_DIR", os.path.join(ROOT, ".artifacts", "blood"))
-TOOLS = ["rec-power", "recguest", "levitate-release-key", "recfstab", "reciso"]
-RECAGENT_BINS = ["recagent", "recagent-launcher", "recagent-start", "recagent-check"]
-ALL_TOOLS = [*TOOLS, "recagent", "recfirewall"]
+TOOLS = ["power", "guest", "levitate-release-key", "fstab", "iso"]
+RUST_BIN = {
+    "power": "rec-power",
+    "guest": "recguest",
+    "levitate-release-key": "levitate-release-key",
+    "fstab": "recfstab",
+    "iso": "reciso",
+    "agent": "recagent",
+    "agent-launcher": "recagent-launcher",
+    "agent-start": "recagent-start",
+    "agent-check": "recagent-check",
+    "firewall": "recfirewall",
+}
+AGENT_BINS = ["agent", "agent-launcher", "agent-start", "agent-check"]
+ALL_TOOLS = [*TOOLS, "agent", "firewall"]
 
 EFI_BOOT = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 EFI_STUB = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
@@ -153,38 +165,41 @@ def make_synthetic_kernel(path, _size_bytes=0):
     shutil.copy2(REAL_KERNEL, path)
 
 
-def run_recagent_parity(work, record, eq_cli):
-    ra_r, ra_b = os.path.join(RUST_DIR, "recagent"), os.path.join(BLOOD_DIR, "recagent")
-    rl_r, rl_b = os.path.join(RUST_DIR, "recagent-launcher"), os.path.join(BLOOD_DIR, "recagent-launcher")
-    rs_r, rs_b = os.path.join(RUST_DIR, "recagent-start"), os.path.join(BLOOD_DIR, "recagent-start")
-    rc_r, rc_b = os.path.join(RUST_DIR, "recagent-check"), os.path.join(BLOOD_DIR, "recagent-check")
+def run_agent_parity(work, record, eq_cli):
+    ra_r, ra_b = os.path.join(RUST_DIR, "recagent"), os.path.join(BLOOD_DIR, "agent")
+    rl_r, rl_b = os.path.join(RUST_DIR, "recagent-launcher"), os.path.join(BLOOD_DIR, "agent-launcher")
+    rs_r, rs_b = os.path.join(RUST_DIR, "recagent-start"), os.path.join(BLOOD_DIR, "agent-start")
+    rc_r, rc_b = os.path.join(RUST_DIR, "recagent-check"), os.path.join(BLOOD_DIR, "agent-check")
+
+    def norm_agent(s):
+        return s.replace("recagent", "agent")
 
     # --version on all 4 binaries
     for name, r_bin, b_bin in [
-        ("recagent", ra_r, ra_b),
-        ("recagent-launcher", rl_r, rl_b),
-        ("recagent-start", rs_r, rs_b),
-        ("recagent-check", rc_r, rc_b),
+        ("agent", ra_r, ra_b),
+        ("agent-launcher", rl_r, rl_b),
+        ("agent-start", rs_r, rs_b),
+        ("agent-check", rc_r, rc_b),
     ]:
-        eq_cli(f"{name} --version", [r_bin, "--version"], [b_bin, "--version"])
+        eq_cli(f"{name} --version", [r_bin, "--version"], [b_bin, "--version"], norm_rust=norm_agent)
 
-    # --help on recagent
-    eq_cli("recagent --help", [ra_r, "--help"], [ra_b, "--help"])
-    eq_cli("recagent run --help", [ra_r, "run", "--help"], [ra_b, "run", "--help"])
-    eq_cli("recagent rules --help", [ra_r, "rules", "--help"], [ra_b, "rules", "--help"])
-    eq_cli("recagent bogus cmd", [ra_r, "boguscmd"], [ra_b, "boguscmd"])
+    # --help on agent
+    eq_cli("agent --help", [ra_r, "--help"], [ra_b, "--help"], norm_rust=norm_agent)
+    eq_cli("agent run --help", [ra_r, "run", "--help"], [ra_b, "run", "--help"], norm_rust=norm_agent)
+    eq_cli("agent rules --help", [ra_r, "rules", "--help"], [ra_b, "rules", "--help"], norm_rust=norm_agent)
+    eq_cli("agent bogus cmd", [ra_r, "boguscmd"], [ra_b, "boguscmd"], norm_rust=norm_agent)
 
-    # recagent-check
+    # agent-check
     for args in [["auth"], ["session"], ["opened"], ["closed"], [], ["bogus"]]:
         label = " ".join(args) if args else "(no arg)"
         r = subprocess.run([rc_r, *args], capture_output=True)
         b = subprocess.run([rc_b, *args], capture_output=True)
-        record(r.returncode == b.returncode, f"recagent-check {label}", f"rust={r.returncode} blood={b.returncode}")
+        record(r.returncode == b.returncode, f"agent-check {label}", f"rust={r.returncode} blood={b.returncode}")
 
-    # recagent-start
-    eq_cli("recagent-start --find sh", [rs_r, "--find", "sh"], [rs_b, "--find", "sh"])
-    eq_cli("recagent-start --find missing", [rs_r, "--find", "definitely-no-such-program-xyz"], [rs_b, "--find", "definitely-no-such-program-xyz"])
-    eq_cli("recagent-start invalid args", [rs_r, "a", "b"], [rs_b, "a", "b"])
+    # agent-start
+    eq_cli("agent-start --find sh", [rs_r, "--find", "sh"], [rs_b, "--find", "sh"], norm_rust=norm_agent)
+    eq_cli("agent-start --find missing", [rs_r, "--find", "definitely-no-such-program-xyz"], [rs_b, "--find", "definitely-no-such-program-xyz"], norm_rust=norm_agent)
+    eq_cli("agent-start invalid args", [rs_r, "a", "b"], [rs_b, "a", "b"], norm_rust=norm_agent)
 
     for label, env_extra, expect in [
         ("exited 42", {"EXIT_CODE": "exited", "EXIT_STATUS": "42"}, "42"),
@@ -201,14 +216,14 @@ def run_recagent_parity(work, record, eq_cli):
             and open(fr).read() == expect
             and open(fb).read() == expect
         )
-        record(ok, f"recagent-start --ended ({label})", f"rust={rr.returncode} blood={rb.returncode}")
+        record(ok, f"agent-start --ended ({label})", f"rust={rr.returncode} blood={rb.returncode}")
 
-    # recagent list
-    eq_cli("recagent list", [ra_r, "list"], [ra_b, "list"])
-    eq_cli("recagent list --json", [ra_r, "list", "--json"], [ra_b, "list", "--json"])
-    eq_cli("recagent list --all --json", [ra_r, "list", "--all", "--json"], [ra_b, "list", "--all", "--json"])
+    # agent list
+    eq_cli("agent list", [ra_r, "list"], [ra_b, "list"], norm_rust=norm_agent)
+    eq_cli("agent list --json", [ra_r, "list", "--json"], [ra_b, "list", "--json"], norm_rust=norm_agent)
+    eq_cli("agent list --all --json", [ra_r, "list", "--all", "--json"], [ra_b, "list", "--all", "--json"], norm_rust=norm_agent)
 
-    # recagent notice (isolated temp HOME)
+    # agent notice (isolated temp HOME)
     home_r, home_b = f"{work}/home-r", f"{work}/home-b"
     os.makedirs(home_r, exist_ok=True)
     os.makedirs(home_b, exist_ok=True)
@@ -216,12 +231,12 @@ def run_recagent_parity(work, record, eq_cli):
         rr = subprocess.run([ra_r, *args], env={**os.environ, "HOME": home_r}, capture_output=True)
         rb = subprocess.run([ra_b, *args], env={**os.environ, "HOME": home_b}, capture_output=True)
         record(
-            rr.returncode == rb.returncode and rr.stdout == rb.stdout and rr.stderr == rb.stderr,
-            f"recagent {label}",
+            rr.returncode == rb.returncode and rr.stdout.replace(b"recagent", b"agent") == rb.stdout and rr.stderr.replace(b"recagent", b"agent") == rb.stderr,
+            f"agent {label}",
             f"\n    rust  rc={rr.returncode} out={rr.stdout!r} err={rr.stderr!r}\n    blood rc={rb.returncode} out={rb.stdout!r} err={rb.stderr!r}",
         )
 
-    # recagent rules (non-root validation & absent watcher socket)
+    # agent rules (non-root validation & absent watcher socket)
     for label, args in [
         ("rules list", ["rules", "list"]),
         ("rules list --json", ["rules", "list", "--json"]),
@@ -238,32 +253,32 @@ def run_recagent_parity(work, record, eq_cli):
                 ok = False
         else:
             ok = rr.returncode == rb.returncode and bool(rr.stderr) == bool(rb.stderr)
-        record(ok, f"recagent {label}", f"rust=({rr.returncode},{rr.stdout!r},{rr.stderr!r}) blood=({rb.returncode},{rb.stdout!r},{rb.stderr!r})")
+        record(ok, f"agent {label}", f"rust=({rr.returncode},{rr.stdout!r},{rr.stderr!r}) blood=({rb.returncode},{rb.stdout!r},{rb.stderr!r})")
 
-    # recagent stop/resume non-root errors
-    eq_cli("recagent stop --user root", [ra_r, "stop", "--user", "root"], [ra_b, "stop", "--user", "root"])
-    eq_cli("recagent resume", [ra_r, "resume"], [ra_b, "resume"])
+    # agent stop/resume non-root errors
+    eq_cli("agent stop --user root", [ra_r, "stop", "--user", "root"], [ra_b, "stop", "--user", "root"], norm_rust=norm_agent)
+    eq_cli("agent resume", [ra_r, "resume"], [ra_b, "resume"], norm_rust=norm_agent)
 
-    # recagent run / open
-    eq_cli("recagent run (no arg)", [ra_r, "run"], [ra_b, "run"])
+    # agent run / open
+    eq_cli("agent run (no arg)", [ra_r, "run"], [ra_b, "run"], norm_rust=norm_agent)
     rr_sock = subprocess.run([ra_r, "run", "true"], capture_output=True, text=True)
     rb_sock = subprocess.run([ra_b, "run", "true"], capture_output=True, text=True)
     record(
         rr_sock.returncode == rb_sock.returncode == 125 and bool(rr_sock.stderr) and bool(rb_sock.stderr),
-        "recagent run (no launcher socket)",
+        "agent run (no launcher socket)",
         f"rust=({rr_sock.returncode},{rr_sock.stderr!r}) blood=({rb_sock.returncode},{rb_sock.stderr!r})",
     )
-    eq_cli("recagent open (non-interactive fallback)", [ra_r, "open", "/bin/true"], [ra_b, "open", "/bin/true"])
+    eq_cli("agent open (non-interactive fallback)", [ra_r, "open", "/bin/true"], [ra_b, "open", "/bin/true"], norm_rust=norm_agent)
 
-    # recagent-launcher
-    eq_cli("recagent-launcher invalid args", [rl_r, "a", "b"], [rl_b, "a", "b"])
-    eq_cli("recagent-launcher --yes non-root", [rl_r, "--yes", "0" * 32], [rl_b, "--yes", "0" * 32])
+    # agent-launcher
+    eq_cli("agent-launcher invalid args", [rl_r, "a", "b"], [rl_b, "a", "b"], norm_rust=norm_agent)
+    eq_cli("agent-launcher --yes non-root", [rl_r, "--yes", "0" * 32], [rl_b, "--yes", "0" * 32], norm_rust=norm_agent)
 
 
-def run_recagent_benchmarks(work, results, stripped_dir):
-    print("\n=== RECAGENT BINARY SIZES ===")
-    for name in RECAGENT_BINS:
-        r_bin = os.path.join(RUST_DIR, name)
+def run_agent_benchmarks(work, results, stripped_dir):
+    print("\n=== AGENT BINARY SIZES ===")
+    for name in AGENT_BINS:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
         b_bin = os.path.join(BLOOD_DIR, name)
         b_strip = os.path.join(stripped_dir, name)
         shutil.copy2(b_bin, b_strip)
@@ -274,9 +289,9 @@ def run_recagent_benchmarks(work, results, stripped_dir):
         results["binaries"][name] = {"rust_bytes": r_sz, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
         print(f"  {name:22s} rust={r_sz/1024:7.1f} KiB | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
 
-    print("\n=== RECAGENT COLD STARTUP (--version, 100 runs) & PEAK RSS ===")
-    for name in RECAGENT_BINS:
-        r_bin = os.path.join(RUST_DIR, name)
+    print("\n=== AGENT COLD STARTUP (--version, 100 runs) & PEAK RSS ===")
+    for name in AGENT_BINS:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
         b_bin = os.path.join(BLOOD_DIR, name)
         rm, rp95 = time_cmd_runs([r_bin, "--version"], warmup=5, runs=100)
         bm, bp95 = time_cmd_runs([b_bin, "--version"], warmup=5, runs=100)
@@ -288,15 +303,15 @@ def run_recagent_benchmarks(work, results, stripped_dir):
         }
         print(f"  {name:22s} rust={rm:.3f}ms (p95 {rp95:.3f}ms, {r_rss} KiB) | blood={bm:.3f}ms (p95 {bp95:.3f}ms, {b_rss} KiB)")
 
-    print("\n=== RECAGENT WORKLOAD BENCHMARKS ===")
+    print("\n=== AGENT WORKLOAD BENCHMARKS ===")
     for label, bin_name, args, runs in [
-        ("recagent_check_auth", "recagent-check", ["auth"], 100),
-        ("recagent_check_session", "recagent-check", ["session"], 100),
-        ("recagent_start_find_sh", "recagent-start", ["--find", "sh"], 100),
-        ("recagent_start_find_missing", "recagent-start", ["--find", "definitely-no-such-program-xyz"], 100),
-        ("recagent_list_json", "recagent", ["list", "--json"], 50),
+        ("agent_check_auth", "agent-check", ["auth"], 100),
+        ("agent_check_session", "agent-check", ["session"], 100),
+        ("agent_start_find_sh", "agent-start", ["--find", "sh"], 100),
+        ("agent_start_find_missing", "agent-start", ["--find", "definitely-no-such-program-xyz"], 100),
+        ("agent_list_json", "agent", ["list", "--json"], 50),
     ]:
-        r_bin = os.path.join(RUST_DIR, bin_name)
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[bin_name])
         b_bin = os.path.join(BLOOD_DIR, bin_name)
         rm, rp95 = time_cmd_runs([r_bin, *args], warmup=5, runs=runs)
         bm, bp95 = time_cmd_runs([b_bin, *args], warmup=5, runs=runs)
@@ -309,9 +324,9 @@ def run_recagent_benchmarks(work, results, stripped_dir):
         print(f"  {label:30s} ({runs:3d}x): rust={rm:.3f}ms ({r_rss} KiB) | blood={bm:.3f}ms ({b_rss} KiB)")
 
 
-def make_recfirewall_env(base_dir, config_text):
+def make_firewall_env(base_dir, config_text, prefix="FIREWALL", filename="firewall.toml"):
     os.makedirs(base_dir, exist_ok=True)
-    cfg = os.path.join(base_dir, "recfirewall.toml")
+    cfg = os.path.join(base_dir, filename)
     sdir = os.path.join(base_dir, "state")
     rdir = os.path.join(base_dir, "run")
     fetc = os.path.join(base_dir, "firewalld")
@@ -322,24 +337,27 @@ def make_recfirewall_env(base_dir, config_text):
             f.write(config_text)
     env = {
         **os.environ,
-        "RECFIREWALL_CONFIG": cfg,
-        "RECFIREWALL_STATE_DIR": sdir,
-        "RECFIREWALL_RUN_DIR": rdir,
-        "RECFIREWALL_FIREWALLD_ETC": fetc,
+        f"{prefix}_CONFIG": cfg,
+        f"{prefix}_STATE_DIR": sdir,
+        f"{prefix}_RUN_DIR": rdir,
+        f"{prefix}_FIREWALLD_ETC": fetc,
     }
     return env, cfg
 
 
-def run_recfirewall_parity(work, record, eq_cli):
+def run_firewall_parity(work, record, eq_cli):
     rf_r = os.path.join(RUST_DIR, "recfirewall")
-    rf_b = os.path.join(BLOOD_DIR, "recfirewall")
+    rf_b = os.path.join(BLOOD_DIR, "firewall")
+
+    def norm_fw(s):
+        return s.replace("recfirewall", "firewall")
 
     def eq_env(name, args, env_r, env_b, as_json=False):
         r = subprocess.run([rf_r, *args], env=env_r, capture_output=True, text=True)
         b = subprocess.run([rf_b, *args], env=env_b, capture_output=True, text=True)
         dir_r = os.path.dirname(env_r["RECFIREWALL_CONFIG"])
-        dir_b = os.path.dirname(env_b["RECFIREWALL_CONFIG"])
-        norm_r = lambda s: s.replace(dir_r, "<TMP>")
+        dir_b = os.path.dirname(env_b["FIREWALL_CONFIG"])
+        norm_r = lambda s: norm_fw(s.replace(dir_r, "<TMP>"))
         norm_b = lambda s: s.replace(dir_b, "<TMP>")
         if as_json:
             try:
@@ -360,14 +378,14 @@ def run_recfirewall_parity(work, record, eq_cli):
 
     # Help & version
     for label, args in [
-        ("recfirewall --version", ["--version"]),
-        ("recfirewall --help", ["--help"]),
-        ("recfirewall state --help", ["state", "--help"]),
-        ("recfirewall change --help", ["change", "--help"]),
-        ("recfirewall check --help", ["check", "--help"]),
-        ("recfirewall load --help", ["load", "--help"]),
+        ("firewall --version", ["--version"]),
+        ("firewall --help", ["--help"]),
+        ("firewall state --help", ["state", "--help"]),
+        ("firewall change --help", ["change", "--help"]),
+        ("firewall check --help", ["check", "--help"]),
+        ("firewall load --help", ["load", "--help"]),
     ]:
-        eq_cli(label, [rf_r, *args], [rf_b, *args])
+        eq_cli(label, [rf_r, *args], [rf_b, *args], norm_rust=norm_fw)
 
     shipped = (
         "# What may reach this computer. Everything not listed here is refused.\n"
@@ -403,21 +421,21 @@ def run_recfirewall_parity(work, record, eq_cli):
         'why = "Range test"\n'
     )
 
-    env_ship_r, _ = make_recfirewall_env(f"{work}/rf-ship-r", shipped)
-    env_ship_b, _ = make_recfirewall_env(f"{work}/rf-ship-b", shipped)
-    env_empty_r, _ = make_recfirewall_env(f"{work}/rf-empty-r", "")
-    env_empty_b, _ = make_recfirewall_env(f"{work}/rf-empty-b", "")
-    env_miss_r, _ = make_recfirewall_env(f"{work}/rf-miss-r", None)
-    env_miss_b, _ = make_recfirewall_env(f"{work}/rf-miss-b", None)
-    env_rich_r, _ = make_recfirewall_env(f"{work}/rf-rich-r", rich)
-    env_rich_b, _ = make_recfirewall_env(f"{work}/rf-rich-b", rich)
+    env_ship_r, _ = make_firewall_env(f"{work}/fw-ship-r", shipped, "RECFIREWALL", "recfirewall.toml")
+    env_ship_b, _ = make_firewall_env(f"{work}/fw-ship-b", shipped.replace("recfirewall", "firewall"), "FIREWALL", "firewall.toml")
+    env_empty_r, _ = make_firewall_env(f"{work}/fw-empty-r", "", "RECFIREWALL", "recfirewall.toml")
+    env_empty_b, _ = make_firewall_env(f"{work}/fw-empty-b", "", "FIREWALL", "firewall.toml")
+    env_miss_r, _ = make_firewall_env(f"{work}/fw-miss-r", None, "RECFIREWALL", "recfirewall.toml")
+    env_miss_b, _ = make_firewall_env(f"{work}/fw-miss-b", None, "FIREWALL", "firewall.toml")
+    env_rich_r, _ = make_firewall_env(f"{work}/fw-rich-r", rich, "RECFIREWALL", "recfirewall.toml")
+    env_rich_b, _ = make_firewall_env(f"{work}/fw-rich-b", rich, "FIREWALL", "firewall.toml")
 
     # Unknown flag / subcommand
     for label, args, is_j in [
-        ("recfirewall unknown flag", ["--bogus"], False),
-        ("recfirewall unknown flag --json", ["--bogus", "--json"], True),
-        ("recfirewall unknown cmd", ["boguscmd"], False),
-        ("recfirewall unknown cmd --json", ["boguscmd", "--json"], True),
+        ("firewall unknown flag", ["--bogus"], False),
+        ("firewall unknown flag --json", ["--bogus", "--json"], True),
+        ("firewall unknown cmd", ["boguscmd"], False),
+        ("firewall unknown cmd --json", ["boguscmd", "--json"], True),
     ]:
         eq_env(label, args, env_ship_r, env_ship_b, as_json=is_j)
 
@@ -428,8 +446,8 @@ def run_recfirewall_parity(work, record, eq_cli):
         ("missing", env_miss_r, env_miss_b),
         ("rich", env_rich_r, env_rich_b),
     ]:
-        eq_env(f"recfirewall state ({label})", ["state"], er, eb, as_json=False)
-        eq_env(f"recfirewall state --json ({label})", ["state", "--json"], er, eb, as_json=True)
+        eq_env(f"firewall state ({label})", ["state"], er, eb, as_json=False)
+        eq_env(f"firewall state --json ({label})", ["state", "--json"], er, eb, as_json=True)
 
     # Invalid configs
     bad_configs = [
@@ -440,9 +458,9 @@ def run_recfirewall_parity(work, record, eq_cli):
         ("unknown_field", '[[open]]\nport = "80/tcp"\nfrom = "anywhere"\nwhy = "ok"\nextra = "no"\n'),
     ]
     for tag, bad_txt in bad_configs:
-        er, _ = make_recfirewall_env(f"{work}/rf-bad-{tag}-r", bad_txt)
-        eb, _ = make_recfirewall_env(f"{work}/rf-bad-{tag}-b", bad_txt)
-        eq_env(f"recfirewall state --json (bad: {tag})", ["state", "--json"], er, eb, as_json=True)
+        er, _ = make_firewall_env(f"{work}/fw-bad-{tag}-r", bad_txt, "RECFIREWALL", "recfirewall.toml")
+        eb, _ = make_firewall_env(f"{work}/fw-bad-{tag}-b", bad_txt, "FIREWALL", "firewall.toml")
+        eq_env(f"firewall state --json (bad: {tag})", ["state", "--json"], er, eb, as_json=True)
 
     # change --preview & --preview --json
     change_cases = [
@@ -462,8 +480,8 @@ def run_recfirewall_parity(work, record, eq_cli):
         ("change open real (needs_root)", ["change", "open", "8096/tcp", "--from", "private", "--why", "Jellyfin"], env_ship_r, env_ship_b),
     ]
     for label, args, er, eb in change_cases:
-        eq_env(f"recfirewall {label}", args, er, eb, as_json=False)
-        eq_env(f"recfirewall {label} --json", [*args, "--json"], er, eb, as_json=True)
+        eq_env(f"firewall {label}", args, er, eb, as_json=False)
+        eq_env(f"firewall {label} --json", [*args, "--json"], er, eb, as_json=True)
 
     # check & check --json
     for label, args in [
@@ -474,38 +492,38 @@ def run_recfirewall_parity(work, record, eq_cli):
         ("check 6000-6010/tcp", ["check", "6000-6010/tcp"]),
         ("check bad ip", ["check", "22/tcp", "--from", "not-an-ip"]),
     ]:
-        eq_env(f"recfirewall {label}", args, env_ship_r, env_ship_b, as_json=False)
-        eq_env(f"recfirewall {label} --json", [*args, "--json"], env_ship_r, env_ship_b, as_json=True)
+        eq_env(f"firewall {label}", args, env_ship_r, env_ship_b, as_json=False)
+        eq_env(f"firewall {label} --json", [*args, "--json"], env_ship_r, env_ship_b, as_json=True)
 
     # load / hold non-root
-    eq_env("recfirewall load", ["load"], env_ship_r, env_ship_b, as_json=False)
-    eq_env("recfirewall load --json", ["load", "--json"], env_ship_r, env_ship_b, as_json=True)
-    eq_env("recfirewall hold", ["hold"], env_ship_r, env_ship_b, as_json=False)
+    eq_env("firewall load", ["load"], env_ship_r, env_ship_b, as_json=False)
+    eq_env("firewall load --json", ["load", "--json"], env_ship_r, env_ship_b, as_json=True)
+    eq_env("firewall hold", ["hold"], env_ship_r, env_ship_b, as_json=False)
 
 
-def run_recfirewall_benchmarks(work, results, stripped_dir):
+def run_firewall_benchmarks(work, results, stripped_dir):
     r_bin = os.path.join(RUST_DIR, "recfirewall")
-    b_bin = os.path.join(BLOOD_DIR, "recfirewall")
-    b_strip = os.path.join(stripped_dir, "recfirewall")
+    b_bin = os.path.join(BLOOD_DIR, "firewall")
+    b_strip = os.path.join(stripped_dir, "firewall")
     shutil.copy2(b_bin, b_strip)
     subprocess.run(["strip", b_strip], check=True)
     r_sz = os.path.getsize(r_bin)
     b_sz = os.path.getsize(b_bin)
     bs_sz = os.path.getsize(b_strip)
-    results["binaries"]["recfirewall"] = {"rust_bytes": r_sz, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
-    print("\n=== RECFIREWALL BINARY SIZES ===")
-    print(f"  {'recfirewall':22s} rust={r_sz/1024:7.1f} KiB | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
+    results["binaries"]["firewall"] = {"rust_bytes": r_sz, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
+    print("\n=== FIREWALL BINARY SIZES ===")
+    print(f"  {'firewall':22s} rust={r_sz/1024:7.1f} KiB | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
 
-    print("\n=== RECFIREWALL COLD STARTUP (--version, 100 runs) & PEAK RSS ===")
+    print("\n=== FIREWALL COLD STARTUP (--version, 100 runs) & PEAK RSS ===")
     rm, rp95 = time_cmd_runs([r_bin, "--version"], warmup=5, runs=100)
     bm, bp95 = time_cmd_runs([b_bin, "--version"], warmup=5, runs=100)
     _, _, r_rss = get_peak_rss_kib([r_bin, "--version"])
     _, _, b_rss = get_peak_rss_kib([b_bin, "--version"])
-    results["startup"]["recfirewall"] = {
+    results["startup"]["firewall"] = {
         "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3), "rust_rss_kib": r_rss,
         "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3), "blood_rss_kib": b_rss,
     }
-    print(f"  {'recfirewall':22s} rust={rm:.3f}ms (p95 {rp95:.3f}ms, {r_rss} KiB) | blood={bm:.3f}ms (p95 {bp95:.3f}ms, {b_rss} KiB)")
+    print(f"  {'firewall':22s} rust={rm:.3f}ms (p95 {rp95:.3f}ms, {r_rss} KiB) | blood={bm:.3f}ms (p95 {bp95:.3f}ms, {b_rss} KiB)")
 
     def time_env(cmd, env, warmup=5, runs=50):
         for _ in range(warmup):
@@ -531,17 +549,19 @@ def run_recfirewall_benchmarks(work, results, stripped_dir):
         f'[[open]]\nport = "{20000 + i}/tcp"\nfrom = "private"\nwhy = "Service {i}"\n\n'
         for i in range(100)
     )
-    env_ship, _ = make_recfirewall_env(f"{work}/rf-bench-ship", shipped)
-    env_100, _ = make_recfirewall_env(f"{work}/rf-bench-100", hundred)
+    env_ship_r, _ = make_firewall_env(f"{work}/fw-bench-ship-r", shipped, "RECFIREWALL", "recfirewall.toml")
+    env_ship_b, _ = make_firewall_env(f"{work}/fw-bench-ship-b", shipped, "FIREWALL", "firewall.toml")
+    env_100_r, _ = make_firewall_env(f"{work}/fw-bench-100-r", hundred, "RECFIREWALL", "recfirewall.toml")
+    env_100_b, _ = make_firewall_env(f"{work}/fw-bench-100-b", hundred, "FIREWALL", "firewall.toml")
 
-    print("\n=== RECFIREWALL WORKLOAD BENCHMARKS ===")
-    for label, args, env, runs in [
-        ("recfirewall_state_shipped", ["state", "--json"], env_ship, 50),
-        ("recfirewall_change_preview_100", ["change", "open", "8096/tcp", "--from", "private", "--why", "Jellyfin", "--preview", "--json"], env_100, 50),
-        ("recfirewall_check_8096", ["check", "8096/tcp", "--from", "192.168.1.20", "--json"], env_ship, 50),
+    print("\n=== FIREWALL WORKLOAD BENCHMARKS ===")
+    for label, args, er, eb, runs in [
+        ("firewall_state_shipped", ["state", "--json"], env_ship_r, env_ship_b, 50),
+        ("firewall_change_preview_100", ["change", "open", "8096/tcp", "--from", "private", "--why", "Jellyfin", "--preview", "--json"], env_100_r, env_100_b, 50),
+        ("firewall_check_8096", ["check", "8096/tcp", "--from", "192.168.1.20", "--json"], env_ship_r, env_ship_b, 50),
     ]:
-        rm, rp95 = time_env([r_bin, *args], env, warmup=5, runs=runs)
-        bm, bp95 = time_env([b_bin, *args], env, warmup=5, runs=runs)
+        rm, rp95 = time_env([r_bin, *args], er, warmup=5, runs=runs)
+        bm, bp95 = time_env([b_bin, *args], eb, warmup=5, runs=runs)
         results["workloads"][label] = {
             "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3),
             "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3),
@@ -562,21 +582,27 @@ def run_parity(work, selected):
             failed += 1
             print(f"  [FAIL] {name} {detail}")
 
-    def eq_cli(name, r_cmd, b_cmd):
+    def eq_cli(name, r_cmd, b_cmd, norm_rust=None):
         r = subprocess.run(r_cmd, capture_output=True)
         b = subprocess.run(b_cmd, capture_output=True)
-        ok = r.returncode == b.returncode and r.stdout == b.stdout and r.stderr == b.stderr
+        r_out = r.stdout
+        r_err = r.stderr
+        if norm_rust is not None:
+            r_out = norm_rust(r_out.decode("utf-8", errors="replace")).encode("utf-8")
+            r_err = norm_rust(r_err.decode("utf-8", errors="replace")).encode("utf-8")
+        ok = r.returncode == b.returncode and r_out == b.stdout and r_err == b.stderr
         record(
             ok,
             name,
-            "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}",
+            "" if ok else f"\n    rust  rc={r.returncode} out={r_out!r} err={r_err!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}",
         )
 
     print("=== PARITY CHECKS ===")
 
-    if "rec-power" in selected:
-        # 1. rec-power
-        rp_r, rp_b = os.path.join(RUST_DIR, "rec-power"), os.path.join(BLOOD_DIR, "rec-power")
+    if "power" in selected:
+        # 1. power (Rust: rec-power)
+        rp_r, rp_b = os.path.join(RUST_DIR, "rec-power"), os.path.join(BLOOD_DIR, "power")
+        norm_pw = lambda s: s.replace("rec-power", "power")
         os.makedirs(f"{work}/sym/r", exist_ok=True)
         os.makedirs(f"{work}/sym/b", exist_ok=True)
         for alias in ["poweroff", "reboot", "halt", "shutdown"]:
@@ -584,27 +610,28 @@ def run_parity(work, selected):
                 dst = f"{work}/sym/{side}/{alias}"
                 if not os.path.exists(dst):
                     os.symlink(src, dst)
-        eq_cli("rec-power --version", [rp_r, "--version"], [rp_b, "--version"])
-        eq_cli("rec-power --help", [rp_r, "--help"], [rp_b, "--help"])
-        eq_cli("rec-power no-action", [rp_r], [rp_b])
-        eq_cli("rec-power -fnp", [rp_r, "-fnp"], [rp_b, "-fnp"])
-        eq_cli("rec-power -z", [rp_r, "-z"], [rp_b, "-z"])
-        eq_cli("rec-power -d abc", [rp_r, "--reboot", "-d", "abc"], [rp_b, "--reboot", "-d", "abc"])
-        eq_cli("rec-power -d5", [rp_r, "--reboot", "-d5"], [rp_b, "--reboot", "-d5"])
-        eq_cli("poweroff --help", [f"{work}/sym/r/poweroff", "--help"], [f"{work}/sym/b/poweroff", "--help"])
-        eq_cli("shutdown --help", [f"{work}/sym/r/shutdown", "--help"], [f"{work}/sym/b/shutdown", "--help"])
-        eq_cli("shutdown -r +5 bye", [f"{work}/sym/r/shutdown", "-r", "+5", "bye"], [f"{work}/sym/b/shutdown", "-r", "+5", "bye"])
-        eq_cli("shutdown bad time", [f"{work}/sym/r/shutdown", "12:00"], [f"{work}/sym/b/shutdown", "12:00"])
-        eq_cli("shutdown bad flag", [f"{work}/sym/r/shutdown", "-c"], [f"{work}/sym/b/shutdown", "-c"])
+        eq_cli("power --version", [rp_r, "--version"], [rp_b, "--version"], norm_rust=norm_pw)
+        eq_cli("power --help", [rp_r, "--help"], [rp_b, "--help"], norm_rust=norm_pw)
+        eq_cli("power no-action", [rp_r], [rp_b], norm_rust=norm_pw)
+        eq_cli("power -fnp", [rp_r, "-fnp"], [rp_b, "-fnp"], norm_rust=norm_pw)
+        eq_cli("power -z", [rp_r, "-z"], [rp_b, "-z"], norm_rust=norm_pw)
+        eq_cli("power -d abc", [rp_r, "--reboot", "-d", "abc"], [rp_b, "--reboot", "-d", "abc"], norm_rust=norm_pw)
+        eq_cli("power -d5", [rp_r, "--reboot", "-d5"], [rp_b, "--reboot", "-d5"], norm_rust=norm_pw)
+        eq_cli("poweroff --help", [f"{work}/sym/r/poweroff", "--help"], [f"{work}/sym/b/poweroff", "--help"], norm_rust=norm_pw)
+        eq_cli("shutdown --help", [f"{work}/sym/r/shutdown", "--help"], [f"{work}/sym/b/shutdown", "--help"], norm_rust=norm_pw)
+        eq_cli("shutdown -r +5 bye", [f"{work}/sym/r/shutdown", "-r", "+5", "bye"], [f"{work}/sym/b/shutdown", "-r", "+5", "bye"], norm_rust=norm_pw)
+        eq_cli("shutdown bad time", [f"{work}/sym/r/shutdown", "12:00"], [f"{work}/sym/b/shutdown", "12:00"], norm_rust=norm_pw)
+        eq_cli("shutdown bad flag", [f"{work}/sym/r/shutdown", "-c"], [f"{work}/sym/b/shutdown", "-c"], norm_rust=norm_pw)
 
-    if "recguest" in selected:
-        # 2. recguest
-        rg_r, rg_b = os.path.join(RUST_DIR, "recguest"), os.path.join(BLOOD_DIR, "recguest")
-        eq_cli("recguest --version", [rg_r, "--version"], [rg_b, "--version"])
-        eq_cli("recguest --help", [rg_r, "--help"], [rg_b, "--help"])
-        eq_cli("recguest --bogus", [rg_r, "--bogus"], [rg_b, "--bogus"])
-        eq_cli("recguest --port", [rg_r, "--port"], [rg_b, "--port"])
-        eq_cli("recguest default port missing", [rg_r], [rg_b])
+    if "guest" in selected:
+        # 2. guest (Rust: recguest)
+        rg_r, rg_b = os.path.join(RUST_DIR, "recguest"), os.path.join(BLOOD_DIR, "guest")
+        norm_g = lambda s: s.replace("recguest", "guest")
+        eq_cli("guest --version", [rg_r, "--version"], [rg_b, "--version"], norm_rust=norm_g)
+        eq_cli("guest --help", [rg_r, "--help"], [rg_b, "--help"], norm_rust=norm_g)
+        eq_cli("guest --bogus", [rg_r, "--bogus"], [rg_b, "--bogus"], norm_rust=norm_g)
+        eq_cli("guest --port", [rg_r, "--port"], [rg_b, "--port"], norm_rust=norm_g)
+        eq_cli("guest default port missing", [rg_r], [rg_b], norm_rust=norm_g)
 
         def qmp_seq(bin_path, tag):
             sp = f"{work}/ga-{tag}.sock"
@@ -637,7 +664,7 @@ def run_parity(work, selected):
 
         rr, rrc, rerr = qmp_seq(rg_r, "r")
         br, brc, berr = qmp_seq(rg_b, "b")
-        qmp_ok = rrc == brc == 0 and rerr == berr and len(rr) == len(br)
+        qmp_ok = rrc == brc == 0 and rerr.replace(b"recguest", b"guest") == berr and len(rr) == len(br)
         for i, (x, y) in enumerate(zip(rr, br)):
             if i < 4:
                 if x.startswith(b"\xff") != y.startswith(b"\xff"):
@@ -702,17 +729,17 @@ def run_parity(work, selected):
         rc7, o7 = run_pty([rk_b, "token", tok_b], [("Passphrase for", pw)])
         record(rc7 == 1 and "never prints it on a terminal" in o7, "release-key blood token refuses tty stdout")
 
-    if "recfstab" in selected:
-        # 4. recfstab
-        rf_r, rf_b = os.path.join(RUST_DIR, "recfstab"), os.path.join(BLOOD_DIR, "recfstab")
+    if "fstab" in selected:
+        # 4. fstab (Rust: recfstab)
+        rf_r, rf_b = os.path.join(RUST_DIR, "recfstab"), os.path.join(BLOOD_DIR, "fstab")
         for label, args in [
-            ("recfstab --version", ["--version"]),
-            ("recfstab /", ["/"]),
-            ("recfstab / --json", ["/", "--json"]),
-            ("recfstab / -U", ["/", "-U"]),
-            ("recfstab /nonexistent", ["/definitely-not-here-xyz"]),
-            ("recfstab /nonexistent --json", ["/definitely-not-here-xyz", "--json"]),
-            ("recfstab /etc/passwd", ["/etc/passwd"]),
+            ("fstab --version", ["--version"]),
+            ("fstab /", ["/"]),
+            ("fstab / --json", ["/", "--json"]),
+            ("fstab / -U", ["/", "-U"]),
+            ("fstab /nonexistent", ["/definitely-not-here-xyz"]),
+            ("fstab /nonexistent --json", ["/definitely-not-here-xyz", "--json"]),
+            ("fstab /etc/passwd", ["/etc/passwd"]),
         ]:
             r = subprocess.run([rf_r, *args], capture_output=True, text=True)
             b = subprocess.run([rf_b, *args], capture_output=True, text=True)
@@ -721,13 +748,17 @@ def run_parity(work, selected):
                 sb = b.stdout if b.returncode == 0 else b.stderr
                 ok = r.returncode == b.returncode and json.loads(sr) == json.loads(sb)
             else:
-                ok = r.returncode == b.returncode and r.stdout == b.stdout and r.stderr == b.stderr
+                ok = (
+                    r.returncode == b.returncode
+                    and r.stdout.replace("recfstab", "fstab") == b.stdout
+                    and r.stderr.replace("recfstab", "fstab") == b.stderr
+                )
             record(ok, label)
 
-    if "reciso" in selected:
-        # 5. reciso
-        ri_r, ri_b = os.path.join(RUST_DIR, "reciso"), os.path.join(BLOOD_DIR, "reciso")
-        eq_cli("reciso --version", [ri_r, "--version"], [ri_b, "--version"])
+    if "iso" in selected:
+        # 5. iso (Rust: reciso)
+        ri_r, ri_b = os.path.join(RUST_DIR, "reciso"), os.path.join(BLOOD_DIR, "iso")
+        eq_cli("iso --version", [ri_r, "--version"], [ri_b, "--version"], norm_rust=lambda s: s.replace("reciso", "iso"))
 
         kern = f"{work}/vmlinuz"
         initrd = f"{work}/initramfs.img"
@@ -784,11 +815,11 @@ def run_parity(work, selected):
         else:
             record(False, "reciso end-to-end ISO build", f"rust rc={rr_iso.returncode} {rr_iso.stderr!r} blood rc={rb_iso.returncode} {rb_iso.stderr!r}")
 
-    if "recagent" in selected:
-        run_recagent_parity(work, record, eq_cli)
+    if "agent" in selected:
+        run_agent_parity(work, record, eq_cli)
 
-    if "recfirewall" in selected:
-        run_recfirewall_parity(work, record, eq_cli)
+    if "firewall" in selected:
+        run_firewall_parity(work, record, eq_cli)
 
     print(f"Parity total: {passed} passed, {failed} failed\n")
     return passed, failed
@@ -803,7 +834,7 @@ def run_benchmarks(work, selected):
     if bench_tools:
         print("=== BINARY SIZES ===")
     for t in bench_tools:
-        r_bin = os.path.join(RUST_DIR, t)
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[t])
         b_bin = os.path.join(BLOOD_DIR, t)
         b_strip = os.path.join(stripped_dir, t)
         shutil.copy2(b_bin, b_strip)
@@ -817,7 +848,7 @@ def run_benchmarks(work, selected):
     if bench_tools:
         print("\n=== COLD STARTUP (--version, 100 runs) & PEAK RSS ===")
     for t in bench_tools:
-        r_bin = os.path.join(RUST_DIR, t)
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[t])
         b_bin = os.path.join(BLOOD_DIR, t)
         rm, rp95 = time_cmd_runs([r_bin, "--version"], warmup=5, runs=100)
         bm, bp95 = time_cmd_runs([b_bin, "--version"], warmup=5, runs=100)
@@ -831,19 +862,19 @@ def run_benchmarks(work, selected):
 
     print("\n=== WORKLOAD BENCHMARKS ===")
 
-    if "rec-power" in selected:
-        # 1. rec-power: symlink shutdown -r +5
+    if "power" in selected:
+        # 1. power: symlink shutdown -r +5
         rp_r_sym = f"{work}/sym/r/shutdown"
         rp_b_sym = f"{work}/sym/b/shutdown"
         rm, rp95 = time_cmd_runs([rp_r_sym, "-r", "+5", "maint"], warmup=5, runs=100)
         bm, bp95 = time_cmd_runs([rp_b_sym, "-r", "+5", "maint"], warmup=5, runs=100)
-        results["workloads"]["rec_power_shutdown_dispatch"] = {
+        results["workloads"]["power_shutdown_dispatch"] = {
             "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3),
             "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3),
         }
-        print(f"  rec-power shutdown -r +5 (100x): rust={rm:.3f}ms | blood={bm:.3f}ms")
+        print(f"  power shutdown -r +5 (100x): rust={rm:.3f}ms | blood={bm:.3f}ms")
 
-    if "recguest" in selected:
+    if "guest" in selected:
         # 2. recguest: 20,000 sequential QMP requests over Unix socket
         N_REQ = 20000
         qmp_reqs = [
@@ -892,9 +923,9 @@ def run_benchmarks(work, selected):
             }
 
         qr = bench_qmp(os.path.join(RUST_DIR, "recguest"), "r")
-        qb = bench_qmp(os.path.join(BLOOD_DIR, "recguest"), "b")
-        results["workloads"]["recguest_qmp_20k"] = {"rust": qr, "blood": qb}
-        print(f"  recguest QMP 20k reqs: rust={qr['req_per_sec']:.0f} req/s (mean {qr['mean_us']}us, p99 {qr['p99_us']}us, {qr['peak_rss_kib']} KiB) | blood={qb['req_per_sec']:.0f} req/s (mean {qb['mean_us']}us, p99 {qb['p99_us']}us, {qb['peak_rss_kib']} KiB)")
+        qb = bench_qmp(os.path.join(BLOOD_DIR, "guest"), "b")
+        results["workloads"]["guest_qmp_20k"] = {"rust": qr, "blood": qb}
+        print(f"  guest QMP 20k reqs: rust={qr['req_per_sec']:.0f} req/s (mean {qr['mean_us']}us, p99 {qr['p99_us']}us, {qr['peak_rss_kib']} KiB) | blood={qb['req_per_sec']:.0f} req/s (mean {qb['mean_us']}us, p99 {qb['p99_us']}us, {qb['peak_rss_kib']} KiB)")
 
     if "levitate-release-key" in selected:
         # 3. release-key: 64 MiB sign & verify, 1 MiB verify 30x, age scrypt N=2^18 encrypt/decrypt
@@ -958,26 +989,26 @@ def run_benchmarks(work, selected):
         print(f"  release-key age encrypt (N=2^18): rust={statistics.median(enc_r_t):.3f}s | blood={statistics.median(enc_b_t):.3f}s")
         print(f"  release-key age decrypt (N=2^18): rust={statistics.median(dec_r_t):.3f}s | blood={statistics.median(dec_b_t):.3f}s")
 
-    if "recfstab" in selected:
-        # 4. recfstab live run on /
-        rf_r, rf_b = os.path.join(RUST_DIR, "recfstab"), os.path.join(BLOOD_DIR, "recfstab")
+    if "fstab" in selected:
+        # 4. fstab live run on /
+        rf_r, rf_b = os.path.join(RUST_DIR, "recfstab"), os.path.join(BLOOD_DIR, "fstab")
         rf_rm, _ = time_cmd_runs([rf_r, "/"], warmup=2, runs=20)
         rf_bm, _ = time_cmd_runs([rf_b, "/"], warmup=2, runs=20)
         rf_rjm, _ = time_cmd_runs([rf_r, "/", "--json"], warmup=2, runs=20)
         rf_bjm, _ = time_cmd_runs([rf_b, "/", "--json"], warmup=2, runs=20)
         _, _, rf_rrss = get_peak_rss_kib([rf_r, "/"])
         _, _, rf_brss = get_peak_rss_kib([rf_b, "/"])
-        results["workloads"]["recfstab_live_root"] = {
+        results["workloads"]["fstab_live_root"] = {
             "rust_plain_ms": round(rf_rm, 2), "blood_plain_ms": round(rf_bm, 2),
             "rust_json_ms": round(rf_rjm, 2), "blood_json_ms": round(rf_bjm, 2),
             "rust_rss_kib": rf_rrss, "blood_rss_kib": rf_brss,
         }
-        print(f"  recfstab / plain (20x): rust={rf_rm:.2f}ms ({rf_rrss} KiB) | blood={rf_bm:.2f}ms ({rf_brss} KiB)")
-        print(f"  recfstab / --json (20x): rust={rf_rjm:.2f}ms | blood={rf_bjm:.2f}ms")
+        print(f"  fstab / plain (20x): rust={rf_rm:.2f}ms ({rf_rrss} KiB) | blood={rf_bm:.2f}ms ({rf_brss} KiB)")
+        print(f"  fstab / --json (20x): rust={rf_rjm:.2f}ms | blood={rf_bjm:.2f}ms")
 
-    if "reciso" in selected:
-        # 5. reciso: 32 MiB rootfs + 2 parallel UKIs + os-release + .sha512
-        ri_r, ri_b = os.path.join(RUST_DIR, "reciso"), os.path.join(BLOOD_DIR, "reciso")
+    if "iso" in selected:
+        # 5. iso: 32 MiB rootfs + 2 parallel UKIs + os-release + .sha512
+        ri_r, ri_b = os.path.join(RUST_DIR, "reciso"), os.path.join(BLOOD_DIR, "iso")
         kern32 = f"{work}/vmlinuz-b"
         initrd32 = f"{work}/initrd-b.img"
         rootfs32 = f"{work}/rootfs-32m.erofs"
@@ -1011,11 +1042,11 @@ def run_benchmarks(work, selected):
         }
         print(f"  reciso 32 MiB + 2 UKIs (3x): rust={statistics.median(ri_rt):.3f}s ({ri_rrss} KiB) | blood={statistics.median(ri_bt):.3f}s ({ri_brss} KiB)")
 
-    if "recagent" in selected:
-        run_recagent_benchmarks(work, results, stripped_dir)
+    if "agent" in selected:
+        run_agent_benchmarks(work, results, stripped_dir)
 
-    if "recfirewall" in selected:
-        run_recfirewall_benchmarks(work, results, stripped_dir)
+    if "firewall" in selected:
+        run_firewall_benchmarks(work, results, stripped_dir)
 
     return results
 

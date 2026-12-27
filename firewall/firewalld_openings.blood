@@ -1,0 +1,557 @@
+/// From firewalld's zones and policies to firewall openings.
+namespace firewall
+
+struct FwdZone {
+    name: str,
+    priority: i64,
+    set: FwdSet,
+    end_accept: bool,
+    sources: Vec<(Who, str)>,
+    interfaces: Vec<str>,
+}
+
+struct FwdStep {
+    who: Who,
+    rules: Vec<FwdRule>,
+}
+
+struct FwdNetwork {
+    zone: str,
+    steps: Vec<FwdStep>,
+}
+
+fn network_open(net: FwdNetwork, before: Vec<FwdRule>, proto: Proto, port: u16) -> Who {
+    let rest = who_empty()
+    let i = net.steps.len()
+    while i > 0u64 {
+        i -= 1u64
+        let step = net.steps[i]
+        let own = fwd_judge(step.rules, proto, port).open
+        let sure = step.who.sure
+        let maybe = step.who.maybe
+        let new_sure = region_or(
+            region_or(region_and(own.sure, sure), region_without(rest.sure, maybe)),
+            region_and(region_and(own.sure, rest.sure), region_without(maybe, sure)),
+        )
+        let new_maybe = region_or(region_and(own.maybe, maybe), region_without(rest.maybe, sure))
+        rest = Who { sure: new_sure, maybe: new_maybe }
+    }
+    let past = fwd_judge(before, proto, port)
+    Who {
+        sure: region_for_proto(region_and(rest.sure, past.left.sure), proto),
+        maybe: region_for_proto(region_or(region_and(rest.maybe, past.left.maybe), past.open.maybe), proto),
+    }
+}
+
+fn stock_zone_xml(name: str) -> Option<Vec<XmlElement>> needs { std.sys.Fs } {
+    let .Some(z) = known_zone(name) else { return .None }
+    let os_rel = std.sys.Fs.read_text("/etc/os-release") catch { _ => "" }
+    let id = ""
+    for line in os_rel.lines() {
+        if strip_prefix(line, "ID=") is .Some(v) { id = trim_quotes(v); break }
+    }
+    let text = "<zone target=\"${z.target}\">"
+    for svc in split_ws(z.services) { text = "$text<service name=\"$svc\"/>" }
+    if !z.more_id.is_empty() {
+        for pair in split_by(z.more_id, 59u8) {
+            if split_once(pair, 58u8) is .Some((sys_id, svc)) {
+                if sys_id == id { text = "$text<service name=\"$svc\"/>" }
+            }
+        }
+    }
+    for pp in split_ws(z.ports) {
+        if split_once(pp, 47u8) is .Some((port, proto)) {
+            text = "$text<port port=\"$port\" protocol=\"$proto\"/>"
+        }
+    }
+    text = "$text</zone>"
+    match xml_elements(text) { .Ok(els) => .Some(move els), .Err(_) => .None }
+}
+
+fn read_zone(mut m: FwdMaker, name: str, all: Vec<XmlElement>) -> Result<FwdZone, str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let set = match maker_set(mut m, "In the zone \"$name\"", all) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let sources: Vec<(Who, str)> = []
+    let ifaces: Vec<str> = []
+    for el in all {
+        if el.depth != 1u64 { continue }
+        if el.name == "source" {
+            let addr = xml_get(el, "address")
+            let grp = xml_get(el, "ipset")
+            let who = if grp.is_empty() {
+                match parse_region_addr(addr) {
+                    .Some((true, rng)) => who_exactly(region_of([rng], [])),
+                    .Some((false, rng)) => who_exactly(region_of([], [rng])),
+                    .None => who_unsure(who_everybody()),
+                }
+            } else {
+                match maker_address_set(mut m, grp) { .Ok(w) => w, .Err(e) => return .Err(e) }
+            }
+            if !region_eq(who.sure, who.maybe) {
+                maker_leave(mut m, "The zone \"$name\" was for ${xml_shown(el)}, which an opening cannot say. What only that zone let in, or only that zone refused, stays closed")
+            }
+            let written = if grp.is_empty() { addr } else { "ipset:$grp" }
+            sources.push((who, written))
+        } else if el.name == "interface" {
+            ifaces.push(xml_get(el, "name"))
+        }
+    }
+    let tgt = xml_get(all[0], "target")
+    let end_accept = false
+    if tgt == "ACCEPT" {
+        maker_leave(mut m, "The zone \"$name\" let everything in (target ACCEPT). That is now every port of tcp and udp; other protocols stay closed. Close what nobody needs")
+        end_accept = true
+    } else if tgt == "DROP" {
+        maker_leave(mut m, "The zone \"$name\" refused without an answer (target DROP). firewall answers")
+    }
+    let priority = std.num.parse_i64(xml_get(all[0], "ingress-priority")) catch { _ => 0i64 }
+    .Ok(FwdZone { name: name.clone(), priority, set, end_accept, sources: move sources, interfaces: move ifaces })
+}
+
+fn region_of_from(f: FromKind) -> Region {
+    match f {
+        .Anywhere => region_everybody(),
+        .Multicast => region_parts(region_everybody(), false, false, true, true),
+        .Private => {
+            let v4: Vec<(U128, U128)> = []
+            let v6: Vec<(U128, U128)> = []
+            for b in private_blocks() {
+                if ip_is_v4(b.address) { v4.push(block_range(b)) } else { v6.push(block_range(b)) }
+            }
+            region_of(v4, v6)
+        },
+        .Addresses(blocks) => {
+            let v4: Vec<(U128, U128)> = []
+            let v6: Vec<(U128, U128)> = []
+            for b in blocks {
+                if ip_is_v4(b.address) { v4.push(block_range(b)) } else { v6.push(block_range(b)) }
+            }
+            region_of(v4, v6)
+        },
+    }
+}
+
+fn why_of_migration(who: Region, f: FromKind) -> str {
+    if f is .Addresses(_) {
+        if region_all_but(who) is .Some(few) {
+            return "Taken over from firewalld: everyone but $few"
+        }
+    }
+    "Taken over from firewalld".clone()
+}
+
+fn look_zone(settings: FwdSettings, name: str) -> Result<Option<Vec<XmlElement>>, str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let opt = match fwd_settings_find(settings, "zones", name) { .Ok(o) => o, .Err(e) => return .Err(e) }
+    match opt {
+        .Some(els) => .Ok(.Some(move els)),
+        .None => .Ok(stock_zone_xml(name)),
+    }
+}
+
+fn add_net_zone(mut nz: Vec<(str, Vec<str>)>, z: str, label: str) {
+    for i in 0..nz.len() {
+        if nz[i].0 == z {
+            if !label.is_empty() { nz[i].1.push(label.clone()) }
+            return
+        }
+    }
+    let ls: Vec<str> = if label.is_empty() { [] } else { [label.clone()] }
+    nz.push((z.clone(), move ls))
+}
+
+fn rules_of_z(ord: Vec<FwdPolicy>, z: FwdZone) -> Vec<FwdRule> {
+    let out: Vec<FwdRule> = []
+    for r in z.set.first { out.push(r.clone()) }
+    for p in ord {
+        if p.priority <= 0i64 && (str_vec_contains(p.from, "ANY") || str_vec_contains(p.from, z.name)) {
+            for r in p.set.first { out.push(r.clone()) }
+        }
+    }
+    for p in ord {
+        if p.priority > 0i64 && (str_vec_contains(p.from, "ANY") || str_vec_contains(p.from, z.name)) {
+            for r in p.set.first { out.push(r.clone()) }
+        }
+    }
+    for p in ord {
+        if p.priority <= 0i64 && (str_vec_contains(p.from, "ANY") || str_vec_contains(p.from, z.name)) {
+            for r in p.set.then { out.push(r.clone()) }
+        }
+    }
+    for r in z.set.then { out.push(r.clone()) }
+    for p in ord {
+        if p.priority > 0i64 && (str_vec_contains(p.from, "ANY") || str_vec_contains(p.from, z.name)) {
+            for r in p.set.then { out.push(r.clone()) }
+        }
+    }
+    out.push(fwd_rule_everything(z.end_accept))
+    out
+}
+
+fn add_open_if_new(mut xs: Vec<Opening>, port: Port, fk: FromKind, why_s: str) needs { FirewallSys } {
+    if !covered(xs, port, fk) {
+        xs.push(Opening { port: port.clone(), from: fk.clone(), why: why_s.clone(), by: .None, since: .Some(today_ymd()) })
+    }
+}
+
+fn zones_desc_of(networks_in: Vec<FwdNetwork>, net_zones: Vec<(str, Vec<str>)>, idxs: Vec<u64>) -> str {
+    let said: Vec<str> = []
+    for idx in idxs {
+        let znm = networks_in[idx].zone
+        let names: Vec<str> = []
+        for nz in net_zones { if nz.0 == znm { names = nz.1.clone(); break } }
+        let one = if names.is_empty() { "the zone \"$znm\"" } else { "the zone \"$znm\" (${std.text.join(names, ", ")})" }
+        if !str_vec_contains(said, one) { said.push(one) }
+    }
+    std.text.join(said, " and ")
+}
+
+pub fn fwd_openings(settings: FwdSettings) -> Result<(Vec<Opening>, Vec<str>), str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let maker = FwdMaker { settings: settings.clone(), left: [], sets_used: [] }
+    let default_z = settings.default_zone.clone()
+    match look_zone(settings, default_z) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => {
+            maker_leave(mut maker, "The zone \"$default_z\", which was to be the default one: it is not there. firewalld took \"public\" then, and so does this")
+            default_z = "public".clone()
+        },
+        .Err(e) => return .Err(e.clone()),
+    }
+    let net_zones: Vec<(str, Vec<str>)> = []
+    let plain = false
+    for c in settings.connections {
+        let z = c.zone ?? default_z.clone()
+        let z_ok = match look_zone(settings, z) { .Ok(.Some(_)) => true, .Ok(.None) => false, .Err(e) => return .Err(e.clone()) }
+        if !z_ok { z = default_z.clone() }
+        if z == default_z { plain = true }
+        add_net_zone(mut net_zones, z, "the network \"${c.name}\"")
+    }
+    let bound: Vec<str> = []
+    let by_address: Vec<str> = []
+    for name in fwd_settings_names(settings, "zones") {
+        let els_opt = match fwd_settings_find(settings, "zones", name) { .Ok(o) => o, .Err(e) => return .Err(e) }
+        let .Some(els) = els_opt else { continue }
+        for el in els {
+            if el.depth != 1u64 { continue }
+            if el.name == "source" { by_address.push(name.clone()) }
+            let iface = xml_get(el, "name")
+            if el.name == "interface" && iface != "lo" {
+                if is_for_guests(iface) {
+                    maker_leave(mut maker, "The zone \"$name\" for $iface: containers and virtual machines have fixed rules here, and reach only DNS and DHCP of this computer")
+                    continue
+                }
+                bound.push(iface.clone())
+                add_net_zone(mut net_zones, name, iface)
+            }
+        }
+    }
+    let here = fwd_interfaces()
+    let has_any_wireless = false
+    for c in settings.connections { if c.wireless { has_any_wireless = true; break } }
+    let missing_iface = false
+    for h in here {
+        let covered_h = false
+        for b in bound {
+            match strip_suffix(b, "+") {
+                .Some(st) => if h.starts_with(st) { covered_h = true; break },
+                .None => if b == h { covered_h = true; break },
+            }
+        }
+        if !covered_h {
+            for c in settings.connections { if conn_takes(c, h) { covered_h = true; break } }
+        }
+        if !covered_h { missing_iface = true; break }
+    }
+    if plain || fwd_more_can_come(here) || has_any_wireless || missing_iface {
+        add_net_zone(mut net_zones, default_z, "")
+    }
+    net_zones.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+
+    let zones: Vec<FwdZone> = []
+    let all_znames: Vec<str> = []
+    for nz in net_zones { all_znames.push(nz.0.clone()) }
+    for ba in by_address { all_znames.push(ba.clone()) }
+    for zname in all_znames {
+        let seen = false
+        for z in zones { if z.name == zname { seen = true; break } }
+        if seen { continue }
+        let els_opt = match look_zone(settings, zname) { .Ok(o) => o, .Err(e) => return .Err(e) }
+        if els_opt is .Some(els) {
+            match read_zone(mut maker, zname, els) {
+                .Ok(z) => zones.push(move z),
+                .Err(e) => return .Err(e.clone()),
+            }
+        }
+    }
+    let policies: Vec<FwdPolicy> = []
+    for pname in fwd_settings_names(settings, "policies") {
+        let els_opt = match fwd_settings_find(settings, "policies", pname) { .Ok(o) => o, .Err(e) => return .Err(e) }
+        if els_opt is .Some(els) {
+            match fwd_policy(mut maker, pname, els) {
+                .Ok(.Some(p)) => policies.push(move p),
+                .Ok(.None) => (),
+                .Err(e) => return .Err(e.clone()),
+            }
+        }
+    }
+    policies.sort_by { a, b => {
+        if a.priority != b.priority { if a.priority < b.priority { .Less } else { .Greater } }
+        else if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    } }
+    let orders: Vec<Vec<FwdPolicy>> = [policies.clone()]
+    let has_tie = false
+    let pi = 0u64
+    while pi < policies.len() {
+        let pj = pi + 1u64
+        while pj < policies.len() && policies[pj].priority == policies[pi].priority { pj += 1u64 }
+        if pj - pi > 1u64 {
+            has_tie = true
+            let names_s: Vec<str> = []
+            for k in pi..pj { names_s.push("\"${policies[k].name}\"") }
+            maker_leave(mut maker, "The policies ${std.text.join(names_s, ", ")} have the same priority, and which came first depended on the version of firewalld. What either order refused stays closed")
+        }
+        pi = pj
+    }
+    if has_tie {
+        let rev: Vec<FwdPolicy> = []
+        let ri = policies.len()
+        while ri > 0u64 { ri -= 1u64; rev.push(policies[ri].clone()) }
+        rev.sort_by { a, b => if a.priority < b.priority { .Less } else if a.priority > b.priority { .Greater } else { .Equal } }
+        orders.push(move rev)
+    }
+
+    let networks_in: Vec<FwdNetwork> = []
+    for nz in net_zones {
+        let z_opt: Option<FwdZone> = .None
+        for z in zones { if z.name == nz.0 { z_opt = .Some(z.clone()); break } }
+        let .Some(z) = z_opt else { continue }
+        for ord in orders {
+            let ways: Vec<bool> = [nz.0 == default_z]
+            if nz.0 == default_z && !z.interfaces.is_empty() { ways.push(false) }
+            for catches_all in ways {
+                let srcs: Vec<(i64, str, str, Who, FwdZone)> = []
+                for oz in zones {
+                    for sr in oz.sources {
+                        if catches_all || oz.priority <= z.priority {
+                            srcs.push((oz.priority, oz.name.clone(), sr.1.clone(), sr.0.clone(), oz.clone()))
+                        }
+                    }
+                }
+                srcs.sort_by { a, b => {
+                    if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } }
+                    else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else { .Equal }
+                } }
+                let steps: Vec<FwdStep> = []
+                for sr in srcs {
+                    steps.push(FwdStep { who: sr.3.clone(), rules: rules_of_z(ord, sr.4) })
+                }
+                steps.push(FwdStep { who: who_everybody(), rules: rules_of_z(ord, z) })
+                networks_in.push(FwdNetwork { zone: nz.0.clone(), steps: move steps })
+            }
+        }
+    }
+
+    let before: Vec<FwdRule> = match settings.direct { .Some(d) => fwd_direct(d), .None => [] }
+    if settings.direct is .Some(d) {
+        if d.len() > 1u64 {
+            let maybe_ref = false
+            for r in before { if !r.accept && !region_eq(r.who.sure, r.who.maybe) { maybe_ref = true; break } }
+            let more = if maybe_ref { ". What they may have refused stays closed" } else { "" }
+            maker_leave(mut maker, "Rules of its own (${path_join(get_paths().firewalld_etc, "direct.xml")})$more")
+        }
+    }
+    for zn in fwd_settings_names(settings, "zones") {
+        let used = false
+        for z in zones { if z.name == zn { used = true; break } }
+        if !used {
+            maker_leave(mut maker, "The zone \"$zn\", which no network was in (${fwd_settings_path("zones", zn)})")
+        }
+    }
+    for ipn in fwd_settings_names(settings, "ipsets") {
+        let ip = fwd_settings_path("ipsets", ipn)
+        if str_vec_contains(maker.sets_used, ipn) {
+            maker_leave(mut maker, "The address set \"$ipn\": its addresses are in the openings as they were at the move. Later ones are not ($ip)")
+        } else {
+            maker_leave(mut maker, "The address set \"$ipn\", which no rule here used ($ip)")
+        }
+    }
+
+    let found: Vec<Opening> = []
+    let left = maker.left
+
+    let ssh = fwd_ssh_ports()
+    for num in ssh {
+        let port = Port { proto: .Tcp, first: num, last: num }
+        let each: Vec<Who> = []
+        let who = region_empty()
+        for net in networks_in {
+            let w = network_open(net, before, .Tcp, num)
+            who = region_or(who, w.maybe)
+            each.push(w)
+        }
+        if region_is_nobody(who) { continue }
+        let (fks, granted) = region_openings(who, .Tcp)
+        if fks.is_empty() {
+            fks = [.Anywhere]
+            granted = region_everybody()
+        }
+        let words: Vec<str> = []
+        for fk in fks {
+            words.push(from_words(fk))
+            add_open_if_new(mut found, port, fk.clone(), why_of_migration(who, fk))
+        }
+        let less: Vec<u64> = []
+        for i in 0..each.len() {
+            if !region_within(granted, each[i].sure) { less.push(i) }
+        }
+        if !less.is_empty() {
+            let reason = if less.len() < networks_in.len() {
+                "${zones_desc_of(networks_in, net_zones, less)} let in less"
+            } else {
+                "it let them in under conditions that have no counterpart here, or on some networks only".clone()
+            }
+            left.push("SSH on ${port_text(port)} is open to ${std.text.join(words, " and ")}, which is more than firewalld let in: $reason. It is left open so that nobody is locked out. Narrow it when you know who signs in")
+        }
+    }
+
+    let named: Vec<Port> = []
+    let every_p = false
+    for net in networks_in {
+        for st in net.steps {
+            for r in st.rules {
+                if !r.accept { continue }
+                match r.ports {
+                    .These(ps) => {
+                        for p in ps {
+                            let dup = false
+                            for prev in named { if port_eq(prev, p) { dup = true; break } }
+                            if !dup { named.push(p.clone()) }
+                        }
+                    },
+                    .Every(_) => every_p = true,
+                    .Unknown => (),
+                }
+            }
+        }
+    }
+    if every_p {
+        named.push(Port { proto: .Tcp, first: 1u16, last: 65535u16 })
+        named.push(Port { proto: .Udp, first: 1u16, last: 65535u16 })
+    }
+
+    let starts_tcp: Vec<u64> = [1u64]
+    let starts_udp: Vec<u64> = [1u64]
+    for net in networks_in {
+        for st in net.steps {
+            for r in st.rules {
+                if r.ports is .These(ps) {
+                    for p in ps {
+                        if p.proto is .Tcp { starts_tcp.push(p.first.to_u64()); starts_tcp.push(p.last.to_u64() + 1u64) }
+                        else { starts_udp.push(p.first.to_u64()); starts_udp.push(p.last.to_u64() + 1u64) }
+                    }
+                }
+            }
+        }
+    }
+    for r in before {
+        if r.ports is .These(ps) {
+            for p in ps {
+                if p.proto is .Tcp { starts_tcp.push(p.first.to_u64()); starts_tcp.push(p.last.to_u64() + 1u64) }
+                else { starts_udp.push(p.first.to_u64()); starts_udp.push(p.last.to_u64() + 1u64) }
+            }
+        }
+    }
+    for num in ssh {
+        starts_tcp.push(num.to_u64())
+        starts_tcp.push(num.to_u64() + 1u64)
+    }
+    starts_tcp.sort()
+    starts_udp.sort()
+
+    let known_pts: Vec<(Proto, u64, Region, Vec<Region>)> = []
+    for p_idx in 0..2u64 {
+        let proto: Proto = if p_idx == 0u64 { .Tcp } else { .Udp }
+        let st_list = if p_idx == 0u64 { starts_tcp } else { starts_udp }
+        let prev = 0u64
+        for st in st_list {
+            if st == prev || st > 65535u64 { continue }
+            prev = st
+            let hit = false
+            for p in named {
+                if proto_eq(p.proto, proto) && st >= p.first.to_u64() && st <= p.last.to_u64() { hit = true; break }
+            }
+            if !hit { continue }
+            let each: Vec<Region> = []
+            for net in networks_in {
+                each.push(network_open(net, before, proto, st.to_u16()).sure.clone())
+            }
+            let all = if each.is_empty() { region_empty() } else { each[0].clone() }
+            for k in 1..each.len() { all = region_and(all, each[k]) }
+            known_pts.push((proto.clone(), st, all, move each))
+        }
+    }
+
+    for port in named {
+        let parts: Vec<(u64, Region)> = []
+        for kp in known_pts {
+            if proto_eq(kp.0, port.proto) && kp.1 >= port.first.to_u64() && kp.1 <= port.last.to_u64() {
+                parts.push((kp.1, kp.2.clone()))
+            }
+        }
+        let common = region_everybody()
+        for pt in parts { common = region_and(common, pt.1) }
+        let (cfks, _) = region_openings(common, port.proto)
+        if cfks.is_empty() { common = region_empty() }
+        else {
+            for fk in cfks { add_open_if_new(mut found, port, fk.clone(), why_of_migration(common, fk)) }
+        }
+        let at = 0u64
+        while at < parts.len() {
+            let who = parts[at].1
+            let first = parts[at].0
+            while at < parts.len() && region_eq(parts[at].1, who) { at += 1u64 }
+            let last = if at < parts.len() { parts[at].0 - 1u64 } else { port.last.to_u64() }
+            if region_within(who, common) { continue }
+            let (fks, _) = region_openings(who, port.proto)
+            let part = Port { proto: port.proto.clone(), first: first.to_u16(), last: last.to_u16() }
+            for fk in fks { add_open_if_new(mut found, part, fk.clone(), why_of_migration(who, fk)) }
+        }
+    }
+
+    // What stays closed
+    for port in named {
+        for kp in known_pts {
+            if !proto_eq(kp.0, port.proto) || kp.1 < port.first.to_u64() || kp.1 > port.last.to_u64() { continue }
+            let one = Port { proto: kp.0, first: kp.1.to_u16(), last: kp.1.to_u16() }
+            let granted = region_empty()
+            for o in found {
+                if port_covers(o.port, one) { granted = region_or(granted, region_of_from(o.from)) }
+            }
+            let more: Vec<u64> = []
+            for i in 0..kp.3.len() {
+                if !region_within(kp.3[i], granted) { more.push(i) }
+            }
+            if more.is_empty() { continue }
+            let less: Vec<u64> = []
+            for i in 0..kp.3.len() {
+                let is_l = false
+                for mi in more { if !region_within(kp.3[mi], kp.3[i]) { is_l = true; break } }
+                if is_l { less.push(i) }
+            }
+            let ps = port_text(port)
+            let msg = if less.is_empty() {
+                "$ps: firewalld let in some whom an opening cannot name. They are refused now"
+            } else {
+                let only: Vec<u64> = []
+                for mi in more {
+                    let in_l = false
+                    for li in less { if li == mi { in_l = true; break } }
+                    if !in_l { only.push(mi) }
+                }
+                if only.is_empty() { only = move more }
+                "$ps: open in ${zones_desc_of(networks_in, net_zones, only)}, but not to the same in ${zones_desc_of(networks_in, net_zones, less)}. An opening holds on every network, so what one of them refused stays closed. Open it for the addresses of the network that needs it"
+            }
+            if !str_vec_contains(left, msg) { left.push(msg) }
+        }
+    }
+
+    .Ok((move found, move left))
+}

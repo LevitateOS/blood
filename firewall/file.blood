@@ -1,0 +1,616 @@
+/// `/etc/firewall.toml`: line-aware TOML parser, comment-preserving add/remove, atomic write.
+namespace firewall
+
+pub const SHIPPED_TOML: str = "# What may reach this computer. Everything not listed here is refused.\n# After an edit by hand: sudo firewall load\n\n[[open]]\nport = \"22/tcp\"\nfrom = \"anywhere\"\nwhy = \"Sign in over SSH\"\n\n[[open]]\nport = \"5353/udp\"\nfrom = \"multicast\"\nwhy = \"Find printers and other devices (mDNS)\"\n"
+
+pub struct Mistake {
+    line: Option<u64>,
+    what: str,
+}
+
+pub fn mistake_sentence(m: Mistake) -> str needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let cfg = get_paths().config
+    match m.line {
+        .Some(l) => "$cfg has a mistake on line $l: ${m.what}",
+        .None => "$cfg: ${m.what}",
+    }
+}
+
+pub fn mistake_next(m: Mistake) -> Vec<Step> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let cfg = get_paths().config
+    let lp = last_path()
+    let say_txt = match m.line {
+        .Some(l) => "Correct line $l of $cfg, then load it. The rules in force stay until then.",
+        .None => {
+            if !path_exists(cfg) && path_exists(lp) {
+                return [step_command(
+                    "Put $cfg back as it was when it last worked, and load it. The rules in force stay until then.",
+                    "sudo cp $lp $cfg && sudo firewall load",
+                )]
+            }
+            "Put $cfg back, then load it. The rules in force stay until then."
+        },
+    }
+    [step_command(say_txt, "sudo firewall load")]
+}
+
+pub fn mistake_error(m: Mistake) -> RfError needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    RfError {
+        kind: .File,
+        message: mistake_sentence(m),
+        argument: .None,
+        line: m.line,
+        next: mistake_next(m),
+    }
+}
+
+fn line_at_bytes(bs: [u8], off: u64) -> u64 {
+    let lim = if off < bs.len() { off } else { bs.len() }
+    let lines = 1u64
+    for i in 0..lim {
+        if bs[i] == 10u8 { lines += 1u64 }
+    }
+    lines
+}
+
+pub fn file_read_text(path: str) -> Result<str, Mistake> needs { std.sys.Fs, FirewallSys } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return .Err(Mistake { line: .None, what: "The file is not there. An empty file means that nothing is open." })
+            }
+            if kind is .Denied {
+                return .Err(Mistake { line: .None, what: "The file cannot be read: Permission denied (os error 13)." })
+            }
+            if kind is .Other { code } {
+                return .Err(Mistake { line: .None, what: "The file cannot be read: ${errno_text(code)}." })
+            }
+            return .Err(Mistake { line: .None, what: "The file cannot be read." })
+        },
+    }
+    let text = std.text.from_utf8(bytes.clone()) catch {
+        _ => return .Err(Mistake { line: .Some(1u64), what: "The text is not UTF-8." }),
+    }
+    .Ok(text)
+}
+
+// ---------------------------------------------------------------- TOML value parsing (line-aware)
+
+struct TomlField {
+    key: str,
+    key_line: u64,
+    val_line: u64,
+    is_str: bool,
+    str_val: str,
+    is_arr: bool,
+    arr_items: Vec<(bool, str, u64)>, // (is_str, value, line)
+}
+
+struct TomlEntry {
+    line: u64,
+    fields: Vec<TomlField>,
+}
+
+fn skip_ws_and_comment(s: str, i0: u64) -> u64 {
+    let i = i0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 { i += 1u64 }
+        else if b == 35u8 {
+            while i < s.len() && s.byte(i) != 10u8 { i += 1u64 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn is_bare_key_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+fn parse_basic_str(s: str, start: u64, line: u64) -> Result<(str, u64), Mistake> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i = start + 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            let res = out.to_str() catch { _ => "" }
+            return .Ok((res, i + 1u64))
+        }
+        if b == 10u8 {
+            return .Err(Mistake { line: .Some(line), what: "invalid basic string, expected `\"`." })
+        }
+        if b == 92u8 {
+            i += 1u64
+            if i >= s.len() { return .Err(Mistake { line: .Some(line), what: "invalid escape sequence." }) }
+            let e = s.byte(i)
+            if e == 34u8 { out.push_byte(34u8); i += 1u64 }
+            else if e == 92u8 { out.push_byte(92u8); i += 1u64 }
+            else if e == 110u8 { out.push_byte(10u8); i += 1u64 }
+            else if e == 114u8 { out.push_byte(13u8); i += 1u64 }
+            else if e == 116u8 { out.push_byte(9u8); i += 1u64 }
+            else if e == 98u8 { out.push_byte(8u8); i += 1u64 }
+            else if e == 102u8 { out.push_byte(12u8); i += 1u64 }
+            else if e == 117u8 && i + 5u64 <= s.len() {
+                let hex = s[i + 1u64..i + 5u64]
+                let .Some(cp) = parse_hex_u32(hex) else {
+                    return .Err(Mistake { line: .Some(line), what: "invalid unicode escape sequence." })
+                }
+                push_utf8_char(mut out, cp)
+                i += 5u64
+            } else if e == 85u8 && i + 9u64 <= s.len() {
+                let hex = s[i + 1u64..i + 9u64]
+                let .Some(cp) = parse_hex_u32(hex) else {
+                    return .Err(Mistake { line: .Some(line), what: "invalid unicode escape sequence." })
+                }
+                push_utf8_char(mut out, cp)
+                i += 9u64
+            } else {
+                return .Err(Mistake { line: .Some(line), what: "invalid escape sequence." })
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .Err(Mistake { line: .Some(line), what: "unterminated string." })
+}
+
+fn parse_literal_str(s: str, start: u64, line: u64) -> Result<(str, u64), Mistake> {
+    let i = start + 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 39u8 { return .Ok((s[start + 1u64..i].clone(), i + 1u64)) }
+        if b == 10u8 { return .Err(Mistake { line: .Some(line), what: "unterminated literal string." }) }
+        i += 1u64
+    }
+    .Err(Mistake { line: .Some(line), what: "unterminated literal string." })
+}
+
+fn parse_key(s: str, i0: u64, line: u64) -> Result<(str, u64), Mistake> {
+    let i = skip_ws_and_comment(s, i0)
+    if i >= s.len() { return .Err(Mistake { line: .Some(line), what: "expected key." }) }
+    let b = s.byte(i)
+    if b == 34u8 { return parse_basic_str(s, i, line) }
+    if b == 39u8 { return parse_literal_str(s, i, line) }
+    if !is_bare_key_char(b) {
+        return .Err(Mistake { line: .Some(line), what: "invalid key." })
+    }
+    let j = i
+    while j < s.len() && is_bare_key_char(s.byte(j)) { j += 1u64 }
+    .Ok((s[i..j].clone(), j))
+}
+
+fn parse_value(s: str, i0: u64, line0: u64, key: str, key_line: u64) -> Result<(TomlField, u64, u64), Mistake> {
+    let line = line0
+    let i = i0
+    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+    if i >= s.len() || s.byte(i) == 10u8 || s.byte(i) == 13u8 {
+        return .Err(Mistake { line: .Some(line), what: "missing value." })
+    }
+    let val_line = line
+    let b = s.byte(i)
+    if b == 34u8 {
+        let (sv, next_i) = match parse_basic_str(s, i, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+        return .Ok((TomlField { key: key.clone(), key_line, val_line, is_str: true, str_val: sv, is_arr: false, arr_items: [] }, next_i, line))
+    }
+    if b == 39u8 {
+        let (sv, next_i) = match parse_literal_str(s, i, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+        return .Ok((TomlField { key: key.clone(), key_line, val_line, is_str: true, str_val: sv, is_arr: false, arr_items: [] }, next_i, line))
+    }
+    if b == 91u8 {
+        let items: Vec<(bool, str, u64)> = []
+        i += 1u64
+        loop {
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == 32u8 || c == 9u8 || c == 13u8 { i += 1u64 }
+                else if c == 10u8 { line += 1u64; i += 1u64 }
+                else if c == 35u8 { while i < s.len() && s.byte(i) != 10u8 { i += 1u64 } }
+                else { break }
+            }
+            if i >= s.len() { return .Err(Mistake { line: .Some(line), what: "unterminated array." }) }
+            if s.byte(i) == 93u8 {
+                return .Ok((TomlField { key: key.clone(), key_line, val_line, is_str: false, str_val: "", is_arr: true, arr_items: move items }, i + 1u64, line))
+            }
+            let elem_line = line
+            let eb = s.byte(i)
+            if eb == 34u8 {
+                let (sv, ni) = match parse_basic_str(s, i, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+                items.push((true, sv, elem_line))
+                i = ni
+            } else if eb == 39u8 {
+                let (sv, ni) = match parse_literal_str(s, i, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+                items.push((true, sv, elem_line))
+                i = ni
+            } else {
+                let start = i
+                while i < s.len() && s.byte(i) != 44u8 && s.byte(i) != 93u8 && s.byte(i) != 10u8 && s.byte(i) != 35u8 {
+                    i += 1u64
+                }
+                let raw = s[start..i].trim().clone()
+                if raw.is_empty() { return .Err(Mistake { line: .Some(elem_line), what: "invalid array value." }) }
+                items.push((false, raw, elem_line))
+            }
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == 32u8 || c == 9u8 || c == 13u8 { i += 1u64 }
+                else if c == 10u8 { line += 1u64; i += 1u64 }
+                else if c == 35u8 { while i < s.len() && s.byte(i) != 10u8 { i += 1u64 } }
+                else { break }
+            }
+            if i >= s.len() { return .Err(Mistake { line: .Some(line), what: "unterminated array." }) }
+            if s.byte(i) == 44u8 { i += 1u64; continue }
+            if s.byte(i) == 93u8 {
+                return .Ok((TomlField { key: key.clone(), key_line, val_line, is_str: false, str_val: "", is_arr: true, arr_items: move items }, i + 1u64, line))
+            }
+            return .Err(Mistake { line: .Some(line), what: "expected `,` or `]`." })
+        }
+    }
+    // Scalar non-string token (number, bool, etc.)
+    let start = i
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 10u8 || c == 13u8 || c == 35u8 || c == 44u8 || c == 125u8 { break }
+        i += 1u64
+    }
+    let raw = s[start..i].trim().clone()
+    if raw.is_empty() { return .Err(Mistake { line: .Some(val_line), what: "invalid value." }) }
+    .Ok((TomlField { key: key.clone(), key_line, val_line, is_str: false, str_val: raw, is_arr: false, arr_items: [] }, i, line))
+}
+
+fn find_toml_field(fields: Vec<TomlField>, name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].key == name { return .Some(i) }
+    }
+    .None
+}
+
+fn validate_entry(e: TomlEntry) -> Result<Opening, Mistake> {
+    let allowed = ["port", "from", "why", "by", "since"]
+    for f in e.fields {
+        let ok = false
+        for a in allowed { if f.key == a { ok = true; break } }
+        if !ok {
+            return .Err(Mistake {
+                line: .Some(f.key_line),
+                what: "${quoted(f.key)} is not a field. An opening has port, from, why, by and since.",
+            })
+        }
+    }
+    let .Some(pi) = find_toml_field(e.fields, "port") else {
+        return .Err(Mistake { line: .Some(e.line), what: "`port` is missing in this opening." })
+    }
+    if !e.fields[pi].is_str {
+        return .Err(Mistake { line: .Some(e.fields[pi].val_line), what: "`port` is text between quotes." })
+    }
+    let port = match port_parse(e.fields[pi].str_val) {
+        .Ok(p) => p,
+        .Err(w) => return .Err(Mistake { line: .Some(e.fields[pi].val_line), what: w }),
+    }
+    let .Some(fi) = find_toml_field(e.fields, "from") else {
+        return .Err(Mistake { line: .Some(e.line), what: "`from` is missing in this opening." })
+    }
+    let from: FromKind = if e.fields[fi].is_str {
+        match from_word(e.fields[fi].str_val) {
+            .Some(w) => w,
+            .None => return .Err(Mistake {
+                line: .Some(e.fields[fi].val_line),
+                what: "${quoted(e.fields[fi].str_val)} is not a value of `from`. It takes $FROM_VALUES",
+            }),
+        }
+    } else if e.fields[fi].is_arr {
+        let strs: Vec<str> = []
+        for it in e.fields[fi].arr_items {
+            if !it.0 {
+                return .Err(Mistake { line: .Some(it.2), what: "An address is text between quotes." })
+            }
+            if block_parse(it.1) is .Err(w) {
+                return .Err(Mistake { line: .Some(it.2), what: w })
+            }
+            strs.push(it.1.clone())
+        }
+        match from_list(strs) {
+            .Ok(fk) => fk,
+            .Err(w) => return .Err(Mistake { line: .Some(e.fields[fi].val_line), what: w }),
+        }
+    } else {
+        return .Err(Mistake { line: .Some(e.fields[fi].val_line), what: "`from` is a word or a list. It takes $FROM_VALUES" })
+    }
+    if check_from(port, from) is .Err(w) {
+        return .Err(Mistake { line: .Some(e.fields[fi].val_line), what: w })
+    }
+    let .Some(wi) = find_toml_field(e.fields, "why") else {
+        return .Err(Mistake { line: .Some(e.line), what: "`why` is missing in this opening." })
+    }
+    if !e.fields[wi].is_str {
+        return .Err(Mistake { line: .Some(e.fields[wi].val_line), what: "`why` is text between quotes." })
+    }
+    let why = e.fields[wi].str_val.clone()
+    if check_why(why) is .Err(w) {
+        return .Err(Mistake { line: .Some(e.fields[wi].val_line), what: w })
+    }
+    let by: Option<str> = .None
+    if find_toml_field(e.fields, "by") is .Some(bi) {
+        if !e.fields[bi].is_str {
+            return .Err(Mistake { line: .Some(e.fields[bi].val_line), what: "`by` is text between quotes." })
+        }
+        let bw = e.fields[bi].str_val.clone()
+        if bw != "person" && bw != "agent" {
+            return .Err(Mistake { line: .Some(e.fields[bi].val_line), what: "`by` is \"person\" or \"agent\"." })
+        }
+        by = .Some(bw)
+    }
+    let since: Option<str> = .None
+    if find_toml_field(e.fields, "since") is .Some(si) {
+        if !e.fields[si].is_str {
+            return .Err(Mistake { line: .Some(e.fields[si].val_line), what: "`since` is text between quotes." })
+        }
+        let ds = e.fields[si].str_val.clone()
+        if !is_date(ds) {
+            return .Err(Mistake { line: .Some(e.fields[si].val_line), what: "`since` is a date, written as \"2026-12-26\"." })
+        }
+        since = .Some(ds)
+    }
+    .Ok(Opening { port, from, why, by, since })
+}
+
+fn is_date(text: str) -> bool {
+    if text.len() != 10u64 { return false }
+    for i in 0..10u64 {
+        let b = text.byte(i)
+        if i == 4u64 || i == 7u64 {
+            if b != 45u8 { return false }
+        } else if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_inline_open_array(s: str, i0: u64, line0: u64) -> Result<(Vec<TomlEntry>, u64, u64), Mistake> {
+    let line = line0
+    let entries: Vec<TomlEntry> = []
+    let i = i0 + 1u64 // past '['
+    loop {
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == 32u8 || c == 9u8 || c == 13u8 { i += 1u64 }
+            else if c == 10u8 { line += 1u64; i += 1u64 }
+            else if c == 35u8 { while i < s.len() && s.byte(i) != 10u8 { i += 1u64 } }
+            else { break }
+        }
+        if i >= s.len() { return .Err(Mistake { line: .Some(line), what: "unterminated array." }) }
+        if s.byte(i) == 93u8 { return .Ok((move entries, i + 1u64, line)) }
+        if s.byte(i) != 123u8 {
+            return .Err(Mistake { line: .Some(line), what: "An entry of `open` has `port`, `from` and `why`." })
+        }
+        let eline = line
+        i += 1u64
+        let fields: Vec<TomlField> = []
+        loop {
+            i = skip_ws_and_comment(s, i)
+            if i >= s.len() || s.byte(i) == 10u8 {
+                return .Err(Mistake { line: .Some(line), what: "unterminated inline table." })
+            }
+            if s.byte(i) == 125u8 { i += 1u64; break }
+            let kline = line
+            let (k, ni) = match parse_key(s, i, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+            ni = skip_ws_and_comment(s, ni)
+            if ni >= s.len() || s.byte(ni) != 61u8 {
+                return .Err(Mistake { line: .Some(line), what: "expected `=` after key." })
+            }
+            let (f, ni2, nl) = match parse_value(s, ni + 1u64, line, k, kline) { .Ok(t) => t, .Err(m) => return .Err(m) }
+            for prev in fields {
+                if prev.key == f.key {
+                    return .Err(Mistake { line: .Some(kline), what: "duplicate key `${f.key}`." })
+                }
+            }
+            fields.push(move f)
+            i = skip_ws_and_comment(s, ni2)
+            line = nl
+            if i < s.len() && s.byte(i) == 44u8 { i += 1u64; continue }
+            if i < s.len() && s.byte(i) == 125u8 { i += 1u64; break }
+            return .Err(Mistake { line: .Some(line), what: "expected `,` or `}`." })
+        }
+        entries.push(TomlEntry { line: eline, fields: move fields })
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == 32u8 || c == 9u8 || c == 13u8 { i += 1u64 }
+            else if c == 10u8 { line += 1u64; i += 1u64 }
+            else if c == 35u8 { while i < s.len() && s.byte(i) != 10u8 { i += 1u64 } }
+            else { break }
+        }
+        if i < s.len() && s.byte(i) == 44u8 { i += 1u64; continue }
+        if i < s.len() && s.byte(i) == 93u8 { return .Ok((move entries, i + 1u64, line)) }
+        return .Err(Mistake { line: .Some(line), what: "expected `,` or `]`." })
+    }
+}
+
+pub fn file_parse(text: str) -> Result<Vec<Opening>, Mistake> {
+    let entries: Vec<TomlEntry> = []
+    let has_open_array = false
+    let has_open_aot = false
+    let cur_active = false
+    let i = 0u64
+    let line = 1u64
+    let n = text.len()
+    while i < n {
+        while i < n {
+            let c = text.byte(i)
+            if c == 32u8 || c == 9u8 || c == 13u8 { i += 1u64 }
+            else if c == 10u8 { line += 1u64; i += 1u64 }
+            else if c == 35u8 { while i < n && text.byte(i) != 10u8 { i += 1u64 } }
+            else { break }
+        }
+        if i >= n { break }
+        let b = text.byte(i)
+        if b == 91u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 91u8 {
+                let tline = line
+                let (k, ni) = match parse_key(text, i + 2u64, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+                ni = skip_ws_and_comment(text, ni)
+                if ni + 1u64 >= n || text.byte(ni) != 93u8 || text.byte(ni + 1u64) != 93u8 {
+                    return .Err(Mistake { line: .Some(tline), what: "invalid table header, expected `.`, `]]`." })
+                }
+                if k != "open" {
+                    return .Err(Mistake { line: .Some(tline), what: "${quoted(k)} is not known here. The file has [[open]] entries only." })
+                }
+                if has_open_array {
+                    return .Err(Mistake { line: .Some(tline), what: "duplicate key `open`." })
+                }
+                has_open_aot = true
+                cur_active = true
+                entries.push(TomlEntry { line: tline, fields: [] })
+                i = skip_ws_and_comment(text, ni + 2u64)
+                if i < n && text.byte(i) != 10u8 {
+                    return .Err(Mistake { line: .Some(tline), what: "unexpected trailing characters." })
+                }
+                continue
+            } else {
+                let tline = line
+                let (k, _) = match parse_key(text, i + 1u64, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+                if k == "open" {
+                    return .Err(Mistake { line: .Some(tline), what: "`open` is written as [[open]]." })
+                }
+                return .Err(Mistake { line: .Some(tline), what: "${quoted(k)} is not known here. The file has [[open]] entries only." })
+            }
+        }
+        let kline = line
+        let (k, ni) = match parse_key(text, i, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+        ni = skip_ws_and_comment(text, ni)
+        if ni >= n || text.byte(ni) != 61u8 {
+            return .Err(Mistake { line: .Some(kline), what: "invalid key-value pair, expected `=`." })
+        }
+        if !cur_active {
+            if k != "open" {
+                return .Err(Mistake { line: .Some(kline), what: "${quoted(k)} is not known here. The file has [[open]] entries only." })
+            }
+            if has_open_aot || has_open_array {
+                return .Err(Mistake { line: .Some(kline), what: "duplicate key `open`." })
+            }
+            let vi = ni + 1u64
+            while vi < n && (text.byte(vi) == 32u8 || text.byte(vi) == 9u8) { vi += 1u64 }
+            if vi >= n || text.byte(vi) != 91u8 {
+                return .Err(Mistake { line: .Some(kline), what: "`open` is written as [[open]]." })
+            }
+            let (arr_entries, ni2, nl) = match parse_inline_open_array(text, vi, line) { .Ok(t) => t, .Err(m) => return .Err(m) }
+            for ae in arr_entries { entries.push(ae.clone()) }
+            has_open_array = true
+            i = skip_ws_and_comment(text, ni2)
+            line = nl
+            if i < n && text.byte(i) != 10u8 {
+                return .Err(Mistake { line: .Some(line), what: "unexpected trailing characters." })
+            }
+            continue
+        }
+        let (f, ni2, nl) = match parse_value(text, ni + 1u64, line, k, kline) { .Ok(t) => t, .Err(m) => return .Err(m) }
+        let last_idx = entries.len() - 1u64
+        for prev in entries[last_idx].fields {
+            if prev.key == f.key {
+                return .Err(Mistake { line: .Some(kline), what: "duplicate key `${f.key}`." })
+            }
+        }
+        entries[last_idx].fields.push(move f)
+        i = skip_ws_and_comment(text, ni2)
+        line = nl
+        if i < n && text.byte(i) != 10u8 {
+            return .Err(Mistake { line: .Some(line), what: "unexpected trailing characters." })
+        }
+    }
+    let out: Vec<Opening> = []
+    for e in entries {
+        match validate_entry(e.clone()) {
+            .Ok(o) => out.push(move o),
+            .Err(m) => return .Err(m),
+        }
+    }
+    .Ok(move out)
+}
+
+fn format_opening_block(o: Opening) -> str {
+    let from_toml = match o.from {
+        .Anywhere => "\"anywhere\"".clone(),
+        .Private => "\"private\"".clone(),
+        .Multicast => "\"multicast\"".clone(),
+        .Addresses(blocks) => {
+            let parts: Vec<str> = []
+            for b in blocks { parts.push(json_quote_str(block_text(b))) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+    }
+    let s = "[[open]]\nport = ${json_quote_str(port_text(o.port))}\nfrom = $from_toml\nwhy = ${json_quote_str(o.why)}\n"
+    if o.by is .Some(b) { s = "${s}by = ${json_quote_str(b)}\n" }
+    if o.since is .Some(d) { s = "${s}since = ${json_quote_str(d)}\n" }
+    s
+}
+
+pub fn file_with(text: str, opening: Opening) -> Result<str, Mistake> {
+    let block = format_opening_block(opening)
+    if text.trim().is_empty() {
+        if text.is_empty() { return .Ok(block) }
+        return .Ok("$text\n$block")
+    }
+    let sep = if text.ends_with("\n\n") { "" } else if text.ends_with("\n") { "\n" } else { "\n\n" }
+    .Ok("$text$sep$block")
+}
+
+pub fn file_without(text: str, gone_indices: Vec<u64>) -> Result<str, Mistake> {
+    if gone_indices.is_empty() { return .Ok(text.clone()) }
+    // Split text into header + [[open]] sections, preserving unrelated comments.
+    let lines = split_by(text, 10u8)
+    // Drop trailing empty element if text ends with '\n'
+    let had_trailing_nl = text.ends_with("\n")
+    if had_trailing_nl && !lines.is_empty() {
+        let _ = lines.pop() catch { _ => "".clone() }
+    }
+    let header: Vec<str> = []
+    let blocks: Vec<Vec<str>> = []
+    let cur: Vec<str> = []
+    let in_blocks = false
+    for ln in lines {
+        if ln.trim() == "[[open]]" {
+            if in_blocks {
+                blocks.push(move cur)
+                cur = []
+            } else {
+                in_blocks = true
+            }
+            cur.push(ln.clone())
+        } else if in_blocks {
+            cur.push(ln.clone())
+        } else {
+            header.push(ln.clone())
+        }
+    }
+    if in_blocks {
+        blocks.push(move cur)
+    }
+    let out: Vec<str> = []
+    for h in header { out.push(h.clone()) }
+    for idx in 0..blocks.len() {
+        let drop_it = false
+        for gi in gone_indices {
+            if gi == idx { drop_it = true; break }
+        }
+        if !drop_it {
+            for ln in blocks[idx] { out.push(ln.clone()) }
+        }
+    }
+    let joined = std.text.join(out, "\n")
+    if had_trailing_nl && !joined.is_empty() {
+        .Ok("$joined\n")
+    } else {
+        .Ok(joined)
+    }
+}
+
+pub fn file_write(path: str, text: str) -> Result<(), str> needs { FirewallSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else { return .Err("invalid path") }
+    let bytes = std.bytes.of_str(text)
+    if FirewallSys.rf_write_atomic_preserve(cs, bytes.view_of(), bytes.len()) != 0i32 {
+        return .Err(errno_text(FirewallSys.rf_errno()))
+    }
+    .Ok(())
+}

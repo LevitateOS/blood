@@ -1,0 +1,263 @@
+/// Without systemd: cgroup runner for `agent-launcher --unit`.
+namespace agent
+
+const CLONE_NEWNS: u64 = 131072u64
+const CLONE_NEWIPC: u64 = 134217728u64
+const CLONE_NEWUSER: u64 = 268435456u64
+const CLONE_NEWPID: u64 = 536870912u64
+const CLONE_SIGCHLD: u64 = 17u64
+const UNIT_ENDING_MS: u64 = 10000u64
+
+pub fn can_have_groups() -> bool needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let slice = "/sys/fs/cgroup/agent.slice"
+    std.sys.Fs.create_dir(slice) catch { e => {
+        if !(e.kind is .Exists) { return false }
+    } }
+    match cstr_of(slice) {
+        .Some(cs) => AgentSys.ra_access_w(cs) == 0i32,
+        .None => false,
+    }
+}
+
+fn cgroup_empty(group: str) -> bool needs { std.sys.Fs } {
+    let ev = std.sys.Fs.read_text("$group/cgroup.events") catch { _ => return true }
+    for line in ev.lines() {
+        if line == "populated 1" { return false }
+    }
+    true
+}
+
+fn cgroup_children(group: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(group) catch { _ => return out }
+    for e in entries {
+        if e.kind is .Dir { out.push("$group/${e.name}") }
+    }
+    out
+}
+
+fn cgroup_procs(group: str) -> Vec<i32> needs { std.sys.Fs } {
+    let out: Vec<i32> = []
+    let raw = std.sys.Fs.read_text("$group/cgroup.procs") catch { _ => "" }
+    for line in raw.lines() {
+        let p = std.num.parse_i64(line.trim()) catch { _ => 0i64 }
+        if p > 0i64 { out.push(p.to_i32()) }
+    }
+    for sub in cgroup_children(group) {
+        for p in cgroup_procs(sub) { out.push(p) }
+    }
+    out
+}
+
+fn remove_cgroup_empty(group: str) needs { std.sys.Fs } {
+    for sub in cgroup_children(group) {
+        remove_cgroup_empty(sub)
+    }
+    std.sys.Fs.remove(group) catch { _ => () }
+}
+
+fn remove_cgroup(group: str) needs { std.sys.Fs, AgentSys } {
+    for _i in 0..100u64 {
+        for sub in cgroup_children(group) { remove_cgroup_empty(sub) }
+        std.sys.Fs.remove(group) catch { _ => {
+            AgentSys.ra_sleep_ms(20u32)
+            continue
+        } }
+        return
+    }
+}
+
+fn same_accounts(child: i32) -> bool needs { std.sys.Fs } {
+    for map_name in ["uid_map", "gid_map"] {
+        let own = std.sys.Fs.read_text("/proc/self/$map_name") catch { _ => return false }
+        let b = std.bytes.Bytes.with_capacity(64u64)
+        for line in own.lines() {
+            let ws = split_ws(line)
+            if ws.len() >= 3u64 {
+                b.push_str("${ws[0]} ${ws[0]} ${ws[2]}\n")
+            }
+        }
+        let s = b.to_str() catch { _ => return false }
+        std.sys.write_text("/proc/$child/$map_name", s) catch { _ => return false }
+    }
+    true
+}
+
+fn log_msg(log_fd: i32, msg: str) needs { AgentSys } {
+    let b = std.bytes.of_str("$msg\n")
+    let _ = write_all_fd(log_fd, b.view_of())
+}
+
+pub fn unit_main(args: [str]) -> u8 needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    if args.len() < 7u64 { return 1u8 }
+    let name = args[0]
+    let uid = (std.num.parse_u64(args[1]) catch { _ => return 1u8 }).to_u32()
+    let look = args[2] == "look"
+    let end_path = args[3]
+    let longest_s = std.num.parse_u64(args[4]) catch { _ => return 1u8 }
+    let log_fd = (std.num.parse_i64(args[5]) catch { _ => return 1u8 }).to_i32()
+    let program: Vec<str> = []
+    for i in 6..args.len() { program.push(args[i].clone()) }
+
+    let _ = AgentSys.ra_set_cloexec(log_fd, 1i32)
+    let sigs: [i32; 4] = [SIGTERM, SIGINT, SIGHUP, SIGCHLD]
+    let _ = AgentSys.ra_signal_block(sigs, 4u64)
+
+    let group = control_group(name)
+    let slice = parent_dir(group)
+    std.sys.Fs.create_dir(slice) catch { e => {
+        if !(e.kind is .Exists) {
+            log_msg(log_fd, "$name: the control group: ${e.kind}")
+            return 1u8
+        }
+    } }
+    std.sys.Fs.create_dir(group) catch { e => {
+        log_msg(log_fd, "$name: the control group: ${e.kind}")
+        return 1u8
+    } }
+    defer { remove_cgroup(group) }
+
+    let flags = CLONE_SIGCHLD
+    if look {
+        flags = flags | CLONE_NEWNS | CLONE_NEWIPC
+        if is_container() {
+            flags = flags | CLONE_NEWUSER
+        } else {
+            flags = flags | CLONE_NEWPID
+            if walls_close_loopback(group) is .Err(e) {
+                log_msg(log_fd, "$name: the wall in front of this computer's network: $e")
+                return 1u8
+            }
+        }
+    }
+
+    let pfds = [0i32; 2]
+    if AgentSys.ra_pipe_cloexec(mut pfds) < 0i32 {
+        log_msg(log_fd, "$name: pipe failed")
+        return 1u8
+    }
+    let child = AgentSys.ra_clone_flags(flags)
+    if child == 0i32 {
+        let _ = AgentSys.ra_close(pfds[1])
+        let go_b = [0u8; 1]
+        let _ = AgentSys.ra_read(pfds[0], mut go_b, 1u64)
+        let _ = AgentSys.ra_close(pfds[0])
+        let .Some(acc) = account(uid) else {
+            log_msg(log_fd, "$name: the account does not exist")
+            AgentSys.ra_exit_raw(125i32)
+            return 125u8
+        }
+        let .Some(gs) = groups_of(acc.name, acc.group) else {
+            log_msg(log_fd, "$name: groups unreadable")
+            AgentSys.ra_exit_raw(125i32)
+            return 125u8
+        }
+        let _ = AgentSys.ra_setsid()
+        AgentSys.ra_default_signals()
+        let _ = AgentSys.ra_set_nofile(1024u64, 524288u64)
+        if look {
+            if walls_build(acc, uid) is .Err(e) {
+                log_msg(log_fd, "$name: a wall of files: $e")
+                AgentSys.ra_exit_raw(125i32)
+            }
+            let _ = AgentSys.ra_keyctl_join_session()
+            if walls_drop_capabilities() is .Err(e) {
+                log_msg(log_fd, "$name: $e")
+                AgentSys.ra_exit_raw(125i32)
+            }
+        } else {
+            let .Some(mg) = group_id(MARK_GROUP) else {
+                log_msg(log_fd, "$name: agentmark group missing")
+                AgentSys.ra_exit_raw(125i32)
+                return 125u8
+            }
+            gs.push(mg)
+        }
+        if AgentSys.ra_setgroups(gs.view_of(), gs.len()) < 0i32
+            || AgentSys.ra_setresgid(acc.group, acc.group, acc.group) < 0i32
+            || AgentSys.ra_setresuid(uid, uid, uid) < 0i32 {
+            log_msg(log_fd, "$name: cannot become user")
+            AgentSys.ra_exit_raw(125i32)
+        }
+        if look {
+            if walls_close_calls(is_container()) is .Err(e) {
+                log_msg(log_fd, "$name: a wall of system calls: $e")
+                AgentSys.ra_exit_raw(125i32)
+            }
+        }
+        let res = become_program(program, [])
+        log_msg(log_fd, "$name: ${res.1}")
+        AgentSys.ra_exit_raw(125i32)
+    }
+    let _ = AgentSys.ra_close(pfds[0])
+    if child < 0i32 {
+        let _ = AgentSys.ra_close(pfds[1])
+        log_msg(log_fd, "$name: the program's process: ${errno_text(AgentSys.ra_errno())}")
+        return 1u8
+    }
+
+    let ready = true
+    std.sys.write_text("$group/cgroup.procs", "$child") catch { _ => { ready = false } }
+    if ready && (flags & CLONE_NEWUSER) != 0u64 {
+        if !same_accounts(child) { ready = false }
+    }
+    if ready {
+        let bang: [u8; 1] = [33u8]
+        let _ = write_all_fd(pfds[1], bang)
+    }
+    let _ = AgentSys.ra_close(pfds[1])
+
+    // Release inherited std streams.
+    if cstr_of("/dev/null") is .Some(cn) {
+        let nfd = AgentSys.ra_open(cn, O_RDWR | O_CLOEXEC, 0u32)
+        if nfd >= 0i32 {
+            let _ = AgentSys.ra_dup2(nfd, 0i32)
+            let _ = AgentSys.ra_dup2(nfd, 1i32)
+            let _ = AgentSys.ra_dup2(log_fd, 2i32)
+            let _ = AgentSys.ra_close(nfd)
+        }
+    }
+
+    let st_buf = [0i32; 1]
+    let ended = false
+    let ending = !ready
+    let elapsed_ms = 0u64
+    let limit_ms = longest_s * 1000u64
+    while !ended && !ending {
+        let wait_ms = if longest_s > 0u64 { 1000u64 } else { 3600000u64 }
+        let sig = AgentSys.ra_sigtimedwait(sigs, 4u64, wait_ms)
+        if sig != SIGCHLD && sig > 0i32 {
+            ending = true
+        }
+        elapsed_ms += wait_ms
+        if longest_s > 0u64 && elapsed_ms >= limit_ms {
+            ending = true
+        }
+        if AgentSys.ra_waitpid_nohang(child, mut st_buf) == child {
+            ended = true
+        }
+    }
+
+    // Signal group + child.
+    let procs = cgroup_procs(group)
+    if !ended { procs.push(child) }
+    for sig in [SIGTERM, SIGHUP, SIGCONT] {
+        for p in procs { let _ = AgentSys.ra_kill(p, sig) }
+    }
+    let w = 0u64
+    while w < UNIT_ENDING_MS && !(ended && cgroup_empty(group)) {
+        let _ = AgentSys.ra_sigtimedwait(sigs, 4u64, 50u64)
+        if !ended && AgentSys.ra_waitpid_nohang(child, mut st_buf) == child {
+            ended = true
+        }
+        w += 50u64
+    }
+    std.sys.write_text("$group/cgroup.kill", "1") catch { _ => () }
+    if !ended {
+        let _ = AgentSys.ra_kill(child, SIGKILL)
+        let _ = AgentSys.ra_waitpid_block(child, mut st_buf)
+    }
+    let exit_num = AgentSys.ra_wait_status_exit_code(st_buf[0])
+    let _ = write_file_mode(end_path, std.bytes.of_str("$exit_num").view_of(), 384u32)
+    if ready { 0u8 } else { 1u8 }
+}

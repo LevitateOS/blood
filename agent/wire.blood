@@ -1,0 +1,215 @@
+/// Wire protocol `agentv01` between agent client, launcher, and starter.
+namespace agent
+
+pub const WIRE_SOCKET: str = "/run/agent/launcher.sock"
+pub const STOP_SOCKET: str = "/run/agent/stop.sock"
+pub const HANDOVER: str = "/run/agent/marks"
+pub const MAX_REQUEST: u64 = 4194304u64
+const MAX_STRINGS: u64 = 65536u64
+pub const HEADER_LEN: u64 = 32u64
+const MAGIC: str = "agentv01"
+
+pub const FRAME_REFUSED: u8 = 82u8 // 'R'
+pub const FRAME_OFF: u8 = 79u8     // 'O'
+pub const FRAME_ASK: u8 = 65u8     // 'A'
+pub const BYTE_DONE: u8 = 121u8    // 'y'
+pub const BYTE_WINDOW: u8 = 119u8  // 'w'
+pub const FRAME_STARTED: u8 = 83u8 // 'S'
+pub const FRAME_ENDED: u8 = 69u8   // 'E'
+pub const FRAME_STOPPED: u8 = 72u8 // 'H'
+
+@derive(Copy, Eq)
+pub struct WireHeader {
+    term0: bool,
+    term1: bool,
+    term2: bool,
+    umask: u32,
+    rows: u16,
+    columns: u16,
+    args_n: u32,
+    env_n: u32,
+    length: u64,
+}
+
+pub fn WireHeader.term(h: WireHeader, idx: u64) -> bool {
+    if idx == 0u64 { h.term0 } else if idx == 1u64 { h.term1 } else { h.term2 }
+}
+
+pub fn WireHeader.term_count_false(h: WireHeader) -> u64 {
+    let c = 0u64
+    if !h.term0 { c += 1u64 }
+    if !h.term1 { c += 1u64 }
+    if !h.term2 { c += 1u64 }
+    c
+}
+
+pub fn WireHeader.has_term(h: WireHeader) -> bool {
+    h.term0 || h.term1 || h.term2
+}
+
+fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+pub fn parse_header(bytes: [u8]) -> Option<WireHeader> {
+    if bytes.len() < HEADER_LEN { return .None }
+    for i in 0..8u64 {
+        if bytes[i] != MAGIC.byte(i) { return .None }
+    }
+    let terms = read_u32_le(bytes, 8u64)
+    let umask = read_u32_le(bytes, 12u64)
+    let size = read_u32_le(bytes, 16u64)
+    let args_n = read_u32_le(bytes, 20u64)
+    let env_n = read_u32_le(bytes, 24u64)
+    let length = read_u32_le(bytes, 28u64).to_u64()
+    if terms >= 8u32 || umask > 511u32 || args_n == 0u32 || args_n.to_u64() > MAX_STRINGS || env_n.to_u64() > MAX_STRINGS || length > MAX_REQUEST - HEADER_LEN {
+        return .None
+    }
+    .Some(WireHeader {
+        term0: (terms & 1u32) != 0u32,
+        term1: (terms & 2u32) != 0u32,
+        term2: (terms & 4u32) != 0u32,
+        umask,
+        rows: (size >> 16u32).to_u16(),
+        columns: (size & 65535u32).to_u16(),
+        args_n,
+        env_n,
+        length,
+    })
+}
+
+pub struct WireRequest {
+    folder: str,
+    args: Vec<str>,
+    env: Vec<str>,
+}
+
+pub fn parse_request(header: WireHeader, payload: [u8]) -> Option<WireRequest> {
+    let parts: Vec<str> = []
+    let start = 0u64
+    for i in 0..payload.len() {
+        if payload[i] == 0u8 {
+            let s = std.text.from_utf8_slice(payload[start..i]) catch { _ => return .None }
+            parts.push(move s)
+            start = i + 1u64
+        }
+    }
+    if start != payload.len() { return .None }
+    let need = 1u64 + header.args_n.to_u64() + header.env_n.to_u64()
+    if parts.len() != need { return .None }
+    let folder = parts[0].clone()
+    if !folder.starts_with("/") { return .None }
+    let args: Vec<str> = []
+    for i in 0..header.args_n.to_u64() {
+        args.push(parts[1u64 + i].clone())
+    }
+    if args[0].is_empty() { return .None }
+    let env: Vec<str> = []
+    for i in 0..header.env_n.to_u64() {
+        env.push(parts[1u64 + header.args_n.to_u64() + i].clone())
+    }
+    .Some(WireRequest { folder, args, env })
+}
+
+pub fn encode_request(req: WireRequest, t0: bool, t1: bool, t2: bool, umask: u32, rows: u16, columns: u16) -> Option<Vec<u8>> {
+    if req.args.is_empty() || !req.folder.starts_with("/") { return .None }
+    let len = req.folder.len() + 1u64
+    for a in req.args { len += a.len() + 1u64 }
+    for e in req.env { len += e.len() + 1u64 }
+    if len > MAX_REQUEST - HEADER_LEN { return .None }
+    let bits: u32 = (if t0 { 1u32 } else { 0u32 }) | (if t1 { 2u32 } else { 0u32 }) | (if t2 { 4u32 } else { 0u32 })
+    let size: u32 = (rows.to_u32() << 16u32) | columns.to_u32()
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + len)
+    out.push_str(MAGIC)
+    out.push_u32_le(bits)
+    out.push_u32_le(umask)
+    out.push_u32_le(size)
+    out.push_u32_le(req.args.len().to_u32())
+    out.push_u32_le(req.env.len().to_u32())
+    out.push_u32_le(len.to_u32())
+    out.push_str(req.folder)
+    out.push_byte(0u8)
+    for a in req.args {
+        out.push_str(a)
+        out.push_byte(0u8)
+    }
+    for e in req.env {
+        out.push_str(e)
+        out.push_byte(0u8)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn is_token(text: str) -> bool {
+    if text.len() != 32u64 { return false }
+    for i in 0..32u64 {
+        let b = text.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn wire_frame(kind: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64 + body.len())
+    out.push_byte(kind)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn wire_send(fd: i32, bytes: [u8], fds: [i32]) -> bool needs { AgentSys } {
+    let n = AgentSys.ra_sendmsg_fds(fd, bytes, bytes.len(), fds, fds.len())
+    n >= 0i64
+}
+
+pub fn wire_receive(fd: i32, len: u64) -> Option<(Vec<u8>, Vec<i32>)> needs { AgentSys } {
+    if len > 64u64 { return .None }
+    let buf = [0u8; 64]
+    let fds = [0i32; 3]
+    let nfds = [0i32; 1]
+    let got = AgentSys.ra_recvmsg_fds(fd, mut buf, len, mut fds, mut nfds)
+    if got <= 0i32 { return .None }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(buf[0..len])
+    let out_fds: Vec<i32> = []
+    for i in 0..nfds[0].to_u64() {
+        out_fds.push(fds[i])
+    }
+    .Some((std.bytes.Bytes.into_vec(move out), move out_fds))
+}
+
+pub fn wire_read_frame(fd: i32) -> Option<(u8, Vec<u8>, Option<i32>)> needs { AgentSys } {
+    let .Some((head, fds)) = wire_receive(fd, 5u64) else { return .None }
+    let hv = head.view_of()
+    let kind = hv[0]
+    let length = read_u32_le(hv, 1u64).to_u64()
+    let .Some(body) = read_exact_fd(fd, length) else { return .None }
+    let extra: Option<i32> = if fds.is_empty() { .None } else { .Some(fds[fds.len() - 1u64]) }
+    .Some((kind, move body, extra))
+}
+
+pub struct PeerCred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+pub fn wire_peer(fd: i32) -> Option<PeerCred> needs { AgentSys } {
+    let p = [0i32; 1]
+    let u = [0u32; 1]
+    let g = [0u32; 1]
+    if AgentSys.ra_peer_cred(fd, mut p, mut u, mut g) < 0i32 { return .None }
+    .Some(PeerCred { pid: p[0], uid: u[0], gid: g[0] })
+}
+
+pub fn wire_is_terminal(fd: i32) -> bool needs { AgentSys } {
+    AgentSys.ra_isatty(fd) == 1i32
+}

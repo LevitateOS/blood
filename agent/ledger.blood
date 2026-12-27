@@ -1,0 +1,420 @@
+/// Sudo ledger: tracks units, files, timers, and AcornOS cron jobs started from a mark.
+namespace agent
+
+const LEDGER_OPEN: str = "/run/agent/sudo"
+const LEDGER_STARTED: str = "/run/agent/ledger"
+const LEDGER_FILED: str = "/var/lib/agent/ledger"
+const LEDGER_PATIENCE_MS: u64 = 10000u64
+
+struct LedgerSnap {
+    running: Vec<str>,
+    files: Vec<str>,
+    jobs: Vec<(str, str)>,
+}
+
+fn is_unit_name(name: str) -> bool needs { AgentSys, std.mem.Arena } {
+    if !has_systemd() { return openrc_is_name(name) }
+    if name.is_empty() || name.starts_with("-") { return false }
+    if !only_chars(name, 256u64, ":-_.\\@") { return false }
+    let .Some((stem, kind)) = rsplit_once(name, 46u8) else { return false }
+    !stem.is_empty() && (kind == "service" || kind == "timer" || kind == "socket" || kind == "path" || kind == "scope")
+}
+
+fn ledger_files() -> Vec<str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    if !has_systemd() { return openrc_files() }
+    let out: Vec<str> = []
+    for place in ["/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system"] {
+        let entries = std.sys.Fs.list(place) catch { _ => continue }
+        for e in entries {
+            let p = "$place/${e.name}"
+            if e.name.ends_with(".wants") || e.name.ends_with(".requires") {
+                let links = std.sys.Fs.list(p) catch { _ => continue }
+                for l in links {
+                    if is_unit_name(l.name) {
+                        out.push("$p/${l.name}")
+                    }
+                }
+            } else if is_unit_name(e.name) {
+                out.push(move p)
+            }
+        }
+    }
+    out
+}
+
+fn ledger_look() -> Option<LedgerSnap> needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    if !has_systemd() {
+        return .Some(LedgerSnap { running: openrc_running(), files: openrc_files(), jobs: openrc_jobs() })
+    }
+    let .Some((ok, text)) = systemctl(["list-units", "--plain", "--no-legend", "--no-pager", "--full", "--type=service,timer,socket,path,scope"], QUESTION_MS) else {
+        return .None
+    }
+    if !ok { return .None }
+    let running: Vec<str> = []
+    for line in text.lines() {
+        let words = split_ws(line)
+        if words.len() >= 3u64 && is_unit_name(words[0]) && words[2] != "failed" {
+            running.push(words[0].clone())
+        }
+    }
+    .Some(LedgerSnap { running, files: ledger_files(), jobs: [] })
+}
+
+fn ledger_own_unit() -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/cgroup") catch { _ => return .None }
+    for line in text.lines() {
+        if strip_prefix(line, "0::") is .Some(p) {
+            let g = file_name(p)
+            return .Some(strip_prefix(g, "openrc.") ?? g)
+        }
+    }
+    .None
+}
+
+fn proc_started(pid: i32) -> Option<u64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => return .None }
+    let .Some((_, rest)) = rsplit_once(stat, 41u8) else { return .None }
+    let fields = split_ws(rest)
+    if fields.len() <= 19u64 { return .None }
+    if fields[0] == "Z" || fields[0] == "X" { return .None }
+    let v = std.num.parse_u64(fields[19]) catch { _ => return .None }
+    .Some(v)
+}
+
+fn snap_to_text(s: LedgerSnap) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    for r in s.running { b.push_str("R $r\n") }
+    for f in s.files { b.push_str("F $f\n") }
+    for j in s.jobs { b.push_str("J ${j.1} ${j.0}\n") }
+    b.to_str() catch { _ => "" }
+}
+
+fn snap_from_text(text: str) -> LedgerSnap {
+    let running: Vec<str> = []
+    let files: Vec<str> = []
+    let jobs: Vec<(str, str)> = []
+    for line in text.lines() {
+        if strip_prefix(line, "R ") is .Some(r) {
+            running.push(move r)
+        } else if strip_prefix(line, "F ") is .Some(f) {
+            files.push(move f)
+        } else if strip_prefix(line, "J ") is .Some(rest) {
+            if split_once(rest, 32u8) is .Some((h, p)) {
+                jobs.push((move p, move h))
+            }
+        }
+    }
+    LedgerSnap { running, files, jobs }
+}
+
+fn ledger_read_list(dir: str, uid: u32) -> Vec<str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let text = std.sys.Fs.read_text("$dir/$uid") catch { _ => return [] }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if is_unit_name(line) && !str_contains(out, line) {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+fn ledger_add_list(dir: str, uid: u32, items: Vec<str>) needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let known = ledger_read_list(dir, uid)
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for item in items {
+        if !str_contains(known, item) {
+            b.push_str("$item\n")
+        }
+    }
+    if b.is_empty() { return }
+    let path = "$dir/$uid"
+    if cstr_of(path) is .Some(cs) {
+        let fd = AgentSys.ra_open(cs, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384u32)
+        if fd >= 0i32 {
+            let _ = write_all_fd(fd, b.view_of())
+            let _ = AgentSys.ra_close(fd)
+        }
+    }
+}
+
+fn ledger_replace_list(dir: str, name: str, items: Vec<str>) -> bool needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let draft = "$dir/.$name"
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for it in items { b.push_str("$it\n") }
+    if !write_file_durable(draft, b.view_of(), 384u32) { return false }
+    std.sys.Fs.rename(draft, "$dir/$name") catch { _ => return false }
+    sync_dir(dir)
+    true
+}
+
+fn ledger_read_jobs(uid: u32) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$LEDGER_FILED/$uid.cron") catch { _ => return [] }
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        if split_once(line, 32u8) is .Some((h, p)) {
+            out.push((move p, move h))
+        }
+    }
+    out
+}
+
+fn sudo_is_gone(sudo_name: str) -> bool needs { std.sys.Fs } {
+    let parts = sudo_name.split("-")
+    if parts.len() < 3u64 { return true }
+    let pid = std.num.parse_i64(parts[1]) catch { _ => return true }
+    let since = std.num.parse_u64(parts[2]) catch { _ => return true }
+    match proc_started(pid.to_i32()) {
+        .Some(s) => s != since,
+        .None => true,
+    }
+}
+
+fn ledger_open_sudos(uid: u32) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(LEDGER_OPEN) catch { _ => return [] }
+    let prefix = "$uid-"
+    let out: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(prefix) { out.push(e.name.clone()) }
+    }
+    out
+}
+
+fn jobs_lookup(jobs: Vec<(str, str)>, path: str) -> Option<str> {
+    for kv in jobs {
+        if kv.0 == path { return .Some(kv.1.clone()) }
+    }
+    .None
+}
+
+fn ledger_settle(uid: u32, now: LedgerSnap, close_all: bool, match_name: str) needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let known_filed = ledger_read_list(LEDGER_FILED, uid)
+    let known_started = ledger_read_list(LEDGER_STARTED, uid)
+    let new_units: Vec<str> = []
+    let new_filed: Vec<str> = []
+    let new_jobs: Vec<(str, str)> = []
+    let to_remove: Vec<str> = []
+    for sudo in ledger_open_sudos(uid) {
+        let should_close = close_all || (!match_name.is_empty() && sudo == match_name) || sudo_is_gone(sudo)
+        if !should_close { continue }
+        to_remove.push(sudo.clone())
+        let text = std.sys.Fs.read_text("$LEDGER_OPEN/$sudo") catch { _ => continue }
+        let then = snap_from_text(text)
+        for r in now.running {
+            if !str_contains(then.running, r) && (ai_owner(r) is .None) && !str_contains(new_units, r) {
+                new_units.push(r.clone())
+            }
+        }
+        for f in now.files {
+            if !str_contains(then.files, f) {
+                let u = file_name(f)
+                let was_running = str_contains(then.running, u)
+                if (!was_running || str_contains(known_started, u) || str_contains(known_filed, u)) && !str_contains(new_filed, u) {
+                    new_filed.push(move u)
+                }
+            }
+        }
+        for nj in now.jobs {
+            let before = jobs_lookup(then.jobs, nj.0)
+            let changed = match before {
+                .Some(bh) => bh != nj.1,
+                .None => true,
+            }
+            if changed && (jobs_lookup(new_jobs, nj.0) is .None) {
+                new_jobs.push((nj.0.clone(), before ?? "-"))
+            }
+        }
+    }
+    if ledger_own_unit() is .Some(own) {
+        let ku: Vec<str> = []
+        for u in new_units { if u != own { ku.push(u.clone()) } }
+        new_units = move ku
+        let kf: Vec<str> = []
+        for f in new_filed { if f != own { kf.push(f.clone()) } }
+        new_filed = move kf
+    }
+    ledger_add_list(LEDGER_STARTED, uid, new_units)
+    ledger_add_list(LEDGER_FILED, uid, new_filed)
+    if !new_jobs.is_empty() {
+        let existing_jobs = ledger_read_jobs(uid)
+        let jb = std.bytes.Bytes.with_capacity(64u64)
+        for nj in new_jobs {
+            if jobs_lookup(existing_jobs, nj.0) is .None {
+                jb.push_str("${nj.1} ${nj.0}\n")
+            }
+        }
+        if !jb.is_empty() {
+            if cstr_of("$LEDGER_FILED/$uid.cron") is .Some(jcs) {
+                let jfd = AgentSys.ra_open(jcs, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 384u32)
+                if jfd >= 0i32 {
+                    let _ = write_all_fd(jfd, jb.view_of())
+                    let _ = AgentSys.ra_close(jfd)
+                }
+            }
+        }
+    }
+    for s in to_remove {
+        std.sys.Fs.remove("$LEDGER_OPEN/$s") catch { _ => () }
+    }
+}
+
+pub fn ledger_opened(uid: u32) -> bool needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let ppid = AgentSys.ra_getppid()
+    let .Some(st) = proc_started(ppid) else { return false }
+    let sudo = "$uid-$ppid-$st"
+    let .Some(now) = ledger_look() else { return false }
+    ledger_settle(uid, now, false, "")
+    let draft = "$LEDGER_OPEN/.$sudo"
+    let payload = std.bytes.of_str(snap_to_text(now))
+    if !write_file_mode(draft, payload.view_of(), 384u32) { return false }
+    std.sys.Fs.rename(draft, "$LEDGER_OPEN/$sudo") catch { _ => return false }
+    true
+}
+
+pub fn ledger_closed(uid: u32) -> bool needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let ppid = AgentSys.ra_getppid()
+    let .Some(st) = proc_started(ppid) else { return false }
+    let sudo = "$uid-$ppid-$st"
+    let .Some(now) = ledger_look() else { return false }
+    ledger_settle(uid, now, false, sudo)
+    true
+}
+
+pub fn ledger_ended(uid: u32) needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let any_gone = false
+    for s in ledger_open_sudos(uid) {
+        if sudo_is_gone(s) { any_gone = true; break }
+    }
+    if any_gone {
+        if ledger_look() is .Some(now) {
+            ledger_settle(uid, now, false, "")
+        }
+    }
+}
+
+pub struct LedgerStopped {
+    units: Vec<str>,
+    left: Vec<str>,
+    again: Vec<str>,
+    jobs: Vec<str>,
+    errors: Vec<str>,
+}
+
+fn is_systems_unit(pairs: Vec<(str, str)>, filed: Vec<str>) -> bool {
+    let id = prop_of(pairs, "Id")
+    let frag = prop_of(pairs, "FragmentPath")
+    let tmpl = file_name(frag)
+    let ours = (tmpl == "agent@.service" || tmpl == "agent-stop@.service" || tmpl == "agent-watch.service") && !str_contains(filed, tmpl)
+    let watcher_child = (id.starts_with("agent-events-") || id.starts_with("agent-tell-")) && prop_of(pairs, "BindsTo") == "agent-watch.service"
+    let ufs = prop_of(pairs, "UnitFileState")
+    let shipped = (ufs == "static" || ufs == "enabled") && frag.starts_with("/usr/lib/systemd") && !str_contains(filed, id)
+    prop_of(pairs, "Slice").starts_with("user-") || (ai_owner(id) is .Some(_)) || ours || watcher_child || shipped
+}
+
+pub fn ledger_stop(uid: u32) -> LedgerStopped needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let stopped_units: Vec<str> = []
+    let left_units: Vec<str> = []
+    let again: Vec<str> = []
+    let jobs_out: Vec<str> = []
+    let errors: Vec<str> = []
+
+    match ledger_look() {
+        .Some(now) => ledger_settle(uid, now, true, ""),
+        .None => errors.push("what the AI started last could not be looked up"),
+    }
+
+    let started = ledger_read_list(LEDGER_STARTED, uid)
+    let filed = ledger_read_list(LEDGER_FILED, uid)
+    let names: Vec<str> = []
+    for u in started {
+        let pat = u.replace("@.", "@*.")
+        if !str_contains(names, pat) { names.push(move pat) }
+    }
+    for u in filed {
+        let pat = u.replace("@.", "@*.")
+        if !str_contains(names, pat) { names.push(move pat) }
+    }
+
+    if has_systemd() {
+        let own = ledger_own_unit()
+        let shown = systemctl_show("Id,LoadState,ActiveState,UnitFileState,FragmentPath,Slice,BindsTo", names)
+        let ids: Vec<str> = []
+        let ran: Vec<str> = []
+        for u in shown {
+            let id = prop_of(u, "Id")
+            let is_own = match own { .Some(o) => o == id, .None => false }
+            if prop_of(u, "LoadState") != "not-found" && !is_own && !is_systems_unit(u, filed) && is_unit_name(id) {
+                ids.push(id.clone())
+                if unit_is_running(u) { ran.push(id.clone()) }
+            }
+        }
+        if !ids.is_empty() {
+            let stop_args: Vec<str> = ["stop", "--"]
+            for id in ids { stop_args.push(id.clone()) }
+            let _ = systemctl(stop_args.view_of(), LEDGER_PATIENCE_MS)
+            let still: Vec<str> = []
+            for u in systemctl_show("Id,LoadState,ActiveState", ids) {
+                if unit_is_running(u) { still.push(prop_of(u, "Id")) }
+            }
+            if !still.is_empty() {
+                let kargs: Vec<str> = ["kill", "--signal=KILL", "--"]
+                for s in still { kargs.push(s.clone()) }
+                let _ = systemctl(kargs.view_of(), LEDGER_PATIENCE_MS)
+                let sargs: Vec<str> = ["stop", "--"]
+                for s in still { sargs.push(s.clone()) }
+                let _ = systemctl(sargs.view_of(), LEDGER_PATIENCE_MS)
+                for u in systemctl_show("Id,LoadState,ActiveState", still) {
+                    if unit_is_running(u) { left_units.push(prop_of(u, "Id")) }
+                }
+            }
+            for r in ran {
+                if !str_contains(left_units, r) { stopped_units.push(r.clone()) }
+            }
+        }
+    } else {
+        let pair = openrc_stop(names, filed, LEDGER_PATIENCE_MS)
+        stopped_units = move pair.0
+        left_units = move pair.1
+    }
+
+    let files = ledger_files()
+    for p in files {
+        if p.starts_with("/run/") { continue }
+        let is_en = p.starts_with(RC_RUNLEVELS) || p.contains(".wants/") || p.contains(".requires/")
+        if is_en {
+            let u = file_name(p)
+            if str_contains(filed, u) && !str_contains(again, u) {
+                again.push(move u)
+            }
+        }
+    }
+
+    let kept_filed: Vec<str> = []
+    for u in filed {
+        for p in files {
+            if file_name(p) == u {
+                kept_filed.push(u.clone())
+                break
+            }
+        }
+    }
+    let kept_left: Vec<str> = []
+    for u in started {
+        if str_contains(left_units, u) { kept_left.push(u.clone()) }
+    }
+    let cur_jobs = openrc_jobs()
+    let kept_cron: Vec<str> = []
+    for prev in ledger_read_jobs(uid) {
+        if jobs_lookup(cur_jobs, prev.0) is .Some(now_h) {
+            if now_h != prev.1 {
+                jobs_out.push(prev.0.clone())
+                kept_cron.push("${prev.1} ${prev.0}")
+            }
+        }
+    }
+    if errors.is_empty() {
+        let _ = ledger_replace_list(LEDGER_FILED, "$uid", kept_filed)
+        let _ = ledger_replace_list(LEDGER_STARTED, "$uid", kept_left)
+        let _ = ledger_replace_list(LEDGER_FILED, "$uid.cron", kept_cron)
+    }
+    LedgerStopped { units: move stopped_units, left: move left_units, again: move again, jobs: move jobs_out, errors: move errors }
+}

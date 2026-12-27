@@ -8,17 +8,19 @@ Rewrite of 7 standalone tool packages (10 binaries total) from `tools/` in **Blo
 
 ## 1. Rewritten Tools
 
-| Tool | Rust source | Blood source | LOC (Rust → Blood) | Scope |
+| Tool (Blood ← Rust) | Rust source | Blood source | LOC (Rust → Blood) | Scope |
 |---|---|---|---|---|
-| `rec-power` | `tools/recboot/src/bin/rec_power.rs` | `rec-power/` | 241 → 359 | OpenRC fast `poweroff`/`reboot`/`halt`/`shutdown` helper (`argv[0]` symlink dispatch via `/proc/self/cmdline`, `fork`/`setsid`/`flock`/`sync`/`reboot`) |
-| `recguest` | `tools/recguest/src/main.rs` | `recguest/` | 265 → 298 | QEMU guest agent (QMP JSON-RPC over Unix socket or virtio-serial, `0xFF` sentinel flush & delimited sync, 5-command allowlist) |
+| `power` ← `rec-power` | `tools/recboot/src/bin/rec_power.rs` | `power/` | 241 → 359 | OpenRC fast `poweroff`/`reboot`/`halt`/`shutdown` helper (`argv[0]` symlink dispatch via `/proc/self/cmdline`, `fork`/`setsid`/`flock`/`sync`/`reboot`) |
+| `guest` ← `recguest` | `tools/recguest/src/main.rs` | `guest/` | 265 → 298 | QEMU guest agent (QMP JSON-RPC over Unix socket or virtio-serial, `0xFF` sentinel flush & delimited sync, 5-command allowlist) |
 | `levitate-release-key` | `tools/release-key/src/main.rs` | `release-key/` | 709 → 1,148 | Offline Ed25519 signer/verifier + full `age-encryption.org/v1` scrypt (`N=2^18`) + HKDF-SHA256 + HMAC-SHA256 + ChaCha20-Poly1305 STREAM, `prctl(PR_SET_DUMPABLE, 0)`, `/dev/tty` echo-off `termios` prompts, `getrandom` (**do not use until audited**) |
-| `recfstab` | `tools/recstrap/src/{bin/recfstab,fstab,output,error}.rs` + `target-root` subset | `recfstab/` | ~1,400 → 1,012 | `/proc/self/mountinfo` parser, `swapon`/`lsblk`/`blkid` + LUKS sysfs backing detection, ESP `umask=0077`, octal escape/unescape, `--write`/`--replace` durable atomic write, `E0NN` exit codes, JSON schema v1 |
-| `reciso` (+ `recuki`) | `tools/reciso/src/*` + `tools/recuki/src/lib.rs` | `reciso/` | 1,166 → ~1,070 | Multi-UKI UEFI ISO builder (parallel `ukify` via `std.sys.spawn_io`, PE section reader, `systemd-sbsign`/`sbsign` signer, FAT16 `efiboot.img` via `mkfs.fat`/`mmd`/`mcopy`, `xorriso`, `.sha512`) |
-| `recagent` (4 binaries) | `tools/recagent/src/*.rs` (27 files) | `recagent/` (`*.blood` + `sys_shim.c`) | 6,803 → 6,847 + 880 C shim | AI mark launcher, PAM check helper, mark starter, rule watcher (`poll` + `fork`), systemd/OpenRC/container service runner, PTY relay, Landlock v6 / seccomp BPF / cgroup BPF loopback walls (`sys_shim.c` mirrors Rust's `libc` crate) |
-| `recfirewall` | `tools/recfirewall/src/*.rs` + `src/firewalld/*.rs` | `recfirewall/` (`*.blood` + `sys_shim.c`) | 7,383 → 7,530 + 752 C shim | nftables firewall manager (`state`, `change`, `check`, `load`, `hold`), line-aware TOML parser, netlink table lock & `v6only` dump, socket inspection, `unshare` nft validation, firewalld XML/zone/policy/service migration (264 known services, 12 stock zones) |
+| `fstab` ← `recfstab` | `tools/recstrap/src/{bin/recfstab,fstab,output,error}.rs` + `target-root` subset | `fstab/` | ~1,400 → 1,012 | `/proc/self/mountinfo` parser, `swapon`/`lsblk`/`blkid` + LUKS sysfs backing detection, ESP `umask=0077`, octal escape/unescape, `--write`/`--replace` durable atomic write, `E0NN` exit codes, JSON schema v1 |
+| `iso` ← `reciso` (+ `recuki`) | `tools/reciso/src/*` + `tools/recuki/src/lib.rs` | `iso/` | 1,166 → ~1,070 | Multi-UKI UEFI ISO builder (parallel `ukify` via `std.sys.spawn_io`, PE section reader, `systemd-sbsign`/`sbsign` signer, FAT16 `efiboot.img` via `mkfs.fat`/`mmd`/`mcopy`, `xorriso`, `.sha512`) |
+| `agent` ← `recagent` (4 binaries) | `tools/recagent/src/*.rs` (27 files) | `agent/` (`*.blood` + `sys_shim.c`) | 6,803 → 6,847 + 880 C shim | AI mark launcher, PAM check helper, mark starter, rule watcher (`poll` + `fork`), systemd/OpenRC/container service runner, PTY relay, Landlock v6 / seccomp BPF / cgroup BPF loopback walls (`sys_shim.c` mirrors Rust's `libc` crate) |
+| `firewall` ← `recfirewall` | `tools/recfirewall/src/*.rs` + `src/firewalld/*.rs` | `firewall/` (`*.blood` + `sys_shim.c`) | 7,383 → 7,530 + 752 C shim | nftables firewall manager (`state`, `change`, `check`, `load`, `hold`), line-aware TOML parser, netlink table lock & `v6only` dump, socket inspection, `unshare` nft validation, firewalld XML/zone/policy/service migration (264 known services, 12 stock zones) |
 
-Total: **~18,260 lines** of Blood + **1,632 lines** of thin Linux syscall C shims (`recagent/sys_shim.c` 880 + `recfirewall/sys_shim.c` 752).
+Total: **~18,260 lines** of Blood + **1,632 lines** of thin Linux syscall C shims (`agent/sys_shim.c` 880 + `firewall/sys_shim.c` 752).
+
+> **Note on naming:** All `rec*` prefixes have been removed from the Blood rewrites (`power`, `guest`, `fstab`, `iso`, `agent`, `agent-launcher`, `agent-start`, `agent-check`, `firewall`, including runtime paths `/run/agent`, `/var/lib/agent`, `/etc/firewall.toml`, env vars `FIREWALL_*`/`AGENT_WINDOW`, unit names, nftables table `firewall`, and wire magic `agentv01`). External LevitateOS tools not yet rewritten (`recab`, `recmcp`, `recstrap`, `Recipe`) and firewalld's stock `"recweb"` catalog entry retain their existing names.
 
 ## 2. Environment & Toolchain
 

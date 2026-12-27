@@ -1,0 +1,139 @@
+/// The openings as nftables rules: one table, replaced as a whole.
+namespace firewall
+
+pub const TABLE: str = "firewall"
+pub const REMEMBERED: u64 = 1024u64
+pub const GUEST_BRIDGES: [str; 5] = ["podman", "cni-podman", "docker", "br-", "virbr"]
+
+const WRAPPED: [str; 9] = [
+    "::/96",
+    "::ffff:0:0/96",
+    "2002::/24",
+    "2002:a00::/24",
+    "2002:7f00::/24",
+    "2002:a9fe::/32",
+    "2002:ac10::/28",
+    "2002:c0a8::/32",
+    "2002:e000::/19",
+]
+
+fn any_of(key: str, values: Vec<str>) -> Vec<str> {
+    let ranges: Vec<str> = []
+    let single: Vec<str> = []
+    for v in values {
+        if v.contains("-") || v.contains("/") {
+            ranges.push("$key $v")
+        } else {
+            single.push(v.clone())
+        }
+    }
+    if single.len() == 1u64 {
+        ranges.push("$key ${single[0]}")
+    } else if single.len() > 1u64 {
+        ranges.push("$key { ${std.text.join(single, ", ")} }")
+    }
+    ranges
+}
+
+fn accept_rules(mut rules: Vec<str>, whom: Vec<str>, ports: Vec<str>) {
+    for who in whom {
+        for port in ports {
+            let line = if who.is_empty() { "$port accept" } else { "$who $port accept" }
+            rules.push(line)
+        }
+    }
+}
+
+fn rules_of(openings: Vec<Opening>) -> Vec<str> {
+    let rules: Vec<str> = []
+    let protos: [Proto; 2] = [.Tcp, .Udp]
+    let kinds: [FromKind; 3] = [.Anywhere, .Private, .Multicast]
+    for proto in protos {
+        for fk in kinds {
+            let ports: Vec<Port> = []
+            for o in openings {
+                if proto_eq(o.port.proto, proto) && from_eq(o.from, fk) {
+                    ports.push(o.port.clone())
+                }
+            }
+            if ports.is_empty() { continue }
+            let p_strs = any_of("${proto_str(proto)} dport", merged_ports(ports))
+            let senders = from_senders(fk)
+            let whom: Vec<str> = match fk {
+                .Private => {
+                    let w = any_of("ip saddr", senders_v4_strs(senders))
+                    for x in any_of("ip6 saddr", senders_v6_strs(senders)) { w.push(x.clone()) }
+                    w
+                },
+                .Multicast => ["ip daddr 224.0.0.0/4", "ip6 daddr ff00::/8"],
+                _ => [""],
+            }
+            accept_rules(mut rules, whom, p_strs)
+        }
+    }
+    for o in openings {
+        if o.from is .Addresses(_) {
+            let senders = from_senders(o.from)
+            let p_strs = any_of("${proto_str(o.port.proto)} dport", merged_ports([o.port]))
+            let whom = any_of("ip saddr", senders_v4_strs(senders))
+            for x in any_of("ip6 saddr", senders_v6_strs(senders)) { whom.push(x.clone()) }
+            accept_rules(mut rules, whom, p_strs)
+        }
+    }
+    rules
+}
+
+pub fn render_rules(openings: Vec<Opening>, refused: Vec<Refused>) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("destroy table inet $TABLE\ntable inet $TABLE {\n\tflags persist\n")
+    for idx in 0..2u64 {
+        let set = if idx == 0u64 { "refused4" } else { "refused6" }
+        let kind = if idx == 0u64 { "ipv4_addr" } else { "ipv6_addr" }
+        let want_v4 = idx == 0u64
+        out.push_str("\tset $set { type $kind . inet_proto . inet_service; size $REMEMBERED; flags dynamic, timeout; timeout 1h; counter;")
+        let known: Vec<str> = []
+        for r in refused {
+            if ip_is_v4(r.address) == want_v4 && known.len() < REMEMBERED {
+                let secs = if r.seconds_left < 1u64 { 1u64 } else if r.seconds_left > 3600u64 { 3600u64 } else { r.seconds_left }
+                known.push("${ip_text(r.address)} . ${proto_str(r.port.proto)} . ${r.port.first} timeout 1h expires ${secs}s counter packets ${r.times} bytes ${r.bytes}")
+            }
+        }
+        if !known.is_empty() {
+            out.push_str(" elements = { ${std.text.join(known, ", ")} };")
+        }
+        out.push_str(" }\n")
+    }
+    out.push_str("\tchain arriving {\n\t\ttype filter hook prerouting priority mangle + 10; policy accept;\n\t\ticmpv6 type { nd-router-advert, nd-neighbor-solicit } accept\n\t\tmeta nfproto ipv6 fib saddr . mark . iif oif missing drop\n\t}\n")
+    out.push_str("\tchain input {\n\t\ttype filter hook input priority filter + 10; policy drop;\n\t\tiifname \"lo\" accept\n\t\tct state established,related accept\n\t\tct state invalid drop\n")
+    for block in WRAPPED {
+        out.push_str("\t\tip6 saddr $block ip6 saddr != :: drop\n")
+    }
+    out.push_str("\t\tmeta l4proto { icmp, ipv6-icmp } accept\n\t\tip6 daddr fe80::/10 udp dport 546 accept\n")
+    for name in GUEST_BRIDGES {
+        let guest = "meta iifkind \"bridge\" iifname \"$name*\""
+        out.push_str("\t\t$guest udp dport { 53, 67 } accept\n")
+        out.push_str("\t\t$guest tcp dport 53 accept\n")
+    }
+    for rule in rules_of(openings) {
+        out.push_str("\t\t$rule\n")
+    }
+    out.push_str("\t\tmeta l4proto { tcp, udp } update @refused4 { ip saddr . meta l4proto . th dport counter }\n")
+    out.push_str("\t\tmeta l4proto { tcp, udp } update @refused6 { ip6 saddr . meta l4proto . th dport counter }\n")
+    out.push_str("\t\tmeta l4proto tcp reject with tcp reset\n\t\treject with icmpx admin-prohibited\n\t}\n")
+
+    let wrapped_b = std.bytes.Bytes.with_capacity(512u64)
+    for block in WRAPPED {
+        wrapped_b.push_str("\t\tip6 daddr $block reject with icmpv6 addr-unreachable\n")
+    }
+    let wrapped_s = wrapped_b.to_str() catch { _ => "" }
+    let guests_b = std.bytes.Bytes.with_capacity(256u64)
+    for name in GUEST_BRIDGES {
+        guests_b.push_str("\t\tmeta iifkind \"bridge\" iifname \"$name*\" accept\n")
+    }
+    let guests_s = guests_b.to_str() catch { _ => "" }
+
+    out.push_str("\tchain forward {\n\t\ttype filter hook forward priority filter + 10; policy drop;\n\t\tct state established,related accept\n\t\tct state invalid drop\n$wrapped_s\t\tct status dnat accept\n$guests_s\t\tmeta l4proto tcp reject with tcp reset\n\t\treject with icmpx admin-prohibited\n\t}\n")
+    out.push_str("\tchain between_bridges {\n\t\ttype filter hook postrouting priority srcnat + 10; policy accept;\n\t\tmeta iifkind \"bridge\" meta oifkind \"bridge\" ct state new ct status & (snat | dnat) == 0 drop\n\t}\n")
+    out.push_str("\tchain output {\n\t\ttype filter hook output priority filter + 10; policy accept;\n\t\toifname \"lo\" accept\n$wrapped_s\t}\n}\n")
+    out.to_str() catch { _ => "" }
+}

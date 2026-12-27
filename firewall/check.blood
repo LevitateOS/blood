@@ -1,0 +1,281 @@
+/// `firewall check`: can a device connect to this port, and if not, what stops it?
+namespace firewall
+
+pub enum CheckCause {
+    NotListening,
+    ThisComputerOnly,
+    NoOpening,
+    OtherRules,
+    NothingHere,
+}
+
+pub fn cause_str(c: CheckCause) -> str {
+    match c {
+        .NotListening => "not_listening",
+        .ThisComputerOnly => "this_computer_only",
+        .NoOpening => "no_opening",
+        .OtherRules => "other_rules",
+        .NothingHere => "nothing_here",
+    }
+}
+
+pub struct CheckAnswer {
+    message: str,
+    cause: CheckCause,
+    port: Port,
+    from: Option<std.sys.IpAddr>,
+    listening: Option<str>,
+    open: Vec<Opening>,
+    refused_lately: Option<Vec<RefusedShown>>,
+    active: Active,
+    next: Vec<Step>,
+}
+
+pub fn check_answer_to_json(a: CheckAnswer) -> str {
+    let fr = match a.from { .Some(ip) => json_quote_str(ip_text(ip)), .None => "null".clone() }
+    let ls = match a.listening { .Some(s) => json_quote_str(s), .None => "null".clone() }
+    let rf = match a.refused_lately { .Some(rs) => refused_list_to_json(rs), .None => "null".clone() }
+    "{\"message\":${json_quote_str(a.message)},\"cause\":${json_quote_str(cause_str(a.cause))},\"port\":${json_quote_str(port_text(a.port))},\"from\":$fr,\"listening\":$ls,\"open\":${openings_to_json(a.open)},\"refused_lately\":$rf,\"active\":${json_quote_str(active_str(a.active))},\"next\":${steps_to_json(a.next)}}"
+}
+
+fn listener_addrs_str(ls: Vec<Listener>) -> str {
+    let raw: Vec<str> = []
+    for l in ls { raw.push(ip_text(l.address)) }
+    std.text.join(str_vec_dedup_sorted(mut raw), ", ")
+}
+
+fn open_it_step(port: Port, from: Option<std.sys.IpAddr>) -> Step {
+    let ps = port_text(port)
+    let (say_s, val_j): (str, Option<str>) = match from {
+        .None => ("Open it, if it should be reachable. `from` says for whom, `why` what it is for.".clone(), .None),
+        .Some(fr) => {
+            if senders_has(from_senders(.Private), fr) {
+                ("Open it for private addresses, which ${ip_text(fr)} is one of; or for [\"${ip_text(fr)}\"] alone. `why` says what it is for.", .Some("\"private\"".clone()))
+            } else {
+                ("Open it for ${ip_text(fr)} alone. `why` says what it is for.", .Some("[${json_quote_str(ip_text(fr))}]"))
+            }
+        },
+    }
+    step_change(say_s, "open", ps, val_j, .None)
+}
+
+fn fmt_times(n: u64) -> str {
+    if n == 1u64 { "once".clone() } else { "$n times" }
+}
+
+fn tried_sentence(refused: Option<Vec<RefusedShown>>, from: Option<std.sys.IpAddr>, port: Port, full: bool, ours: bool) -> str {
+    let .Some(rs) = refused else { return "".clone() }
+    let here = 0u64
+    for r in rs {
+        if port_eq(r.port, port) { here += r.times }
+    }
+    match from {
+        .None => {
+            if here == 0u64 { " Nobody was refused on ${port_text(port)} in the last hour." }
+            else { " In the last hour ${port_text(port)} was refused ${fmt_times(here)}." }
+        },
+        .Some(fr) => {
+            let fs = ip_text(fr)
+            if rs.is_empty() && full { " Whether $fs was refused in the last hour is not known: more addresses were refused than can be remembered." }
+            else if rs.is_empty() && !ours { " The firewall refused nothing from $fs in the last hour." }
+            else if rs.is_empty() { " $fs was not refused in the last hour: if it tried and was not let in, it never arrived here." }
+            else {
+                let parts: Vec<str> = []
+                let lim = if rs.len() < 5u64 { rs.len() } else { 5u64 }
+                for i in 0..lim {
+                    parts.push("on ${port_text(rs[i].port)} ${fmt_times(rs[i].times)}")
+                }
+                let more = if rs.len() > parts.len() { ", and on more ports" } else { "" }
+                " $fs was refused in the last hour: ${std.text.join(parts, ", ")}$more."
+            }
+        },
+    }
+}
+
+pub fn check_cmd(port_opt: Option<str>, from_opt: Option<str>) -> Result<CheckAnswer, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let port = match port_argument(port_opt) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let name = port_text(port)
+    if port.first != port.last {
+        return .Err(err_arg(.WrongArgument, "port", "$name is a range. Ask about one port at a time.", []))
+    }
+    let from: Option<std.sys.IpAddr> = match from_opt {
+        .None => .None,
+        .Some(raw) => {
+            let t = raw.trim()
+            let addr = std.sys.IpAddr.parse(t) catch {
+                _ => {
+                    let st = Step {
+                        say: "Ask without `from`.".clone(),
+                        call_json: .Some("{\"tool\":\"firewall_check\",\"arguments\":{\"port\":${json_quote_str(name)}}}"),
+                        command: .Some("sudo firewall check $name"),
+                    }
+                    return .Err(err_arg(.WrongArgument, "from", "${quoted(t)} is not the address of a device, such as 192.168.1.20 or fd00::20.", [st]))
+                },
+            }
+            .Some(ip_to_canonical(addr))
+        },
+    }
+    let lk = state_look()
+    let all_ls = get_listeners()
+    let ls: Vec<Listener> = []
+    for l in all_ls { if port_eq(l.port, port) { ls.push(l.clone()) } }
+    let listening = programs_of(ls)
+    let prog = match listening {
+        .Some(nm) => if nm == UNKNOWN_PROG { "A program".clone() } else { nm },
+        .None => "A program".clone(),
+    }
+    let open = letting_in(lk.openings, port, from)
+    let refused: Option<Vec<RefusedShown>> = match lk.refused {
+        .Some(all) => {
+            let out: Vec<RefusedShown> = []
+            for r in all {
+                let keep = match from {
+                    .Some(fr) => ip_eq(r.address, fr),
+                    .None => port_eq(r.port, port),
+                }
+                if keep { out.push(RefusedShown { address: r.address, port: r.port, times: r.times }) }
+            }
+            .Some(move out)
+        },
+        .None => .None,
+    }
+    let next: Vec<Step> = []
+    let itself = false
+    if from is .Some(fr) {
+        if ip_is_loopback(fr) {
+            itself = true
+        } else {
+            for oa in own_addresses() {
+                if ip_eq(oa.1, fr) { itself = true; break }
+            }
+        }
+    }
+    let who = match from { .Some(fr) => ip_text(fr), .None => "a device".clone() }
+
+    let published: Option<OtherTable> = .None
+    if lk.rules is .Some(rs) {
+        for ot in other_tables_info(rs) {
+            for p in ot.ports {
+                if port_covers(p, port) { published = .Some(ot.clone()); break }
+            }
+            if published is .Some(_) { break }
+        }
+    }
+    let judge_opt: Option<Judgement> = match lk.rules {
+        .Some(rs) => .Some(other_judge(rs, Packet { port: port.clone(), from, published: published is .Some(_) })),
+        .None => .None,
+    }
+    let refuse_s = match judge_opt { .Some(j) => std.text.join(j.refuse, ", "), .None => "".clone() }
+
+    let reachable: Vec<Listener> = []
+    for l in ls { if !listener_this_computer_only(l) { reachable.push(l.clone()) } }
+
+    let cause: CheckCause = .NothingHere
+    let message = ""
+    let has_pub_other = (published is .Some(_)) && !itself
+    let family_miss = false
+    let family_is_v4 = false
+    if from is .Some(fr) {
+        if !itself {
+            let v4 = ip_is_v4(fr)
+            let any_takes = false
+            for rl in reachable { if listener_takes(rl, v4) { any_takes = true; break } }
+            if !any_takes { family_miss = true; family_is_v4 = v4 }
+        }
+    }
+
+    if has_pub_other {
+        if refuse_s.is_empty() {
+            let who_pub = match published { .Some(tb) => tb.program ?? tb.table, .None => "" }
+            cause = .NothingHere
+            message = "$who_pub publishes $name, so it is open past this file. Nothing on this computer's side of it stops $who."
+        } else {
+            let first_tbl = match judge_opt { .Some(j) if !j.refuse.is_empty() => j.refuse[0].clone(), _ => "" }
+            next.push(step_command("Look at the rules that refuse it, and change them with the program they belong to.", "sudo nft list table $first_tbl"))
+            cause = .OtherRules
+            message = "The rules of another program refuse it: $refuse_s. An opening here does not undo that."
+        }
+    } else if ls.is_empty() {
+        next.push(step_state("See which ports programs do listen on."))
+        cause = .NotListening
+        message = "No program listens on $name, so there is nothing to connect to. Start it, or look up its port."
+    } else if reachable.is_empty() && !itself {
+        next.push(step_say("Set the program to listen on 0.0.0.0 or on the address of this computer in that network. A change of the firewall does not help."))
+        cause = .ThisComputerOnly
+        message = "$prog listens on $name for this computer only (${listener_addrs_str(ls)}). No change of the firewall helps."
+    } else if family_miss {
+        let theirs = if family_is_v4 { "IPv4" } else { "IPv6" }
+        let ours = if family_is_v4 { "IPv6" } else { "IPv4" }
+        next.push(step_say("Connect to the $ours address of this computer, or set the program to listen on $theirs too."))
+        cause = .NotListening
+        message = "$prog listens on $name over $ours only (${listener_addrs_str(ls)}), and $who is an $theirs address."
+    } else if itself {
+        cause = .NothingHere
+        message = "$prog listens on $name, and $who is this computer itself, which is always let in. Nothing here stops it."
+    } else if open.is_empty() && !(lk.active is .Missing) {
+        let every_words: Vec<str> = []
+        for o in lk.openings {
+            if port_covers(o.port, port) { every_words.push(from_words(o.from)) }
+        }
+        next.push(open_it_step(port, from))
+        cause = .NoOpening
+        message = if every_words.is_empty() {
+            "$prog listens on $name, but the firewall has no opening for it."
+        } else {
+            "$prog listens on $name, but it is open to ${std.text.join(every_words, " and to ")} only, and $who is not among them."
+        }
+    } else if !refuse_s.is_empty() {
+        let first_tbl = match judge_opt { .Some(j) if !j.refuse.is_empty() => j.refuse[0].clone(), _ => "" }
+        next.push(step_command("Look at the rules that refuse it, and change them with the program they belong to.", "sudo nft list table $first_tbl"))
+        cause = .OtherRules
+        message = "The rules of another program refuse it: $refuse_s. An opening here does not undo that."
+    } else {
+        next.push(step_say("Look outside this computer: whether both are in the same network, the router, or a guest WiFi that keeps devices apart."))
+        cause = .NothingHere
+        message = "$prog listens on $name, and nothing on this computer stops $who. If it still cannot connect, the cause is outside this computer."
+        let all_mc = !open.is_empty()
+        for o in open { if !(o.from is .Multicast) { all_mc = false; break } }
+        if lk.active is .Missing {
+            message = "$message The rules of the firewall are not loaded, so it stops nobody."
+        } else if all_mc {
+            message = "$message It is open for discovery on the network only: a packet sent straight to this computer is refused."
+        } else if (from is .None) && !open_to_all(lk.openings, port) {
+            let ws: Vec<str> = []
+            for o in open { ws.push(from_words(o.from)) }
+            message = "$message It is open to ${std.text.join(ws, " and to ")} only. With `from`, the device's address, the answer is about that device."
+        }
+    }
+
+    let ours = (published is .None) && (cause is .NothingHere)
+    if (judge_opt is .Some(j)) && (cause is .NothingHere) {
+        if !j.may_refuse.is_empty() {
+            let may_s = std.text.join(j.may_refuse, ", ")
+            message = "$message The rules of $may_s may refuse it: that depends on things this check does not know."
+            next.push(step_command("Read those rules.", "sudo nft list ruleset"))
+            ours = false
+        }
+    }
+    match lk.active {
+        .Differs => message = "$message But the rules in force are not those of the file, so this may not hold. ${lk.reason ?? ""}",
+        .Unknown => message = "$message This is what the file says; the rules in force could not be looked at. ${lk.reason ?? ""}",
+        _ => (),
+    }
+    if !(lk.active is .Matches) {
+        for s in lk.next { next.push(s.clone()) }
+    }
+    if !itself {
+        let full = match lk.refused { .Some(all) => all.len() >= REMEMBERED, .None => false }
+        message = "$message${tried_sentence(refused, from, port, full, ours)}"
+    }
+    .Ok(CheckAnswer {
+        message,
+        cause,
+        port,
+        from,
+        listening,
+        open,
+        refused_lately: refused,
+        active: lk.active,
+        next,
+    })
+}

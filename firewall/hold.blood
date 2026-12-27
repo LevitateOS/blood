@@ -1,0 +1,325 @@
+/// `firewall hold` daemon and client coordination (service.lock, change.lock, service.json).
+namespace firewall
+
+const HOLD_LIMIT_MS: u64 = 90000u64
+
+pub struct FileId {
+    ino: u64,
+    mtime: u64,
+    mtime_nsec: u64,
+    len: u64,
+}
+
+pub fn file_id_eq(a: FileId, b: FileId) -> bool {
+    a.ino == b.ino && a.mtime == b.mtime && a.mtime_nsec == b.mtime_nsec && a.len == b.len
+}
+
+pub struct HoldReport {
+    pid: i32,
+    loads: u64,
+    read: Option<FileId>,
+    problem: Option<str>,
+    line: Option<u64>,
+}
+
+pub fn hold_file_id() -> Option<FileId> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(get_paths().config) else { return .None }
+    let out = [0u64; 4]
+    if FirewallSys.rf_stat_file_id(cs, mut out) != 0i32 { return .None }
+    .Some(FileId { ino: out[0], mtime: out[1], mtime_nsec: out[2], len: out[3] })
+}
+
+fn report_path() -> str needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    path_join(get_paths().run_dir, "service.json")
+}
+
+pub fn last_path() -> str needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    path_join(get_paths().state_dir, "last.toml")
+}
+
+pub fn hold_last() -> Option<Vec<Opening>> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let text = match file_read_text(last_path()) { .Ok(t) => t, .Err(_) => return .None }
+    match file_parse(text) { .Ok(o) => .Some(move o), .Err(_) => .None }
+}
+
+pub fn hold_report() -> Option<HoldReport> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let text = std.sys.Fs.read_text(report_path()) catch { _ => return .None }
+    let .Some(root) = jval_parse(text) else { return .None }
+    let pid = match jval_get(root, "pid") { .Some(v) => (jval_as_u64(v) ?? 0u64).to_i32(), .None => 0i32 }
+    let loads = match jval_get(root, "loads") { .Some(v) => jval_as_u64(v) ?? 0u64, .None => 0u64 }
+    let read_id: Option<FileId> = match jval_get(root, "read") {
+        .Some(rv) => match jval_as_arr(rv) {
+            .Some(arr) if arr.len() == 4u64 => {
+                .Some(FileId {
+                    ino: jval_as_u64(arr[0]) ?? 0u64,
+                    mtime: jval_as_u64(arr[1]) ?? 0u64,
+                    mtime_nsec: jval_as_u64(arr[2]) ?? 0u64,
+                    len: jval_as_u64(arr[3]) ?? 0u64,
+                })
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let problem: Option<str> = match jval_get(root, "problem") { .Some(v) => jval_as_str(v), .None => .None }
+    let line: Option<u64> = match jval_get(root, "line") { .Some(v) => jval_as_u64(v), .None => .None }
+    .Some(HoldReport { pid, loads, read: read_id, problem, line })
+}
+
+fn save_report(r: HoldReport) needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let read_j = match r.read {
+        .Some(f) => "[${f.ino},${f.mtime},${f.mtime_nsec},${f.len}]",
+        .None => "null".clone(),
+    }
+    let prob_j = match r.problem { .Some(p) => json_quote_str(p), .None => "null".clone() }
+    let line_j = match r.line { .Some(l) => "$l", .None => "null".clone() }
+    let txt = "{\"pid\":${r.pid},\"loads\":${r.loads},\"read\":$read_j,\"problem\":$prob_j,\"line\":$line_j}"
+    let rp = report_path()
+    let tmp = path_with_extension(rp, "new")
+    std.sys.write_text(tmp, txt) catch { _ => return }
+    std.sys.Fs.rename(tmp, rp) catch { _ => () }
+}
+
+pub fn hold_running() -> Option<i32> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path_join(get_paths().run_dir, "service.lock")) else { return .None }
+    let pid = FirewallSys.rf_fcntl_getlk_pid(cs)
+    if pid > 0i32 { .Some(pid) } else { .None }
+}
+
+fn hold_put(openings: Vec<Opening>) -> Result<TableLock, str> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    if nft_load(openings, nft_remembered()) is .Err(e) {
+        return .Err(e.message)
+    }
+    match lock_take() {
+        .Ok(lk) => .Ok(lk),
+        .Err(e) => .Err("The rules are loaded, but the kernel does not lock them: $e."),
+    }
+}
+
+fn hold_keep(worked: Option<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let .Some(text) = worked else { return }
+    if !fwd_own_settings() { return }
+    let lp = last_path()
+    let old = std.sys.Fs.read_text(lp) catch { _ => "" }
+    if old == text { return }
+    if file_write(lp, text) is .Err(e) {
+        eprintln_err("$lp cannot be written: $e. The rules are in force.")
+    }
+}
+
+pub fn hold_main() -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let _ = FirewallSys.rf_sigwait_block()
+    let p = get_paths()
+    std.sys.Fs.make_dir_all(p.run_dir) catch { _ => return .Err("cannot create ${p.run_dir}") }
+    std.sys.Fs.make_dir_all(p.state_dir) catch { _ => return .Err("cannot create ${p.state_dir}") }
+    let .Some(lock_cs) = cstr_of(path_join(p.run_dir, "service.lock")) else { return .Err("invalid lock path") }
+    let lock_fd = FirewallSys.rf_fcntl_setlk_open(lock_cs)
+    if lock_fd < 0i32 { return .Err("firewall already runs") }
+    std.sys.Fs.remove(report_path()) catch { _ => () }
+
+    if fwd_take_over() is .Err(e) {
+        eprintln_err("The settings of firewalld were not taken over: $e. The next start tries it again.")
+    }
+
+    let rep = HoldReport { pid: FirewallSys.rf_getpid(), loads: 1u64, read: hold_file_id(), problem: .None, line: .None }
+    let lk_opt: Option<TableLock> = .None
+    let worked: Option<str> = .None
+    let start_ok = false
+    match file_read_text(p.config) {
+        .Ok(text) => match file_parse(text) {
+            .Ok(openings) => match hold_put(openings) {
+                .Ok(lk) => { lk_opt = .Some(lk); worked = .Some(text); start_ok = true },
+                .Err(prob) => rep.problem = .Some(prob),
+            },
+            .Err(m) => { rep.problem = .Some(mistake_sentence(m)); rep.line = m.line },
+        },
+        .Err(m) => { rep.problem = .Some(mistake_sentence(m)); rep.line = m.line },
+    }
+    if !start_ok {
+        eprintln_err(rep.problem ?? "")
+        if hold_last() is .Some(last_o) {
+            if hold_put(last_o) is .Ok(lk) {
+                lk_opt = .Some(lk)
+                eprintln_err("The last rules that worked are loaded.")
+                start_ok = true
+            }
+        }
+    }
+    if !start_ok {
+        match hold_put([]) {
+            .Ok(lk) => { lk_opt = .Some(lk); eprintln_err("The fixed rules are loaded: nothing is open.") },
+            .Err(e) => { let _ = FirewallSys.rf_close(lock_fd); return .Err(e) },
+        }
+    }
+    save_report(rep)
+    if cstr_of("READY=1") is .Some(rcs) {
+        let _ = FirewallSys.rf_notify_systemd(rcs)
+    }
+    hold_keep(worked)
+
+    loop {
+        let sig = FirewallSys.rf_sigwaitinfo()
+        if sig == SIGHUP {
+            rep.loads += 1u64
+            rep.read = hold_file_id()
+            rep.problem = .None
+            rep.line = .None
+            let nw: Option<str> = .None
+            let parsed_ok: Option<(Vec<Opening>, str)> = match file_read_text(get_paths().config) {
+                .Ok(t) => match file_parse(t) {
+                    .Ok(os) => .Some((move os, t)),
+                    .Err(m) => { rep.problem = .Some(mistake_sentence(m)); rep.line = m.line; eprintln_err(mistake_sentence(m)); .None },
+                },
+                .Err(m) => { rep.problem = .Some(mistake_sentence(m)); rep.line = m.line; eprintln_err(mistake_sentence(m)); .None },
+            }
+            if parsed_ok is .Some((os, t)) {
+                if lk_opt is .Some(old_lk) { lock_drop(old_lk); lk_opt = .None }
+                match hold_put(os) {
+                    .Ok(new_lk) => { lk_opt = .Some(new_lk); nw = .Some(t) },
+                    .Err(prob) => {
+                        eprintln_err(prob)
+                        rep.problem = .Some(prob)
+                        match lock_take() {
+                            .Ok(relk) => lk_opt = .Some(relk),
+                            .Err(le) => eprintln_err("The kernel does not lock the rules: $le."),
+                        }
+                    },
+                }
+            }
+            save_report(rep)
+            hold_keep(nw)
+            if lk_opt is .None {
+                let _ = FirewallSys.rf_close(lock_fd)
+                return .Err("the lock on the rules is lost")
+            }
+        } else if sig == SIGTERM || sig == SIGINT {
+            if lk_opt is .Some(old_lk) { lock_drop(old_lk) }
+            let _ = FirewallSys.rf_close(lock_fd)
+            return .Ok(())
+        }
+    }
+}
+
+pub fn hold_one_at_a_time() -> Result<i32, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let rdir = get_paths().run_dir
+    std.sys.Fs.make_dir_all(rdir) catch {
+        _ => return .Err(err_new(.Service, "$rdir cannot be used.", [])),
+    }
+    let .Some(cs) = cstr_of(path_join(rdir, "change.lock")) else {
+        return .Err(err_new(.Service, "$rdir cannot be used.", []))
+    }
+    let fd = FirewallSys.rf_flock_open_try(cs)
+    if fd < 0i32 {
+        return .Err(err_new(.Service, "$rdir cannot be used: ${errno_text(FirewallSys.rf_errno())}.", []))
+    }
+    let waited = 0u64
+    while FirewallSys.rf_flock_ex_nb(fd) != 0i32 {
+        if waited >= HOLD_LIMIT_MS {
+            let _ = FirewallSys.rf_close(fd)
+            return .Err(err_new(.Busy, "Another change of the firewall is under way and does not finish.", [step_state("Look at the firewall, then ask again.")]))
+        }
+        FirewallSys.rf_sleep_ms(20u32)
+        waited += 20u64
+    }
+    .Ok(fd)
+}
+
+pub fn hold_start_command() -> str needs { std.sys.Fs } {
+    if path_exists("/run/systemd/system") {
+        "sudo systemctl start firewall"
+    } else {
+        "sudo rc-service firewall start"
+    }
+}
+
+fn no_service_err(why: str) -> RfError needs { std.sys.Fs } {
+    let log = if path_exists("/run/systemd/system") {
+        "sudo journalctl -b -u firewall"
+    } else {
+        "sudo rc-service firewall status"
+    }
+    err_new(.Service, why, [step_command("See why the service firewall does not run.", log)])
+}
+
+fn other_program(service_pid: i32) -> bool needs { FirewallSys, std.mem.Arena } {
+    let a = [0u64; 2]
+    let b = [0u64; 2]
+    let .Some(ca) = cstr_of("/proc/$service_pid/exe") else { return false }
+    let .Some(cb) = cstr_of("/proc/self/exe") else { return false }
+    if FirewallSys.rf_stat_dev_ino(ca, mut a) != 0i32 { return false }
+    if FirewallSys.rf_stat_dev_ino(cb, mut b) != 0i32 { return false }
+    a[0] != b[0] || a[1] != b[1]
+}
+
+pub fn hold_ensure_running() -> Result<bool, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let action = match hold_running() {
+        .Some(pid) => if !other_program(pid) { return .Ok(false) } else { "restart" },
+        .None => "start",
+    }
+    let exe = ""
+    let args: Vec<str> = []
+    match get_paths().start_service {
+        .Some(sp) => exe = sp,
+        .None => {
+            let systemd = path_exists("/run/systemd/system")
+            let name = if systemd { "systemctl" } else { "rc-service" }
+            let .Some(prog) = find_program(name) else {
+                return .Err(no_service_err("The service firewall does not run, and $name is not there to start it."))
+            }
+            exe = prog
+            if systemd {
+                args = [action.clone(), "firewall.service"]
+            } else {
+                args = ["firewall", action.clone()]
+            }
+        },
+    }
+    let ran = match run_cmd(exe, args, "", HOLD_LIMIT_MS) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(no_service_err("The service firewall does not start: $e.")),
+    }
+    if ran.ok {
+        let waited = 0u64
+        while waited < HOLD_LIMIT_MS {
+            if hold_running() is .Some(pid) {
+                if hold_report() is .Some(rep) {
+                    if rep.pid == pid { return .Ok(true) }
+                }
+            }
+            FirewallSys.rf_sleep_ms(20u32)
+            waited += 20u64
+        }
+    }
+    .Err(no_service_err("The service firewall does not start. ${clean(replace_all(ran.err, "\n", " "))}"))
+}
+
+pub fn hold_tell_to_load() -> Result<HoldReport, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let gone = no_service_err("The service firewall stopped while it loaded the rules.")
+    let .Some(pid) = hold_running() else { return .Err(gone) }
+    let before = match hold_report() { .Some(r) => r.loads, .None => 0u64 }
+    let wanted = hold_file_id()
+    if FirewallSys.rf_kill(pid, SIGHUP) != 0i32 {
+        return .Err(no_service_err("The service firewall cannot be told to load: ${errno_text(FirewallSys.rf_errno())}."))
+    }
+    let waited = 0u64
+    loop {
+        if hold_report() is .Some(rep) {
+            let id_match = match (rep.read, wanted) {
+                (.Some(a), .Some(b)) => file_id_eq(a, b),
+                (.None, .None) => true,
+                _ => false,
+            }
+            if rep.pid == pid && rep.loads > before && id_match {
+                return .Ok(rep)
+            }
+        }
+        if hold_running() != .Some(pid) {
+            return .Err(gone)
+        }
+        if waited >= HOLD_LIMIT_MS {
+            return .Err(no_service_err("The service firewall does not answer."))
+        }
+        FirewallSys.rf_sleep_ms(5u32)
+        waited += 5u64
+    }
+}

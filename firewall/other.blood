@@ -1,0 +1,466 @@
+/// Tables of other programs: published ports and whether they refuse a packet.
+namespace firewall
+
+pub struct OtherTable {
+    table: str,
+    program: Option<str>,
+    ports: Vec<Port>,
+}
+
+pub fn other_table_to_json(t: OtherTable) -> str {
+    let prog = match t.program { .Some(p) => json_quote_str(p), .None => "null".clone() }
+    let ps: Vec<str> = []
+    for p in t.ports { ps.push(json_quote_str(port_text(p))) }
+    "{\"table\":${json_quote_str(t.table)},\"program\":$prog,\"ports\":[${std.text.join(ps, ",")}]}"
+}
+
+pub fn other_tables_to_json(ts: Vec<OtherTable>) -> str {
+    let parts: Vec<str> = []
+    for t in ts { parts.push(other_table_to_json(t)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn has_chain_prefix(own: Vec<JVal>, prefix: str) -> bool {
+    for body in own {
+        if jval_get(body, "name") is .Some(v) {
+            if (jval_as_str(v) ?? "").starts_with(prefix) { return true }
+        }
+    }
+    false
+}
+
+fn program_of_table(name: str, own: Vec<JVal>) -> Option<str> {
+    if name.starts_with("netavark") || has_chain_prefix(own, "NETAVARK") { .Some("Podman".clone()) }
+    else if name.starts_with("docker") || has_chain_prefix(own, "DOCKER") { .Some("Docker".clone()) }
+    else if name.starts_with("libvirt") || has_chain_prefix(own, "LIBVIRT") { .Some("libvirt".clone()) }
+    else if name == "firewalld" { .Some("firewalld".clone()) }
+    else { .None }
+}
+
+fn expr_publishes(expr: Vec<JVal>) -> bool {
+    for it in expr {
+        let .Some((kind, body)) = nft_object(it) else { continue }
+        if kind == "dnat" || kind == "redirect" { return true }
+        if kind == "xt" {
+            let nm = match jval_get(body, "name") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            if nm == "DNAT" || nm == "REDIRECT" { return true }
+        }
+    }
+    false
+}
+
+fn expr_from_here_only(expr: Vec<JVal>) -> bool {
+    for it in expr {
+        let .Some(m) = jval_get(it, "match") else { continue }
+        let left = jval_get(m, "left") ?? continue
+        let pl = jval_get(left, "payload") ?? continue
+        let field = match jval_get(pl, "field") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        let op = match jval_get(m, "op") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        if field == "daddr" && op == "==" {
+            let right = jval_get(m, "right") ?? continue
+            let addr_s = match jval_get(right, "prefix") {
+                .Some(pf) => match jval_get(pf, "addr") { .Some(v) => jval_as_str(v) ?? "", .None => "" },
+                .None => jval_as_str(right) ?? "",
+            }
+            if !addr_s.is_empty() {
+                let ip = std.sys.IpAddr.parse(addr_s) catch { _ => continue }
+                if ip_is_loopback(ip) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn proto_of_jval(v: JVal) -> Option<Proto> {
+    match jval_as_str(v) ?? "" {
+        "tcp" => .Some(.Tcp),
+        "udp" => .Some(.Udp),
+        _ => .None,
+    }
+}
+
+fn range_of_jval(v: JVal) -> Option<(u16, u16)> {
+    if jval_get(v, "range") is .Some(rv) {
+        if jval_as_arr(rv) is .Some(arr) {
+            if arr.len() == 2u64 {
+                let a = jval_as_u64(arr[0]) ?? return .None
+                let b = jval_as_u64(arr[1]) ?? return .None
+                if a <= 65535u64 && b <= 65535u64 { return .Some((a.to_u16(), b.to_u16())) }
+            }
+        }
+        return .None
+    }
+    let n = jval_as_u64(v) ?? return .None
+    if n <= 65535u64 { .Some((n.to_u16(), n.to_u16())) } else { .None }
+}
+
+fn ports_of_expr(expr: Vec<JVal>) -> Vec<Port> {
+    let default_proto: Option<Proto> = .None
+    for it in expr {
+        let .Some(m) = jval_get(it, "match") else { continue }
+        let left = jval_get(m, "left") ?? continue
+        if jval_get(left, "meta") is .Some(meta) {
+            if (match jval_get(meta, "key") { .Some(v) => jval_as_str(v) ?? "", .None => "" }) == "l4proto" {
+                if jval_get(m, "right") is .Some(rv) {
+                    default_proto = proto_of_jval(rv)
+                }
+            }
+        }
+    }
+    let out: Vec<Port> = []
+    for it in expr {
+        let .Some(m) = jval_get(it, "match") else { continue }
+        let left = jval_get(m, "left") ?? continue
+        let pl = jval_get(left, "payload") ?? continue
+        let field = match jval_get(pl, "field") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        let op = match jval_get(m, "op") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        if field != "dport" || op != "==" { continue }
+        let proto = match jval_get(pl, "protocol") {
+            .Some(pv) => match proto_of_jval(pv) { .Some(p) => p, .None => match default_proto { .Some(dp) => dp, .None => continue } },
+            .None => match default_proto { .Some(dp) => dp, .None => continue },
+        }
+        let right = jval_get(m, "right") ?? continue
+        let values: Vec<JVal> = match jval_get(right, "set") {
+            .Some(sv) => jval_as_arr(sv) ?? [right],
+            .None => [right],
+        }
+        for v in values {
+            if range_of_jval(v) is .Some((f, l)) {
+                out.push(Port { proto: proto.clone(), first: f, last: l })
+            }
+        }
+    }
+    out
+}
+
+pub fn other_tables_info(items: Vec<JVal>) -> Vec<OtherTable> {
+    let out: Vec<OtherTable> = []
+    for pair in nft_other_tables(items) {
+        let own: Vec<JVal> = []
+        let ports: Vec<Port> = []
+        for it in items {
+            let .Some((_, body)) = nft_object(it) else { continue }
+            let fam = match jval_get(body, "family") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            let tbl = match jval_get(body, "table") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            if fam != pair.0 || tbl != pair.1 { continue }
+            own.push(body.clone())
+            if jval_get(body, "expr") is .Some(ev) {
+                if jval_as_arr(ev) is .Some(expr) {
+                    if expr_publishes(expr) && !expr_from_here_only(expr) {
+                        for p in ports_of_expr(expr) {
+                            let dup = false
+                            for prev in ports { if port_eq(prev, p) { dup = true; break } }
+                            if !dup { ports.push(p.clone()) }
+                        }
+                    }
+                }
+            }
+        }
+        ports.sort_by { a, b => port_cmp(a, b) }
+        out.push(OtherTable {
+            table: clean("${pair.0} ${pair.1}"),
+            program: program_of_table(pair.1, own),
+            ports: move ports,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------- packet judge
+
+pub struct Packet {
+    port: Port,
+    from: Option<std.sys.IpAddr>,
+    published: bool,
+}
+
+enum Is {
+    Yes,
+    No,
+    Unsure,
+}
+
+enum ChainEnd {
+    Accept,
+    Refuse,
+    Falls,
+}
+
+pub struct Judgement {
+    refuse: Vec<str>,
+    may_refuse: Vec<str>,
+}
+
+fn is_either(a: Is, b: Is) -> Is {
+    match (a, b) {
+        (.Yes, _) | (_, .Yes) => .Yes,
+        (.Unsure, _) | (_, .Unsure) => .Unsure,
+        _ => .No,
+    }
+}
+
+fn addr_num(v: JVal) -> Option<(bool, U128)> {
+    let s = jval_as_str(v) ?? return .None
+    let ip = std.sys.IpAddr.parse(s) catch { _ => return .None }
+    .Some(u128_from_ip(ip))
+}
+
+fn address_in_jval(v: JVal, address: std.sys.IpAddr) -> Is {
+    let (want_v4, wanted) = u128_from_ip(address)
+    if jval_get(v, "range") is .Some(rv) {
+        if jval_as_arr(rv) is .Some(arr) {
+            if arr.len() == 2u64 {
+                let .Some((f1, lo)) = addr_num(arr[0]) else { return .Unsure }
+                let .Some((_, hi)) = addr_num(arr[1]) else { return .Unsure }
+                return if f1 == want_v4 && u128_le(lo, wanted) && u128_le(wanted, hi) { .Yes } else { .No }
+            }
+        }
+        return .No
+    }
+    if jval_get(v, "prefix") is .Some(pf) {
+        let .Some(av) = jval_get(pf, "addr") else { return .Unsure }
+        let .Some((f1, first)) = addr_num(av) else { return .Unsure }
+        let .Some(lv) = jval_get(pf, "len") else { return .Unsure }
+        let .Some(plen) = jval_as_u64(lv) else { return .Unsure }
+        let bits: u32 = if f1 { 32u32 } else { 128u32 }
+        if plen > bits.to_u64() { return .Unsure }
+        let free = bits - plen.to_u32()
+        let rest = u128_low_mask(free)
+        let last = u128_or(first, rest)
+        return if f1 == want_v4 && u128_le(first, wanted) && u128_le(wanted, last) { .Yes } else { .No }
+    }
+    match addr_num(v) {
+        .Some((f1, only)) => if f1 == want_v4 && u128_eq(only, wanted) { .Yes } else { .No },
+        .None => .Unsure,
+    }
+}
+
+fn check_one_val(val: JVal, mode: i32, packet: Packet) -> Is {
+    if mode == 0i32 {
+        match range_of_jval(val) {
+            .Some((f, l)) => if packet.port.first >= f && packet.port.first <= l { .Yes } else { .No },
+            .None => .Unsure,
+        }
+    } else if mode == 1i32 {
+        match packet.from {
+            .Some(fr) => address_in_jval(val, fr),
+            .None => .Unsure,
+        }
+    } else if mode == 2i32 {
+        match jval_as_str(val) { .Some(s) => if s == proto_str(packet.port.proto) { .Yes } else { .No }, .None => .Unsure }
+    } else if mode == 3i32 {
+        match packet.from {
+            .Some(fr) => {
+                let want = if ip_is_v4(fr) { "ipv4" } else { "ipv6" }
+                match jval_as_str(val) { .Some(s) => if s == want { .Yes } else { .No }, .None => .Unsure }
+            },
+            .None => .Unsure,
+        }
+    } else if mode == 4i32 {
+        match jval_as_str(val) { .Some(s) => if s == "lo" { .Yes } else { .No }, .None => .Unsure }
+    } else {
+        match jval_as_str(val) { .Some(s) => if s == "new" { .Yes } else { .No }, .None => .Unsure }
+    }
+}
+
+fn check_many_vals(vals: Vec<JVal>, mode: i32, packet: Packet) -> Is {
+    let acc: Is = .No
+    for v in vals {
+        let inner = match jval_get(v, "elem") {
+            .Some(el) => jval_get(el, "val") ?? el,
+            .None => v.clone(),
+        }
+        acc = is_either(acc, check_one_val(inner, mode, packet))
+    }
+    acc
+}
+
+fn match_holds_values(own: Vec<(str, JVal)>, right: JVal, mode: i32, packet: Packet) -> Is {
+    // mode: 0=port, 1=addr, 2=str_proto, 3=str_fam, 4=str_lo, 5=ct_new
+    if jval_get(right, "set") is .Some(sv) {
+        if jval_as_arr(sv) is .Some(vals) {
+            return check_many_vals(vals, mode, packet)
+        }
+    }
+    if jval_as_str(right) is .Some(rs) {
+        if strip_prefix(rs, "@") is .Some(sname) {
+            for pair in own {
+                if pair.0 == "set" {
+                    let nm = match jval_get(pair.1, "name") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+                    if nm == sname {
+                        return match jval_get(pair.1, "elem") {
+                            .Some(ev) => match jval_as_arr(ev) { .Some(vals) => check_many_vals(vals, mode, packet), .None => .No },
+                            .None => .No,
+                        }
+                    }
+                }
+            }
+            return .Unsure
+        }
+    }
+    check_one_val(right, mode, packet)
+}
+
+fn eval_match(own: Vec<(str, JVal)>, body: JVal, packet: Packet) -> Is {
+    let .Some(left) = jval_get(body, "left") else { return .Unsure }
+    let .Some(right) = jval_get(body, "right") else { return .Unsure }
+    let op = match jval_get(body, "op") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+    let proto_s = proto_str(packet.port.proto)
+    let fam_opt: Option<str> = match packet.from {
+        .Some(fr) => .Some(if ip_is_v4(fr) { "ipv4".clone() } else { "ipv6".clone() }),
+        .None => .None,
+    }
+    let found: Is = .Unsure
+    let is_iif = false
+    if jval_get(left, "payload") is .Some(pl) {
+        let pcol = match jval_get(pl, "protocol") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        let field = match jval_get(pl, "field") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        if (pcol == "tcp" || pcol == "udp") && pcol != proto_s { return .No }
+        if pcol == "icmp" || pcol == "icmpv6" { return .No }
+        if (pcol == "tcp" || pcol == "udp" || pcol == "th") && field == "dport" {
+            found = match_holds_values(own, right, 0i32, packet)
+        } else if pcol == "ip" && fam_opt == .Some("ipv6") {
+            return .No
+        } else if pcol == "ip6" && fam_opt == .Some("ipv4") {
+            return .No
+        } else if (pcol == "ip" || pcol == "ip6") && field == "saddr" {
+            found = match_holds_values(own, right, 1i32, packet)
+        } else {
+            found = .Unsure
+        }
+    } else if jval_get(left, "meta") is .Some(meta) {
+        let key = match jval_get(meta, "key") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        if key == "l4proto" {
+            found = match_holds_values(own, right, 2i32, packet)
+        } else if key == "nfproto" {
+            found = match_holds_values(own, right, 3i32, packet)
+        } else if key == "iif" || key == "iifname" {
+            is_iif = true
+            let eq_lo = match_holds_values(own, right, 4i32, packet)
+            if eq_lo is .Yes {
+                return if op == "!=" { .Yes } else { .No }
+            }
+            found = .Unsure
+        } else {
+            found = .Unsure
+        }
+    } else if jval_get(left, "ct") is .Some(ct) {
+        let key = match jval_get(ct, "key") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        if key == "state" {
+            let arr = jval_as_arr(right) ?? [right]
+            let acc: Is = .No
+            for v in arr {
+                acc = is_either(acc, match_holds_values(own, v, 5i32, packet))
+            }
+            found = acc
+        }
+    }
+    if op == "==" || op == "in" { found }
+    else if op == "!=" && (found is .Yes) { .No }
+    else if op == "!=" && (found is .No) && !is_iif { .Yes }
+    else { .Unsure }
+}
+
+fn eval_chain(own: Vec<(str, JVal)>, name: str, packet: Packet, may_accept_in: bool, may_refuse_in: bool, depth: u64) -> (ChainEnd, bool, bool) {
+    let may_accept = may_accept_in
+    let may_refuse = may_refuse_in
+    if depth > 16u64 {
+        return (.Falls, may_accept, true)
+    }
+    for pair in own {
+        if pair.0 != "rule" { continue }
+        let ch = match jval_get(pair.1, "chain") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        if ch != name { continue }
+        let .Some(ev) = jval_get(pair.1, "expr") else { continue }
+        let .Some(expr) = jval_as_arr(ev) else { continue }
+        let holds: Is = .Yes
+        for e in expr {
+            let .Some((kind, body)) = nft_object(e) else { continue }
+            if kind == "match" {
+                let m = eval_match(own, body, packet)
+                if m is .No { holds = .No }
+                else if (m is .Unsure) && (holds is .Yes) { holds = .Unsure }
+            } else if kind == "xt" {
+                let tp = match jval_get(body, "type") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+                if tp == "match" && (holds is .Yes) { holds = .Unsure }
+            } else if kind == "limit" || kind == "vmap" || kind == "ct count" || kind == "quota" {
+                if holds is .Yes { holds = .Unsure }
+            }
+            if holds is .No { break }
+            let end: ChainEnd = .Falls
+            if kind == "accept" { end = .Accept }
+            else if kind == "drop" || kind == "reject" { end = .Refuse }
+            else if kind == "return" && (holds is .Yes) { return (.Falls, may_accept, may_refuse) }
+            else if kind == "vmap" {
+                let txt = jval_to_compact(body)
+                if txt.contains("\"drop\"") || txt.contains("\"jump\"") || txt.contains("\"goto\"") { may_refuse = true }
+                if txt.contains("\"accept\"") || txt.contains("\"jump\"") || txt.contains("\"goto\"") { may_accept = true }
+            } else if kind == "jump" || kind == "goto" {
+                let tgt = match jval_get(body, "target") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+                let (e2, ma2, mr2) = eval_chain(own, tgt, packet, may_accept, may_refuse, depth + 1u64)
+                may_accept = ma2
+                may_refuse = mr2
+                if kind == "goto" && (e2 is .Falls) && (holds is .Yes) {
+                    return (.Falls, may_accept, may_refuse)
+                }
+                end = e2
+            }
+            if !(end is .Falls) {
+                if holds is .Yes { return (end, may_accept, may_refuse) }
+                else if end is .Accept { may_accept = true }
+                else { may_refuse = true }
+            }
+        }
+    }
+    (.Falls, may_accept, may_refuse)
+}
+
+pub fn other_judge(items: Vec<JVal>, packet: Packet) -> Judgement {
+    let refuse: Vec<str> = []
+    let may_refuse: Vec<str> = []
+    for pair in nft_other_tables(items) {
+        let fam = pair.0
+        let tbl = pair.1
+        if fam != "inet" && fam != "ip" && fam != "ip6" { continue }
+        if packet.from is .Some(fr) {
+            if fam == "ip" && !ip_is_v4(fr) { continue }
+            if fam == "ip6" && ip_is_v4(fr) { continue }
+        }
+        let own: Vec<(str, JVal)> = []
+        for it in items {
+            let .Some((k, body)) = nft_object(it) else { continue }
+            let bf = match jval_get(body, "family") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            let bt = match jval_get(body, "table") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            if bf == fam && bt == tbl { own.push((k, body)) }
+        }
+        let worst: Is = .No
+        for p2 in own {
+            if p2.0 != "chain" { continue }
+            let ctype = match jval_get(p2.1, "type") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            let hook = match jval_get(p2.1, "hook") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            if ctype != "filter" { continue }
+            if !(hook == "prerouting" || (hook == "input" && !packet.published)) { continue }
+            let cname = match jval_get(p2.1, "name") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            let policy = match jval_get(p2.1, "policy") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            let (end0, ma, mr) = eval_chain(own, cname, packet, false, false, 0u64)
+            let end = match end0 {
+                .Falls => if policy == "drop" { ChainEnd.Refuse } else { ChainEnd.Accept },
+                _ => end0,
+            }
+            let res: Is = match end {
+                .Refuse if !ma => .Yes,
+                .Accept if !mr => .No,
+                _ => .Unsure,
+            }
+            if res is .Yes { worst = .Yes }
+            else if (res is .Unsure) && (worst is .No) { worst = .Unsure }
+        }
+        let name = clean("$fam $tbl")
+        match worst {
+            .Yes => refuse.push(name),
+            .Unsure => may_refuse.push(name),
+            .No => (),
+        }
+    }
+    Judgement { refuse: move refuse, may_refuse: move may_refuse }
+}

@@ -1,0 +1,367 @@
+/// The system's `nft`, canonical JSON comparison, and unshare(CLONE_NEWNET) rule trials.
+namespace firewall
+
+const NFT_LIMIT_MS: u64 = 60000u64
+
+pub struct Ran {
+    ok: bool,
+    out: Vec<u8>,
+    err: str,
+}
+
+pub fn run_cmd(exe: str, args: Vec<str>, stdin_text: str, timeout_ms: u64) -> Result<Ran, str> needs { FirewallSys, std.mem.Arena } {
+    let .Some(exe_cs) = cstr_of(exe) else { return .Err("invalid executable path") }
+    let full: Vec<str> = [exe.clone()]
+    for a in args { full.push(a.clone()) }
+    let (ab, an) = pack_strings(full)
+    let in_b = std.bytes.of_str(stdin_text)
+    let out_buf = [0u8; 262144]
+    let err_buf = [0u8; 16384]
+    let out_len = [0u64; 1]
+    let err_len = [0u64; 1]
+    let rc = FirewallSys.rf_run_cmd(
+        exe_cs,
+        ab.view_of(), ab.len(), an,
+        in_b.view_of(), in_b.len(),
+        timeout_ms,
+        mut out_buf, 262144u64,
+        mut err_buf, 16384u64,
+        mut out_len, mut err_len,
+    )
+    if rc == -1i32 {
+        return .Err(errno_text(FirewallSys.rf_errno()))
+    }
+    let ob = std.bytes.Bytes.with_capacity(out_len[0])
+    ob.push_bytes(out_buf[0..out_len[0]])
+    let err_s = (std.text.from_utf8_slice(err_buf[0..err_len[0]]) catch { _ => "" }).trim().clone()
+    if rc == -2i32 {
+        err_s = "It did not finish in ${timeout_ms / 1000u64} seconds. $err_s"
+    }
+    .Ok(Ran { ok: rc == 0i32, out: std.bytes.Bytes.into_vec(move ob), err: err_s })
+}
+
+pub fn find_program(name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in split_by(SEARCH, 58u8) {
+        let p = path_join(dir, name)
+        if path_is_file(p) { return .Some(p) }
+    }
+    .None
+}
+
+fn nft_run(args: Vec<str>, input: str) -> Result<Ran, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let nft_opt = get_paths().nft
+    let nft_path = match nft_opt {
+        .Some(p) => p,
+        .None => match find_program("nft") {
+            .Some(p) => p,
+            .None => return .Err(err_nft("The program nft is not on this computer, so its rules can be neither read nor set.")),
+        },
+    }
+    match run_cmd(nft_path, args, input, NFT_LIMIT_MS) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(err_nft("$nft_path does not start: $e.")),
+    }
+}
+
+fn nft_said(ran: Ran) -> str {
+    let picked: Vec<str> = []
+    for raw in ran.err.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && !line.starts_with("^") {
+            picked.push(line.clone())
+            if picked.len() >= 2u64 { break }
+        }
+    }
+    let text = if picked.is_empty() { "it gave no reason".clone() } else { std.text.join(picked, " / ") }
+    clean(text)
+}
+
+pub fn nft_load(openings: Vec<Opening>, refused: Vec<Refused>) -> Result<(), RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let ran = match nft_run(["-f", "-"], render_rules(openings, refused)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if ran.ok { return .Ok(()) }
+    .Err(err_nft("nft refused the rules: ${nft_said(ran)}."))
+}
+
+fn nft_list(what: Vec<str>) -> Result<Result<Vec<JVal>, str>, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let args: Vec<str> = ["-j", "list"]
+    for w in what { args.push(w.clone()) }
+    let ran = match nft_run(args, "") {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if !ran.ok { return .Ok(.Err(nft_said(ran))) }
+    let text = std.text.from_utf8(ran.out) catch {
+        _ => return .Err(err_nft("The answer of nft cannot be read: invalid UTF-8.")),
+    }
+    let .Some(root) = jval_parse(text) else {
+        return .Err(err_nft("The answer of nft cannot be read: invalid JSON."))
+    }
+    let .Some(items_v) = jval_get(root, "nftables") else {
+        return .Err(err_nft("The answer of nft has no rules in it."))
+    }
+    let .Some(items) = jval_as_arr(items_v) else {
+        return .Err(err_nft("The answer of nft has no rules in it."))
+    }
+    .Ok(.Ok(move items))
+}
+
+pub fn nft_everything() -> Result<Vec<JVal>, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    match nft_list(["ruleset"]) {
+        .Ok(.Ok(items)) => .Ok(move items),
+        .Ok(.Err(s)) => .Err(err_nft("nft cannot read the rules: $s.")),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn nft_object(item: JVal) -> Option<(str, JVal)> {
+    jval_first_field(item)
+}
+
+pub fn nft_is_ours(item: JVal) -> bool {
+    let .Some((kind, body)) = nft_object(item) else { return false }
+    let fam = match jval_get(body, "family") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+    let tbl_key = if kind == "table" { "name" } else { "table" }
+    let tbl = match jval_get(body, tbl_key) { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+    fam == "inet" && tbl == TABLE
+}
+
+pub struct Refused {
+    address: std.sys.IpAddr,
+    port: Port,
+    times: u64,
+    bytes: u64,
+    seconds_left: u64,
+}
+
+fn read_refused(item0: JVal) -> Option<Refused> {
+    let item = match jval_get(item0, "elem") { .Some(e) => e, .None => item0 }
+    let val = jval_get(item, "val") ?? return .None
+    let concat_v = jval_get(val, "concat") ?? return .None
+    let .Some(parts) = jval_as_arr(concat_v) else { return .None }
+    if parts.len() != 3u64 { return .None }
+    let addr_s = jval_as_str(parts[0]) ?? return .None
+    let address = std.sys.IpAddr.parse(addr_s) catch { _ => return .None }
+    let proto_s = match parts[1] {
+        .Str(s) => s.clone(),
+        .Num(n) => n.clone(),
+        _ => return .None,
+    }
+    let proto: Proto = match proto_s {
+        "tcp" | "6" => .Tcp,
+        "udp" | "17" => .Udp,
+        _ => return .None,
+    }
+    let port_u = jval_as_u64(parts[2]) ?? return .None
+    if port_u > 65535u64 { return .None }
+    let p16 = port_u.to_u16()
+    let counter = jval_get(item, "counter") ?? return .None
+    let times = match jval_get(counter, "packets") { .Some(v) => jval_as_u64(v) ?? return .None, .None => return .None }
+    let bytes = match jval_get(counter, "bytes") { .Some(v) => jval_as_u64(v) ?? return .None, .None => return .None }
+    let secs = match jval_get(item, "expires") { .Some(v) => jval_as_u64(v) ?? 1u64, .None => 1u64 }
+    .Some(Refused {
+        address,
+        port: Port { proto, first: p16, last: p16 },
+        times,
+        bytes,
+        seconds_left: secs,
+    })
+}
+
+fn canonical_jval(v: JVal, memory: bool) -> JVal {
+    match v {
+        .Obj(fields) => {
+            let out: Vec<(str, JVal)> = []
+            for f in fields {
+                let k = f.0
+                if k == "handle" || k == "index" || k == "count" { continue }
+                if memory && k == "elem" { continue }
+                let cv = canonical_jval(f.1, false)
+                if (k == "elem" || k == "set") {
+                    if cv is .Arr(items) {
+                        let sorted = items.clone()
+                        sorted.sort_by { a, b => {
+                            let sa = jval_to_compact(a)
+                            let sb = jval_to_compact(b)
+                            if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+                        } }
+                        cv = .Arr(move sorted)
+                    }
+                }
+                out.push((k.clone(), move cv))
+            }
+            .Obj(move out)
+        },
+        .Arr(items) => {
+            let out: Vec<JVal> = []
+            for it in items { out.push(canonical_jval(it, false)) }
+            .Arr(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+pub struct NftTable {
+    form: Vec<str>,
+    owned: bool,
+    refused: Vec<Refused>,
+}
+
+pub fn nft_table_same(a: NftTable, b: NftTable) -> bool {
+    if a.form.len() != b.form.len() { return false }
+    for i in 0..a.form.len() {
+        if a.form[i] != b.form[i] { return false }
+    }
+    true
+}
+
+pub fn nft_ours(items: Vec<JVal>) -> Option<NftTable> {
+    let table_body: Option<JVal> = .None
+    let form_rules: Vec<str> = []
+    let form_other: Vec<str> = []
+    let refused: Vec<Refused> = []
+    for item in items {
+        if !nft_is_ours(item) { continue }
+        let .Some((kind, body)) = nft_object(item) else { continue }
+        if kind == "table" {
+            table_body = .Some(body.clone())
+        } else {
+            let nm = match jval_get(body, "name") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+            let memory = kind == "set" && (nm == "refused4" || nm == "refused6")
+            if memory {
+                if jval_get(body, "elem") is .Some(ev) {
+                    if jval_as_arr(ev) is .Some(elems) {
+                        for el in elems {
+                            if read_refused(el) is .Some(r) {
+                                refused.push(r)
+                            }
+                        }
+                    }
+                }
+            }
+            let line = "$kind ${jval_to_compact(canonical_jval(body, memory))}"
+            if kind == "rule" {
+                form_rules.push(move line)
+            } else {
+                form_other.push(move line)
+            }
+        }
+    }
+    let .Some(tb) = table_body else { return .None }
+    let owned = false
+    if jval_get(tb, "flags") is .Some(fv) {
+        match fv {
+            .Str(s) => owned = s == "owner",
+            .Arr(arr) => {
+                for fl in arr {
+                    if (jval_as_str(fl) ?? "") == "owner" { owned = true; break }
+                }
+            },
+            _ => (),
+        }
+    }
+    form_other.sort()
+    let form: Vec<str> = []
+    for x in form_rules { form.push(x.clone()) }
+    for x in form_other { form.push(x.clone()) }
+    refused.sort_by { a, b => {
+        if a.seconds_left > b.seconds_left { .Less }
+        else if a.seconds_left < b.seconds_left { .Greater }
+        else { .Equal }
+    } }
+    .Some(NftTable { form: move form, owned, refused: move refused })
+}
+
+pub fn nft_remembered() -> Vec<Refused> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    match nft_list(["table", "inet", TABLE]) {
+        .Ok(.Ok(items)) => match nft_ours(items) {
+            .Some(t) => t.refused,
+            .None => [],
+        },
+        _ => [],
+    }
+}
+
+pub enum ExpectedRes {
+    Table(NftTable),
+    NoTrial(str),
+}
+
+pub fn nft_expected(openings: Vec<Opening>) -> Result<ExpectedRes, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let nft_path = match get_paths().nft {
+        .Some(p) => p,
+        .None => match find_program("nft") {
+            .Some(p) => p,
+            .None => return .Err(err_nft("The program nft is not on this computer, so its rules can be neither read nor set.")),
+        },
+    }
+    let .Some(nft_cs) = cstr_of(nft_path) else { return .Err(err_nft("invalid nft path")) }
+    let rules_text = render_rules(openings, [])
+    let rules_b = std.bytes.of_str(rules_text)
+    let out_buf = [0u8; 262144]
+    let err_buf = [0u8; 16384]
+    let out_len = [0u64; 1]
+    let err_len = [0u64; 1]
+    let rc = FirewallSys.rf_unshare_nft_expected(
+        nft_cs,
+        rules_b.view_of(), rules_b.len(),
+        NFT_LIMIT_MS,
+        mut out_buf, 262144u64,
+        mut err_buf, 16384u64,
+        mut out_len, mut err_len,
+    )
+    if rc <= -1000i32 {
+        return .Ok(.NoTrial(errno_text(-(rc + 1000i32))))
+    }
+    if rc != 0i32 {
+        let err_s = (std.text.from_utf8_slice(err_buf[0..err_len[0]]) catch { _ => "" }).trim().clone()
+        return .Err(err_nft("nft refused the rules: ${nft_said(Ran { ok: false, out: [], err: err_s })}."))
+    }
+    let text = std.text.from_utf8_slice(out_buf[0..out_len[0]]) catch {
+        _ => return .Err(err_nft("The answer of nft cannot be read: invalid UTF-8.")),
+    }
+    let .Some(root) = jval_parse(text) else {
+        return .Err(err_nft("The answer of nft cannot be read: invalid JSON."))
+    }
+    let .Some(items_v) = jval_get(root, "nftables") else {
+        return .Err(err_nft("The answer of nft has no rules in it."))
+    }
+    let .Some(items) = jval_as_arr(items_v) else {
+        return .Err(err_nft("The answer of nft has no rules in it."))
+    }
+    match nft_ours(items) {
+        .Some(t) => .Ok(.Table(move t)),
+        .None => .Err(err_nft("The rules could not be read back.")),
+    }
+}
+
+pub fn nft_need_root() -> Option<str> needs { FirewallSys } {
+    if is_root() { .None } else { .Some("Reading the rules needs administrator rights.".clone()) }
+}
+
+pub fn nft_other_tables(items: Vec<JVal>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for item in items {
+        if nft_is_ours(item) { continue }
+        let .Some(tbl) = jval_get(item, "table") else { continue }
+        let .Some(fam_v) = jval_get(tbl, "family") else { continue }
+        let .Some(nm_v) = jval_get(tbl, "name") else { continue }
+        let .Some(fam) = jval_as_str(fam_v) else { continue }
+        let .Some(nm) = jval_as_str(nm_v) else { continue }
+        let dup = false
+        for prev in out {
+            if prev.0 == fam && prev.1 == nm { dup = true; break }
+        }
+        if !dup { out.push((fam, nm)) }
+    }
+    out.sort_by { a, b => {
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    } }
+    out
+}

@@ -1,0 +1,451 @@
+/// Common start path for an AI (mark or look): record line, handover FIFO/pipe, PTY, systemd-run or unit.
+namespace agent
+
+const COUNTER_PATH: str = "/run/agent/number"
+
+pub struct TerminalPair {
+    pub master: i32,
+    pub slave: i32,
+}
+
+pub fn launch_because_msg(what: str, err: str) -> str needs { AgentSys, std.mem.Arena } {
+    "$what ($err). `${log_of_unit("'agent*'")}` has more."
+}
+
+pub fn may_have_mark(uid: u32, for_run: bool) -> Result<(), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    if !is_admin(uid) {
+        let name = account_name(uid)
+        let ask = if for_run { "Start the program without `agent run`, or ask" } else { "Ask" }
+        return .Err("Your account is no administrator, so an AI of yours cannot have root. $ask an administrator to run: sudo usermod -aG wheel $name")
+    }
+    if !is_container() && !ptrace_is_limited() {
+        return .Err("Programs of your account can reach into each other (kernel.yama.ptrace_scope is 0), so giving your AI root would give it to all of them. An administrator can set it back: sudo sysctl kernel.yama.ptrace_scope=1")
+    }
+    .Ok(())
+}
+
+fn beginning_chars(text: str, most: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let count = 0u64
+    for c in text.chars() {
+        if count >= most { break }
+        if c < 128u32 {
+            out.push_byte(c.to_u8())
+        } else {
+            out.push_byte(63u8)
+        }
+        count += 1u64
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn next_number() -> Result<u64, str> needs { AgentSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(COUNTER_PATH) else { return .Err("invalid counter path") }
+    let fd = AgentSys.ra_open(cs, O_RDWR | O_CREAT | O_CLOEXEC, 0o600u32)
+    if fd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
+    let _ = AgentSys.ra_lock_fd(fd)
+    let raw = read_all_fd(fd, 64u64)
+    let text = (std.text.from_utf8(raw) catch { _ => "" }).trim().clone()
+    let last = if text.is_empty() { 0u64 } else {
+        std.num.parse_u64(text) catch { _ => {
+            let _ = AgentSys.ra_close(fd)
+            return .Err("bad counter")
+        } }
+    }
+    let next = last + 1u64
+    let out = std.bytes.of_str("$next")
+    let _ = AgentSys.ra_close(fd)
+    if !write_file_mode(COUNTER_PATH, out.view_of(), 0o600u32) {
+        return .Err("counter write failed")
+    }
+    .Ok(next)
+}
+
+fn same_file_contents(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let ba = std.sys.Fs.read(a) catch { _ => return false }
+    let bb = std.sys.Fs.read(b) catch { _ => return false }
+    ba.len() == bb.len() && ba.view_of() == bb.view_of()
+}
+
+fn shipped_changed() -> Vec<str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let out: Vec<str> = []
+    if !same_file_contents("/etc/pam.d/sudo", "/usr/share/agent/sudo") {
+        out.push("/etc/pam.d/sudo")
+    }
+    if has_systemd() && !same_file_contents("/etc/pam.d/sudo-session", "/usr/share/agent/sudo-session") {
+        out.push("/etc/pam.d/sudo-session")
+    }
+    if !same_file_contents("/etc/sudoers.d/agent-mark", "/usr/share/agent/agent-mark") {
+        out.push("/etc/sudoers.d/agent-mark")
+    }
+    out
+}
+
+fn new_terminal(header: WireHeader, uid: u32) -> Result<TerminalPair, str> needs { AgentSys, std.mem.Arena } {
+    let m = [0i32; 1]
+    let s = [0i32; 1]
+    if AgentSys.ra_openpty(header.rows, header.columns, mut m, mut s) < 0i32 {
+        return .Err(errno_text(AgentSys.ra_errno()))
+    }
+    let tty_gid = group_id("tty") ?? -1i32.to_u32()
+    let gid_arg: i32 = if group_id("tty") is .Some(g) { g.to_i32() } else { -1i32 }
+    let _ = tty_gid
+    let _ = AgentSys.ra_fchown(s[0], uid.to_i32(), gid_arg)
+    let _ = AgentSys.ra_fchmod(s[0], 0o620u32)
+    .Ok(TerminalPair { master: m[0], slave: s[0] })
+}
+
+fn filled_pipe(parts: Vec<Vec<u8>>) -> Result<i32, str> needs { AgentSys } {
+    let fds = [0i32; 2]
+    if AgentSys.ra_pipe_cloexec(mut fds) < 0i32 {
+        return .Err(errno_text(AgentSys.ra_errno()))
+    }
+    let total = 0u64
+    for p in parts { total += p.len() }
+    if total == 0u64 { total = 1u64 }
+    let _ = AgentSys.ra_set_pipe_sz(fds[1], total.to_i32())
+    for p in parts {
+        if !write_all_fd(fds[1], p.view_of()) {
+            let _ = AgentSys.ra_close(fds[0])
+            let _ = AgentSys.ra_close(fds[1])
+            return .Err("pipe write failed")
+        }
+    }
+    let _ = AgentSys.ra_close(fds[1])
+    .Ok(fds[0])
+}
+
+fn handover_fill(pipe_path: str, message: [u8], group: u32) -> Result<i32, str> needs { AgentSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(pipe_path) else { return .Err("invalid fifo path") }
+    if AgentSys.ra_mkfifo(cs, 0o600u32) < 0i32 {
+        return .Err(errno_text(AgentSys.ra_errno()))
+    }
+    let fd = AgentSys.ra_open(cs, O_RDWR | O_NONBLOCK | O_CLOEXEC, 0u32)
+    if fd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
+    let _ = AgentSys.ra_set_pipe_sz(fd, message.len().to_i32())
+    if !write_all_fd(fd, message) {
+        let _ = AgentSys.ra_close(fd)
+        return .Err("fifo write failed")
+    }
+    let _ = AgentSys.ra_fchown(fd, -1i32, group.to_i32())
+    let _ = AgentSys.ra_fchmod(fd, 0o640u32)
+    .Ok(fd)
+}
+
+fn create_new_empty(path: str) -> Result<(), str> needs { AgentSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else { return .Err("invalid path") }
+    let fd = AgentSys.ra_open(cs, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600u32)
+    if fd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
+    let _ = AgentSys.ra_close(fd)
+    .Ok(())
+}
+
+fn handover_status(end_path: str) -> Option<u8> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(end_path) catch { _ => return .None }
+    let v = std.num.parse_u64(text.trim()) catch { _ => return .None }
+    if v <= 255u64 { .Some(v.to_u8()) } else { .None }
+}
+
+pub fn json_quote_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { _ => "\"\"" }
+}
+
+pub struct LaunchOrder {
+    pub uid: u32,
+    pub may: May,
+    pub header: WireHeader,
+    pub request: WireRequest,
+    pub message: Vec<u8>,
+    pub streams: Vec<i32>,
+    pub input: Option<Vec<u8>>,
+    pub own_unit: str,
+    pub longest_secs: Option<u64>,
+    pub by_json_fields: str,
+}
+
+pub fn build_start_command(
+    uid: u32,
+    may: May,
+    unit: str,
+    own_unit: str,
+    longest_secs: Option<u64>,
+    end_path: str,
+    known_agent: str,
+) -> Result<(str, Vec<str>), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    if has_systemd() {
+        let args: Vec<str> = [
+            "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no",
+            "--unit=$unit",
+            "-p", "User=$uid",
+            "-p", "KillMode=control-group",
+            "-p", "SendSIGHUP=yes",
+            "-p", "TimeoutStopSec=10s",
+            "-p", "BindsTo=$own_unit",
+            "-p", "After=$own_unit",
+            "-p", "OOMPolicy=continue",
+        ]
+        let ended_target = if may is .Fix { end_path.clone() } else { LOOK_ENDED.clone() }
+        args.push("-p")
+        args.push("ExecStopPost=+$START --ended $ended_target")
+        if longest_secs is .Some(sec) {
+            args.push("-p")
+            args.push("RuntimeMaxSec=$sec")
+        }
+        if may is .Fix {
+            args.push("--slice=agent.slice")
+            args.push("-p")
+            args.push("SupplementaryGroups=agentmark")
+            args.push("-p")
+            args.push("KeyringMode=shared")
+            args.push("--")
+            args.push(START.clone())
+            args.push(unit.clone())
+        } else {
+            if create_new_empty(end_path) is .Err(e) {
+                return .Err(launch_because_msg("The launcher could not hand the request over", e))
+            }
+            args.push("-p")
+            args.push("BindPaths=$end_path:$LOOK_ENDED")
+            match look_systemd_properties(uid) {
+                .Ok(props) => {
+                    for p in props {
+                        args.push("-p")
+                        args.push(p.clone())
+                    }
+                },
+                .Err(e) => return .Err(e),
+            }
+            args.push("--slice=$LOOK_SLICE")
+            args.push("--")
+            args.push(START.clone())
+            args.push("--look")
+            args.push(known_agent.clone())
+        }
+        .Ok(("/usr/bin/systemd-run", args))
+    } else {
+        if create_new_empty(end_path) is .Err(e) {
+            return .Err(launch_because_msg("The launcher could not hand the request over", e))
+        }
+        let lim = match longest_secs {
+            .Some(s) => "$s",
+            .None => "0",
+        }
+        let may_s = if may is .Fix { "fix" } else { "look" }
+        let args: Vec<str> = ["--unit", unit.clone(), "$uid", may_s, end_path.clone(), lim, "--", START.clone()]
+        if may is .Fix {
+            args.push(unit.clone())
+        } else {
+            args.push("--look")
+            args.push(known_agent.clone())
+        }
+        .Ok((LAUNCHER, args))
+    }
+}
+
+pub struct LaunchPrepared {
+    pub unit: str,
+    pub changed: Vec<str>,
+    pub terminal: Option<TerminalPair>,
+    pub cmd_exe: str,
+    pub cmd_args: Vec<str>,
+    pub stdio: Vec<i32>,
+    pub pipe_fd: i32,
+    pub rest_len: u64,
+    pub pipe_path: str,
+    pub end_path: str,
+    pub boot: str,
+    pub number: u64,
+}
+
+pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs { std.sys.Fs, std.sys.Stdio, AgentSys, std.mem.Arena } {
+    let .Some(mark_group) = group_id(MARK_GROUP) else {
+        return .Err("The group agentmark does not exist. An administrator can make it with: ${group_again()}")
+    }
+    if is_container() && !can_have_groups() {
+        return .Err("$NEEDS.")
+    }
+    let number = match next_number() {
+        .Ok(n) => n,
+        .Err(e) => return .Err(launch_because_msg("The launcher could not number the mark", e)),
+    }
+    let prefix = if order.may is .Fix { "agent" } else { "look" }
+    let unit = "$prefix-${order.uid}-$number.service"
+    let changed = shipped_changed()
+    let given = if order.request.args.is_empty() { "" } else { order.request.args[0] }
+    let program = beginning_chars(file_name(given), 256u64)
+    let has_slash = given.contains("/")
+    let path_str = if has_slash { beginning_chars(given, 1024u64) } else { "" }
+    let arguments = if order.request.args.len() > 0u64 { order.request.args.len() - 1u64 } else { 0u64 }
+    let .Some(boot) = record_boot() else {
+        return .Err(launch_because_msg("The launcher could not read the boot id", "missing"))
+    }
+    let term: Option<TerminalPair> = if order.header.has_term() {
+        match new_terminal(order.header, order.uid) {
+            .Ok(t) => .Some(t),
+            .Err(e) => return .Err(launch_because_msg("The launcher could not make a terminal", e)),
+        }
+    } else {
+        .None
+    }
+    let pipe_path = "$HANDOVER/$unit"
+    let end_path = "$HANDOVER/$unit.end"
+    let streams: Vec<i32> = []
+    for fd in order.streams { streams.push(fd) }
+    let (pipe_fd, rest_len) = if order.may is .Fix {
+        if order.input is .Some(inp) {
+            let parts: Vec<Vec<u8>> = [inp.clone()]
+            match filled_pipe(parts) {
+                .Ok(pfd) => {
+                    let ns: Vec<i32> = [pfd]
+                    for fd in streams { ns.push(fd) }
+                    streams = move ns
+                },
+                .Err(e) => return .Err(launch_because_msg("The launcher could not hand the request over", e)),
+            }
+        }
+        match handover_fill(pipe_path, order.message.view_of(), mark_group) {
+            .Ok(pfd) => (pfd, 0u64),
+            .Err(e) => return .Err(launch_because_msg("The launcher could not hand the request over", e)),
+        }
+    } else {
+        let inp: Vec<u8> = match order.input { .Some(v) => v.clone(), .None => [] }
+        let rlen = inp.len()
+        let parts: Vec<Vec<u8>> = [order.message.clone(), move inp]
+        let pfd = match filled_pipe(parts) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(launch_because_msg("The launcher could not hand the request over", e)),
+        }
+        let dup0 = AgentSys.ra_dup_cloexec(pfd)
+        if dup0 < 0i32 { return .Err(launch_because_msg("The launcher could not hand the request over", errno_text(AgentSys.ra_errno()))) }
+        let ns: Vec<i32> = [dup0]
+        for fd in streams { ns.push(fd) }
+        streams = move ns
+        (pfd, rlen)
+    }
+    let known = match find_agent(program) {
+        .Some(a) => a.name.clone(),
+        .None => "".clone(),
+    }
+    let (cmd_exe, cmd_args) = match build_start_command(order.uid, order.may, unit, order.own_unit, order.longest_secs, end_path, known) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            let _ = AgentSys.ra_close(pipe_fd)
+            return .Err(e)
+        },
+    }
+    let stdio: Vec<i32> = []
+    let si = 0u64
+    for sidx in 0..3u64 {
+        let use_term = order.header.term(sidx)
+        let fd = match term {
+            .Some(tp) if use_term => {
+                let d = AgentSys.ra_dup_cloexec(tp.slave)
+                if d < 0i32 {
+                    let _ = AgentSys.ra_close(pipe_fd)
+                    return .Err(launch_because_msg("The launcher could not use the terminal", errno_text(AgentSys.ra_errno())))
+                }
+                d
+            },
+            _ => {
+                if si >= streams.len() {
+                    let _ = AgentSys.ra_close(pipe_fd)
+                    return .Err("The program would have no standard streams.")
+                }
+                let f = streams[si]
+                si += 1u64
+                f
+            },
+        }
+        stdio.push(fd)
+    }
+    if order.may is .Fix {
+        settings_save_before(unit)
+    }
+    // Build JSON start record
+    let changed_json = std.bytes.Bytes.with_capacity(64u64)
+    changed_json.push_byte(91u8)
+    for i in 0..changed.len() {
+        if i > 0u64 { changed_json.push_byte(44u8) }
+        changed_json.push_str(json_quote_str(changed[i]))
+    }
+    changed_json.push_byte(93u8)
+    let path_field = if has_slash { ",\"path\":${json_quote_str(path_str)}" } else { "" }
+    let folder = beginning_chars(order.request.folder, 1024u64)
+    let now = AgentSys.ra_now_secs()
+    let rec_line = "{\"time\":$now,\"boot\":${json_quote_str(boot)},\"uid\":${order.uid},\"n\":$number,\"unit\":${json_quote_str(unit)},\"program\":${json_quote_str(program)}$path_field,\"arguments\":$arguments,\"folder\":${json_quote_str(folder)},\"changed\":${changed_json.to_str() catch { _ => "[]" }},${order.by_json_fields}}"
+    if record_write_line(rec_line) is .Err(e) {
+        let _ = AgentSys.ra_close(pipe_fd)
+        return .Err(launch_because_msg("The start could not be written to /var/lib/agent/marks, so nothing was started. An administrator can make room, or make the folder again with `${folders_again()}`", e))
+    }
+    .Ok(LaunchPrepared {
+        unit,
+        changed,
+        terminal: term,
+        cmd_exe,
+        cmd_args,
+        stdio,
+        pipe_fd,
+        rest_len,
+        pipe_path,
+        end_path,
+        boot,
+        number,
+    })
+}
+
+pub fn launch_finish(prep: LaunchPrepared, uid: u32, run_ok: bool) -> Result<u8, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, AgentSys, std.mem.Arena } {
+    let status = handover_status(prep.end_path)
+    let left = AgentSys.ra_fionread(prep.pipe_fd)
+    let started = left >= 0i32 && left.to_u64() <= prep.rest_len
+    let _ = AgentSys.ra_close(prep.pipe_fd)
+    if cstr_of(prep.pipe_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+    if cstr_of(prep.end_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+    let now = AgentSys.ra_now_secs()
+    let st_json = match status {
+        .Some(v) => "$v",
+        .None => "null",
+    }
+    let end_line = "{\"time\":$now,\"boot\":${json_quote_str(prep.boot)},\"uid\":${uid},\"n\":${prep.number},\"unit\":${json_quote_str(prep.unit)},\"status\":$st_json}"
+    if record_write_line(end_line) is .Err(e) {
+        std.sys.Stdio.eprintln("${prep.unit}: its end could not be written to $RECORDS: $e")
+    }
+    std.sys.Stdio.eprintln("${prep.unit}: ended, status $st_json")
+    ledger_ended(uid)
+    if !run_ok {
+        return .Err(launch_because_msg("The program could not be started", "spawn failed"))
+    }
+    let is_killed = match status {
+        .None => true,
+        .Some(v) => v == (128u8 + SIGKILL.to_u8()),
+    }
+    if is_killed && (power_is_on(uid) is .Ok(false)) {
+        return .Err(power_refusal(uid, false) ?? "")
+    }
+    match status {
+        .Some(v) if started => .Ok(v),
+        _ if started => .Err("The program ran, but how it ended is not known. `${log_of_unit(prep.unit)}` has more."),
+        _ => {
+            let who = if has_systemd() { "systemd" } else { "agent" }
+            .Err("$who could not start the program. `${log_of_unit(prep.unit)}` says why.")
+        },
+    }
+}
