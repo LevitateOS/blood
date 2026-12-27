@@ -1,0 +1,272 @@
+/// firewalld config files, NetworkManager connections, interfaces, and sshd_config ports.
+namespace recfirewall
+
+pub struct FwdSettings {
+    etc: Vec<(str, str, Vec<XmlElement>)>,
+    direct: Option<Vec<XmlElement>>,
+    default_zone: str,
+    connections: Vec<NmConnection>,
+}
+
+pub struct NmConnection {
+    name: str,
+    zone: Option<str>,
+    iface: Option<str>,
+    any_kind: i32, // 0=none, 1=cable, 2=wireless
+    wireless: bool,
+}
+
+pub fn is_iface_wireless(iface: str) -> bool needs { std.sys.Fs } {
+    path_exists("/sys/class/net/$iface/wireless") || path_exists("/sys/class/net/$iface/phy80211")
+}
+
+pub fn conn_takes(c: NmConnection, iface: str) -> bool needs { std.sys.Fs } {
+    match c.iface {
+        .Some(one) => one == iface,
+        .None => {
+            let k = if is_iface_wireless(iface) { 2i32 } else { 1i32 }
+            c.any_kind != 0i32 && c.any_kind == k
+        },
+    }
+}
+
+fn read_opt_text(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok(.None) }
+            return .Err("$path cannot be read")
+        },
+    }
+    let text = std.text.from_utf8(bytes) catch { _ => "" }
+    .Ok(.Some(text))
+}
+
+fn dir_files_sorted(folder: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok([]) }
+            return .Err("$folder cannot be read")
+        },
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        if !(e.kind is .Dir) { out.push(path_join(folder, e.name)) }
+    }
+    out.sort()
+    .Ok(move out)
+}
+
+fn read_xml_file(path: str) -> Result<(bool, Option<Vec<XmlElement>>), str> needs { std.sys.Fs } {
+    // Ok((is_stock_err, opt_elems))
+    let opt = match read_opt_text(path) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(txt) = opt else { return .Ok((false, .None)) }
+    match xml_elements(txt) {
+        .Ok(els) => .Ok((false, .Some(move els))),
+        .Err(e) => .Err("STOCK:$path cannot be read ($e)"),
+    }
+}
+
+pub fn fwd_settings_read() -> Result<FwdSettings, str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let p = get_paths()
+    let folder = p.firewalld_etc
+    let etc: Vec<(str, str, Vec<XmlElement>)> = []
+    for kind in ["zones", "policies", "ipsets", "services"] {
+        let fl = match dir_files_sorted(path_join(folder, kind)) {
+            .Ok(xs) => xs,
+            .Err(e) => return .Err(e),
+        }
+        for fp in fl {
+            let fnm = path_file_name(fp)
+            let .Some(name) = strip_suffix(fnm, ".xml") else { continue }
+            match read_xml_file(fp) {
+                .Ok((_, .Some(els))) => etc.push((kind.clone(), name, move els)),
+                .Ok((_, .None)) => (),
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    let main_opt = match read_opt_text(path_join(folder, "firewalld.conf")) { .Ok(o) => o, .Err(e) => return .Err(e) }
+    if main_opt is .None {
+        main_opt = match read_opt_text(path_join(folder, "firewalld-standard.conf")) { .Ok(o) => o, .Err(e) => return .Err(e) }
+    }
+    let def_zone = "public".clone()
+    for line in (main_opt ?? "").lines() {
+        if split_once(line.trim(), 61u8) is .Some((k, v)) {
+            if k.trim() == "DefaultZone" && !v.trim().is_empty() {
+                def_zone = v.trim().clone()
+                break
+            }
+        }
+    }
+    let direct_opt: Option<Vec<XmlElement>> = match read_xml_file(path_join(folder, "direct.xml")) {
+        .Ok((_, o)) => o,
+        .Err(e) => return .Err(e),
+    }
+    let conns = match fwd_connections() { .Ok(cs) => cs, .Err(e) => return .Err(e) }
+    .Ok(FwdSettings { etc: move etc, direct: direct_opt, default_zone: def_zone, connections: move conns })
+}
+
+pub fn fwd_settings_path(kind: str, name: str) -> str needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    path_join(path_join(get_paths().firewalld_etc, kind), "$name.xml")
+}
+
+pub fn fwd_settings_names(s: FwdSettings, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.etc {
+        if e.0 == kind { out.push(e.1.clone()) }
+    }
+    out
+}
+
+pub fn fwd_settings_find(s: FwdSettings, kind: str, name: str) -> Result<Option<Vec<XmlElement>>, str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    for e in s.etc {
+        if e.0 == kind && e.1 == name { return .Ok(.Some(e.2.clone())) }
+    }
+    if name.is_empty() || name.contains("/") || name.starts_with(".") {
+        return .Ok(.None)
+    }
+    let fp = path_join(path_join(get_paths().firewalld_usr, kind), "$name.xml")
+    match read_xml_file(fp) {
+        .Ok((_, o)) => .Ok(o),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn is_for_guests(iface: str) -> bool {
+    for st in GUEST_BRIDGES {
+        if iface.starts_with(st) { return true }
+    }
+    false
+}
+
+pub fn fwd_connections() -> Result<Vec<NmConnection>, str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let nm_dir = path_join(path_with_file_name(get_paths().firewalld_etc, "NetworkManager"), "system-connections")
+    let fl = match dir_files_sorted(nm_dir) { .Ok(xs) => xs, .Err(e) => return .Err(e) }
+    let out: Vec<NmConnection> = []
+    for fp in fl {
+        let fname = path_file_name(fp)
+        if fname.starts_with(".") || fname.ends_with("~") { continue }
+        let opt = match read_opt_text(fp) { .Ok(o) => o, .Err(e) => return .Err(e) }
+        let .Some(text) = opt else { continue }
+        let section = ""
+        let fields: Vec<(str, str, str)> = []
+        for raw in text.lines() {
+            let line = raw.trim()
+            if line.starts_with("[") && line.ends_with("]") {
+                section = line[1..line.len() - 1u64].clone()
+            } else if split_once(line, 61u8) is .Some((k, v)) {
+                fields.push((section.clone(), k.trim().clone(), v.trim().clone()))
+            }
+        }
+        if (nm_field(fields, "connection", "master") is .Some(_)) || (nm_field(fields, "connection", "controller") is .Some(_)) { continue }
+        if nm_field(fields, "connection", "type") == .Some("loopback") { continue }
+        let iface = nm_field(fields, "connection", "interface-name")
+        if iface is .Some(ifn) { if is_for_guests(ifn) { continue } }
+        let shared = nm_field(fields, "ipv4", "method") == .Some("shared") || nm_field(fields, "ipv6", "method") == .Some("shared")
+        let ctype = nm_field(fields, "connection", "type") ?? ""
+        let wireless = ctype == "wifi" || ctype == "802-11-wireless"
+        let has_mac = false
+        for f in fields { if f.2.len() >= 0u64 && f.1 == "mac-address" { has_mac = true; break } }
+        let any_kind = 0i32
+        if !has_mac {
+            if ctype == "ethernet" || ctype == "802-3-ethernet" { any_kind = 1i32 }
+            else if wireless { any_kind = 2i32 }
+        }
+        let id_name = match nm_field(fields, "connection", "id") {
+            .Some(id) => id,
+            .None => match strip_suffix(fname, ".nmconnection") { .Some(s) => s, .None => fname },
+        }
+        let zone: Option<str> = match nm_field(fields, "connection", "zone") {
+            .Some(z) => .Some(z),
+            .None => if shared { .Some("nm-shared".clone()) } else { .None },
+        }
+        out.push(NmConnection { name: id_name, zone, iface, any_kind, wireless })
+    }
+    .Ok(move out)
+}
+
+fn nm_field(fields: Vec<(str, str, str)>, sec: str, key: str) -> Option<str> {
+    let res: Option<str> = .None
+    for f in fields {
+        if f.0 == sec && f.1 == key {
+            res = if f.2.is_empty() { .None } else { .Some(f.2.clone()) }
+        }
+    }
+    res
+}
+
+pub fn fwd_interfaces() -> Vec<str> needs { std.sys.Fs, FirewallSys } {
+    let out: Vec<str> = []
+    let buf = [0u8; 16384]
+    let n = FirewallSys.rf_if_nameindex_pack(mut buf, 16384u64)
+    if n <= 0i32 { return out }
+    let total = n.to_u64()
+    let start = 0u64
+    for i in 0..total {
+        if buf[i] == 0u8 {
+            if i > start {
+                let nm = std.text.from_utf8_slice(buf[start..i]) catch { _ => "" }
+                if !nm.is_empty() && nm != "lo" && !is_for_guests(nm) && !path_exists("/sys/class/net/$nm/master") {
+                    out.push(move nm)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn fwd_more_can_come(here: Vec<str>) -> bool needs { std.sys.Fs } {
+    if here.is_empty() { return true }
+    for iface in here {
+        if is_iface_wireless(iface) { return true }
+    }
+    let devs = std.sys.Fs.list("/sys/bus/pci/devices") catch { _ => return false }
+    for d in devs {
+        let p = "/sys/bus/pci/devices/${d.name}"
+        let cls = std.sys.Fs.read_text("$p/class") catch { _ => "" }
+        if cls.starts_with("0x02") && !path_exists("$p/driver") { return true }
+    }
+    false
+}
+
+pub fn fwd_ssh_ports() -> Vec<u16> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let folder = path_with_file_name(get_paths().firewalld_etc, "ssh")
+    let files = match dir_files_sorted(path_join(folder, "sshd_config.d")) { .Ok(fs) => fs, .Err(_) => [] }
+    files.push(path_join(folder, "sshd_config"))
+    let ports: Vec<u16> = []
+    for fp in files {
+        let opt: Option<str> = match read_opt_text(fp) { .Ok(o) => o, .Err(_) => .None }
+        let .Some(text) = opt else { continue }
+        for raw in text.lines() {
+            let line = replace_all(replace_all(raw.trim(), "=", " "), "\"", " ")
+            let words = split_ws(line)
+            if words.len() < 2u64 { continue }
+            let nm = ascii_lower(words[0])
+            let val = words[1]
+            let port_s: Option<str> = if nm == "port" {
+                .Some(val.clone())
+            } else if nm == "listenaddress" {
+                let colons = 0u64
+                for i in 0..val.len() { if val.byte(i) == 58u8 { colons += 1u64 } }
+                if val.starts_with("[") || colons == 1u64 {
+                    match rsplit_once(val, 58u8) { .Some((_, p)) => .Some(p), .None => .None }
+                } else { .None }
+            } else { .None }
+            if port_s is .Some(ps) {
+                let pu = std.num.parse_u64(ps) catch { _ => 0u64 }
+                if pu > 0u64 && pu <= 65535u64 {
+                    let p16 = pu.to_u16()
+                    let dup = false
+                    for prev in ports { if prev == p16 { dup = true; break } }
+                    if !dup { ports.push(p16) }
+                }
+            }
+        }
+    }
+    if ports.is_empty() { ports.push(22u16) }
+    ports
+}

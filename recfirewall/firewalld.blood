@@ -1,0 +1,171 @@
+/// One-time migration from firewalld settings into /etc/recfirewall.toml.
+namespace recfirewall
+
+pub const FWD_FIXED: str = "dhcpv6-client"
+
+pub fn fwd_left_path() -> str needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    path_join(get_paths().state_dir, "left-from-firewalld.txt")
+}
+
+fn fwd_done_path() -> str needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    path_with_file_name(get_paths().config, "recfirewall.firewalld-taken-over")
+}
+
+fn fwd_waiting_path() -> str needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    path_join(get_paths().run_dir, "firewalld-waits.txt")
+}
+
+fn read_clean_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return [] }
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = clean(raw.trim())
+        if !line.is_empty() && !line.starts_with("#") {
+            out.push(move line)
+        }
+    }
+    out
+}
+
+pub fn fwd_left() -> Vec<str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    read_clean_lines(fwd_left_path())
+}
+
+pub fn fwd_waiting() -> Vec<str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    read_clean_lines(fwd_waiting_path())
+}
+
+pub fn fwd_own_settings() -> bool needs { std.sys.Fs } {
+    let word = std.sys.Fs.read_text("/run/recab/settings") catch { _ => "" }
+    let first = ""
+    for l in word.lines() { first = l.trim().clone(); break }
+    first != "temporary" && first != "locked"
+}
+
+fn fwd_write_wait(line: str) needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    std.sys.write_text(fwd_waiting_path(), "${clean(line)}\n") catch { _ => () }
+}
+
+fn fwd_put(taken: Vec<Opening>) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    let path = get_paths().config
+    let shipped = match file_parse(SHIPPED_TOML) { .Ok(o) => o, .Err(m) => return .Err(m.what) }
+    let before = match file_read_text(path) {
+        .Ok(t) => t,
+        .Err(m) => if !path_exists(path) { SHIPPED_TOML.clone() } else { return .Err(mistake_sentence(m)) },
+    }
+    let openings = match file_parse(before) { .Ok(o) => o, .Err(m) => return .Err(mistake_sentence(m)) }
+    let gone: Vec<u64> = []
+    for i in 0..openings.len() {
+        let o = openings[i]
+        let is_ship = false
+        for s in shipped { if opening_eq(s, o) { is_ship = true; break } }
+        if is_ship && !covered(taken, o.port, o.from) {
+            gone.push(i)
+        }
+    }
+    let after = match file_without(before, gone) { .Ok(t) => t, .Err(m) => return .Err(m.what) }
+    let now = match file_parse(after) { .Ok(o) => o, .Err(m) => return .Err(m.what) }
+    for o in taken {
+        if !covered(now, o.port, o.from) {
+            after = match file_with(after, o.clone()) { .Ok(t) => t, .Err(m) => return .Err(m.what) }
+            now.push(o.clone())
+        }
+    }
+    if after != before || !path_exists(path) {
+        if file_write(path, after) is .Err(e) {
+            return .Err("$path cannot be written: $e")
+        }
+    }
+    .Ok(())
+}
+
+pub fn fwd_take_over() -> Result<(), str> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
+    std.sys.Fs.remove(fwd_waiting_path()) catch { _ => () }
+    let res: Result<(), str> = if fwd_own_settings() {
+        let done = fwd_done_path()
+        let lp = fwd_left_path()
+        if path_exists(done) {
+            .Ok(())
+        } else {
+            let before = false
+            let empty_already = false
+            let lp_text = std.sys.Fs.read_text(lp) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .NotFound { "" } else { return .Err("left file unreadable") }
+                },
+                _ => return .Err("left file unreadable"),
+            }
+            if path_exists(lp) {
+                if lp_text.trim().is_empty() { empty_already = true } else { before = true }
+            }
+            if empty_already {
+                .Ok(())
+            } else {
+                let conns = match fwd_connections() { .Ok(cs) => cs, .Err(_) => [] }
+                let has_cz = false
+                for c in conns { if c.zone is .Some(_) { has_cz = true; break } }
+                if !path_exists(get_paths().firewalld_etc) && !has_cz {
+                    if !before { let _ = file_write(lp, "") }
+                    .Ok(())
+                } else {
+                    let left: Vec<str> = []
+                    let had: Option<Vec<Opening>> = if before { hold_last() } else { .None }
+                    let taken_res: Result<(Vec<Opening>, Vec<str>), str> = match fwd_settings_read() {
+                        .Ok(s) => fwd_openings(s),
+                        .Err(e) => .Err(e),
+                    }
+                    match taken_res {
+                        .Ok((taken, ls)) => {
+                            for l in ls { left.push(l.clone()) }
+                            match fwd_put(taken) { .Ok(()) => (), .Err(e) => return .Err(e) }
+                        },
+                        .Err(e) => {
+                            if strip_prefix(e, "STOCK:") is .Some(what) {
+                                let shipped = match file_parse(SHIPPED_TOML) { .Ok(o) => o, .Err(m) => return .Err(m.what) }
+                                match fwd_put(shipped) { .Ok(()) => (), .Err(e2) => return .Err(e2) }
+                                left.push("Everything: $what. firewalld could not use its settings either, and let in only what it does as it comes, such as SSH. That is open. Open what else is wanted")
+                            } else {
+                                return .Err(e)
+                            }
+                        },
+                    }
+                    if before {
+                        let line = "The settings in /etc were put back to before recfirewall, so what was open in firewalld was taken over again"
+                        let now = match file_read_text(get_paths().config) {
+                            .Ok(t) => match file_parse(t) { .Ok(xs) => xs, .Err(_) => [] },
+                            .Err(_) => [],
+                        }
+                        let gone: Vec<str> = []
+                        if had is .Some(hs) {
+                            for o in hs {
+                                if !covered(now, o.port, o.from) {
+                                    gone.push("${port_text(o.port)} to ${from_words(o.from)} (${o.why})")
+                                }
+                            }
+                        }
+                        if !gone.is_empty() {
+                            line = "$line. Open until then, and not any more: ${std.text.join(gone, "; ")}"
+                        }
+                        let nl: Vec<str> = [line]
+                        for l in left { nl.push(l.clone()) }
+                        left = move nl
+                    }
+                    let txt = "# Taken over from firewalld on ${today_ymd()}. What was not, and what to know about it, is\n# listed here, and `recfirewall state` shows it. Delete a line when it is dealt with.\n"
+                    for l in left { txt = "$txt${clean(l)}\n" }
+                    if file_write(lp, txt) is .Err(e) { return .Err(e) }
+                    if file_write(done, "# The open ports of firewalld were taken over into recfirewall.toml. While this\n# file is here, that does not happen again.\n") is .Err(e) { return .Err(e) }
+                    .Ok(())
+                }
+            }
+        }
+    } else if path_exists(fwd_left_path()) || path_exists(fwd_done_path()) {
+        .Ok(())
+    } else {
+        fwd_write_wait("This start does not show the computer's own settings in /etc. If firewalld had some, they are taken over at the next start that does")
+        .Ok(())
+    }
+    if res is .Err(e) {
+        fwd_write_wait("The settings of firewalld were not taken over: $e. The next start tries it again. Until then what ${get_paths().config} says holds")
+    }
+    res
+}

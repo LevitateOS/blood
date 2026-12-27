@@ -22,7 +22,7 @@ RUST_DIR = os.environ.get("RUST_DIR", os.path.join(ROOT, "target", "release"))
 BLOOD_DIR = os.environ.get("BLOOD_DIR", os.path.join(ROOT, ".artifacts", "blood"))
 TOOLS = ["rec-power", "recguest", "levitate-release-key", "recfstab", "reciso"]
 RECAGENT_BINS = ["recagent", "recagent-launcher", "recagent-start", "recagent-check"]
-ALL_TOOLS = [*TOOLS, "recagent"]
+ALL_TOOLS = [*TOOLS, "recagent", "recfirewall"]
 
 EFI_BOOT = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 EFI_STUB = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
@@ -309,6 +309,246 @@ def run_recagent_benchmarks(work, results, stripped_dir):
         print(f"  {label:30s} ({runs:3d}x): rust={rm:.3f}ms ({r_rss} KiB) | blood={bm:.3f}ms ({b_rss} KiB)")
 
 
+def make_recfirewall_env(base_dir, config_text):
+    os.makedirs(base_dir, exist_ok=True)
+    cfg = os.path.join(base_dir, "recfirewall.toml")
+    sdir = os.path.join(base_dir, "state")
+    rdir = os.path.join(base_dir, "run")
+    fetc = os.path.join(base_dir, "firewalld")
+    os.makedirs(sdir, exist_ok=True)
+    os.makedirs(rdir, exist_ok=True)
+    if config_text is not None:
+        with open(cfg, "w") as f:
+            f.write(config_text)
+    env = {
+        **os.environ,
+        "RECFIREWALL_CONFIG": cfg,
+        "RECFIREWALL_STATE_DIR": sdir,
+        "RECFIREWALL_RUN_DIR": rdir,
+        "RECFIREWALL_FIREWALLD_ETC": fetc,
+    }
+    return env, cfg
+
+
+def run_recfirewall_parity(work, record, eq_cli):
+    rf_r = os.path.join(RUST_DIR, "recfirewall")
+    rf_b = os.path.join(BLOOD_DIR, "recfirewall")
+
+    def eq_env(name, args, env_r, env_b, as_json=False):
+        r = subprocess.run([rf_r, *args], env=env_r, capture_output=True, text=True)
+        b = subprocess.run([rf_b, *args], env=env_b, capture_output=True, text=True)
+        dir_r = os.path.dirname(env_r["RECFIREWALL_CONFIG"])
+        dir_b = os.path.dirname(env_b["RECFIREWALL_CONFIG"])
+        norm_r = lambda s: s.replace(dir_r, "<TMP>")
+        norm_b = lambda s: s.replace(dir_b, "<TMP>")
+        if as_json:
+            try:
+                jr = json.loads(norm_r(r.stdout)) if r.stdout.strip() else None
+                jb = json.loads(norm_b(b.stdout)) if b.stdout.strip() else None
+                ok = r.returncode == b.returncode and jr == jb and norm_r(r.stderr) == norm_b(b.stderr)
+            except Exception as ex:
+                ok = False
+                detail = f"\n    json err: {ex}\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}"
+                record(ok, name, detail)
+                return
+            detail = "" if ok else f"\n    rust  rc={r.returncode} json={json.dumps(jr, sort_keys=True)} err={r.stderr!r}\n    blood rc={b.returncode} json={json.dumps(jb, sort_keys=True)} err={b.stderr!r}"
+            record(ok, name, detail)
+        else:
+            ok = r.returncode == b.returncode and norm_r(r.stdout) == norm_b(b.stdout) and norm_r(r.stderr) == norm_b(b.stderr)
+            detail = "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}"
+            record(ok, name, detail)
+
+    # Help & version
+    for label, args in [
+        ("recfirewall --version", ["--version"]),
+        ("recfirewall --help", ["--help"]),
+        ("recfirewall state --help", ["state", "--help"]),
+        ("recfirewall change --help", ["change", "--help"]),
+        ("recfirewall check --help", ["check", "--help"]),
+        ("recfirewall load --help", ["load", "--help"]),
+    ]:
+        eq_cli(label, [rf_r, *args], [rf_b, *args])
+
+    shipped = (
+        "# What may reach this computer. Everything not listed here is refused.\n"
+        "# After an edit by hand: sudo recfirewall load\n\n"
+        "[[open]]\n"
+        'port = "22/tcp"\n'
+        'from = "anywhere"\n'
+        'why = "Sign in over SSH"\n\n'
+        "[[open]]\n"
+        'port = "5353/udp"\n'
+        'from = "multicast"\n'
+        'why = "Find printers and other devices (mDNS)"\n'
+    )
+    rich = (
+        "# Header comment\n"
+        "[[open]]\n"
+        'port = "22/tcp"\n'
+        'from = "anywhere"\n'
+        'why = "SSH"\n\n'
+        "[[open]]\n"
+        'port = "8096/tcp"\n'
+        'from = "private"\n'
+        'why = "Jellyfin"\n'
+        'by = "agent"\n'
+        'since = "2026-12-01"\n\n'
+        "[[open]]\n"
+        'port = "5353/udp"\n'
+        'from = "multicast"\n'
+        'why = "mDNS"\n\n'
+        "[[open]]\n"
+        'port = "6000-6010/tcp"\n'
+        'from = ["192.168.1.20", "10.8.0.0/24"]\n'
+        'why = "Range test"\n'
+    )
+
+    env_ship_r, _ = make_recfirewall_env(f"{work}/rf-ship-r", shipped)
+    env_ship_b, _ = make_recfirewall_env(f"{work}/rf-ship-b", shipped)
+    env_empty_r, _ = make_recfirewall_env(f"{work}/rf-empty-r", "")
+    env_empty_b, _ = make_recfirewall_env(f"{work}/rf-empty-b", "")
+    env_miss_r, _ = make_recfirewall_env(f"{work}/rf-miss-r", None)
+    env_miss_b, _ = make_recfirewall_env(f"{work}/rf-miss-b", None)
+    env_rich_r, _ = make_recfirewall_env(f"{work}/rf-rich-r", rich)
+    env_rich_b, _ = make_recfirewall_env(f"{work}/rf-rich-b", rich)
+
+    # Unknown flag / subcommand
+    for label, args, is_j in [
+        ("recfirewall unknown flag", ["--bogus"], False),
+        ("recfirewall unknown flag --json", ["--bogus", "--json"], True),
+        ("recfirewall unknown cmd", ["boguscmd"], False),
+        ("recfirewall unknown cmd --json", ["boguscmd", "--json"], True),
+    ]:
+        eq_env(label, args, env_ship_r, env_ship_b, as_json=is_j)
+
+    # state & state --json across configs
+    for label, er, eb in [
+        ("shipped", env_ship_r, env_ship_b),
+        ("empty", env_empty_r, env_empty_b),
+        ("missing", env_miss_r, env_miss_b),
+        ("rich", env_rich_r, env_rich_b),
+    ]:
+        eq_env(f"recfirewall state ({label})", ["state"], er, eb, as_json=False)
+        eq_env(f"recfirewall state --json ({label})", ["state", "--json"], er, eb, as_json=True)
+
+    # Invalid configs
+    bad_configs = [
+        ("syntax", "[[open]\nport = \"22/tcp\"\n"),
+        ("bad_port", '[[open]]\nport = "99999/tcp"\nfrom = "anywhere"\nwhy = "bad"\n'),
+        ("bad_cidr", '[[open]]\nport = "80/tcp"\nfrom = ["999.1.1.1"]\nwhy = "bad"\n'),
+        ("multicast_tcp", '[[open]]\nport = "80/tcp"\nfrom = "multicast"\nwhy = "bad"\n'),
+        ("unknown_field", '[[open]]\nport = "80/tcp"\nfrom = "anywhere"\nwhy = "ok"\nextra = "no"\n'),
+    ]
+    for tag, bad_txt in bad_configs:
+        er, _ = make_recfirewall_env(f"{work}/rf-bad-{tag}-r", bad_txt)
+        eb, _ = make_recfirewall_env(f"{work}/rf-bad-{tag}-b", bad_txt)
+        eq_env(f"recfirewall state --json (bad: {tag})", ["state", "--json"], er, eb, as_json=True)
+
+    # change --preview & --preview --json
+    change_cases = [
+        ("open 8096 private", ["change", "open", "8096/tcp", "--from", "private", "--why", "Jellyfin", "--preview"], env_ship_r, env_ship_b),
+        ("open 22 anywhere (unchanged)", ["change", "open", "22/tcp", "--from", "anywhere", "--why", "SSH", "--preview"], env_ship_r, env_ship_b),
+        ("open range cidr list", ["change", "open", "6000-6010/tcp", "--from", "192.168.1.20,10.8.0.0/24", "--why", "range", "--by", "agent", "--preview"], env_ship_r, env_ship_b),
+        ("close 22 (SSH warning)", ["change", "close", "22/tcp", "--preview"], env_ship_r, env_ship_b),
+        ("close 6005 (part_of_opening)", ["change", "close", "6005/tcp", "--preview"], env_rich_r, env_rich_b),
+        ("close 9999 (unchanged)", ["change", "close", "9999/tcp", "--preview"], env_ship_r, env_ship_b),
+        ("change (no action)", ["change"], env_ship_r, env_ship_b),
+        ("change bogus", ["change", "bogus"], env_ship_r, env_ship_b),
+        ("change open (no port)", ["change", "open"], env_ship_r, env_ship_b),
+        ("change open (no from)", ["change", "open", "80/tcp"], env_ship_r, env_ship_b),
+        ("change open (no why)", ["change", "open", "80/tcp", "--from", "private"], env_ship_r, env_ship_b),
+        ("change open (multicast tcp)", ["change", "open", "80/tcp", "--from", "multicast", "--why", "x"], env_ship_r, env_ship_b),
+        ("change close (with from)", ["change", "close", "22/tcp", "--from", "private"], env_ship_r, env_ship_b),
+        ("change open real (needs_root)", ["change", "open", "8096/tcp", "--from", "private", "--why", "Jellyfin"], env_ship_r, env_ship_b),
+    ]
+    for label, args, er, eb in change_cases:
+        eq_env(f"recfirewall {label}", args, er, eb, as_json=False)
+        eq_env(f"recfirewall {label} --json", [*args, "--json"], er, eb, as_json=True)
+
+    # check & check --json
+    for label, args in [
+        ("check 22/tcp", ["check", "22/tcp"]),
+        ("check 22/tcp from lan", ["check", "22/tcp", "--from", "192.168.1.20"]),
+        ("check 22/tcp from loopback", ["check", "22/tcp", "--from", "127.0.0.1"]),
+        ("check 1/tcp", ["check", "1/tcp"]),
+        ("check 6000-6010/tcp", ["check", "6000-6010/tcp"]),
+        ("check bad ip", ["check", "22/tcp", "--from", "not-an-ip"]),
+    ]:
+        eq_env(f"recfirewall {label}", args, env_ship_r, env_ship_b, as_json=False)
+        eq_env(f"recfirewall {label} --json", [*args, "--json"], env_ship_r, env_ship_b, as_json=True)
+
+    # load / hold non-root
+    eq_env("recfirewall load", ["load"], env_ship_r, env_ship_b, as_json=False)
+    eq_env("recfirewall load --json", ["load", "--json"], env_ship_r, env_ship_b, as_json=True)
+    eq_env("recfirewall hold", ["hold"], env_ship_r, env_ship_b, as_json=False)
+
+
+def run_recfirewall_benchmarks(work, results, stripped_dir):
+    r_bin = os.path.join(RUST_DIR, "recfirewall")
+    b_bin = os.path.join(BLOOD_DIR, "recfirewall")
+    b_strip = os.path.join(stripped_dir, "recfirewall")
+    shutil.copy2(b_bin, b_strip)
+    subprocess.run(["strip", b_strip], check=True)
+    r_sz = os.path.getsize(r_bin)
+    b_sz = os.path.getsize(b_bin)
+    bs_sz = os.path.getsize(b_strip)
+    results["binaries"]["recfirewall"] = {"rust_bytes": r_sz, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
+    print("\n=== RECFIREWALL BINARY SIZES ===")
+    print(f"  {'recfirewall':22s} rust={r_sz/1024:7.1f} KiB | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
+
+    print("\n=== RECFIREWALL COLD STARTUP (--version, 100 runs) & PEAK RSS ===")
+    rm, rp95 = time_cmd_runs([r_bin, "--version"], warmup=5, runs=100)
+    bm, bp95 = time_cmd_runs([b_bin, "--version"], warmup=5, runs=100)
+    _, _, r_rss = get_peak_rss_kib([r_bin, "--version"])
+    _, _, b_rss = get_peak_rss_kib([b_bin, "--version"])
+    results["startup"]["recfirewall"] = {
+        "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3), "rust_rss_kib": r_rss,
+        "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3), "blood_rss_kib": b_rss,
+    }
+    print(f"  {'recfirewall':22s} rust={rm:.3f}ms (p95 {rp95:.3f}ms, {r_rss} KiB) | blood={bm:.3f}ms (p95 {bp95:.3f}ms, {b_rss} KiB)")
+
+    def time_env(cmd, env, warmup=5, runs=50):
+        for _ in range(warmup):
+            subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        times = []
+        for _ in range(runs):
+            t0 = time.perf_counter_ns()
+            subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            times.append((time.perf_counter_ns() - t0) / 1e6)
+        return statistics.median(times), pct(times, 95)
+
+    shipped = (
+        "[[open]]\n"
+        'port = "22/tcp"\n'
+        'from = "anywhere"\n'
+        'why = "Sign in over SSH"\n\n'
+        "[[open]]\n"
+        'port = "5353/udp"\n'
+        'from = "multicast"\n'
+        'why = "Find printers and other devices (mDNS)"\n'
+    )
+    hundred = "".join(
+        f'[[open]]\nport = "{20000 + i}/tcp"\nfrom = "private"\nwhy = "Service {i}"\n\n'
+        for i in range(100)
+    )
+    env_ship, _ = make_recfirewall_env(f"{work}/rf-bench-ship", shipped)
+    env_100, _ = make_recfirewall_env(f"{work}/rf-bench-100", hundred)
+
+    print("\n=== RECFIREWALL WORKLOAD BENCHMARKS ===")
+    for label, args, env, runs in [
+        ("recfirewall_state_shipped", ["state", "--json"], env_ship, 50),
+        ("recfirewall_change_preview_100", ["change", "open", "8096/tcp", "--from", "private", "--why", "Jellyfin", "--preview", "--json"], env_100, 50),
+        ("recfirewall_check_8096", ["check", "8096/tcp", "--from", "192.168.1.20", "--json"], env_ship, 50),
+    ]:
+        rm, rp95 = time_env([r_bin, *args], env, warmup=5, runs=runs)
+        bm, bp95 = time_env([b_bin, *args], env, warmup=5, runs=runs)
+        results["workloads"][label] = {
+            "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3),
+            "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3),
+        }
+        print(f"  {label:32s} ({runs:3d}x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+
+
 def run_parity(work, selected):
     passed = 0
     failed = 0
@@ -547,6 +787,9 @@ def run_parity(work, selected):
     if "recagent" in selected:
         run_recagent_parity(work, record, eq_cli)
 
+    if "recfirewall" in selected:
+        run_recfirewall_parity(work, record, eq_cli)
+
     print(f"Parity total: {passed} passed, {failed} failed\n")
     return passed, failed
 
@@ -770,6 +1013,9 @@ def run_benchmarks(work, selected):
 
     if "recagent" in selected:
         run_recagent_benchmarks(work, results, stripped_dir)
+
+    if "recfirewall" in selected:
+        run_recfirewall_benchmarks(work, results, stripped_dir)
 
     return results
 

@@ -1,0 +1,325 @@
+/// recfirewall: what may reach this computer, from where and why.
+namespace recfirewall
+
+const HELP_MAIN: str = """
+What may reach this computer, from where and why
+
+Usage: recfirewall [COMMAND]
+
+Commands:
+  state   What can reach this computer now, and why
+  change  Let a port in, or stop letting it in
+  check   Can a device connect to this port, and if not, what stops it?
+  load    Load the file after an edit by hand
+  hold    The service: load the file and hold the rules
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Without a command: state.
+"""
+
+const HELP_STATE: str = """
+What can reach this computer now, and why
+
+Usage: recfirewall state [OPTIONS]
+
+Options:
+      --json  Answer in JSON
+  -h, --help  Print help
+"""
+
+const HELP_CHANGE: str = """
+Let a port in, or stop letting it in
+
+Usage: recfirewall change [OPTIONS] [ACTION] [PORT]
+
+Arguments:
+  [ACTION]  open or close
+  [PORT]    8096/tcp, 53/udp, or a range, 6000-6010/tcp
+
+Options:
+      --from <WHO>  Who may reach it: private, anywhere, multicast, or addresses with commas between them. Required for open
+      --why <TEXT>  What it is for, in one line. Required for open
+      --preview     Say what would change, and change nothing
+      --by <WHO>    Who asks: person or agent. Found out by itself for an AI in a mark
+      --json        Answer in JSON
+  -h, --help        Print help
+"""
+
+const HELP_CHECK: str = """
+Can a device connect to this port, and if not, what stops it?
+
+Usage: recfirewall check [OPTIONS] [PORT]
+
+Arguments:
+  [PORT]  8096/tcp or 53/udp
+
+Options:
+      --from <ADDRESS>  The address of the device that cannot connect
+      --json            Answer in JSON
+  -h, --help            Print help
+"""
+
+const HELP_LOAD: str = """
+Load the file after an edit by hand
+
+Usage: recfirewall load [OPTIONS]
+
+Options:
+      --json  Answer in JSON
+  -h, --help  Print help
+"""
+
+const HELP_HOLD: str = """
+The service: load the file and hold the rules
+
+Usage: recfirewall hold
+
+Options:
+  -h, --help  Print help
+"""
+
+fn format_steps(next: Vec<Step>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for st in next {
+        out.push_str("\n  ${st.say}")
+        if st.command is .Some(cmd) {
+            out.push_str("\n    $cmd")
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn state_text(a: StateAnswer) -> str {
+    let out = "${a.message}${format_steps(a.next)}"
+    if !a.open.is_empty() {
+        let lines: Vec<str> = []
+        for o in a.open {
+            let used = o.listening ?? "nothing uses this now"
+            lines.push("${pad_right(port_text(o.opening.port), 16u64)} ${o.opening.why}, for ${from_words(o.opening.from)} ($used)")
+        }
+        out = "$out\n\nOpen\n  ${std.text.join(lines, "\n  ")}"
+    }
+    if !a.listening_but_closed.is_empty() {
+        let lines: Vec<str> = []
+        for c in a.listening_but_closed {
+            lines.push("${pad_right(port_text(c.port), 16u64)} ${c.program}")
+        }
+        out = "$out\n\nListening, but closed\n  ${std.text.join(lines, "\n  ")}"
+    }
+    if a.refused_lately is .Some(rs) {
+        if !rs.is_empty() {
+            let lines: Vec<str> = []
+            for r in rs {
+                let ts = if r.times == 1u64 { "once".clone() } else { "${r.times} times" }
+                lines.push("${pad_right(port_text(r.port), 16u64)} ${ip_text(r.address)}, $ts")
+            }
+            out = "$out\n\nRefused in the last hour\n  ${std.text.join(lines, "\n  ")}"
+        }
+    }
+    if a.other_rules is .Some(ots) {
+        if !ots.is_empty() {
+            let lines: Vec<str> = []
+            for t in ots {
+                if t.ports.is_empty() {
+                    lines.push(t.table.clone())
+                } else {
+                    let ps: Vec<str> = []
+                    for p in t.ports { ps.push(port_text(p)) }
+                    lines.push("${t.table} publishes ${std.text.join(ps, ", ")}")
+                }
+            }
+            out = "$out\n\nRules of other programs\n  ${std.text.join(lines, "\n  ")}"
+        }
+    }
+    if !a.left_from_firewalld.is_empty() {
+        out = "$out\n\nNot taken over from firewalld\n  ${std.text.join(a.left_from_firewalld, "\n  ")}"
+    }
+    out
+}
+
+fn fail_err(e: RfError, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        print_out("${json_pretty("{\"error\":${err_to_json(e)}}")}\n")
+    } else {
+        eprintln_err("recfirewall: ${e.message}${format_steps(e.next)}")
+    }
+    1u8
+}
+
+fn wrong_cli(msg: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    let e = err_new(.WrongArgument, "The command is not understood: $msg.", [step_command("See the commands and what each takes.", "recfirewall --help")])
+    fail_err(e, json)
+}
+
+fn say_json_or_text(compact_json: str, json: bool, text: str) -> u8 needs { std.sys.Stdio } {
+    if json {
+        print_out("${json_pretty(compact_json)}\n")
+    } else {
+        print_out("$text\n")
+    }
+    0u8
+}
+
+fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, FirewallSys, std.mem.Arena } {
+    let _ = FirewallSys.rf_umask(0o022u32)
+    let args = std.os.args()
+    let any_json = false
+    for a in args { if a == "--json" { any_json = true; break } }
+
+    if args.is_empty() {
+        let ans = state_cmd()
+        return say_json_or_text(state_answer_to_json(ans), false, state_text(ans))
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" {
+        println_out(HELP_MAIN)
+        return 0u8
+    }
+    if first == "-V" || first == "--version" {
+        println_out("recfirewall $VERSION")
+        return 0u8
+    }
+    if first == "help" {
+        if args.len() == 1u64 { println_out(HELP_MAIN); return 0u8 }
+        match args[1] {
+            "state" => { println_out(HELP_STATE); return 0u8 },
+            "change" => { println_out(HELP_CHANGE); return 0u8 },
+            "check" => { println_out(HELP_CHECK); return 0u8 },
+            "load" => { println_out(HELP_LOAD); return 0u8 },
+            "hold" => { println_out(HELP_HOLD); return 0u8 },
+            other => return wrong_cli("unrecognized subcommand '$other'", any_json),
+        }
+    }
+    if first == "state" {
+        let json = false
+        for i in 1..args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" { println_out(HELP_STATE); return 0u8 }
+            else if a == "--json" { json = true }
+            else { return wrong_cli("unexpected argument '$a' found", any_json) }
+        }
+        let ans = state_cmd()
+        return say_json_or_text(state_answer_to_json(ans), json, state_text(ans))
+    }
+    if first == "load" {
+        let json = false
+        for i in 1..args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" { println_out(HELP_LOAD); return 0u8 }
+            else if a == "--json" { json = true }
+            else { return wrong_cli("unexpected argument '$a' found", any_json) }
+        }
+        match load_cmd() {
+            .Ok(ans) => return say_json_or_text(load_answer_to_json(ans), json, ans.message),
+            .Err(e) => return fail_err(e, json),
+        }
+    }
+    if first == "hold" {
+        for i in 1..args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" { println_out(HELP_HOLD); return 0u8 }
+            else { return wrong_cli("unexpected argument '$a' found", any_json) }
+        }
+        if !is_root() {
+            return fail_err(needs_root_err("Holding the rules needs administrator rights."), false)
+        }
+        match hold_main() {
+            .Ok(()) => return 0u8,
+            .Err(e) => { eprintln_err("recfirewall: $e"); return 1u8 },
+        }
+    }
+    if first == "check" {
+        let json = false
+        let port: Option<str> = .None
+        let from: Option<str> = .None
+        let i = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" { println_out(HELP_CHECK); return 0u8 }
+            else if a == "--json" { json = true; i += 1u64 }
+            else if a == "--from" {
+                if i + 1u64 >= args.len() { return wrong_cli("a value is required for '--from <ADDRESS>' but none was supplied", any_json) }
+                from = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else if strip_prefix(a, "--from=") is .Some(v) {
+                from = .Some(v); i += 1u64
+            } else if a == "--" {
+                if i + 1u64 < args.len() && (port is .None) { port = .Some(args[i + 1u64].clone()) }
+                break
+            } else if a.starts_with("-") {
+                return wrong_cli("unexpected argument '$a' found", any_json)
+            } else if port is .None {
+                port = .Some(a.clone()); i += 1u64
+            } else {
+                return wrong_cli("unexpected argument '$a' found", any_json)
+            }
+        }
+        match check_cmd(port, from) {
+            .Ok(ans) => return say_json_or_text(check_answer_to_json(ans), json, "${ans.message}${format_steps(ans.next)}"),
+            .Err(e) => return fail_err(e, json),
+        }
+    }
+    if first == "change" {
+        let json = false
+        let preview = false
+        let action: Option<str> = .None
+        let port: Option<str> = .None
+        let from: Vec<str> = []
+        let why: Option<str> = .None
+        let by: Option<str> = .None
+        let i = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" { println_out(HELP_CHANGE); return 0u8 }
+            else if a == "--json" { json = true; i += 1u64 }
+            else if a == "--preview" { preview = true; i += 1u64 }
+            else if a == "--from" {
+                if i + 1u64 >= args.len() { return wrong_cli("a value is required for '--from <WHO>' but none was supplied", any_json) }
+                from.push(args[i + 1u64].clone())
+                i += 2u64
+            } else if strip_prefix(a, "--from=") is .Some(v) {
+                from.push(v); i += 1u64
+            } else if a == "--why" {
+                if i + 1u64 >= args.len() { return wrong_cli("a value is required for '--why <TEXT>' but none was supplied", any_json) }
+                why = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else if strip_prefix(a, "--why=") is .Some(v) {
+                why = .Some(v); i += 1u64
+            } else if a == "--by" {
+                if i + 1u64 >= args.len() { return wrong_cli("a value is required for '--by <WHO>' but none was supplied", any_json) }
+                by = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else if strip_prefix(a, "--by=") is .Some(v) {
+                by = .Some(v); i += 1u64
+            } else if a.starts_with("-") {
+                return wrong_cli("unexpected argument '$a' found", any_json)
+            } else if action is .None {
+                action = .Some(a.clone()); i += 1u64
+            } else if port is .None {
+                port = .Some(a.clone()); i += 1u64
+            } else {
+                return wrong_cli("unexpected argument '$a' found", any_json)
+            }
+        }
+        let ask = Ask { action, port, from, why, by, preview }
+        match change_cmd(ask) {
+            .Ok(ans) => return say_json_or_text(change_answer_to_json(ans), json, ans.message),
+            .Err(e) => return fail_err(e, json),
+        }
+    }
+    if first.starts_with("-") {
+        wrong_cli("unexpected argument '$first' found", any_json)
+    } else {
+        wrong_cli("unrecognized subcommand '$first'", any_json)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, FirewallSys, std.mem.Arena } {
+        run_main()
+    }
+}

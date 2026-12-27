@@ -1,0 +1,752 @@
+/*
+ * Thin Linux syscall/ABI shim for blood/recfirewall.
+ * Equivalent to Rust's `libc` crate: zero business logic, only syscalls,
+ * netlink structs/macros, flock/fcntl/sigwaitinfo, ifaddrs, and subprocess
+ * orchestration with optional CLONE_NEWNET unshare.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <linux/inet_diag.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nf_tables.h>
+#include <linux/netlink.h>
+#include <linux/sock_diag.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef NFT_TABLE_F_OWNER
+#define NFT_TABLE_F_OWNER 0x2
+#endif
+#ifndef NFT_TABLE_F_PERSIST
+#define NFT_TABLE_F_PERSIST 0x4
+#endif
+#ifndef INET_DIAG_SKV6ONLY
+#define INET_DIAG_SKV6ONLY 11
+#endif
+#ifndef NFNL_MSG_BATCH_BEGIN
+#define NFNL_MSG_BATCH_BEGIN 0x10
+#endif
+#ifndef NFNL_MSG_BATCH_END
+#define NFNL_MSG_BATCH_END 0x11
+#endif
+#ifndef NFNL_SUBSYS_NFTABLES
+#define NFNL_SUBSYS_NFTABLES 10
+#endif
+#ifndef NFT_MSG_NEWTABLE
+#define NFT_MSG_NEWTABLE 0
+#endif
+#ifndef NFTA_TABLE_NAME
+#define NFTA_TABLE_NAME 1
+#endif
+#ifndef NFTA_TABLE_FLAGS
+#define NFTA_TABLE_FLAGS 2
+#endif
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+int32_t rf_umask(uint32_t mask) { return (int32_t)umask((mode_t)mask); }
+uint32_t rf_geteuid(void) { return (uint32_t)geteuid(); }
+int32_t rf_at_secure(void) { return getauxval(AT_SECURE) != 0 ? 1 : 0; }
+int32_t rf_getpid(void) { return (int32_t)getpid(); }
+int32_t rf_kill(int32_t pid, int32_t sig) { return kill((pid_t)pid, sig); }
+void rf_sleep_ms(uint32_t ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000U;
+    ts.tv_nsec = (long)(ms % 1000U) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+int32_t rf_errno(void) { return errno; }
+int32_t rf_close(int32_t fd) { return close(fd); }
+
+int32_t rf_today_ymd(uint8_t *buf, uint64_t cap) {
+    time_t now = time(NULL);
+    struct tm day;
+    memset(&day, 0, sizeof(day));
+    localtime_r(&now, &day);
+    if (cap < 11) return -1;
+    return snprintf((char *)buf, (size_t)cap, "%04d-%02d-%02d",
+                    day.tm_year + 1900, day.tm_mon + 1, day.tm_mday);
+}
+
+int32_t rf_stat_file_id(const char *path, uint64_t *out4) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    out4[0] = (uint64_t)st.st_ino;
+    out4[1] = (uint64_t)st.st_mtim.tv_sec;
+    out4[2] = (uint64_t)st.st_mtim.tv_nsec;
+    out4[3] = (uint64_t)st.st_size;
+    return 0;
+}
+
+int32_t rf_stat_dev_ino(const char *path, uint64_t *out2) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    out2[0] = (uint64_t)st.st_dev;
+    out2[1] = (uint64_t)st.st_ino;
+    return 0;
+}
+
+int32_t rf_write_atomic_preserve(const char *path, const uint8_t *data, uint64_t len) {
+    char *resolved = realpath(path, NULL);
+    const char *target = resolved ? resolved : path;
+    const char *slash = strrchr(target, '/');
+    size_t dlen = slash ? (size_t)(slash - target) : 0;
+    const char *base = slash ? slash + 1 : target;
+
+    size_t dir_alloc = (dlen > 0 ? dlen : 1) + 1;
+    char *dir = (char *)malloc(dir_alloc);
+    if (!dir) { free(resolved); errno = ENOMEM; return -1; }
+    if (dlen > 0) {
+        memcpy(dir, target, dlen);
+        dir[dlen] = '\0';
+    } else if (slash) {
+        strcpy(dir, "/");
+    } else {
+        strcpy(dir, ".");
+    }
+
+    size_t tmp_alloc = strlen(dir) + 2 + strlen(base) + 5;
+    char *tmp = (char *)malloc(tmp_alloc);
+    if (!tmp) { free(dir); free(resolved); errno = ENOMEM; return -1; }
+    if (strcmp(dir, "/") == 0) {
+        snprintf(tmp, tmp_alloc, "/.%s.new", base);
+    } else {
+        snprintf(tmp, tmp_alloc, "%s/.%s.new", dir, base);
+    }
+
+    if (unlink(tmp) != 0 && errno != ENOENT) {
+        int saved = errno;
+        free(tmp); free(dir); free(resolved);
+        errno = saved;
+        return -1;
+    }
+
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        int saved = errno;
+        free(tmp); free(dir); free(resolved);
+        errno = saved;
+        return -1;
+    }
+
+    size_t off = 0;
+    while (off < (size_t)len) {
+        ssize_t n = write(fd, data + off, (size_t)len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            goto fail;
+        }
+        off += (size_t)n;
+    }
+
+    struct stat old_st, new_st;
+    mode_t mode = 0644;
+    if (stat(target, &old_st) == 0) {
+        if (fstat(fd, &new_st) != 0) goto fail;
+        if (old_st.st_uid != new_st.st_uid || old_st.st_gid != new_st.st_gid) {
+            if (fchown(fd, old_st.st_uid, old_st.st_gid) != 0) goto fail;
+        }
+        mode = old_st.st_mode & 07777;
+    }
+    if (fchmod(fd, mode) != 0) goto fail;
+    if (fsync(fd) != 0) goto fail;
+    if (close(fd) != 0) { fd = -1; goto fail; }
+    fd = -1;
+    if (rename(tmp, target) != 0) goto fail;
+
+    int dfd = open(dir, O_RDONLY | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+    free(tmp); free(dir); free(resolved);
+    return 0;
+
+fail: {
+    int saved = errno;
+    if (fd >= 0) close(fd);
+    unlink(tmp);
+    free(tmp); free(dir); free(resolved);
+    errno = saved;
+    return -1;
+}
+}
+
+int32_t rf_fcntl_getlk_pid(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_RDLCK;
+    fl.l_whence = SEEK_SET;
+    int rc = fcntl(fd, F_GETLK, &fl);
+    close(fd);
+    if (rc == 0 && fl.l_type != F_UNLCK && fl.l_pid > 0) {
+        return (int32_t)fl.l_pid;
+    }
+    return 0;
+}
+
+int32_t rf_fcntl_setlk_open(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &fl) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -2;
+    }
+    return fd;
+}
+
+int32_t rf_flock_open_try(const char *path) {
+    return open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+}
+
+int32_t rf_flock_ex_nb(int32_t fd) {
+    return flock(fd, LOCK_EX | LOCK_NB);
+}
+
+static sigset_t g_wait_set;
+
+int32_t rf_sigwait_block(void) {
+    sigemptyset(&g_wait_set);
+    sigaddset(&g_wait_set, SIGHUP);
+    sigaddset(&g_wait_set, SIGTERM);
+    sigaddset(&g_wait_set, SIGINT);
+    return sigprocmask(SIG_BLOCK, &g_wait_set, NULL);
+}
+
+int32_t rf_sigwaitinfo(void) {
+    return sigwaitinfo(&g_wait_set, NULL);
+}
+
+int32_t rf_notify_systemd(const char *state) {
+    const char *name = getenv("NOTIFY_SOCKET");
+    if (!name || !name[0]) return 0;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t nlen = strlen(name);
+    if (nlen >= sizeof(addr.sun_path)) {
+        close(fd);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    socklen_t alen;
+    if (name[0] == '@') {
+        addr.sun_path[0] = '\0';
+        memcpy(addr.sun_path + 1, name + 1, nlen - 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + nlen);
+    } else {
+        memcpy(addr.sun_path, name, nlen + 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + nlen + 1);
+    }
+    ssize_t sent = sendto(fd, state, strlen(state), 0, (struct sockaddr *)&addr, alen);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return sent < 0 ? -1 : 0;
+}
+
+static size_t append_nlattr(uint8_t *buf, uint16_t type, const void *data, size_t dlen) {
+    uint16_t len = (uint16_t)(4 + dlen);
+    size_t aligned = (len + 3U) & ~3U;
+    memcpy(buf, &len, 2);
+    memcpy(buf + 2, &type, 2);
+    if (dlen > 0) memcpy(buf + 4, data, dlen);
+    if (aligned > len) memset(buf + len, 0, aligned - len);
+    return aligned;
+}
+
+static size_t append_nlmsg(uint8_t *buf, uint16_t type, uint16_t flags,
+                           uint8_t family, uint16_t resource,
+                           const void *data, size_t dlen) {
+    uint32_t total = (uint32_t)(16 + 4 + dlen);
+    uint16_t req_flags = (uint16_t)(NLM_F_REQUEST | flags);
+    uint16_t res_be = htons(resource);
+    memset(buf, 0, 20);
+    memcpy(buf, &total, 4);
+    memcpy(buf + 4, &type, 2);
+    memcpy(buf + 6, &req_flags, 2);
+    buf[16] = family;
+    buf[17] = 0;
+    memcpy(buf + 18, &res_be, 2);
+    if (dlen > 0) memcpy(buf + 20, data, dlen);
+    return total;
+}
+
+int32_t rf_netlink_lock_table(const char *table_name) {
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
+    if (fd < 0) return -errno;
+    struct timeval tv;
+    tv.tv_sec = 10;
+    tv.tv_usec = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+
+    uint8_t attr[256];
+    size_t alen = 0;
+    alen += append_nlattr(attr + alen, NFTA_TABLE_NAME, table_name, strlen(table_name) + 1);
+    uint32_t tflags = htonl(NFT_TABLE_F_OWNER | NFT_TABLE_F_PERSIST);
+    alen += append_nlattr(attr + alen, NFTA_TABLE_FLAGS, &tflags, 4);
+
+    uint8_t batch[512];
+    size_t blen = 0;
+    blen += append_nlmsg(batch + blen, NFNL_MSG_BATCH_BEGIN, 0, 0, NFNL_SUBSYS_NFTABLES, NULL, 0);
+    blen += append_nlmsg(batch + blen,
+                         (uint16_t)((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWTABLE),
+                         NLM_F_ACK, NFPROTO_INET, 0, attr, alen);
+    blen += append_nlmsg(batch + blen, NFNL_MSG_BATCH_END, 0, 0, NFNL_SUBSYS_NFTABLES, NULL, 0);
+
+    if (send(fd, batch, blen, 0) < 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+
+    uint8_t ans[4096];
+    ssize_t got = recv(fd, ans, sizeof(ans), 0);
+    if (got < 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    uint16_t msg_type = 0;
+    if (got >= 6) memcpy(&msg_type, ans + 4, 2);
+    if (got < 20 || msg_type != NLMSG_ERROR) {
+        close(fd);
+        return -EPROTO;
+    }
+    int32_t err = 0;
+    memcpy(&err, ans + 16, 4);
+    if (err != 0) {
+        close(fd);
+        return err < 0 ? err : -err;
+    }
+    return fd;
+}
+
+int32_t rf_netlink_v6only_dump(uint8_t *out_proto, uint16_t *out_port, uint64_t *out_inode, uint64_t cap) {
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+    if (fd < 0) return 0;
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint64_t count = 0;
+    const uint8_t protos[2] = { IPPROTO_TCP, IPPROTO_UDP };
+    const uint8_t states[2] = { 0x0a, 0x07 };
+    uint8_t ans[65536];
+
+    for (int p = 0; p < 2; p++) {
+        uint8_t ask[72];
+        memset(ask, 0, sizeof(ask));
+        uint32_t nl_len = 16 + 56;
+        uint16_t nl_type = SOCK_DIAG_BY_FAMILY;
+        uint16_t nl_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        uint32_t state_mask = 1U << states[p];
+        memcpy(ask + 0, &nl_len, 4);
+        memcpy(ask + 4, &nl_type, 2);
+        memcpy(ask + 6, &nl_flags, 2);
+        ask[16] = AF_INET6;
+        ask[17] = protos[p];
+        memcpy(ask + 20, &state_mask, 4);
+        if (send(fd, ask, sizeof(ask), 0) < 0) continue;
+
+        int done = 0;
+        while (!done) {
+            ssize_t got = recv(fd, ans, sizeof(ans), 0);
+            if (got <= 0) break;
+            size_t off = 0;
+            size_t total = (size_t)got;
+            while (total - off >= 16) {
+                uint32_t len = 0;
+                uint16_t kind = 0;
+                memcpy(&len, ans + off, 4);
+                memcpy(&kind, ans + off + 4, 2);
+                if (kind != SOCK_DIAG_BY_FAMILY || len < 16 || len > total - off) {
+                    done = 1;
+                    break;
+                }
+                const uint8_t *msg = ans + off + 16;
+                size_t mlen = len - 16;
+                size_t step = (len + 3U) & ~3U;
+                off += step < total - off ? step : total - off;
+                if (mlen < 72) continue;
+                uint16_t port_be = 0;
+                uint32_t inode = 0;
+                memcpy(&port_be, msg + 4, 2);
+                memcpy(&inode, msg + 68, 4);
+                uint16_t port = ntohs(port_be);
+
+                size_t aoff = 72;
+                while (mlen - aoff >= 4) {
+                    uint16_t alen = 0, atype = 0;
+                    memcpy(&alen, msg + aoff, 2);
+                    memcpy(&atype, msg + aoff + 2, 2);
+                    if (alen < 4 || alen > mlen - aoff) break;
+                    if (atype == INET_DIAG_SKV6ONLY && alen >= 5 && msg[aoff + 4] != 0) {
+                        if (count < cap) {
+                            out_proto[count] = protos[p];
+                            out_port[count] = port;
+                            out_inode[count] = (uint64_t)inode;
+                            count++;
+                        }
+                    }
+                    size_t astep = (alen + 3U) & ~3U;
+                    aoff += astep < mlen - aoff ? astep : mlen - aoff;
+                }
+            }
+        }
+    }
+    close(fd);
+    return (int32_t)count;
+}
+
+/* Packs records: [name_len:u8][name][family:u8 (4 or 16)][addr_bytes (4 or 16)] */
+int32_t rf_getifaddrs_pack(uint8_t *buf, uint64_t cap) {
+    struct ifaddrs *first = NULL;
+    if (getifaddrs(&first) != 0) return -1;
+    uint64_t off = 0;
+    for (struct ifaddrs *e = first; e != NULL; e = e->ifa_next) {
+        if (!e->ifa_addr || !e->ifa_name) continue;
+        int fam = e->ifa_addr->sa_family;
+        uint8_t alen = 0;
+        const void *aptr = NULL;
+        if (fam == AF_INET) {
+            alen = 4;
+            aptr = &((const struct sockaddr_in *)e->ifa_addr)->sin_addr;
+        } else if (fam == AF_INET6) {
+            alen = 16;
+            aptr = &((const struct sockaddr_in6 *)e->ifa_addr)->sin6_addr;
+        } else {
+            continue;
+        }
+        size_t nlen = strlen(e->ifa_name);
+        if (nlen > 255) continue;
+        uint64_t need = 1 + nlen + 1 + alen;
+        if (off + need > cap) break;
+        buf[off++] = (uint8_t)nlen;
+        memcpy(buf + off, e->ifa_name, nlen);
+        off += nlen;
+        buf[off++] = alen;
+        memcpy(buf + off, aptr, alen);
+        off += alen;
+    }
+    freeifaddrs(first);
+    return (int32_t)off;
+}
+
+/* Packs NUL-terminated interface names. */
+int32_t rf_if_nameindex_pack(uint8_t *buf, uint64_t cap) {
+    struct if_nameindex *list = if_nameindex();
+    if (!list) return -1;
+    uint64_t off = 0;
+    for (struct if_nameindex *at = list; at->if_name != NULL; at++) {
+        size_t nlen = strlen(at->if_name);
+        if (off + nlen + 1 > cap) break;
+        memcpy(buf + off, at->if_name, nlen + 1);
+        off += nlen + 1;
+    }
+    if_freenameindex(list);
+    return (int32_t)off;
+}
+
+static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
+                        const uint8_t *stdin_buf, uint64_t stdin_len,
+                        uint64_t timeout_ms,
+                        uint8_t *out_buf, uint64_t out_cap,
+                        uint8_t *err_buf, uint64_t err_cap,
+                        uint64_t *out_len, uint64_t *err_len) {
+    fcntl(in_w, F_SETFL, O_NONBLOCK);
+    fcntl(out_r, F_SETFL, O_NONBLOCK);
+    fcntl(err_r, F_SETFL, O_NONBLOCK);
+
+    uint64_t in_off = 0, o_len = 0, e_len = 0;
+    if (stdin_len == 0) {
+        close(in_w);
+        in_w = -1;
+    }
+    uint64_t deadline = now_ms() + timeout_ms;
+    int timed_out = 0;
+    int exited = 0;
+    int status = 0;
+
+    while (in_w >= 0 || out_r >= 0 || err_r >= 0 || !exited) {
+        if (!exited) {
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r == pid) exited = 1;
+        }
+        uint64_t now = now_ms();
+        if (!timed_out && now >= deadline) {
+            timed_out = 1;
+            if (!exited) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                exited = 1;
+            }
+            break;
+        }
+        if (in_w < 0 && out_r < 0 && err_r < 0) {
+            if (exited) break;
+            rf_sleep_ms(2);
+            continue;
+        }
+        struct pollfd pfds[3];
+        pfds[0].fd = in_w;  pfds[0].events = POLLOUT; pfds[0].revents = 0;
+        pfds[1].fd = out_r; pfds[1].events = POLLIN;  pfds[1].revents = 0;
+        pfds[2].fd = err_r; pfds[2].events = POLLIN;  pfds[2].revents = 0;
+        int rem = (int)(deadline > now ? deadline - now : 0);
+        if (rem > 20) rem = 20;
+        poll(pfds, 3, rem);
+
+        if (in_w >= 0 && pfds[0].revents != 0) {
+            while (in_off < stdin_len) {
+                ssize_t n = write(in_w, stdin_buf + in_off, (size_t)(stdin_len - in_off));
+                if (n > 0) { in_off += (uint64_t)n; }
+                else if (n < 0 && errno == EAGAIN) { break; }
+                else { in_off = stdin_len; break; }
+            }
+            if (in_off >= stdin_len) { close(in_w); in_w = -1; }
+        }
+        if (out_r >= 0 && pfds[1].revents != 0) {
+            uint8_t tmp[8192];
+            for (;;) {
+                ssize_t n = read(out_r, tmp, sizeof(tmp));
+                if (n > 0) {
+                    uint64_t copy = (uint64_t)n;
+                    if (o_len < out_cap) {
+                        uint64_t space = out_cap - o_len;
+                        if (copy > space) copy = space;
+                        memcpy(out_buf + o_len, tmp, (size_t)copy);
+                        o_len += copy;
+                    }
+                } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+                    break;
+                } else {
+                    close(out_r); out_r = -1;
+                    break;
+                }
+            }
+        }
+        if (err_r >= 0 && pfds[2].revents != 0) {
+            uint8_t tmp[4096];
+            for (;;) {
+                ssize_t n = read(err_r, tmp, sizeof(tmp));
+                if (n > 0) {
+                    uint64_t copy = (uint64_t)n;
+                    if (e_len < err_cap) {
+                        uint64_t space = err_cap - e_len;
+                        if (copy > space) copy = space;
+                        memcpy(err_buf + e_len, tmp, (size_t)copy);
+                        e_len += copy;
+                    }
+                } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+                    break;
+                } else {
+                    close(err_r); err_r = -1;
+                    break;
+                }
+            }
+        }
+    }
+    if (in_w >= 0) close(in_w);
+    if (out_r >= 0) close(out_r);
+    if (err_r >= 0) close(err_r);
+    if (!exited) { waitpid(pid, &status, 0); }
+    *out_len = o_len;
+    *err_len = e_len;
+    if (timed_out) return -2;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 128 + WTERMSIG(status);
+}
+
+int32_t rf_run_cmd(const char *exe,
+                   const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                   const uint8_t *stdin_buf, uint64_t stdin_len,
+                   uint64_t timeout_ms,
+                   uint8_t *out_buf, uint64_t out_cap,
+                   uint8_t *err_buf, uint64_t err_cap,
+                   uint64_t *out_len, uint64_t *err_len) {
+    int pin[2], pout[2], perr[2];
+    if (pipe2(pin, O_CLOEXEC) != 0) return -1;
+    if (pipe2(pout, O_CLOEXEC) != 0) { close(pin[0]); close(pin[1]); return -1; }
+    if (pipe2(perr, O_CLOEXEC) != 0) { close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); return -1; }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        dup2(pin[0], 0);
+        dup2(pout[1], 1);
+        dup2(perr[1], 2);
+        close(pin[0]); close(pin[1]);
+        close(pout[0]); close(pout[1]);
+        close(perr[0]); close(perr[1]);
+        char **argv = (char **)calloc((size_t)args_n + 1, sizeof(char *));
+        if (!argv) _exit(127);
+        uint64_t off = 0;
+        for (uint64_t i = 0; i < args_n; i++) {
+            argv[i] = (char *)(args_buf + off);
+            while (off < args_len && args_buf[off] != 0) off++;
+            off++;
+        }
+        argv[args_n] = NULL;
+        char *envp[3] = {
+            (char *)"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            (char *)"LC_ALL=C",
+            NULL
+        };
+        execve(exe, argv, envp);
+        _exit(127);
+    }
+    close(pin[0]);
+    close(pout[1]);
+    close(perr[1]);
+    return run_child_io(pid, pin[1], pout[0], perr[0],
+                        stdin_buf, stdin_len, timeout_ms,
+                        out_buf, out_cap, err_buf, err_cap, out_len, err_len);
+}
+
+/*
+ * Forks a helper process, calls unshare(CLONE_NEWNET) once in that child,
+ * runs `nft -f -` with rules_buf on stdin, then runs `nft -j list ruleset`
+ * in the same network namespace and returns its stdout/stderr.
+ * Return: 0 on ok, -3 if unshare failed (errno in *err_len? no, returns -(1000+errno)),
+ * -2 timeout, >0 nft exit code.
+ */
+int32_t rf_unshare_nft_expected(const char *nft_exe,
+                                const uint8_t *rules_buf, uint64_t rules_len,
+                                uint64_t timeout_ms,
+                                uint8_t *out_buf, uint64_t out_cap,
+                                uint8_t *err_buf, uint64_t err_cap,
+                                uint64_t *out_len, uint64_t *err_len) {
+    int pin[2], pout[2], perr[2], pun[2];
+    if (pipe2(pin, O_CLOEXEC) != 0) return -1;
+    if (pipe2(pout, O_CLOEXEC) != 0) { close(pin[0]); close(pin[1]); return -1; }
+    if (pipe2(perr, O_CLOEXEC) != 0) { close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); return -1; }
+    if (pipe2(pun, O_CLOEXEC) != 0) {
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+        close(perr[0]); close(perr[1]); close(pun[0]); close(pun[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pin[1]); close(pout[0]); close(perr[0]); close(pun[0]);
+        if (unshare(CLONE_NEWNET) != 0) {
+            int e = errno;
+            (void)write(pun[1], &e, sizeof(e));
+            close(pun[1]);
+            _exit(200);
+        }
+        close(pun[1]);
+        uint8_t *in_all = NULL;
+        size_t in_cap = 0, in_len = 0;
+        uint8_t tmp[8192];
+        for (;;) {
+            ssize_t n = read(pin[0], tmp, sizeof(tmp));
+            if (n > 0) {
+                if (in_len + (size_t)n > in_cap) {
+                    in_cap = (in_len + (size_t)n) * 2 + 1024;
+                    in_all = (uint8_t *)realloc(in_all, in_cap);
+                    if (!in_all) _exit(127);
+                }
+                memcpy(in_all + in_len, tmp, (size_t)n);
+                in_len += (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        close(pin[0]);
+
+        /* Step 1: nft -f - */
+        uint8_t dummy[1];
+        uint64_t dummy_len = 0;
+        uint64_t err1_len = 0;
+        uint8_t err1[4096];
+        char a1[16];
+        size_t a1l = 0;
+        strcpy(a1 + a1l, nft_exe); a1l += strlen(nft_exe) + 1;
+        strcpy(a1 + a1l, "-f"); a1l += 3;
+        strcpy(a1 + a1l, "-"); a1l += 2;
+        int rc1 = rf_run_cmd(nft_exe, (const uint8_t *)a1, a1l, 3,
+                             in_all ? in_all : dummy, in_len, timeout_ms,
+                             dummy, 0, err1, sizeof(err1), &dummy_len, &err1_len);
+        free(in_all);
+        if (rc1 != 0) {
+            if (err1_len > 0) (void)write(perr[1], err1, (size_t)err1_len);
+            close(pout[1]); close(perr[1]);
+            _exit(rc1 > 0 ? rc1 : 125);
+        }
+
+        /* Step 2: nft -j list ruleset */
+        dup2(pout[1], 1);
+        dup2(perr[1], 2);
+        close(pout[1]);
+        close(perr[1]);
+        char *argv[5] = { (char *)nft_exe, (char *)"-j", (char *)"list", (char *)"ruleset", NULL };
+        char *envp[3] = { (char *)"PATH=/usr/sbin:/usr/bin:/sbin:/bin", (char *)"LC_ALL=C", NULL };
+        execve(nft_exe, argv, envp);
+        _exit(127);
+    }
+    close(pin[0]); close(pout[1]); close(perr[1]); close(pun[1]);
+    int unshare_err = 0;
+    ssize_t ug = read(pun[0], &unshare_err, sizeof(unshare_err));
+    close(pun[0]);
+    if (ug == (ssize_t)sizeof(unshare_err) && unshare_err != 0) {
+        close(pin[1]); close(pout[0]); close(perr[0]);
+        waitpid(pid, NULL, 0);
+        *out_len = 0;
+        *err_len = 0;
+        return -(1000 + unshare_err);
+    }
+    return run_child_io(pid, pin[1], pout[0], perr[0],
+                        rules_buf, rules_len, timeout_ms,
+                        out_buf, out_cap, err_buf, err_cap, out_len, err_len);
+}

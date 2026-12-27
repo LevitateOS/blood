@@ -1,6 +1,6 @@
 # Blood OS: Tool Rewrites & Rust vs Blood Performance Comparison
 
-Rewrite of 6 standalone tool packages (9 binaries total) from `tools/` in **Blood `v0.0.25`** (this repository) with full CLI, protocol, cryptographic, and exit-code parity against the existing Rust release builds (`target/release/`), followed by end-to-end parity verification and performance benchmarking.
+Rewrite of 7 standalone tool packages (10 binaries total) from `tools/` in **Blood `v0.0.25`** (this repository) with full CLI, protocol, cryptographic, and exit-code parity against the existing Rust release builds (`target/release/`), followed by end-to-end parity verification and performance benchmarking.
 
 > **Important caveat (Blood v0.0.25 pre-alpha):** Blood's maintainers mark the compiler as early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These Blood binaries (compiled to `.artifacts/blood/`) are for evaluation and benchmarking only — they do not replace the Rust tools shipped in LevitateOS/EmberOS/AcornOS releases.
 >
@@ -16,8 +16,9 @@ Rewrite of 6 standalone tool packages (9 binaries total) from `tools/` in **Bloo
 | `recfstab` | `tools/recstrap/src/{bin/recfstab,fstab,output,error}.rs` + `target-root` subset | `recfstab/` | ~1,400 → 1,012 | `/proc/self/mountinfo` parser, `swapon`/`lsblk`/`blkid` + LUKS sysfs backing detection, ESP `umask=0077`, octal escape/unescape, `--write`/`--replace` durable atomic write, `E0NN` exit codes, JSON schema v1 |
 | `reciso` (+ `recuki`) | `tools/reciso/src/*` + `tools/recuki/src/lib.rs` | `reciso/` | 1,166 → ~1,070 | Multi-UKI UEFI ISO builder (parallel `ukify` via `std.sys.spawn_io`, PE section reader, `systemd-sbsign`/`sbsign` signer, FAT16 `efiboot.img` via `mkfs.fat`/`mmd`/`mcopy`, `xorriso`, `.sha512`) |
 | `recagent` (4 binaries) | `tools/recagent/src/*.rs` (27 files) | `recagent/` (`*.blood` + `sys_shim.c`) | 6,803 → 6,847 + 880 C shim | AI mark launcher, PAM check helper, mark starter, rule watcher (`poll` + `fork`), systemd/OpenRC/container service runner, PTY relay, Landlock v6 / seccomp BPF / cgroup BPF loopback walls (`sys_shim.c` mirrors Rust's `libc` crate) |
+| `recfirewall` | `tools/recfirewall/src/*.rs` + `src/firewalld/*.rs` | `recfirewall/` (`*.blood` + `sys_shim.c`) | 7,383 → 7,530 + 752 C shim | nftables firewall manager (`state`, `change`, `check`, `load`, `hold`), line-aware TOML parser, netlink table lock & `v6only` dump, socket inspection, `unshare` nft validation, firewalld XML/zone/policy/service migration (264 known services, 12 stock zones) |
 
-Total: **~10,730 lines** of Blood + **880 lines** of thin Linux syscall C shim (`recagent/sys_shim.c`).
+Total: **~18,260 lines** of Blood + **1,632 lines** of thin Linux syscall C shims (`recagent/sys_shim.c` 880 + `recfirewall/sys_shim.c` 752).
 
 ## 2. Environment & Toolchain
 
@@ -30,7 +31,7 @@ Total: **~10,730 lines** of Blood + **880 lines** of thin Linux syscall C shim (
 
 ## 3. Parity Verification
 
-**76 / 76 automated parity checks passed, 0 failed:**
+**142 / 142 automated parity checks passed, 0 failed:**
 
 - `rec-power` (12/12): `--version`, `--help`, no action, `-fnp`, `-z`, `-d abc`, `-d5`, symlinked `poweroff --help`, `shutdown --help`, `shutdown -r +5 bye`, `shutdown 12:00`, `shutdown -c` — byte-for-byte identical stdout, stderr, and exit codes.
 - `recguest` (6/6): `--version`, `--help`, `--bogus`, `--port`, missing default port, plus 8-frame QMP Unix socket session (`0xFF` input flush, `guest-ping`, `guest-sync`, `guest-sync-delimited` leading `0xFF`, `guest-info`, `guest-shutdown --dry-run-shutdown`, unknown mode, `guest-exec` refusal, invalid JSON, missing `execute`).
@@ -38,6 +39,7 @@ Total: **~10,730 lines** of Blood + **880 lines** of thin Linux syscall C shim (
 - `recfstab` (7/7): `--version`, `/`, `/ --json`, `/ -U`, `/nonexistent`, `/nonexistent --json`, `/etc/passwd` — exact exit codes (`0`, `1`, `2`, `27`) and identical JSON error payloads.
 - `reciso` (5/5): `--version`, full end-to-end 2-UKI UEFI ISO build against `.artifacts/kernel/acorn/current-bundle/staging/boot/vmlinuz` and `/usr/lib/systemd/boot/efi/{systemd-bootx64.efi,linuxx64.efi.stub}` — identical `xorriso -find` tree (21 entries), byte-identical `loader.conf` and `entries/*.conf`, valid `.sha512` matching ISO digest, and `--no-checksum` removing stale `.sha512`.
 - `recagent` (36/36): `--version` on all 4 binaries, `--help` / `run --help` / `rules --help` / bogus command, `recagent-check` (`auth`, `session`, `opened`, `closed`, missing/bogus arg), `recagent-start` (`--find sh`, `--find missing`, invalid args, `--ended` for `exited 42` / `killed TERM` / `dumped SEGV`), `recagent list` / `--json` / `--all --json`, `recagent notice` / `--starts`, `recagent rules list` / `--json` / non-root `add` validation (plain & `--json`), `recagent stop --user root`, `recagent resume`, `recagent run` (no arg & no socket), `recagent open` (non-interactive fallback), `recagent-launcher` (invalid args, non-root `--yes`).
+- `recfirewall` (66/66): `--version`, `--help` (`state`, `change`, `check`, `load`), unknown flag / unknown subcommand (plain & `--json`), `state` & `state --json` on shipped, empty, missing, rich (`private`, `anywhere`, `multicast`, CIDR list, port range, `by`, `since`), and 5 invalid configs (syntax, bad port, bad CIDR, multicast-on-tcp, unknown field), `change --preview` & `--preview --json` (`open 8096 private`, `open 22 anywhere` unchanged, `open` range + CIDR list + `--by`, `close 22` SSH warning, `close 6005` `part_of_opening`, `close 9999` unchanged, 7 missing/wrong arg cases, non-root `needs_root`), `check` & `check --json` (`22/tcp`, lan, loopback, `1/tcp`, `6000-6010/tcp`, invalid IP), `load` / `load --json` (`needs_root`), `hold` (`needs_root`).
 
 ## 4. Binary Sizes
 
@@ -52,8 +54,9 @@ Total: **~10,730 lines** of Blood + **880 lines** of thin Linux syscall C shim (
 | `recagent-launcher` | 1,330.3 KiB | 1,203.2 KiB | 1,202.9 KiB | **-9.6%** |
 | `recagent-start` | 432.8 KiB | 403.2 KiB | 402.9 KiB | **-6.9%** |
 | `recagent-check` | 615.6 KiB | 703.2 KiB | 702.9 KiB | +14.2% |
+| `recfirewall` | 2,117.3 KiB | 1,295.2 KiB | 1,294.9 KiB | **-38.8%** |
 
-Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Dropping `std.tasks.PoolTasks` in `reciso` (switching to `std.sys.spawn_io`) shrank `reciso` by another 40 KiB (835.1 → 795.1 KiB). On `levitate-release-key`, `recfstab`, `reciso`, `recagent-launcher`, and `recagent-start`, Blood is **7%–32% smaller** than Rust LTO+stripped.
+Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Dropping `std.tasks.PoolTasks` in `reciso` (switching to `std.sys.spawn_io`) shrank `reciso` by another 40 KiB (835.1 → 795.1 KiB). On `levitate-release-key`, `recfstab`, `reciso`, `recagent-launcher`, `recagent-start`, and `recfirewall`, Blood is **7%–39% smaller** than Rust LTO+stripped.
 
 ## 5. Build Times & Cold CLI Startup
 
@@ -67,10 +70,12 @@ Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Droppin
 | `recfstab` | 13.09 s |
 | `reciso` (post-fix `spawn_io`) | 7.2 s |
 | `recagent` (all 4 binaries, `--release`) | ~127 s |
+| `recfirewall` (`--release`, full clean build) | 26 s |
 | **First 5 Rust baselines (`cargo build --release`)** | **52.42 s** |
 | **Rust `recagent` (all 4 binaries, `--release`)** | **22.60 s** |
+| **Rust `recfirewall` (`cargo build --release -p recfirewall`)** | **44.01 s** |
 
-Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparable to Rust's single parallel workspace invocation). Full `blood check` across all 6 packages (including all 29 `recagent/` files) passes cleanly (`ok: check`).
+Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparable to Rust's single parallel workspace invocation). `recfirewall` built in **26 s** vs Rust's **44.01 s** (~1.7x faster clean compile). Full `blood check` across all 7 packages (including all 29 `recagent/` files and 22 `recfirewall/` files) passes cleanly (`ok: check`).
 
 ### Cold startup (`--version`, 100 runs after 5 warmups)
 
@@ -85,8 +90,9 @@ Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparab
 | `recagent-launcher` | 0.813 ms (0.966 ms) | **0.732 ms** (0.828 ms) |
 | `recagent-start` | 0.777 ms (0.962 ms) | **0.683 ms** (0.839 ms) |
 | `recagent-check` | 0.804 ms (1.034 ms) | **0.713 ms** (0.875 ms) |
+| `recfirewall` | 1.862 ms (2.926 ms) | **1.785 ms** (2.909 ms) |
 
-Startup latency is tied or slightly favors Blood (faster by ~0.07–0.13 ms across all 5 newly measured binaries).
+Startup latency is tied or slightly favors Blood (faster by ~0.07–0.13 ms across all 6 newly measured binaries).
 
 ## 6. Real Workload Benchmarks
 
@@ -108,6 +114,9 @@ Startup latency is tied or slightly favors Blood (faster by ~0.07–0.13 ms acro
 | `recagent-start --find sh` (100x, median) | **0.833 ms** | 0.856 ms | Rust **1.03x faster** |
 | `recagent-start --find missing` (100x, median) | 0.846 ms | **0.845 ms** | Tied |
 | `recagent list --json` (50x, median) | **5.264 ms** | 5.755 ms | Rust **1.09x faster** |
+| `recfirewall state --json` shipped (50x, median) | 40.239 ms (p95 43.265 ms) | **38.053 ms** (p95 41.820 ms) | Blood **1.06x faster** |
+| `recfirewall change --preview --json` 100 openings (50x, median) | 40.810 ms (p95 43.339 ms) | **38.679 ms** (p95 43.766 ms) | Blood **1.06x faster** |
+| `recfirewall check 8096/tcp --from 192.168.1.20 --json` (50x, median) | 39.515 ms (p95 42.592 ms) | **37.941 ms** (p95 42.768 ms) | Blood **1.04x faster** |
 
 *\*`os.wait4()` `ru_maxrss` measured via Python `os.fork()` + `os.execvp()` (because `/usr/bin/time` is not installed). On Linux, `ru_maxrss` after `fork()` inherits the parent Python process's RSS (`~13–15 MiB`), so only larger workload RSS figures (`reciso` ~110 MiB, `release-key` 64 MiB ~68 MiB, `recfstab` ~16.8 MiB) and `recguest`'s `/proc/<pid>/status` `VmHWM` (`1,968` vs `1,876 KiB`) reflect the child binary's true peak RSS.*
 *†Measured while other heavy builds (`levitate-gate-r`, `ginux-runtime`, load average 11–18) were running on the host.*
@@ -115,9 +124,9 @@ Startup latency is tied or slightly favors Blood (faster by ~0.07–0.13 ms acro
 ### Key Takeaways
 
 1. **Blood matches or beats Rust in startup, daemon, and CPU-bound workloads:** `recguest` matched throughput and used **92 KiB less peak RSS** over 20k live QMP requests, `levitate-release-key` was **1.53x–1.61x faster** at Ed25519 + SHA-256 signing/verifying (though **do not use it** until `std.crypto` is audited), and all 4 `recagent` binaries plus `reciso` had **0.07–0.13 ms faster** cold startup than Rust.
-2. **Binary sizes favor Blood on larger tools:** Blood has a slightly larger fixed runtime than Rust for tiny single-file tools (`rec-power`, `recguest`), but was **7%–32% smaller** than LTO+stripped Rust on `levitate-release-key`, `recfstab`, `reciso`, `recagent-launcher`, and `recagent-start`.
+2. **Binary sizes favor Blood on larger tools:** Blood has a slightly larger fixed runtime than Rust for tiny single-file tools (`rec-power`, `recguest`), but was **7%–39% smaller** than LTO+stripped Rust on `levitate-release-key`, `recfstab`, `reciso`, `recagent-launcher`, `recagent-start`, and `recfirewall` (`1,294.9 KiB` vs `2,117.3 KiB`).
 3. **`reciso` parallel UKI fix:** Replacing `std.tasks.par_map` (and removing `.Scheduler` cap) with non-blocking `std.sys.spawn_io` + `Vec.drain_with` shrank `reciso` by **40 KiB** (`835.1 → 795.1 KiB`) and cut the calm 2-UKI build time from **4.568 s to 2.939 s** (1.35 s UKI phase, 0.06 s EFI image, 1.21 s `xorriso`, 0.32 s `sha512sum`). An idle re-run of `python3 bench/compare.py --only reciso` is needed to compare steady-state timing against Rust without concurrent host load.
-4. **`recagent` shows Blood handles real systems-programming complexity:** All 4 binaries compiled cleanly with a single thin C syscall shim (`recagent/sys_shim.c`, 880 lines, mirroring Rust's `libc` crate) for `SCM_RIGHTS`, `SO_PEERCRED`/`SO_PEERPIDFD`, `pidfd_*`, PTYs, `termios`, `signalfd`, `poll`, `open_tree`/`move_mount`/`mount_setattr`, Landlock v6, seccomp BPF, and cgroup BPF loopback blocking.
+4. **`recagent` and `recfirewall` show Blood handles real systems-programming complexity:** `recagent` (4 binaries, `sys_shim.c` 880 lines) covers `SCM_RIGHTS`, `SO_PEERCRED`/`SO_PEERPIDFD`, `pidfd_*`, PTYs, `termios`, `signalfd`, `poll`, `open_tree`/`move_mount`/`mount_setattr`, Landlock v6, seccomp BPF, and cgroup BPF loopback blocking. `recfirewall` (`sys_shim.c` 752 lines) covers netlink table locking & `v6only` socket dumping, `unshare` nft validation, `/proc/net` listening-socket inspection, line-aware TOML parsing, and full firewalld XML/zone/policy/service migration — compiling in **26 s** (vs Rust **44.01 s**) and running **1.04x–1.06x faster** across `state`, `change --preview`, and `check`.
 5. **Notable Blood `v0.0.25` ergonomic/correctness details encountered:**
    - `std.os.args()[0]` is the first *argument*, not `argv[0]`; `rec-power` reads `/proc/self/cmdline` up to the first NUL byte for symlink dispatch (`poweroff`/`reboot`/`halt`/`shutdown`).
    - `std.sys.Host` may only be provided inside `pub fn main() -> u8` of a lowercase namespace (`<ns>.main`), so multi-binary packages use thin 8-line entry files (`entry_check.blood`, `entry_start.blood`, `entry_launcher.blood`).

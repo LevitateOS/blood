@@ -1,0 +1,691 @@
+/// firewalld settings as ordered rules and sender judgements.
+namespace recfirewall
+
+pub struct Who {
+    sure: Region,
+    maybe: Region,
+}
+
+pub fn who_empty() -> Who {
+    Who { sure: region_empty(), maybe: region_empty() }
+}
+
+pub fn who_everybody() -> Who {
+    let e = region_everybody()
+    Who { sure: e.clone(), maybe: e }
+}
+
+pub fn who_exactly(r: Region) -> Who {
+    Who { sure: r.clone(), maybe: r.clone() }
+}
+
+pub fn who_unsure(w: Who) -> Who {
+    Who { sure: region_empty(), maybe: w.maybe.clone() }
+}
+
+pub enum FwdPorts {
+    These(Vec<Port>),
+    Every(Option<Proto>),
+    Unknown,
+}
+
+fn fwd_ports_is_unknown(fp: FwdPorts) -> bool {
+    fp is .Unknown
+}
+
+pub struct FwdRule {
+    accept: bool,
+    ports: FwdPorts,
+    who: Who,
+}
+
+pub struct FwdVerdict {
+    open: Who,
+    left: Who,
+}
+
+pub fn fwd_rule_everything(accept: bool) -> FwdRule {
+    FwdRule { accept, ports: .Every(.None), who: who_everybody() }
+}
+
+pub fn fwd_judge(rules: Vec<FwdRule>, proto: Proto, port: u16) -> FwdVerdict {
+    let one = Port { proto: proto.clone(), first: port, last: port }
+    let open = who_empty()
+    let left = who_everybody()
+    for r in rules {
+        let matched = false
+        let is_sure = false
+        match r.ports {
+            .These(ps) => {
+                for p in ps {
+                    if port_covers(p, one) { matched = true; is_sure = true; break }
+                }
+            },
+            .Every(opt) => {
+                match opt {
+                    .None => { matched = true; is_sure = true },
+                    .Some(pr) => if proto_eq(pr, proto) { matched = true; is_sure = true },
+                }
+            },
+            .Unknown => { matched = true; is_sure = false },
+        }
+        if !matched { continue }
+        let sure = if is_sure { r.who.sure.clone() } else { region_empty() }
+        if r.accept {
+            open.sure = region_or(open.sure, region_and(left.sure, sure))
+            open.maybe = region_or(open.maybe, region_and(left.maybe, r.who.maybe))
+        }
+        left.sure = region_without(left.sure, r.who.maybe)
+        left.maybe = region_without(left.maybe, sure)
+    }
+    FwdVerdict { open, left }
+}
+
+enum ToKind {
+    Nothing,
+    Everything,
+    Groups(bool),
+    Some,
+}
+
+fn to_mask(t: ToKind, sure: bool, accept: bool) -> (bool, bool) {
+    match t {
+        .Nothing => (false, false),
+        .Everything => (true, true),
+        .Groups(all) => (false, !sure || all || accept),
+        .Some => (!sure, !sure),
+    }
+}
+
+fn narrowed(from: Who, to0: ToKind, to1: ToKind, accept: bool) -> Who {
+    let s0 = to_mask(to0, true, accept)
+    let s1 = to_mask(to1, true, accept)
+    let m0 = to_mask(to0, false, accept)
+    let m1 = to_mask(to1, false, accept)
+    Who {
+        sure: region_parts(from.sure, s0.0, s1.0, s0.1, s1.1),
+        maybe: region_parts(from.maybe, m0.0, m1.0, m0.1, m1.1),
+    }
+}
+
+enum Piece {
+    Ports(FwdPorts, ToKind, ToKind),
+    Rest(str),
+}
+
+fn parse_fwd_port(port_s: str, proto_s: str) -> Option<FwdPorts> {
+    if proto_s != "tcp" && proto_s != "udp" { return .None }
+    let norm = if port_s == "ssh" {
+        "22".clone()
+    } else if strip_prefix(port_s, "0-") is .Some(last) {
+        "1-$last"
+    } else {
+        port_s.clone()
+    }
+    match port_parse("$norm/$proto_s") {
+        .Ok(p) => .Some(.These([p])),
+        .Err(_) => .Some(.Unknown),
+    }
+}
+
+fn parse_fwd_proto(name: str) -> Option<FwdPorts> {
+    match name {
+        "tcp" | "6" => .Some(.Every(.Some(.Tcp))),
+        "udp" | "17" => .Some(.Every(.Some(.Udp))),
+        _ => .None,
+    }
+}
+
+fn is_icmp_name(name: str) -> bool {
+    name == "icmp" || name == "ipv6-icmp" || name == "icmpv6" || name == "1" || name == "58"
+}
+
+fn dest_of(text: str) -> ToKind {
+    match parse_region_addr(text) {
+        .Some((v4, rng)) => {
+            let (is_grp, is_all) = region_groups_info(v4, rng)
+            if is_grp { .Groups(is_all) }
+            else {
+                let whole = if v4 { U128_V4_MAX } else { U128_MAX }
+                if u128_eq(rng.0, U128_ZERO) && u128_eq(rng.1, whole) { .Everything } else { .Some }
+            }
+        },
+        .None => .Some,
+    }
+}
+
+fn combine_to(a: ToKind, b: ToKind) -> ToKind {
+    match (a, b) {
+        (.Nothing, _) | (_, .Nothing) => .Nothing,
+        (.Everything, x) | (x, .Everything) => x,
+        _ => .Some,
+    }
+}
+
+pub struct FwdSet {
+    first: Vec<FwdRule>,
+    then: Vec<FwdRule>,
+}
+
+pub struct FwdMaker {
+    settings: FwdSettings,
+    left: Vec<str>,
+    sets_used: Vec<str>,
+}
+
+pub fn maker_leave(mut m: FwdMaker, line: str) {
+    if !str_vec_contains(m.left, line) {
+        m.left.push(line.clone())
+    }
+}
+
+pub fn maker_address_set(mut m: FwdMaker, name: str) -> Result<Who, str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    if !str_vec_contains(m.sets_used, name) { m.sets_used.push(name.clone()) }
+    let unknown = who_unsure(who_everybody())
+    let opt = match fwd_settings_find(m.settings, "ipsets", name) { .Ok(o) => o, .Err(e) => return .Err(e) }
+    let .Some(all) = opt else { return .Ok(unknown) }
+    let kind = xml_get(all[0], "type")
+    if kind != "hash:ip" && kind != "hash:net" { return .Ok(unknown) }
+    for el in all {
+        if el.name == "option" && xml_get(el, "name") == "timeout" { return .Ok(unknown) }
+    }
+    let v4: Vec<(U128, U128)> = []
+    let v6: Vec<(U128, U128)> = []
+    for el in all {
+        if el.name != "entry" { continue }
+        match parse_region_addr(el.text) {
+            .Some((true, rng)) => v4.push(rng),
+            .Some((false, rng)) => v6.push(rng),
+            .None => return .Ok(unknown),
+        }
+    }
+    .Ok(who_exactly(region_of(v4, v6)))
+}
+
+fn unknown_service_pieces(name: str, what: str) -> Vec<Piece> {
+    let ps: Vec<Piece> = [.Rest("the service \"$name\"$what")]
+    if ascii_lower(name).contains("ssh") {
+        ps.push(.Ports(.Unknown, .Everything, .Everything))
+    }
+    ps
+}
+
+fn maker_service(m: FwdMaker, name: str, depth: u64) -> Vec<Piece> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    if name == FWD_FIXED { return [] }
+    let out: Vec<Piece> = []
+    if name.is_empty() || name.contains("/") || name.starts_with(".") {
+        return unknown_service_pieces(name, " has no usable name")
+    }
+    if depth > 8u64 {
+        return unknown_service_pieces(name, " is part of itself")
+    }
+    let found = match fwd_settings_find(m.settings, "services", name) {
+        .Ok(o) => o,
+        .Err(e) => return unknown_service_pieces(name, ": $e"),
+    }
+    let .Some(all) = found else {
+        let .Some(list) = known_service_ports(name) else {
+            return unknown_service_pieces(name, ", whose ports are not known here")
+        }
+        for tok in split_by(list, 32u8) {
+            if tok.is_empty() { continue }
+            if split_once(tok, 58u8) is .Some((kind, val)) {
+                out.push(.Rest("the service \"$name\": $kind \"$val\""))
+                continue
+            }
+            let (ps, t0, t1): (str, ToKind, ToKind) = match split_once(tok, 64u8) {
+                .None => (tok.clone(), .Everything, .Everything),
+                .Some((p, "multicast4")) => (p, .Groups(false), .Nothing),
+                .Some((p, _)) => (p, .Groups(false), .Groups(false)),
+            }
+            if port_parse(ps) is .Ok(port) {
+                out.push(.Ports(.These([port]), t0, t1))
+            }
+        }
+        return out
+    }
+    let to0: ToKind = .Everything
+    let to1: ToKind = .Everything
+    for el in all {
+        if el.name == "destination" {
+            let v4 = xml_get(el, "ipv4")
+            let v6 = xml_get(el, "ipv6")
+            to0 = if v4.is_empty() { .Nothing } else { dest_of(v4) }
+            to1 = if v6.is_empty() { .Nothing } else { dest_of(v6) }
+        }
+    }
+    if (to0 is .Some) || (to1 is .Some) {
+        out.push(.Rest("the service \"$name\" is limited to some addresses of this computer"))
+    }
+    for el in all {
+        if el.depth != 1u64 { continue }
+        if el.name == "short" || el.name == "description" || el.name == "destination" { continue }
+        if el.name == "port" {
+            let pval = xml_get(el, "port")
+            let pr = xml_get(el, "protocol")
+            if pval.is_empty() {
+                out.push(.Rest("the service \"$name\": protocol \"$pr\""))
+            } else {
+                match parse_fwd_port(pval, pr) {
+                    .Some(fp) => {
+                        if fwd_ports_is_unknown(fp) {
+                            out.push(.Rest("the service \"$name\": ${xml_shown(el)}"))
+                        }
+                        out.push(.Ports(fp, to0.clone(), to1.clone()))
+                    },
+                    .None => out.push(.Rest("the service \"$name\": ${xml_shown(el)}")),
+                }
+            }
+        } else if el.name == "protocol" {
+            let pv = xml_get(el, "value")
+            match parse_fwd_proto(pv) {
+                .Some(fp) => out.push(.Ports(fp, to0.clone(), to1.clone())),
+                .None => if !is_icmp_name(pv) {
+                    out.push(.Rest("the service \"$name\": protocol \"$pv\""))
+                },
+            }
+        } else if el.name == "include" {
+            for p in maker_service(m, xml_get(el, "service"), depth + 1u64) { out.push(p.clone()) }
+        } else {
+            out.push(.Rest("the service \"$name\": ${xml_shown(el)}"))
+        }
+    }
+    out
+}
+
+fn forward_rules(el: XmlElement, from: Who) -> Vec<FwdRule> {
+    let port = xml_get(el, "port")
+    let proto = xml_get(el, "protocol")
+    let out: Vec<FwdRule> = []
+    if xml_get(el, "to-addr").is_empty() {
+        let to_p = xml_get(el, "to-port")
+        let use_p = if to_p.is_empty() { port } else { to_p }
+        if parse_fwd_port(use_p, proto) is .Some(fp) {
+            out.push(FwdRule { accept: true, ports: fp, who: who_unsure(from) })
+        }
+    }
+    if parse_fwd_port(port, proto) is .Some(fp) {
+        out.push(FwdRule { accept: false, ports: fp, who: who_unsure(from) })
+    }
+    out
+}
+
+struct RankedRule {
+    bucket: u8,
+    priority: i64,
+    key: str,
+    rules: Vec<FwdRule>,
+}
+
+pub fn maker_set(mut m: FwdMaker, place: str, all: Vec<XmlElement>) -> Result<FwdSet, str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    let first: Vec<FwdRule> = []
+    let ranked: Vec<RankedRule> = []
+    for idx in 0..all.len() {
+        let el = all[idx]
+        if el.depth != 1u64 { continue }
+        let everybody = who_everybody()
+        if el.name == "short" || el.name == "description" || el.name == "interface"
+            || el.name == "source" || el.name == "forward" || el.name == "ingress-zone" || el.name == "egress-zone" {
+            continue
+        }
+        if el.name == "port" {
+            match parse_fwd_port(xml_get(el, "port"), xml_get(el, "protocol")) {
+                .Some(fp) if !fwd_ports_is_unknown(fp) => {
+                    ranked.push(RankedRule { bucket: 2u8, priority: 0i64, key: "", rules: [FwdRule { accept: true, ports: fp, who: everybody }] })
+                },
+                _ => maker_leave(mut m, "$place: ${xml_shown(el)}"),
+            }
+        } else if el.name == "protocol" {
+            let pv = xml_get(el, "value")
+            match parse_fwd_proto(pv) {
+                .Some(fp) => ranked.push(RankedRule { bucket: 2u8, priority: 0i64, key: "", rules: [FwdRule { accept: true, ports: fp, who: everybody }] }),
+                .None => if !is_icmp_name(pv) { maker_leave(mut m, "$place: ${xml_shown(el)}") },
+            }
+        } else if el.name == "service" {
+            for pc in maker_service(m, xml_get(el, "name"), 0u64) {
+                match pc {
+                    .Ports(fp, t0, t1) => {
+                        ranked.push(RankedRule { bucket: 2u8, priority: 0i64, key: "", rules: [FwdRule { accept: true, ports: fp.clone(), who: narrowed(everybody, t0.clone(), t1.clone(), true) }] })
+                    },
+                    .Rest(r) => maker_leave(mut m, "$place: $r"),
+                }
+            }
+        } else if el.name == "forward-port" {
+            maker_leave(mut m, "$place: ${xml_shown(el)}")
+            for fr in forward_rules(el, everybody) { first.push(fr.clone()) }
+        } else if el.name == "icmp-block" || el.name == "icmp-block-inversion" {
+            maker_leave(mut m, "$place: ${xml_shown(el)}. ICMP, such as ping, always comes in here")
+        } else if el.name == "rule" {
+            let shown = "$place: ${xml_shown(el)}"
+            let inside: Vec<XmlElement> = []
+            for j in (idx + 1u64)..all.len() {
+                if all[j].depth <= 1u64 { break }
+                inside.push(all[j].clone())
+            }
+            let src_idx: Option<u64> = .None
+            let dst_idx: Option<u64> = .None
+            let act_idx: Option<u64> = .None
+            let what_idx: Option<u64> = .None
+            let has_log = false
+            for j in 0..inside.len() {
+                if inside[j].depth != 2u64 { continue }
+                let nm = inside[j].name
+                if nm == "source" && (src_idx is .None) { src_idx = .Some(j) }
+                else if nm == "destination" && (dst_idx is .None) { dst_idx = .Some(j) }
+                else if (nm == "accept" || nm == "reject" || nm == "drop" || nm == "mark") && (act_idx is .None) { act_idx = .Some(j) }
+                else if (nm == "log" || nm == "nflog" || nm == "audit") { has_log = true }
+                else if (what_idx is .None) && nm != "log" && nm != "nflog" && nm != "audit" && nm != "accept" && nm != "reject" && nm != "drop" && nm != "mark" {
+                    what_idx = .Some(j)
+                }
+            }
+            let limited = false
+            if act_idx is .Some(ai) {
+                for j in (ai + 1u64)..inside.len() {
+                    if inside[j].depth <= 2u64 { break }
+                    if inside[j].name == "limit" { limited = true; break }
+                }
+            }
+            let fam_s = xml_get(el, "family")
+            let src_addr = match src_idx { .Some(si) => xml_get(inside[si], "address"), .None => "" }
+            let f0 = true
+            let f1 = true
+            if fam_s == "ipv4" { f1 = false }
+            else if fam_s == "ipv6" { f0 = false }
+            else if fam_s.is_empty() && src_addr.is_empty() && (dst_idx is .None) {
+                f0 = true; f1 = true
+            } else {
+                return .Err("STOCK:$shown: it does not say which family it is for")
+            }
+            let from = who_everybody()
+            let hardware = false
+            if src_idx is .Some(si) {
+                let s_el = inside[si]
+                let sa = xml_get(s_el, "address")
+                let sip = xml_get(s_el, "ipset")
+                if !sa.is_empty() {
+                    match parse_region_addr(sa) {
+                        .Some((true, rng)) => from = who_exactly(region_of([rng], [])),
+                        .Some((false, rng)) => from = who_exactly(region_of([], [rng])),
+                        .None => from = who_unsure(from),
+                    }
+                } else if !sip.is_empty() {
+                    from = match maker_address_set(mut m, sip) { .Ok(w) => w, .Err(e) => return .Err(e) }
+                } else {
+                    from = who_unsure(from)
+                }
+                let inv = ascii_lower(xml_get(s_el, "invert"))
+                if inv == "yes" || inv == "true" {
+                    from = Who {
+                        sure: region_without(region_everybody(), from.maybe),
+                        maybe: region_without(region_everybody(), from.sure),
+                    }
+                }
+                if !xml_get(s_el, "mac").is_empty() { hardware = true }
+            }
+            from = Who {
+                sure: region_parts(from.sure, f0, f1, f0, f1),
+                maybe: region_parts(from.maybe, f0, f1, f0, f1),
+            }
+            let to0: ToKind = .Everything
+            let to1: ToKind = .Everything
+            if dst_idx is .Some(di) {
+                let da = xml_get(inside[di], "address")
+                let dinv = xml_get(inside[di], "invert")
+                if da.is_empty() || !dinv.is_empty() {
+                    to0 = .Some; to1 = .Some
+                } else {
+                    let dk = dest_of(da)
+                    to0 = dk; to1 = dk
+                }
+            }
+            let pri_s = xml_get(el, "priority")
+            let priority = std.num.parse_i64(pri_s) catch { _ => 0i64 }
+            let act_name = match act_idx { .Some(ai) => inside[ai].name, .None => "" }
+            let accept = act_name == "accept"
+            let bucket: u8 = if priority <= -1i64 { 0u8 } else if priority == 0i64 && !accept { 1u8 } else if priority == 0i64 && accept { 2u8 } else { 3u8 }
+            let kind = match what_idx { .Some(wi) => inside[wi].name, .None => "" }
+            if kind == "forward-port" {
+                if what_idx is .Some(wi) {
+                    maker_leave(mut m, shown)
+                    for fr in forward_rules(inside[wi], from) { first.push(fr.clone()) }
+                }
+                continue
+            }
+            let decides = !act_name.is_empty() && act_name != "mark"
+            if !decides || kind == "masquerade" || kind == "tcp-mss-clamp" || kind == "icmp-block" {
+                if kind == "icmp-block" {
+                    maker_leave(mut m, "$shown. ICMP, such as ping, always comes in here")
+                } else {
+                    maker_leave(mut m, shown)
+                }
+                continue
+            }
+            if has_log {
+                maker_leave(mut m, "$shown. Nothing is logged here")
+            }
+            let unsure = limited || hardware
+            let pieces: Vec<(FwdPorts, ToKind, ToKind)> = []
+            if kind.is_empty() {
+                pieces.push((.Every(.None), .Everything, .Everything))
+            } else if kind == "port" {
+                if what_idx is .Some(wi) {
+                    match parse_fwd_port(xml_get(inside[wi], "port"), xml_get(inside[wi], "protocol")) {
+                        .Some(fp) => {
+                            if fwd_ports_is_unknown(fp) { unsure = true }
+                            pieces.push((fp, .Everything, .Everything))
+                        },
+                        .None => maker_leave(mut m, shown),
+                    }
+                }
+            } else if kind == "protocol" {
+                if what_idx is .Some(wi) {
+                    let pv = xml_get(inside[wi], "value")
+                    match parse_fwd_proto(pv) {
+                        .Some(fp) => pieces.push((fp, .Everything, .Everything)),
+                        .None => if !(accept && is_icmp_name(pv)) { maker_leave(mut m, shown) },
+                    }
+                }
+            } else if kind == "service" {
+                if what_idx is .Some(wi) {
+                    let sn = xml_get(inside[wi], "name")
+                    if sn == FWD_FIXED && !accept {
+                        maker_leave(mut m, "$shown. DHCPv6 replies always come in here")
+                    }
+                    for pc in maker_service(m, sn, 0u64) {
+                        match pc {
+                            .Ports(fp, pt0, pt1) => {
+                                if fwd_ports_is_unknown(fp) { unsure = true }
+                                pieces.push((fp.clone(), pt0.clone(), pt1.clone()))
+                            },
+                            .Rest(r) => maker_leave(mut m, "$shown: $r"),
+                        }
+                    }
+                }
+            } else if kind == "source-port" {
+                if accept {
+                    maker_leave(mut m, shown)
+                } else if what_idx is .Some(wi) {
+                    let sp = xml_get(inside[wi], "protocol")
+                    let of_p: Option<Proto> = if sp == "tcp" { .Some(.Tcp) } else if sp == "udp" { .Some(.Udp) } else { .None }
+                    from = who_unsure(from)
+                    pieces.push((.Every(of_p), .Everything, .Everything))
+                }
+            } else if kind == "icmp-type" {
+                if !accept {
+                    maker_leave(mut m, "$shown. ICMP, such as ping, always comes in here")
+                }
+            } else {
+                unsure = true
+                pieces.push((.Unknown, .Everything, .Everything))
+            }
+            if limited || hardware { from = who_unsure(from) }
+            let then_rules: Vec<FwdRule> = []
+            let any_unsure = unsure
+            for pc in pieces {
+                let ct0 = combine_to(to0, pc.1)
+                let ct1 = combine_to(to1, pc.2)
+                let nw = narrowed(from, ct0, ct1, accept)
+                if !region_eq(nw.sure, nw.maybe) { any_unsure = true }
+                then_rules.push(FwdRule { accept, ports: pc.0.clone(), who: nw })
+            }
+            if any_unsure {
+                if accept { maker_leave(mut m, shown) }
+                else { maker_leave(mut m, "$shown. What it may have refused stays closed") }
+            }
+            ranked.push(RankedRule { bucket, priority, key: "$fam_s|$kind|$act_name", rules: move then_rules })
+        } else {
+            maker_leave(mut m, "$place: ${xml_shown(el)}")
+        }
+    }
+    ranked.sort_by { a, b => {
+        if a.bucket != b.bucket { return if a.bucket < b.bucket { .Less } else { .Greater } }
+        if a.priority != b.priority { return if a.priority < b.priority { .Less } else { .Greater } }
+        if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
+    } }
+    let then_all: Vec<FwdRule> = []
+    for rr in ranked {
+        for r in rr.rules { then_all.push(r.clone()) }
+    }
+    .Ok(FwdSet { first: move first, then: move then_all })
+}
+
+pub fn fwd_direct(all: Vec<XmlElement>) -> Vec<FwdRule> {
+    let out: Vec<FwdRule> = []
+    for el in all {
+        if el.name != "rule" && el.name != "passthrough" { continue }
+        let ipv = xml_get(el, "ipv")
+        let f0 = false
+        let f1 = false
+        if ipv == "ipv4" { f0 = true } else if ipv == "ipv6" { f1 = true } else { continue }
+        let table = xml_get(el, "table")
+        let chain = xml_get(el, "chain")
+        let words = split_ws(el.text)
+        let unsure = false
+        let about_new = true
+        let from = region_everybody()
+        let proto_opt: Option<Proto> = .None
+        let other_proto = false
+        let has_listed = false
+        let listed: Vec<str> = []
+        let action = ""
+        let wi = 0u64
+        while wi < words.len() {
+            let w = trim_quotes(words[wi])
+            wi += 1u64
+            let next_w = if wi < words.len() { trim_quotes(words[wi]) } else { "" }
+            if w == "-t" || w == "--table" { table = next_w; wi += 1u64 }
+            else if w == "-A" || w == "-I" || w == "--append" || w == "--insert" { chain = next_w; wi += 1u64 }
+            else if w == "-P" || w == "--policy" {
+                chain = next_w; wi += 1u64
+                let p_act = if wi < words.len() { trim_quotes(words[wi]) } else { "" }
+                wi += 1u64
+                action = if p_act == "ACCEPT" { "".clone() } else { p_act }
+                unsure = true
+            } else if w == "-s" || w == "--source" || w == "--src" {
+                wi += 1u64
+                let v4: Vec<(U128, U128)> = []
+                let v6: Vec<(U128, U128)> = []
+                let has_nm = false
+                for one in split_by(next_w, 44u8) {
+                    match parse_region_addr(one) {
+                        .Some((true, rng)) => v4.push(rng),
+                        .Some((false, rng)) => v6.push(rng),
+                        .None => has_nm = true,
+                    }
+                }
+                if has_nm { unsure = true } else { from = region_of(v4, v6) }
+            } else if w == "-p" || w == "--protocol" {
+                wi += 1u64
+                if next_w == "tcp" || next_w == "6" { proto_opt = .Some(.Tcp) }
+                else if next_w == "udp" || next_w == "17" { proto_opt = .Some(.Udp) }
+                else if next_w != "all" && next_w != "0" { other_proto = true }
+            } else if w == "--dport" || w == "--dports" || w == "--destination-port" || w == "--destination-ports" {
+                wi += 1u64
+                has_listed = true
+                listed = []
+                for p in split_by(next_w, 44u8) { listed.push(replace_all(p, ":", "-")) }
+            } else if w == "-m" || w == "--match" {
+                wi += 1u64
+                if next_w != "tcp" && next_w != "udp" && next_w != "multiport" && next_w != "comment" && next_w != "conntrack" && next_w != "state" {
+                    unsure = true
+                }
+            } else if w == "--ctstate" || w == "--state" {
+                wi += 1u64
+                about_new = next_w.contains("NEW")
+            } else if w == "-j" || w == "--jump" || w == "-g" || w == "--goto" {
+                wi += 1u64
+                action = next_w
+            } else if w == "--comment" || w == "--reject-with" || w == "--log-prefix" || w == "--log-level" {
+                wi += 1u64
+            } else if w == "!" {
+                unsure = true
+                wi += 2u64
+            } else {
+                unsure = true
+            }
+        }
+        let decides = !action.is_empty() && action != "LOG" && action != "NFLOG" && action != "MARK" && action != "CONNMARK" && action != "RETURN" && action != "TRACE" && action != "AUDIT"
+        if !decides || !about_new || other_proto || (!table.is_empty() && table != "filter") || (!chain.is_empty() && !chain.starts_with("INPUT")) {
+            continue
+        }
+        let accept = action == "ACCEPT"
+        let is_unsure = unsure || accept || (action != "DROP" && action != "REJECT")
+        let who = who_exactly(region_parts(from, f0, f1, f0, f1))
+        if is_unsure { who = who_unsure(who) }
+        let protos: Vec<Proto> = match proto_opt { .Some(p) => [p], .None => [.Tcp, .Udp] }
+        for pr in protos {
+            let fp: FwdPorts = if !has_listed {
+                .Every(.Some(pr))
+            } else {
+                let ps: Vec<Port> = []
+                let ok_all = true
+                for ls in listed {
+                    match parse_fwd_port(ls, proto_str(pr)) {
+                        .Some(.These(one)) => for p in one { ps.push(p.clone()) },
+                        _ => { ok_all = false; break },
+                    }
+                }
+                if ok_all { .These(move ps) } else { .Unknown }
+            }
+            out.push(FwdRule { accept, ports: fp, who: who.clone() })
+        }
+    }
+    out
+}
+
+pub struct FwdPolicy {
+    priority: i64,
+    name: str,
+    from: Vec<str>,
+    set: FwdSet,
+}
+
+pub fn fwd_policy(mut m: FwdMaker, name: str, all: Vec<XmlElement>) -> Result<Option<FwdPolicy>, str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+    for el in all {
+        if el.name == "disable" { return .Ok(.None) }
+    }
+    let has_host = false
+    let ingress: Vec<str> = []
+    for el in all {
+        if el.name == "egress-zone" && xml_get(el, "name") == "HOST" { has_host = true }
+        if el.name == "ingress-zone" { ingress.push(xml_get(el, "name")) }
+    }
+    if !has_host {
+        maker_leave(mut m, "The policy \"$name\", which is not about what comes in to this computer (${fwd_settings_path("policies", name)})")
+        return .Ok(.None)
+    }
+    let set = match maker_set(mut m, "In the policy \"$name\"", all) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let tgt = xml_get(all[0], "target")
+    if tgt == "ACCEPT" {
+        set.then.push(fwd_rule_everything(true))
+    } else if tgt == "REJECT" || tgt == "DROP" {
+        set.then.push(fwd_rule_everything(false))
+    } else if !tgt.is_empty() && tgt != "CONTINUE" {
+        return .Err("STOCK:the policy \"$name\" has the target $tgt")
+    }
+    let priority = std.num.parse_i64(xml_get(all[0], "priority")) catch { _ => -1i64 }
+    .Ok(.Some(FwdPolicy { priority, name: name.clone(), from: move ingress, set }))
+}
