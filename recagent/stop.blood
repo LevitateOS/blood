@@ -1,0 +1,229 @@
+/// `recagent stop` server side (root): turns AI off, kills marks & mark-spawned sessions, stops ledger units.
+namespace recagent
+
+const SUDO_RECORDS: str = "/run/sudo-rs/ts"
+const GRANTS_DIR: str = "/var/lib/recmcp/grants"
+
+fn recmcp_allows(uid: u32) -> bool needs { std.sys.Fs, AgentSys } {
+    let text = std.sys.Fs.read_text("$GRANTS_DIR/$uid.json") catch { _ => return false }
+    let c = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let uf = c.opt_field("until") catch { _ => return false }
+    let .Some(u) = uf else { return false }
+    let kind = u.kind() catch { _ => return false }
+    if kind is .Null { return true }
+    let until = u.as_u64() catch { _ => return false }
+    until > AgentSys.ra_now_secs()
+}
+
+fn cgroup_is_empty(unit: str) -> bool needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let p = "${control_group(unit)}/cgroup.events"
+    let text = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return true }
+            return true
+        },
+        _ => return true,
+    }
+    for line in text.lines() {
+        if line == "populated 0" { return true }
+    }
+    false
+}
+
+fn own_marks(uid: u32) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for slice in ["agent.slice", LOOK_SLICE] {
+        let entries = std.sys.Fs.list("/sys/fs/cgroup/$slice") catch { _ => continue }
+        for e in entries {
+            if ai_owner(e.name) == .Some(uid) {
+                out.push(e.name.clone())
+            }
+        }
+    }
+    out
+}
+
+fn sessions_of_marks(uid: u32) -> Vec<str> needs { std.sys.Fs } {
+    let pids: Vec<i64> = []
+    let ppids: Vec<i64> = []
+    let cgroups: Vec<str> = []
+    let entries = std.sys.Fs.list("/proc") catch { _ => return [] }
+    for e in entries {
+        if !is_number(e.name) { continue }
+        let pid = std.num.parse_i64(e.name) catch { _ => continue }
+        let stat = std.sys.Fs.read_text("/proc/${e.name}/stat") catch { _ => continue }
+        let cg = std.sys.Fs.read_text("/proc/${e.name}/cgroup") catch { _ => continue }
+        let .Some((_, rest)) = rsplit_once(stat, 41u8) else { continue }
+        let fields = split_ws(rest)
+        if fields.len() < 2u64 { continue }
+        let ppid = std.num.parse_i64(fields[1]) catch { _ => continue }
+        pids.push(pid)
+        ppids.push(ppid)
+        cgroups.push(move cg)
+    }
+    let out: Vec<str> = []
+    for i in 0..pids.len() {
+        let cgp = ""
+        for line in cgroups[i].lines() {
+            if strip_prefix(line, "0::/") is .Some(rest) { cgp = move rest; break }
+        }
+        if cgp.is_empty() { continue }
+        let nm = file_name(cgp)
+        if !nm.starts_with("session-") || !nm.ends_with(".scope") { continue }
+        // Walk ancestors
+        let cur = pids[i]
+        let hit = false
+        for _step in 0..pids.len() {
+            let idx_opt: Option<u64> = .None
+            for j in 0..pids.len() {
+                if pids[j] == cur { idx_opt = .Some(j); break }
+            }
+            let .Some(idx) = idx_opt else { break }
+            if mark_owner(cgroups[idx]) == .Some(uid) { hit = true; break }
+            cur = ppids[idx]
+        }
+        if hit {
+            let full = "/sys/fs/cgroup/$cgp"
+            if !str_contains(out, full) { out.push(move full) }
+        }
+    }
+    out
+}
+
+fn kill_marks(uid: u32, mut wrong: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let units = own_marks(uid)
+    let killed = true
+    for u in units {
+        std.sys.write_text("${control_group(u)}/cgroup.kill", "1") catch { e => {
+            if !(e.kind is .NotFound) { killed = false }
+        } }
+    }
+    let p1 = "agent-$uid-*.service"
+    let p2 = "look-$uid-*.service"
+    if !killed && has_systemd() {
+        let _ = systemctl(["kill", "--signal=KILL", "--", p1.clone(), p2.clone()], 15000u64)
+    }
+    if has_systemd() {
+        let _ = systemctl(["stop", "--", p1, p2], 15000u64)
+    }
+    let waited = 0u64
+    let alive: Vec<str> = []
+    while waited < 5000u64 {
+        alive.clear()
+        for u in own_marks(uid) {
+            if str_contains(units, u) && !cgroup_is_empty(u) {
+                alive.push(u.clone())
+            }
+        }
+        if alive.is_empty() { break }
+        AgentSys.ra_sleep_ms(50u32)
+        waited += 50u64
+    }
+    if !alive.is_empty() {
+        wrong.push("these did not end: ${std.text.join(alive, ", ")}")
+    }
+    let boot = record_boot() ?? ""
+    let starts = record_starts()
+    let out: Vec<str> = []
+    for u in units {
+        let prog: Option<str> = .None
+        for st in starts {
+            if st.unit == u && st.boot == boot { prog = .Some(st.program.clone()) }
+        }
+        match prog {
+            .Some(p) => out.push("${plain(p)} ($u)"),
+            .None => out.push(u.clone()),
+        }
+    }
+    out
+}
+
+pub fn stop_serve(client_fd: i32) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, AgentSys, std.mem.Arena } {
+    let _ = AgentSys.ra_set_nonblock(client_fd, 0i32)
+    let .Some(peer) = wire_peer(client_fd) else {
+        let msg = "Nothing was stopped: the request could not be read."
+        std.sys.Stdio.eprintln(msg)
+        let _ = AgentSys.ra_set_timeout_ms(client_fd, 1i32, 5000u64)
+        let _ = wire_send(client_fd, wire_frame(FRAME_REFUSED, std.bytes.of_str(msg).view_of()).view_of(), [])
+        return
+    }
+    let uid = peer.uid
+    let other = false
+    if peer.uid == 0u32 {
+        let _ = AgentSys.ra_set_timeout_ms(client_fd, 0i32, 5000u64)
+        let raw = read_all_fd(client_fd, 16u64)
+        let line = (std.text.from_utf8(raw) catch { _ => "" }).trim().clone()
+        let (uid_s, own) = match strip_suffix(line, " own") {
+            .Some(u) => (u, true),
+            .None => (line, false),
+        }
+        let parsed = std.num.parse_u64(uid_s) catch { _ => {
+            let msg = "Nothing was stopped: the request could not be read."
+            std.sys.Stdio.eprintln(msg)
+            let _ = wire_send(client_fd, wire_frame(FRAME_REFUSED, std.bytes.of_str(msg).view_of()).view_of(), [])
+            return
+        } }
+        uid = parsed.to_u32()
+        other = !own
+    }
+
+    let wrong: Vec<str> = []
+    if turn_off(uid) is .Err(err) {
+        wrong.push("that it is off could not be written to /var/lib/recagent ($err), so it can be started again")
+    }
+    let sessions = sessions_of_marks(uid)
+    let marks = kill_marks(uid, mut wrong)
+    for sess in sessions {
+        std.sys.write_text("$sess/cgroup.kill", "1") catch { e => {
+            if !(e.kind is .NotFound) { wrong.push("$sess did not end (${e.kind})") }
+        } }
+        marks.push(file_name(sess))
+    }
+    let left = ledger_stop(uid)
+    for e in left.errors { wrong.push(e.clone()) }
+    std.sys.Fs.remove("$SUDO_RECORDS/$uid") catch { e => {
+        if !(e.kind is .NotFound) {
+            wrong.push("sudo still remembers the last password (${e.kind}). To end that: sudo -k")
+        }
+    } }
+
+    let whose = whose_ai(uid, other)
+    let all_ok = wrong.is_empty() && left.left.is_empty() && left.jobs.is_empty()
+    let text = if all_ok { "$whose is stopped." } else { "$whose is not stopped completely." }
+    let allowed = recmcp_allows(uid)
+    if marks.is_empty() && left.units.is_empty() && left.left.is_empty() && left.jobs.is_empty() {
+        text.push(if allowed { " Nothing started with recagent was running." } else { " Nothing of it was running." })
+    }
+    if !marks.is_empty() { text.push("\nEnded: ${std.text.join(marks, ", ")}") }
+    if !left.units.is_empty() { text.push("\nStopped, started by it with sudo: ${std.text.join(left.units, ", ")}") }
+    let still: Vec<str> = []
+    for l in left.left { still.push(l.clone()) }
+    for j in left.jobs {
+        if j == CRONTAB_PATH {
+            still.push("root's crontab (to take out what it added: sudo crontab -e)")
+        } else {
+            still.push("$j (to remove it: sudo rm $j)")
+        }
+    }
+    if !still.is_empty() { text.push("\nStill running: ${std.text.join(still, ", ")}") }
+    if !wrong.is_empty() { text.push("\nNot done: ${std.text.join(wrong, ", ")}") }
+    if !left.again.is_empty() {
+        text.push("\nThese start again with the computer: ${std.text.join(left.again, ", ")}")
+        let off_cmd = if has_systemd() {
+            "sudo systemctl disable ${std.text.join(left.again, " ")}"
+        } else {
+            let parts: Vec<str> = []
+            for s in left.again { parts.push("sudo rc-update -a delete $s") }
+            std.text.join(parts, " && ")
+        }
+        text.push("\nTo keep them off: $off_cmd")
+    }
+    if allowed {
+        text.push("\nrecmcp still lets this account's programs change the system. ${next_step("To end that", "sudo recmcp allow none", uid, other)}")
+    }
+    text.push("\n${turn_on_again(uid, other)}")
+    std.sys.Stdio.eprintln(text)
+    let _ = AgentSys.ra_set_timeout_ms(client_fd, 1i32, 5000u64)
+    let kind = if all_ok { FRAME_STOPPED } else { FRAME_REFUSED }
+    let _ = wire_send(client_fd, wire_frame(kind, std.bytes.of_str(text).view_of()).view_of(), [])
+}

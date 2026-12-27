@@ -1,0 +1,154 @@
+/// `recagent notice`: login/desktop notification of stop state and new AI starts.
+namespace recagent
+
+const NOTICE_NAMED: u64 = 8u64
+
+fn seen_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(x) {
+        if x.starts_with("/") { return .Some("$x/recagent/seen") }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.starts_with("/") { return .Some("$h/.local/state/recagent/seen") }
+    }
+    .None
+}
+
+pub fn notify_show(lines: str, stays: bool) -> Result<bool, str> needs { std.sys.Process } {
+    let text = lines.trim().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let cmd = std.sys.command("notify-send")
+    std.sys.arg(mut cmd, "--app-name=recagent")
+    std.sys.arg(mut cmd, "--icon=dialog-information")
+    if stays {
+        std.sys.arg(mut cmd, "--expire-time=0")
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "Your AI")
+    std.sys.arg(mut cmd, text)
+    let out = std.sys.Process.run_status(cmd) catch { e => return .Err("${e.kind}") }
+    .Ok(out.status is .Code { code: 0u8 })
+}
+
+fn format_new_starts(own: Vec<RecordStart>, start_idx: u64) -> str needs { AgentSys } {
+    let keys: Vec<str> = []
+    let counts: Vec<u64> = []
+    let lasts: Vec<u64> = []
+    for i in start_idx..own.len() {
+        let st = own[i]
+        let name = plain(file_name(st.program))
+        if st.rule is .Some(r) {
+            name.push(" by the rule ${plain(r)}")
+        }
+        let found = false
+        for j in 0..keys.len() {
+            if keys[j] == name {
+                counts[j] += 1u64
+                if st.time > lasts[j] { lasts[j] = st.time }
+                found = true
+                break
+            }
+        }
+        if !found {
+            keys.push(move name)
+            counts.push(1u64)
+            lasts.push(st.time)
+        }
+    }
+    let idxs: Vec<u64> = []
+    for j in 0..keys.len() { idxs.push(j) }
+    idxs.sort_by { a, b => {
+        if lasts[a] > lasts[b] { .Less } else if lasts[a] < lasts[b] { .Greater } else { .Equal }
+    } }
+    let text = ""
+    let shown = if idxs.len() > NOTICE_NAMED { NOTICE_NAMED } else { idxs.len() }
+    for k in 0..shown {
+        let j = idxs[k]
+        let c = counts[j]
+        let times = if c == 1u64 { "at" } else { "$c times, last at" }
+        text.push("Started as your AI: ${keys[j]}, $times ${local_time(lasts[j])}\n")
+    }
+    if idxs.len() > NOTICE_NAMED {
+        text.push("Started as your AI: ${idxs.len() - NOTICE_NAMED} other programs\n")
+    }
+    text
+}
+
+pub fn notice_cmd(uid: u32, desktop: bool, starts_only: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, AgentSys, std.mem.Arena } {
+    if uid == 0u32 || in_own_mark() { return true }
+    let _ = AgentSys.ra_alarm(if desktop { 30u32 } else { 2u32 })
+    let stopped: Option<str> = if starts_only { .None } else { power_refusal(uid, false) }
+    let stays = stopped is .Some(_)
+    let text = match stopped {
+        .Some(why) => "$why\n",
+        .None => "",
+    }
+    let own: Vec<RecordStart> = []
+    for st in record_starts() {
+        if st.uid == uid { own.push(st.clone()) }
+    }
+    let save_info: Option<(str, u64, str, u64)> = .None
+    if seen_path() is .Some(sp) {
+        let start_idx = 0u64
+        let raw_seen = std.sys.Fs.read_text(sp) catch { _ => "" }
+        if !raw_seen.is_empty() {
+            let c = std.json.Cursor.new(std.bytes.of_str(raw_seen).view_of())
+            let s_time = c.opt_u64("time") catch { _ => .None }
+            let s_boot = c.opt_str("boot") catch { _ => .None }
+            let s_n = c.opt_u64("n") catch { _ => .None }
+            let got_all = s_time is .Some(_) && s_boot is .Some(_) && s_n is .Some(_)
+            if got_all {
+                let st_t = s_time ?? 0u64
+                let st_b = s_boot ?? ""
+                let st_n = s_n ?? 0u64
+                let matched = false
+                for i in 0..own.len() {
+                    if own[i].boot == st_b && own[i].n == st_n {
+                        start_idx = i + 1u64
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    start_idx = own.len()
+                    for i in 0..own.len() {
+                        if own[i].time > st_t {
+                            start_idx = i
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if start_idx < own.len() {
+            text.push(format_new_starts(own, start_idx))
+            let last = own[own.len() - 1u64]
+            save_info = .Some((sp, last.time, last.boot.clone(), last.n))
+        }
+    }
+
+    if !text.is_empty() {
+        if desktop {
+            let ok = false
+            while !ok {
+                match notify_show(text, stays) {
+                    .Ok(true) => { ok = true },
+                    .Ok(false) => AgentSys.ra_sleep_ms(500u32),
+                    .Err(_) => return false,
+                }
+            }
+        } else {
+            print_out(text)
+        }
+    }
+
+    if save_info is .Some((file, last_t, last_b, last_n)) {
+        std.sys.Fs.make_dir_all(parent_dir(file)) catch { _ => return false }
+        let draft = "$file.new"
+        let b = std.bytes.Bytes.with_capacity(96u64)
+        b.push_str("{\"time\":$last_t,\"boot\":")
+        std.json.push_str(mut b, last_b)
+        b.push_str(",\"n\":$last_n}")
+        if !write_file_mode(draft, b.view_of(), 420u32) { return false }
+        std.sys.Fs.rename(draft, file) catch { _ => return false }
+    }
+    true
+}

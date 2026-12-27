@@ -1,0 +1,195 @@
+/// Mark, account, group, namespace, and Yama ptrace_scope checks.
+namespace recagent
+
+pub const ADMIN_GROUP: str = "wheel"
+pub const MARK_GROUP: str = "agentmark"
+pub const SLICE: str = "/agent.slice/"
+pub const LOOK_SLICE: str = "agentlook.slice"
+const PTRACE_SCOPE: str = "/proc/sys/kernel/yama/ptrace_scope"
+
+pub struct Account {
+    name: str,
+    group: u32,
+    home: str,
+    shell: str,
+}
+
+pub fn ptrace_is_limited() -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(PTRACE_SCOPE) catch { _ => return false }
+    let t = text.trim()
+    if !is_number(t) { return false }
+    let scope = std.num.parse_u64(t) catch { _ => return false }
+    scope >= 1u64
+}
+
+pub fn group_id(name: str) -> Option<u32> needs { AgentSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(name) else { return .None }
+    let gid = AgentSys.ra_getgrnam_gid(cs)
+    if gid < 0i32 { .None } else { .Some(gid.to_u32()) }
+}
+
+pub fn account(uid: u32) -> Option<Account> needs { AgentSys } {
+    let buf = [0u8; 4096]
+    let n = AgentSys.ra_getpwuid_pack(uid, mut buf, 4096u64)
+    if n <= 0i32 { return .None }
+    let s = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { _ => return .None }
+    let lines = s.lines()
+    if lines.len() < 4u64 { return .None }
+    let gid = std.num.parse_u64(lines[1]) catch { _ => return .None }
+    .Some(Account { name: lines[0].clone(), group: gid.to_u32(), home: lines[2].clone(), shell: lines[3].clone() })
+}
+
+pub fn account_id(name: str) -> Option<u32> needs { AgentSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(name) else { return .None }
+    let uid = AgentSys.ra_getpwnam_uid(cs)
+    if uid < 0i32 { .None } else { .Some(uid.to_u32()) }
+}
+
+pub fn account_name(uid: u32) -> str needs { AgentSys } {
+    match account(uid) {
+        .Some(a) => a.name,
+        .None => "$uid",
+    }
+}
+
+pub fn groups_of(name: str, primary: u32) -> Option<Vec<u32>> needs { AgentSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(name) else { return .None }
+    let buf = [0u32; 256]
+    let n = AgentSys.ra_getgrouplist_pack(cs, primary, mut buf, 256i32)
+    if n < 0i32 { return .None }
+    let out: Vec<u32> = []
+    for i in 0..n.to_u64() {
+        out.push(buf[i])
+    }
+    .Some(move out)
+}
+
+pub fn is_admin(uid: u32) -> bool needs { AgentSys, std.mem.Arena } {
+    let .Some(acc) = account(uid) else { return false }
+    let .Some(admin_gid) = group_id(ADMIN_GROUP) else { return false }
+    let .Some(gs) = groups_of(acc.name, acc.group) else { return false }
+    for g in gs {
+        if g == admin_gid { return true }
+    }
+    false
+}
+
+pub fn read_link_as_its_owner(link: str) -> Option<str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let direct = std.sys.Fs.read_link(link) catch { _ => "" }
+    if !direct.is_empty() { return .Some(move direct) }
+    if !is_container() || AgentSys.ra_geteuid() != 0u32 {
+        return .None
+    }
+    // Walk up looking for "status" file to discover owner uid/gid.
+    let dir = parent_dir(link)
+    loop (cur: str = dir) {
+        let status_p = "$cur/status"
+        if path_is_file(status_p) {
+            let .Some(cs) = cstr_of(status_p) else { break .None }
+            let ouid = AgentSys.ra_stat_uid(cs)
+            let ogid = AgentSys.ra_stat_gid(cs)
+            if ouid < 0i32 || ogid < 0i32 { break .None }
+            let prev_g = AgentSys.ra_setfsgid(ogid.to_u32())
+            let prev_u = AgentSys.ra_setfsuid(ouid.to_u32())
+            let res = std.sys.Fs.read_link(link) catch { _ => "" }
+            let _ = AgentSys.ra_setfsuid(prev_u.to_u32())
+            let _ = AgentSys.ra_setfsgid(prev_g.to_u32())
+            break if res.is_empty() { .None } else { .Some(move res) }
+        }
+        if cur == "/" || cur == "." { break .None }
+        continue(parent_dir(cur))
+    }
+}
+
+pub fn same_namespace(process: str, kind: str) -> bool needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let .Some(own) = read_link_as_its_owner("/proc/$process/ns/$kind") else { return false }
+    let .Some(first) = read_link_as_its_owner("/proc/1/ns/$kind") else { return false }
+    own == first
+}
+
+fn parse_owner_prefix(unit: str, prefix: str) -> Option<u32> {
+    let .Some(a) = strip_prefix(unit, prefix) else { return .None }
+    let .Some(b) = strip_suffix(a, ".service") else { return .None }
+    let .Some((uid_s, num_s)) = split_once(b, 45u8) else { return .None } // '-'
+    if !is_number(uid_s) || !is_number(num_s) { return .None }
+    let uid = std.num.parse_u64(uid_s) catch { _ => return .None }
+    if uid == 0u64 || uid > 4294967295u64 { .None } else { .Some(uid.to_u32()) }
+}
+
+pub fn unit_owner(unit: str) -> Option<u32> {
+    parse_owner_prefix(unit, "agent-")
+}
+
+pub fn ai_owner(unit: str) -> Option<u32> {
+    match unit_owner(unit) {
+        .Some(u) => .Some(u),
+        .None => parse_owner_prefix(unit, "look-"),
+    }
+}
+
+pub fn mark_owner(cgroups: str) -> Option<u32> {
+    let found: Option<str> = .None
+    for line in cgroups.lines() {
+        if strip_prefix(line, "0::") is .Some(p) {
+            if found is .Some(_) { return .None }
+            found = .Some(move p)
+        }
+    }
+    let .Some(path) = found else { return .None }
+    let .Some(rest) = strip_prefix(path, SLICE) else { return .None }
+    unit_owner(rest)
+}
+
+pub fn control_group(unit: str) -> str {
+    let slice = if unit.starts_with("look-") { LOOK_SLICE } else { "agent.slice" }
+    "/sys/fs/cgroup/$slice/$unit"
+}
+
+pub fn in_own_mark() -> bool needs { std.sys.Fs, AgentSys } {
+    let uid = AgentSys.ra_getuid()
+    let cgroups = std.sys.Fs.read_text("/proc/self/cgroup") catch { _ => return false }
+    match mark_owner(cgroups) {
+        .Some(owner) => owner == uid,
+        .None => false,
+    }
+}
+
+pub fn is_looking() -> bool needs { std.sys.Fs } {
+    let cgroups = std.sys.Fs.read_text("/proc/self/cgroup") catch { _ => return false }
+    for line in cgroups.lines() {
+        if strip_prefix(line, "0::/") is .Some(p) {
+            if strip_prefix(p, LOOK_SLICE) is .Some(rest) {
+                if rest.starts_with("/") { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn born(pid: i32) -> Option<u64> needs { std.sys.Fs } {
+    let about = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => return .None }
+    let .Some((_, rest)) = rsplit_once(about, 41u8) else { return .None } // ')'
+    let fields = split_ws(rest)
+    if fields.len() <= 19u64 { return .None }
+    let v = std.num.parse_u64(fields[19]) catch { _ => return .None }
+    .Some(v)
+}
+
+pub fn next_step(purpose: str, command: str, uid: u32, other: bool) -> str needs { AgentSys, std.mem.Arena } {
+    let cmd = typed(command)
+    if is_container() {
+        return "$purpose: $cmd"
+    }
+    let is_sudo = cmd.starts_with("sudo ") || cmd.starts_with("doas ")
+    if !other && (!is_sudo || is_admin(uid)) {
+        return "$purpose: $cmd"
+    }
+    let named = if is_sudo { cmd.clone() } else { "sudo $cmd" }
+    if cmd.contains(" recmcp ") {
+        named.push(" --account ${account_name(uid)}")
+    } else if !cmd.starts_with("sudo journalctl ") && !cmd.starts_with("sudo grep ") {
+        named.push(" --user ${account_name(uid)}")
+    }
+    let who = if other { "" } else { ", an administrator runs" }
+    "$purpose$who: $named"
+}

@@ -1,0 +1,157 @@
+/// The walls of `look` without systemd (mounts, capabilities, seccomp, Landlock, BPF loopback).
+namespace recagent
+
+const MS_RDONLY: u64 = 1u64
+const MS_NOSUID: u64 = 2u64
+const MS_NODEV: u64 = 4u64
+const MS_NOEXEC: u64 = 8u64
+const LOCKED_MOUNT: u64 = MS_NOSUID | MS_NODEV
+
+fn mount_tmpfs_checked(at: str, flags: u64, opts: str) -> Result<(), str> needs { AgentSys, std.mem.Arena } {
+    let .Some(c_at) = cstr_of(at) else { return .Err("invalid path: $at") }
+    let .Some(c_opts) = cstr_of(opts) else { return .Err("invalid options: $opts") }
+    if AgentSys.ra_mount_tmpfs(c_at, flags, c_opts) < 0i32 {
+        return .Err("$at: ${errno_text(AgentSys.ra_errno())}")
+    }
+    .Ok(())
+}
+
+pub fn walls_build(acc: Account, uid: u32) -> Result<(), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    if AgentSys.ra_mount_private_root() < 0i32 {
+        return .Err("mount private /: ${errno_text(AgentSys.ra_errno())}")
+    }
+    if AgentSys.ra_mount_setattr_ro_root() < 0i32 {
+        return .Err("mount_setattr rdonly /: ${errno_text(AgentSys.ra_errno())}")
+    }
+    let devices = ["null", "zero", "full", "random", "urandom", "tty"]
+    let dev_fds: Vec<i32> = []
+    for d in devices {
+        let p = "/dev/$d"
+        let .Some(cp) = cstr_of(p) else { return .Err("invalid device path: $p") }
+        let fd = AgentSys.ra_open_tree_clone(cp)
+        dev_fds.push(fd)
+    }
+
+    let resolv_pair: Option<(str, i32)> = .None
+    let resolv_real = std.sys.Fs.resolve("/etc/resolv.conf") catch { _ => "" }
+    if resolv_real.starts_with("/run") {
+        if cstr_of(resolv_real) is .Some(cr) {
+            let rfd = AgentSys.ra_open_tree_clone(cr)
+            if rfd >= 0i32 {
+                resolv_pair = .Some((resolv_real, rfd))
+            }
+        }
+    }
+
+    mount_tmpfs_checked("/dev", MS_NOSUID | MS_NOEXEC, "mode=0755,size=64k")?
+    for i in 0..devices.len() {
+        let node = "/dev/${devices[i]}"
+        let dfd = dev_fds[i]
+        if dfd < 0i32 { return .Err("open_tree $node failed") }
+        let _ = write_file_mode(node, [], 420u32)
+        let .Some(cn) = cstr_of(node) else { return .Err("invalid path: $node") }
+        if AgentSys.ra_move_mount_empty(dfd, cn) < 0i32 {
+            let _ = AgentSys.ra_close(dfd)
+            return .Err("move_mount $node: ${errno_text(AgentSys.ra_errno())}")
+        }
+        let _ = AgentSys.ra_close(dfd)
+    }
+    std.sys.Fs.symlink("/proc/self/fd", "/dev/fd") catch { _ => () }
+    std.sys.Fs.symlink("/proc/self/fd/0", "/dev/stdin") catch { _ => () }
+    std.sys.Fs.symlink("/proc/self/fd/1", "/dev/stdout") catch { _ => () }
+    std.sys.Fs.symlink("/proc/self/fd/2", "/dev/stderr") catch { _ => () }
+    std.sys.Fs.create_dir("/dev/shm") catch { _ => () }
+    for place in ["/dev/shm", "/tmp", "/var/tmp"] {
+        mount_tmpfs_checked(place, LOCKED_MOUNT, "mode=1777")?
+    }
+    mount_tmpfs_checked("/run", LOCKED_MOUNT, "mode=0755")?
+    if resolv_pair is .Some((rf, rfd)) {
+        std.sys.Fs.make_dir_all(parent_dir(rf)) catch { _ => () }
+        let _ = write_file_mode(rf, [], 420u32)
+        if cstr_of(rf) is .Some(crf) {
+            let _ = AgentSys.ra_move_mount_empty(rfd, crf)
+        }
+        let _ = AgentSys.ra_close(rfd)
+    }
+    std.sys.Fs.create_dir("/run/agent") catch { _ => () }
+    mount_tmpfs_checked("/run/agent", LOCKED_MOUNT, "mode=0700,uid=$uid,gid=${acc.group}")?
+
+    let keys = "${acc.home}/.ssh"
+    if path_is_dir(keys) {
+        mount_tmpfs_checked(keys, LOCKED_MOUNT | MS_RDONLY, "mode=0000")?
+    } else if path_exists(keys) {
+        if cstr_of("/dev/null") is .Some(cn) {
+            let nfd = AgentSys.ra_open_tree_clone(cn)
+            if nfd >= 0i32 {
+                if cstr_of(keys) is .Some(ck) {
+                    let _ = AgentSys.ra_move_mount_empty(nfd, ck)
+                }
+                let _ = AgentSys.ra_close(nfd)
+            }
+        }
+    }
+
+    if !is_container() {
+        if cstr_of("/proc") is .Some(cp) {
+            if AgentSys.ra_mount_proc(cp, LOCKED_MOUNT | MS_NOEXEC) < 0i32 {
+                return .Err("mount /proc: ${errno_text(AgentSys.ra_errno())}")
+            }
+        }
+    }
+    if cstr_of("/") is .Some(cr) {
+        let _ = AgentSys.ra_chdir(cr)
+    }
+    .Ok(())
+}
+
+pub fn walls_drop_capabilities() -> Result<(), str> needs { AgentSys } {
+    if AgentSys.ra_drop_capabilities() < 0i32 {
+        return .Err("drop_capabilities: ${errno_text(AgentSys.ra_errno())}")
+    }
+    .Ok(())
+}
+
+pub fn walls_close_calls(scoped: bool) -> Result<(), str> needs { AgentSys } {
+    if AgentSys.ra_prctl_no_new_privs() < 0i32 {
+        return .Err("PR_SET_NO_NEW_PRIVS: ${errno_text(AgentSys.ra_errno())}")
+    }
+    if scoped {
+        if AgentSys.ra_landlock_restrict() < 0i32 {
+            return .Err("the computer's Linux is older than 6.12 or has no Landlock, which `look` needs in a container")
+        }
+    }
+    if AgentSys.ra_install_look_seccomp() < 0i32 {
+        return .Err("seccomp: ${errno_text(AgentSys.ra_errno())}")
+    }
+    .Ok(())
+}
+
+pub fn walls_close_loopback(group_dir: str) -> Result<(), str> needs { AgentSys, std.mem.Arena } {
+    let .Some(cg) = cstr_of(group_dir) else { return .Err("invalid cgroup path: $group_dir") }
+    if AgentSys.ra_close_loopback(cg) < 0i32 {
+        return .Err("bpf loopback block: ${errno_text(AgentSys.ra_errno())}")
+    }
+    .Ok(())
+}
+
+pub fn walls_is_kept_from(other_pid: i32) -> bool needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let sig = AgentSys.ra_kill(other_pid, 0i32)
+    if sig == 0i32 || AgentSys.ra_errno() != EPERM { return false }
+    let env_ok = match std.sys.Fs.read("/proc/$other_pid/environ") catch { _ => [] } {
+        v => v.is_empty(),
+    }
+    let mem_ok = try {
+        let fd = std.sys.Fs.open("/proc/$other_pid/mem", .Read)?
+        std.sys.Fs.close(move fd) catch { _ => () }
+        false
+    } catch { _ => true }
+    let root_err = try {
+        let _ = std.sys.Fs.list("/proc/$other_pid/root")?
+        false
+    } catch { _ => true }
+    let fd0_err = try {
+        let _ = std.sys.Fs.read_link("/proc/$other_pid/fd/0")?
+        false
+    } catch { _ => true }
+    env_ok && mem_ok && root_err && fd0_err
+}

@@ -1,0 +1,168 @@
+/// recagent-start: first process inside a mark (or --look, --find, --ended).
+namespace recagent
+
+fn signal_number(name: str) -> Option<u8> {
+    let names = [
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+        "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+        "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+    ]
+    for i in 0..names.len() {
+        if names[i] == name { return .Some((i + 1u64).to_u8()) }
+    }
+    let .Some(rest) = strip_prefix(name, "RTMIN") else { return .None }
+    let above: u64 = if rest.is_empty() {
+        0u64
+    } else {
+        let .Some(num) = strip_prefix(rest, "+") else { return .None }
+        std.num.parse_u64(num) catch { _ => return .None }
+    }
+    let sig = above + 34u64
+    if sig <= 64u64 { .Some(sig.to_u8()) } else { .None }
+}
+
+fn ended(file: str) -> Result<(), str> needs { std.sys.Env, AgentSys, std.mem.Arena } {
+    let code = std.sys.Env.var("EXIT_CODE") ?? ""
+    let status = std.sys.Env.var("EXIT_STATUS") ?? ""
+    let num: Option<u8> = match code {
+        "exited" => {
+            let v = std.num.parse_u64(status) catch { _ => 256u64 }
+            if v <= 255u64 { .Some(v.to_u8()) } else { .None }
+        },
+        "killed" | "dumped" => match signal_number(status) {
+            .Some(s) => .Some((128u16 + s.to_u16()).to_u8()),
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let .Some(n) = num else { return .Err("systemd says \"$code\" \"$status\"") }
+    if !write_file_mode(file, std.bytes.of_str("$n").view_of(), 0o600u32) {
+        return .Err("could not write $file")
+    }
+    .Ok(())
+}
+
+fn find_program(program: str) needs { std.sys.Env, std.sys.Stdio, AgentSys, std.mem.Arena } {
+    let env: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(p) {
+        env.push("PATH=$p")
+    }
+    if !is_there(program, env) {
+        println_out("missing")
+    }
+}
+
+fn read_request_fd(fd: i32) -> Result<(WireHeader, WireRequest), str> needs { AgentSys } {
+    let .Some(hb) = read_exact_fd(fd, HEADER_LEN) else { return .Err("short header") }
+    let .Some(header) = parse_header(hb.view_of()) else { return .Err("bad header") }
+    let .Some(payload) = read_exact_fd(fd, header.length) else { return .Err("short payload") }
+    let .Some(req) = parse_request(header, payload.view_of()) else { return .Err("bad request") }
+    .Ok((header, req))
+}
+
+fn take_terminal(stream: i32) -> Result<(), str> needs { AgentSys } {
+    if AgentSys.ra_getsid(0i32) != AgentSys.ra_getpid() {
+        return .Err("this process does not lead a session")
+    }
+    if AgentSys.ra_set_ctty(stream) < 0i32 {
+        return .Err(errno_text(AgentSys.ra_errno()))
+    }
+    .Ok(())
+}
+
+fn prepare_request(header: WireHeader, move req: WireRequest) -> Result<WireRequest, str> needs { AgentSys, std.mem.Arena } {
+    if header.has_term() {
+        let stream: i32 = if header.term0 { 0i32 } else if header.term1 { 1i32 } else { 2i32 }
+        match take_terminal(stream) {
+            .Ok(()) => (),
+            .Err(e) => return .Err("the new terminal could not be taken: $e"),
+        }
+    }
+    if AgentSys.ra_close_range_from_3() < 0i32 {
+        return .Err("the other open files could not be closed: ${errno_text(AgentSys.ra_errno())}")
+    }
+    let .Some(folder_cs) = cstr_of(req.folder) else { return .Err("the folder ${req.folder}: invalid path") }
+    if AgentSys.ra_chdir(folder_cs) < 0i32 {
+        return .Err("the folder ${req.folder}: ${errno_text(AgentSys.ra_errno())}")
+    }
+    let _ = AgentSys.ra_umask(header.umask)
+    AgentSys.ra_default_signals()
+    .Ok(req)
+}
+
+fn become_it(move res: Result<WireRequest, str>) -> (u8, str) needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    match res {
+        .Ok(req) => match power_refusal(AgentSys.ra_getuid(), false) {
+            .Some(why) => (NOT_STARTED, why),
+            .None => become_program(req.args, req.env),
+        },
+        .Err(why) => (126u8, why.clone()),
+    }
+}
+
+fn start_mark(unit: str) -> (u8, str) needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let .Some(path_cs) = cstr_of("$HANDOVER/$unit") else { return (126u8, "the launcher's request could not be read: invalid path") }
+    let fd = AgentSys.ra_open(path_cs, O_RDONLY | O_CLOEXEC, 0u32)
+    if fd < 0i32 {
+        return (126u8, "the launcher's request could not be read: ${errno_text(AgentSys.ra_errno())}")
+    }
+    let parsed = read_request_fd(fd)
+    let _ = AgentSys.ra_close(fd)
+    match parsed {
+        .Ok((h, r)) => become_it(prepare_request(h, move r)),
+        .Err(e) => (126u8, "the launcher's request could not be read: $e"),
+    }
+}
+
+fn start_look(agent_name: str, other_opt: Option<i32>) -> (u8, str) needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let .Some(acc) = account(AgentSys.ra_getuid()) else {
+        return (NOT_STARTED, "this account does not exist")
+    }
+    if look_check(acc.home, other_opt) is .Err(why) {
+        return (NOT_STARTED, "the walls of `look` do not hold on this system ($why), so nothing was started")
+    }
+    let parsed = read_request_fd(0i32)
+    let (h, req) = match parsed {
+        .Ok(pair) => pair,
+        .Err(e) => return (126u8, "the watcher's request could not be read: $e"),
+    }
+    if find_agent(agent_name) is .Some(ag) {
+        if ag.copy is .Some(copy) {
+            match look_private_copy(acc.home, copy) {
+                .Ok(env_entry) => req.env.push(move env_entry),
+                .Err(e) => return (126u8, "the private copy of the folder of $agent_name could not be made: $e"),
+            }
+        }
+    }
+    become_it(prepare_request(h, move req))
+}
+
+pub fn run_start_main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, AgentSys, std.mem.Arena } {
+    let args = std.os.args()
+    let (code, why): (u8, str) = match args.len() {
+        1u64 if args[0] == "--version" => {
+            println_out("recagent-start $VERSION")
+            return 0u8
+        },
+        2u64 if args[0] == "--ended" => match ended(args[1]) {
+            .Ok(()) => return 0u8,
+            .Err(e) => (1u8, "how the program ended could not be written down: $e"),
+        },
+        2u64 if args[0] == "--find" => {
+            find_program(args[1])
+            return 0u8
+        },
+        2u64 if args[0] == "--look" => start_look(args[1], .None),
+        3u64 if args[0] == "--look" => {
+            let other_res: Option<i32> = try { .Some((std.num.parse_i64(args[2])?).to_i32()) } catch { _ => .None }
+            match other_res {
+                .Some(other) => start_look(args[1], .Some(other)),
+                .None => (NOT_STARTED, "the walls could not be tried"),
+            }
+        },
+        1u64 => start_mark(args[0]),
+        _ => (126u8, "the launcher starts this program. The command is `recagent run`"),
+    }
+    say(why)
+    code
+}

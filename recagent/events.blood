@@ -1,0 +1,180 @@
+/// Event parsing and strict validation for `recmcp events` lines.
+namespace recagent
+
+pub const EVENT_KINDS_HELP: str = "service_failed, disk_nearly_full, release_available, root_fell_back"
+
+@derive(Copy, Eq)
+pub enum EventKind {
+    ServiceFailed,
+    RootFellBack,
+    ReleaseAvailable,
+    DiskNearlyFull,
+}
+
+pub fn EventKind.as_str(k: EventKind) -> str {
+    match k {
+        .ServiceFailed => "service_failed",
+        .RootFellBack => "root_fell_back",
+        .ReleaseAvailable => "release_available",
+        .DiskNearlyFull => "disk_nearly_full",
+    }
+}
+
+pub fn parse_event_kind(s: str) -> Option<EventKind> {
+    match s {
+        "service_failed" => .Some(.ServiceFailed),
+        "root_fell_back" => .Some(.RootFellBack),
+        "release_available" => .Some(.ReleaseAvailable),
+        "disk_nearly_full" => .Some(.DiskNearlyFull),
+        _ => .None,
+    }
+}
+
+pub fn only_chars(text: str, most: u64, extra: str) -> bool {
+    if text.is_empty() || text.len() > most { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_ascii_alnum(b) { continue }
+        let hit = false
+        for j in 0..extra.len() {
+            if extra.byte(j) == b { hit = true; break }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+pub fn valid_service_name(name: str) -> Option<str> needs { AgentSys, std.mem.Arena } {
+    if !only_chars(name, 256u64, "@._:-+\\") || name.starts_with("-") { return .None }
+    if !has_systemd() {
+        let stripped = strip_suffix(name, ".service") ?? name.clone()
+        if stripped.is_empty() || stripped.starts_with("-") { return .None }
+        return .Some(move stripped)
+    }
+    if name.ends_with(".service") { .Some(name.clone()) } else { .Some("$name.service") }
+}
+
+pub fn valid_mount_path(path: str) -> bool {
+    path.starts_with("/") && only_chars(path, 256u64, "/._-+@:")
+}
+
+pub struct Event {
+    kind: EventKind,
+    held: bool,
+    own: bool,
+    at: u64,
+    subject: Option<str>,
+    key: str,
+    words: str,
+    json_line: str,
+}
+
+pub fn parse_event_line(line: str) -> Option<Event> needs { AgentSys, std.mem.Arena } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let k = c.kind() catch { _ => return .None }
+    if !(k is .Object) { return .None }
+    let ev_s = (c.opt_str("event") catch { _ => return .None }) ?? { return .None }
+    let .Some(kind) = parse_event_kind(ev_s) else { return .None }
+    let at = (c.opt_u64("at") catch { _ => return .None }) ?? { return .None }
+    let held = (c.opt_bool("held") catch { _ => .None }) ?? false
+    let .Some(data) = (c.opt_field("data") catch { _ => return .None }) else { return .None }
+    let kind_s = kind.as_str()
+
+    match kind {
+        .ServiceFailed => {
+            let raw_svc = (data.opt_str("service") catch { _ => return .None }) ?? { return .None }
+            let .Some(svc) = valid_service_name(raw_svc) else { return .None }
+            let result = (data.opt_str("result") catch { _ => return .None }) ?? { return .None }
+            if !only_chars(result, 40u64, "-") { return .None }
+            let failed_at = (data.opt_str("failed_at") catch { _ => return .None }) ?? { return .None }
+            if !only_chars(failed_at, 40u64, ":.+-") { return .None }
+            let jb = std.bytes.Bytes.with_capacity(128u64)
+            jb.push_str("{\"event\":\"$kind_s\",\"at\":$at,\"data\":{\"service\":")
+            std.json.push_str(mut jb, svc)
+            jb.push_str(",\"result\":")
+            std.json.push_str(mut jb, result)
+            jb.push_str(",\"failed_at\":")
+            std.json.push_str(mut jb, failed_at)
+            jb.push_str("}}")
+            let own = (ai_owner(svc) is .Some(_)) || svc.starts_with("recagent")
+            .Some(Event { kind, held, own, at, subject: .Some(svc.clone()), key: "\"$kind_s\" $svc", words: "$svc failed ($result)", json_line: jb.to_str() catch { _ => "" } })
+        },
+        .RootFellBack => {
+            let root = (data.opt_str("root") catch { _ => return .None }) ?? { return .None }
+            if root != "A" && root != "B" { return .None }
+            let back_to = data.opt_str("back_to") catch { _ => return .None }
+            if back_to is .Some(bt) {
+                if bt != "A" && bt != "B" { return .None }
+            }
+            let how = (data.opt_str("how") catch { _ => return .None }) ?? { return .None }
+            if how != "restarted" && how != "next_start" { return .None }
+            let found_at = (data.opt_str("found_at") catch { _ => return .None }) ?? { return .None }
+            if !only_chars(found_at, 40u64, ":.+-") { return .None }
+            let jb = std.bytes.Bytes.with_capacity(128u64)
+            jb.push_str("{\"event\":\"$kind_s\",\"at\":$at,\"data\":{\"root\":\"$root\"")
+            if back_to is .Some(bt) {
+                jb.push_str(",\"back_to\":\"$bt\"")
+            }
+            jb.push_str(",\"how\":\"$how\",\"found_at\":\"$found_at\"}}")
+            .Some(Event { kind, held, own: false, at, subject: .None, key: "\"$kind_s\" $found_at", words: "root $root did not start well", json_line: jb.to_str() catch { _ => "" } })
+        },
+        .ReleaseAvailable => {
+            let ver = (data.opt_str("version") catch { _ => return .None }) ?? { return .None }
+            if !only_chars(ver, 64u64, ".+_-~") { return .None }
+            let serial = (data.opt_u64("serial") catch { _ => return .None }) ?? { return .None }
+            let installed = (data.opt_u64("installed_serial") catch { _ => return .None }) ?? { return .None }
+            let checked_at = data.opt_str("checked_at") catch { _ => return .None }
+            if checked_at is .Some(ca) {
+                if !only_chars(ca, 40u64, ":.+-") { return .None }
+            }
+            let jb = std.bytes.Bytes.with_capacity(128u64)
+            jb.push_str("{\"event\":\"$kind_s\",\"at\":$at,\"data\":{\"version\":")
+            std.json.push_str(mut jb, ver)
+            jb.push_str(",\"serial\":$serial,\"installed_serial\":$installed")
+            if checked_at is .Some(ca) {
+                jb.push_str(",\"checked_at\":")
+                std.json.push_str(mut jb, ca)
+            }
+            jb.push_str("}}")
+            .Some(Event { kind, held, own: false, at, subject: .None, key: "\"$kind_s\" $serial", words: "release $ver is available", json_line: jb.to_str() catch { _ => "" } })
+        },
+        .DiskNearlyFull => {
+            let mount = (data.opt_str("mount") catch { _ => return .None }) ?? { return .None }
+            if !valid_mount_path(mount) { return .None }
+            let pct = (data.opt_u64("percent") catch { _ => return .None }) ?? { return .None }
+            if pct > 100u64 { return .None }
+            let size_b = (data.opt_u64("size_bytes") catch { _ => return .None }) ?? { return .None }
+            let free_b = (data.opt_u64("free_bytes") catch { _ => return .None }) ?? { return .None }
+            let jb = std.bytes.Bytes.with_capacity(128u64)
+            jb.push_str("{\"event\":\"$kind_s\",\"at\":$at,\"data\":{\"mount\":")
+            std.json.push_str(mut jb, mount)
+            jb.push_str(",\"percent\":$pct,\"size_bytes\":$size_b,\"free_bytes\":$free_b}}")
+            .Some(Event { kind, held, own: false, at, subject: .Some(mount.clone()), key: "\"$kind_s\" $mount", words: "the disk at $mount is $pct% full", json_line: jb.to_str() catch { _ => "" } })
+        },
+    }
+}
+
+pub fn made_up_event(kind: EventKind, subject: Option<str>, at: u64) -> Option<Event> needs { AgentSys, std.mem.Arena } {
+    let when = "1970-01-01T00:00:00Z"
+    let ks = kind.as_str()
+    let data = match kind {
+        .ServiceFailed => {
+            let s = subject ?? "example.service"
+            "{\"service\":\"$s\",\"result\":\"exit-code\",\"failed_at\":\"$when\"}"
+        },
+        .RootFellBack => "{\"root\":\"B\",\"back_to\":\"A\",\"how\":\"restarted\",\"found_at\":\"$when\"}",
+        .ReleaseAvailable => "{\"version\":\"0.0\",\"serial\":0,\"installed_serial\":0}",
+        .DiskNearlyFull => {
+            let m = subject ?? "/"
+            "{\"mount\":\"$m\",\"percent\":91,\"size_bytes\":100,\"free_bytes\":9}"
+        },
+    }
+    let raw = "{\"event\":\"$ks\",\"at\":$at,\"data\":$data}"
+    let .Some(ev) = parse_event_line(raw) else { return .None }
+    let j = ev.json_line
+    if j.ends_with("}") {
+        ev.json_line = "${j[0..j.len() - 1u64]},\"only_a_try\":true}"
+    }
+    ev.words = "a try"
+    .Some(move ev)
+}

@@ -1,0 +1,170 @@
+/// `recagent list`: running AIs from systemd or cgroups, paired with the record.
+namespace recagent
+
+struct RunningMark {
+    unit: str,
+    uid: u32,
+    account: str,
+    program: Option<str>,
+    since: Option<u64>,
+    rule: Option<str>,
+    may: May,
+}
+
+fn running_units(uid_opt: Option<u32>) -> Vec<(str, Option<u64>)> needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    if has_systemd() {
+        let whose = match uid_opt {
+            .Some(u) => "$u-*",
+            .None => "*",
+        }
+        let shown = systemctl_show("Id,Slice,ActiveState,ActiveEnterTimestamp", ["agent-$whose.service", "look-$whose.service"])
+        let out: Vec<(str, Option<u64>)> = []
+        for u in shown {
+            let sl = prop_of(u, "Slice")
+            if (sl == "agent.slice" || sl == LOOK_SLICE) && unit_is_running(u) {
+                let ts = prop_of(u, "ActiveEnterTimestamp")
+                let entered: Option<u64> = match strip_prefix(ts, "@") {
+                    .Some(digits) => {
+                        let parsed = std.num.parse_u64(digits) catch { _ => 0u64 }
+                        if parsed > 0u64 { .Some(parsed) } else { .None }
+                    },
+                    .None => .None,
+                }
+                out.push((prop_of(u, "Id"), entered))
+            }
+        }
+        return out
+    }
+    let out: Vec<(str, Option<u64>)> = []
+    for slice in ["agent.slice", LOOK_SLICE] {
+        let entries = std.sys.Fs.list("/sys/fs/cgroup/$slice") catch { _ => continue }
+        for e in entries {
+            let .Some(owner) = ai_owner(e.name) else { continue }
+            let match_uid = match uid_opt { .Some(u) => u == owner, .None => true }
+            if !match_uid { continue }
+            let ev = std.sys.Fs.read_text("${control_group(e.name)}/cgroup.events") catch { _ => "" }
+            let pop = false
+            for line in ev.lines() { if line == "populated 1" { pop = true; break } }
+            if pop { out.push((e.name.clone(), .None)) }
+        }
+    }
+    out
+}
+
+fn running_marks(uid_opt: Option<u32>) -> Result<Vec<RunningMark>, str> needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let .Some(boot) = record_boot() else { return .Err("cannot read boot id") }
+    let starts = record_starts()
+    let units = running_units(uid_opt)
+    let marks: Vec<RunningMark> = []
+    for u in units {
+        let .Some(owner) = ai_owner(u.0) else { continue }
+        let matched: Option<RecordStart> = .None
+        for st in starts {
+            if st.unit == u.0 && st.boot == boot {
+                matched = .Some(st.clone())
+            }
+        }
+        let prog: Option<str> = match matched { .Some(s) => .Some(s.program.clone()), .None => .None }
+        let rule: Option<str> = match matched { .Some(s) => s.rule.clone(), .None => .None }
+        let since: Option<u64> = match u.1 {
+            .Some(t) => .Some(t),
+            .None => match matched { .Some(s) => .Some(s.time), .None => .None },
+        }
+        let may: May = if unit_owner(u.0) is .Some(_) { .Fix } else { .Look }
+        marks.push(RunningMark { unit: u.0.clone(), uid: owner, account: account_name(owner), program: move prog, since, rule: move rule, may })
+    }
+    marks.sort_by { a, b => {
+        let ta = a.since ?? 0u64
+        let tb = b.since ?? 0u64
+        if ta < tb { .Less } else if ta > tb { .Greater } else { .Equal }
+    } }
+    .Ok(move marks)
+}
+
+pub fn list_runs_path(uid: u32, path: str) -> bool needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let .Some(boot) = record_boot() else { return false }
+    let starts = record_starts()
+    for u in running_units(.Some(uid)) {
+        if unit_owner(u.0) is .None { continue }
+        for st in starts {
+            if st.unit == u.0 && st.boot == boot {
+                if st.path is .Some(sp) {
+                    if sp == path { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn list_cmd(uid: u32, everybody: bool, json_mode: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, AgentSys, std.mem.Arena } {
+    let filter: Option<u32> = if everybody { .None } else { .Some(uid) }
+    let marks = running_marks(filter)?
+    if json_mode {
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        let on_s = match power_is_on(uid) {
+            .Ok(true) => "true",
+            .Ok(false) => "false",
+            .Err(_) => "null",
+        }
+        b.push_str("{\"on\":$on_s,\"marks\":[")
+        for i in 0..marks.len() {
+            if i > 0u64 { b.push_str(",") }
+            let m = marks[i]
+            b.push_str("{\"unit\":")
+            std.json.push_str(mut b, m.unit)
+            b.push_str(",\"uid\":${m.uid},\"account\":")
+            std.json.push_str(mut b, m.account)
+            b.push_str(",\"program\":")
+            match m.program { .Some(p) => std.json.push_str(mut b, p), .None => b.push_str("null") }
+            b.push_str(",\"since\":")
+            match m.since { .Some(t) => b.push_str("$t"), .None => b.push_str("null") }
+            b.push_str(",\"rule\":")
+            match m.rule { .Some(r) => std.json.push_str(mut b, r), .None => b.push_str("null") }
+            b.push_str(",\"may\":\"${m.may.as_str()}\"}")
+        }
+        b.push_str("]}\n")
+        return .Ok(b.to_str() catch { _ => "{}\n" })
+    }
+    let text = ""
+    if power_refusal(uid, false) is .Some(why) {
+        text.push("$why\n")
+    }
+    if marks.is_empty() {
+        let empty = if everybody { "Nobody's AI is running.\n" } else { "No AI of yours is running.\n" }
+        text.push(empty)
+        return .Ok(move text)
+    }
+    let col0: Vec<str> = ["SINCE"]
+    let col1: Vec<str> = ["ACCOUNT"]
+    let col2: Vec<str> = ["PROGRAM"]
+    let col3: Vec<str> = ["UNIT"]
+    for m in marks {
+        col0.push(match m.since { .Some(t) => local_time(t), .None => "-" })
+        col1.push(m.account.clone())
+        let prog = match m.program { .Some(p) => plain(p), .None => "not known" }
+        if m.rule is .Some(r) {
+            prog.push(" (rule ${plain(r)}, may ${m.may.as_str()})")
+        }
+        col2.push(move prog)
+        col3.push(m.unit.clone())
+    }
+    let w0 = 0u64
+    let w1 = 0u64
+    let w2 = 0u64
+    for s in col0 { if s.len() > w0 { w0 = s.len() } }
+    for s in col1 { if s.len() > w1 { w1 = s.len() } }
+    for s in col2 { if s.len() > w2 { w2 = s.len() } }
+    for i in 0..col0.len() {
+        text.push("${pad_right(col0[i], w0)}  ${pad_right(col1[i], w1)}  ${pad_right(col2[i], w2)}  ${col3[i]}\n")
+    }
+    .Ok(move text)
+}
