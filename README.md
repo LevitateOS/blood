@@ -75,6 +75,22 @@ python3 bench/compare.py
 
 See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 206/206 parity checklist and Rust vs Blood benchmark results.
 
+## Prebuilt Publishing & Promotion
+
+Unpromoted Blood ports are wired into the LevitateOS builder under the `blood` prebuilt family (`LevitateOS/prebuilt` releases `blood-<key16>`, archive `blood-<name>.tar.gz`), built through `distro/builder/os-recipes/blood-tool.rhai` and `blood-toolchain.rhai` (`BLOOD_CPU=generic`) with canonical `rec*` binary names inside each archive:
+
+```sh
+cargo xtask prebuilt list
+cargo xtask prebuilt key blood ab
+cargo xtask prebuilt build blood ab
+cargo xtask prebuilt get blood ab
+cargo xtask prebuilt publish blood ab
+```
+
+Current `blood` family names: `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `mcp`, `firewall`, and `agent`. `release-key` is intentionally excluded (see warning above).
+
+When a Blood port is proven ready to replace its Rust counterpart, flipping its `backend` from `Backend::Rust` to `Backend::Blood` in `distro/builder/src/recipe/tools.rs` compiles and publishes it under `tools/<rec*>` for LevitateOS, EmberOS, AcornOS (once Blood supports static musl), and Blood OS alike, and automatically retires its `blood/<name>` entry.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
