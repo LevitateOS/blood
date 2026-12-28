@@ -1561,6 +1561,7 @@ void rw_cache_set_other_program(
 #include <termios.h>
 #include <sys/ioctl.h>
 #include "assets_data.h"
+#include "assets_bloodloss.h"
 
 /* -------------------- signals, cloexec, clock, tz -------------------- */
 
@@ -1905,21 +1906,29 @@ int32_t rw_set_winsize(int32_t master_fd, uint16_t rows, uint16_t cols) {
 
 /* -------------------- static assets -------------------- */
 
+/* The shared assets, then those of the BloodLoss look. */
+static const rw_asset_t *rw_asset_at(int32_t idx) {
+    if (idx < 0) return NULL;
+    if ((size_t)idx < RW_ASSET_COUNT) return &RW_ASSETS[idx];
+    if ((size_t)idx - RW_ASSET_COUNT < RW_BL_COUNT) return &RW_BL_ASSETS[(size_t)idx - RW_ASSET_COUNT];
+    return NULL;
+}
+
 int32_t rw_asset_count(void) {
-    return (int32_t)RW_ASSET_COUNT;
+    return (int32_t)(RW_ASSET_COUNT + RW_BL_COUNT);
 }
 
 int32_t rw_asset_find(const char *path) {
     if (!path) return -1;
-    for (size_t i = 0; i < RW_ASSET_COUNT; i++) {
-        if (strcmp(RW_ASSETS[i].path, path) == 0) return (int32_t)i;
+    for (int32_t i = 0; i < rw_asset_count(); i++) {
+        if (strcmp(rw_asset_at(i)->path, path) == 0) return i;
     }
     return -1;
 }
 
 int32_t rw_asset_content_type(int32_t idx, uint8_t *buf, uint64_t cap) {
-    if (idx < 0 || (size_t)idx >= RW_ASSET_COUNT || !buf || cap == 0) return -1;
-    const char *s = RW_ASSETS[idx].content_type;
+    if (!rw_asset_at(idx) || !buf || cap == 0) return -1;
+    const char *s = rw_asset_at(idx)->content_type;
     size_t n = strlen(s);
     if (n > (size_t)cap) n = (size_t)cap;
     memcpy(buf, s, n);
@@ -1927,8 +1936,8 @@ int32_t rw_asset_content_type(int32_t idx, uint8_t *buf, uint64_t cap) {
 }
 
 int32_t rw_asset_etag(int32_t idx, uint8_t *buf, uint64_t cap) {
-    if (idx < 0 || (size_t)idx >= RW_ASSET_COUNT || !buf || cap == 0) return -1;
-    const char *s = RW_ASSETS[idx].etag;
+    if (!rw_asset_at(idx) || !buf || cap == 0) return -1;
+    const char *s = rw_asset_at(idx)->etag;
     size_t n = strlen(s);
     if (n > (size_t)cap) n = (size_t)cap;
     memcpy(buf, s, n);
@@ -1936,15 +1945,15 @@ int32_t rw_asset_etag(int32_t idx, uint8_t *buf, uint64_t cap) {
 }
 
 uint64_t rw_asset_len(int32_t idx) {
-    if (idx < 0 || (size_t)idx >= RW_ASSET_COUNT) return 0;
-    return (uint64_t)RW_ASSETS[idx].len;
+    if (!rw_asset_at(idx)) return 0;
+    return (uint64_t)rw_asset_at(idx)->len;
 }
 
 int32_t rw_asset_copy(int32_t idx, uint8_t *dst, uint64_t len) {
-    if (idx < 0 || (size_t)idx >= RW_ASSET_COUNT || !dst) return -1;
-    size_t n = RW_ASSETS[idx].len;
+    if (!rw_asset_at(idx) || !dst) return -1;
+    size_t n = rw_asset_at(idx)->len;
     if (len < (uint64_t)n) n = (size_t)len;
-    if (n > 0) memcpy(dst, RW_ASSETS[idx].bytes, n);
+    if (n > 0) memcpy(dst, rw_asset_at(idx)->bytes, n);
     return 0;
 }
 
