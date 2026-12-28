@@ -1,0 +1,229 @@
+/// Small helpers: hex, time, atomic writes, PATH lookup, environment overrides.
+/// Ported from tools/recupdate/src/util.rs.
+namespace update
+
+pub fn hex(bytes: [u8]) -> str {
+    bytes_to_hex_lower(bytes)
+}
+
+/// Seconds since 1970-01-01 UTC.
+pub fn now_secs() -> i64 needs { UpdSys } {
+    UpdSys.ru_now_unix_secs()
+}
+
+/// The current time as RFC 3339 in UTC, to the second.
+pub fn now_rfc3339() -> str needs { UpdSys } {
+    rfc3339(now_secs())
+}
+
+fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+pub fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = div_euclid_i64(y, 400i64)
+    let yoe = rem_euclid_i64(y, 400i64)
+    let mp = (m + 9i64) % 12i64
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+fn pad2(n: i64) -> str {
+    if n < 10i64 && n >= 0i64 { "0$n" } else { "$n" }
+}
+
+fn pad4(n: i64) -> str {
+    if n >= 0i64 && n < 10i64 { "000$n" }
+    else if n >= 0i64 && n < 100i64 { "00$n" }
+    else if n >= 0i64 && n < 1000i64 { "0$n" }
+    else { "$n" }
+}
+
+/// Seconds since 1970 of `YYYY-MM-DDTHH:MM:SSZ` (or a bare `YYYY-MM-DD`, at midnight UTC).
+pub fn parse_rfc3339(text_in: str) -> Option<i64> {
+    let text = text_in.trim()
+    let (date, time_opt): (str, Option<str>) = match split_once(text, 84u8) { // 'T'
+        .Some((d, t)) => {
+            let .Some(tz) = strip_suffix(t, "Z") else { return .None }
+            (d, .Some(tz))
+        },
+        .None => (text, .None),
+    }
+    let dp = split_by(date, 45u8) // '-'
+    if dp.len() != 3u64 { return .None }
+    let y = parse_i64_strict(dp[0])?
+    let m = parse_i64_strict(dp[1])?
+    let day = parse_i64_strict(dp[2])?
+    if m < 1i64 || m > 12i64 { return .None }
+    let (ny, nm) = if m == 12i64 { (y + 1i64, 1i64) } else { (y, m + 1i64) }
+    let length = days_from_civil(ny, nm, 1i64) - days_from_civil(y, m, 1i64)
+    if day < 1i64 || day > length { return .None }
+    let secs = days_from_civil(y, m, day) * 86400i64
+    if time_opt is .Some(t_raw) {
+        let t_nofrac = match split_once(t_raw, 46u8) { // '.'
+            .Some((before, _)) => before,
+            .None => t_raw,
+        }
+        let tp = split_by(t_nofrac, 58u8) // ':'
+        if tp.len() != 3u64 { return .None }
+        let h = parse_i64_strict(tp[0])?
+        let min = parse_i64_strict(tp[1])?
+        let s = parse_i64_strict(tp[2])?
+        if h < 0i64 || h > 23i64 || min < 0i64 || min > 59i64 || s < 0i64 || s > 60i64 { return .None }
+        secs += h * 3600i64 + min * 60i64 + s
+    }
+    .Some(secs)
+}
+
+/// RFC 3339 in UTC, to the second, of a time given as seconds since 1970.
+pub fn rfc3339(secs: i64) -> str {
+    let days = div_euclid_i64(secs, 86400i64)
+    let rem = rem_euclid_i64(secs, 86400i64)
+    let z = days + 719468i64
+    let era = div_euclid_i64(z, 146097i64)
+    let doe = rem_euclid_i64(z, 146097i64)
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    let h = rem / 3600i64
+    let min = (rem % 3600i64) / 60i64
+    let s = rem % 60i64
+    "${pad4(y)}-${pad2(m)}-${pad2(d)}T${pad2(h)}:${pad2(min)}:${pad2(s)}Z"
+}
+
+/// `20 December 2026` for a time given as seconds since 1970.
+pub fn human_date(secs: i64) -> str {
+    let text = rfc3339(secs)
+    let y = text[0u64..4u64]
+    let m = parse_u64_strict(text[5u64..7u64]) ?? 1u64
+    let d = parse_u64_strict(text[8u64..10u64]) ?? 1u64
+    let month_name = match m {
+        1u64 => "January",
+        2u64 => "February",
+        3u64 => "March",
+        4u64 => "April",
+        5u64 => "May",
+        6u64 => "June",
+        7u64 => "July",
+        8u64 => "August",
+        9u64 => "September",
+        10u64 => "October",
+        11u64 => "November",
+        _ => "December",
+    }
+    "$d $month_name $y"
+}
+
+/// Write `bytes` to `path` through a temporary file in the same folder and a rename.
+pub fn write_atomic(path: str, bytes: [u8], mode: u32) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let .Some(dir) = path_parent(path) else {
+        return .Err(err_msg("path has no folder"))
+    }
+    create_dir_all(dir)?
+    let name = path_file_name(path)
+    if name.is_empty() {
+        return .Err(err_msg("path has no name"))
+    }
+    let tmp = path_join(dir, ".$name.tmp-${UpdSys.ru_getpid()}")
+    let .Some(tcs) = cstr_of(tmp) else {
+        return .Err(err_msg("invalid temp path '$tmp'"))
+    }
+    let fd = UpdSys.ru_open_write_trunc(tcs, mode)
+    if fd < 0i32 {
+        return .Err(err_io("creating $tmp", -fd))
+    }
+    let wr = UpdSys.ru_write_fd(fd, bytes, bytes.len())
+    if wr < 0i64 {
+        let _ = UpdSys.ru_close(fd)
+        let _ = remove_file_if_exists(tmp)
+        return .Err(err_io("writing $tmp", (-wr).to_i32()))
+    }
+    let sr = UpdSys.ru_fsync(fd)
+    if sr < 0i32 {
+        let _ = UpdSys.ru_close(fd)
+        let _ = remove_file_if_exists(tmp)
+        return .Err(err_io("syncing $tmp", -sr))
+    }
+    let cm = UpdSys.ru_fchmod(fd, mode)
+    let _ = UpdSys.ru_close(fd)
+    if cm < 0i32 {
+        let _ = remove_file_if_exists(tmp)
+        return .Err(err_io("chmod $tmp", -cm))
+    }
+    let .Some(pcs) = cstr_of(path) else {
+        let _ = remove_file_if_exists(tmp)
+        return .Err(err_msg("invalid path '$path'"))
+    }
+    let rr = UpdSys.ru_rename(tcs, pcs)
+    if rr < 0i32 {
+        let _ = remove_file_if_exists(tmp)
+        return .Err(err_io("replacing $path", -rr))
+    }
+    sync_dir(dir)
+}
+
+/// Make renames and removals in `dir` durable; a power cut can otherwise undo them.
+pub fn sync_dir(dir: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let .Some(dcs) = cstr_of(dir) else { return .Err(err_msg("invalid path '$dir'")) }
+    let fd = UpdSys.ru_open_dir_ro(dcs)
+    if fd < 0i32 { return .Err(err_io("syncing $dir", -fd)) }
+    let rc = UpdSys.ru_fsync(fd)
+    let _ = UpdSys.ru_close(fd)
+    if rc < 0i32 { return .Err(err_io("syncing $dir", -rc)) }
+    .Ok(())
+}
+
+/// The first executable called `name` on PATH.
+pub fn which(name: str) -> Option<str> needs { UpdSys, std.mem.Arena } {
+    let path_var = get_env("PATH")?
+    for dir in split_by(path_var, 58u8) { // ':'
+        if dir.is_empty() { continue }
+        let candidate = path_join(dir, name)
+        if sys_stat(candidate) is .Ok(st) {
+            if st.is_file() && (st.perm() & 0o111u32) != 0u32 {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+fn env_source_id(name: str) -> i32 {
+    if name == "RECUPDATE_KEYS_DIR" { 0i32 }
+    else if name == "RECUPDATE_CHANNEL_URL" { 1i32 }
+    else if name == "RECUPDATE_RELEASE_BASE_URL" { 2i32 }
+    else if name == "RECUPDATE_REVOCATION_URL" { 3i32 }
+    else { 4i32 }
+}
+
+/// The environment's replacement for where the release keys, the channel, a release's files
+/// or the list of withdrawn keys come from, with one warning line per variable and run.
+pub fn env_source(name: str) -> Option<str> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let val = get_env(name)?
+    if val.is_empty() { return .None }
+    if UpdSys.ru_env_warn_once(env_source_id(name)) != 0i32 {
+        eprintln_err("update: warning: using $val from the environment ($name), not the built-in one")
+    }
+    .Some(val)
+}
+
+pub fn env_path(name: str, default_val: str) -> str needs { UpdSys, std.mem.Arena } {
+    match get_env(name) {
+        .Some(v) if !v.is_empty() => v,
+        _ => default_val.clone(),
+    }
+}

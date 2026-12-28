@@ -1,0 +1,606 @@
+/// `update check` and `update notice`.
+/// Ported from tools/recupdate/src/check.rs.
+namespace update
+
+pub const DEFAULT_STATE_DIR: str = "/var/lib/recupdate"
+pub const UNREACHED_EXIT: i32 = 75i32
+
+pub fn state_dir() -> str needs { UpdSys, std.mem.Arena } {
+    env_path("RECUPDATE_STATE_DIR", DEFAULT_STATE_DIR)
+}
+
+pub fn check_report() -> Result<JVal, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let os = os_release()?
+    let inst = installed()?
+    let automatic = automatic_check(true)?
+    let st = state(inst.clone())
+    let channel = load_next(.BestEffort, inst.clone(), st.clone())?
+    let rep = build_report(os, inst, st, channel, automatic)
+    if apply_running() {
+        rep = jval_set(rep, "interrupted", .Null)
+    }
+    .Ok(rep)
+}
+
+fn support_days_left(os: OsRelease) -> Option<i64> needs { UpdSys } {
+    let end = os.support_end?
+    let parts = split_by(end, 45u8) // '-'
+    if parts.len() != 3u64 { return .None }
+    if parts[0].len() != 4u64 || !is_all_ascii_digits(parts[0]) { return .None }
+    if parts[1].len() != 2u64 || !is_all_ascii_digits(parts[1]) { return .None }
+    if parts[2].len() != 2u64 || !is_all_ascii_digits(parts[2]) { return .None }
+    let year = parse_i64_strict(parts[0])?
+    let month = parse_i64_strict(parts[1])?
+    let day = parse_i64_strict(parts[2])?
+    let leap = (year % 4i64 == 0i64) && (year % 100i64 != 0i64 || year % 400i64 == 0i64)
+    let month_days: i64 = match month {
+        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64,
+        4i64 | 6i64 | 9i64 | 11i64 => 30i64,
+        2i64 => if leap { 29i64 } else { 28i64 },
+        _ => return .None,
+    }
+    if day < 1i64 || day > month_days { return .None }
+    let today = div_euclid_i64(now_secs(), 86400i64)
+    .Some(days_from_civil(year, month, day) - today)
+}
+
+fn support_state(os: OsRelease) -> Option<str> needs { UpdSys } {
+    let left = support_days_left(os)?
+    if left < 0i64 { .Some("ended".clone()) }
+    else if left <= 30i64 { .Some("ending".clone()) }
+    else { .Some("ok".clone()) }
+}
+
+fn set_support(rep_in: JVal, os: OsRelease) -> JVal needs { UpdSys } {
+    let rep = rep_in.clone()
+    let end_opt: Option<str> = match support_days_left(os.clone()) {
+        .Some(_) => os.support_end.clone(),
+        .None => .None,
+    }
+    rep = jval_set(rep, "support_end", jval_opt_str(end_opt))
+    rep = jval_set(rep, "support_state", jval_opt_str(support_state(os)))
+    rep
+}
+
+pub fn restart_needed() -> Option<bool> needs { UpdSys, std.mem.Arena } {
+    match ab_fact() {
+        .Ok(.Some(_)) => return .None,
+        .Err(_) => return .None,
+        _ => (),
+    }
+    if !jval_is_null(interrupted_json()) { return .None }
+    let placed = match sys_stat(record_path()) {
+        .Ok(st) => st.ctime,
+        .Err(_) => return .None,
+    }
+    let stat_text = match read_file_text("/proc/stat") {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let started: Option<i64> = .None
+    for line in stat_text.lines() {
+        if strip_prefix(line, "btime ") is .Some(rest) {
+            started = parse_i64_strict(rest.trim())
+            break
+        }
+    }
+    let .Some(bt) = started else { return .None }
+    .Some(placed > bt)
+}
+
+fn restart_line(needed: Option<bool>) -> Option<str> {
+    match needed {
+        .Some(true) => .Some("The system was updated after this computer started: restart it, so that the updated kernel and services run.".clone()),
+        _ => .None,
+    }
+}
+
+pub fn support_line(state_opt: Option<str>, end: str) -> Option<str> {
+    let .Some(st) = state_opt else { return .None }
+    let verb = if st == "ending" { "ends" } else if st == "ended" { "ended" } else { return .None }
+    .Some("Support for this release line $verb on $end; update to the latest release to stay supported.")
+}
+
+pub fn local_support() -> Option<Option<(str, str)>> needs { UpdSys, std.mem.Arena } {
+    let os = match os_release() {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let st_opt = support_state(os.clone())
+    match (st_opt, os.support_end) {
+        (.Some(s), .Some(end)) if s == "ending" || s == "ended" => .Some(.Some((s, end))),
+        _ => .Some(.None),
+    }
+}
+
+fn interrupted_json() -> JVal needs { UpdSys, std.mem.Arena } {
+    match read_intent() {
+        .Ok(.Some(intent)) => .Obj([
+            ("version", .Str(intent.version.clone())),
+            ("serial", .Num("${intent.serial}")),
+        ]),
+        .Ok(.None) => .Null,
+        .Err(_) => .Obj([
+            ("version", .Str("".clone())),
+            ("serial", .Num("0")),
+        ]),
+    }
+}
+
+fn interrupted_line(inter: JVal) -> Option<str> {
+    if !jval_is_obj(inter.clone()) { return .None }
+    let ver = jval_get_str(inter.clone(), "version") ?? "".clone()
+    let ser = jval_get_u64(inter, "serial") ?? 0u64
+    .Some("an update to $ver (serial $ser) was interrupted; run `update apply` as root to finish it")
+}
+
+fn unfinished_json(m: Manifest, st: State) -> JVal needs { UpdSys, std.mem.Arena } {
+    let dir = path_join(cache_dir(), "${m.serial}")
+    let missing = 0u64
+    let b_ok = match sys_stat(path_join(dir, "base.tar.zst")) {
+        .Ok(f) => f.size == m.base.size,
+        .Err(_) => false,
+    }
+    if !b_ok { missing += m.base.size }
+    let bt_ok = match sys_stat(path_join(dir, "boot.tar.zst")) {
+        .Ok(f) => f.size == m.boot.size,
+        .Err(_) => false,
+    }
+    if !bt_ok { missing += m.boot.size }
+    let r_ok = match sys_stat(path_join(dir, "recipes.tar.zst")) {
+        .Ok(f) => f.size == m.recipes.size,
+        .Err(_) => false,
+    }
+    if !r_ok { missing += m.recipes.size }
+    .Obj([
+        ("version", .Str(m.version.clone())),
+        ("serial", .Num("${m.serial}")),
+        ("date", .Str(m.date.clone())),
+        ("notes", .Str(m.notes.clone())),
+        ("download_bytes", .Num("$missing")),
+        ("unfinished", jval_str_arr(st.unfinished)),
+    ])
+}
+
+fn build_report(os: OsRelease, inst: Installed, st: State, channel: Verified, automatic: bool) -> JVal needs { UpdSys, std.mem.Arena } {
+    let m = channel.manifest
+    let available: JVal = if m.serial > inst.serial {
+        .Obj([
+            ("version", .Str(m.version.clone())),
+            ("serial", .Num("${m.serial}")),
+            ("date", .Str(m.date.clone())),
+            ("notes", .Str(m.notes.clone())),
+            ("download_bytes", .Num("${manifest_download_bytes(m)}")),
+            ("unfinished", .Arr([])),
+        ])
+    } else if !st.unfinished.is_empty() {
+        unfinished_json(m, st.clone())
+    } else {
+        .Null
+    }
+    let ch_j: JVal = match channel.freshness {
+        .Some(f) => freshness_to_json(f),
+        .None => .Null,
+    }
+    let apps_j: JVal = match channel.freshness {
+        .Some(_) => offer_json(channel.app_updates.clone(), st),
+        .None => kept_json(inst.clone(), st),
+    }
+    let sup_end: Option<str> = match support_days_left(os.clone()) {
+        .Some(_) => os.support_end.clone(),
+        .None => .None,
+    }
+    .Obj([
+        ("schema", .Num("1")),
+        ("os", .Str(os.id.clone())),
+        ("installed", .Obj([
+            ("version", .Str(inst.version.clone())),
+            ("serial", .Num("${inst.serial}")),
+        ])),
+        ("available", available),
+        ("interrupted", interrupted_json()),
+        ("restart_needed", jval_opt_bool(restart_needed())),
+        ("automatic", .Bool(automatic)),
+        ("support_end", jval_opt_str(sup_end)),
+        ("support_state", jval_opt_str(support_state(os))),
+        ("checked_at", .Str(now_rfc3339())),
+        ("channel", ch_j),
+        ("revocations", .Str(channel.revocations.clone())),
+        ("revocation_list", .Obj([
+            ("date", .Str(channel.list_date.clone())),
+            ("notes", jval_str_arr(channel.revocation_notes)),
+        ])),
+        ("app_updates", apps_j),
+        ("app_update_notes", jval_str_arr(channel.app_updates.notes)),
+    ])
+}
+
+pub fn refresh_report(inst: Installed, st: State) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let path = path_join(state_dir(), "available.json")
+    let kept: Option<JVal> = match read_file_bytes(path) {
+        .Ok(b) => match jval_parse_bytes(b.view_of()) {
+            .Some(v) if jval_is_obj(v.clone()) => .Some(v),
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+    let rep: JVal = match kept {
+        .Some(r) => r,
+        .None => {
+            if (st.unfinished.is_empty() && jval_is_null(interrupted_json())) || sys_exists(path) {
+                return .Ok(())
+            }
+            let auto = automatic_check(true)?
+            .Obj([
+                ("schema", .Num("1")),
+                ("os", .Str(inst.os.clone())),
+                ("automatic", .Bool(auto)),
+                ("checked_at", .Str(now_rfc3339())),
+            ])
+        },
+    }
+    let newer = match jval_get(rep.clone(), "available") {
+        .Some(av) => match jval_get_u64(av, "serial") {
+            .Some(s) => s > inst.serial,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !newer {
+        let dir = path_join(cache_dir(), "${inst.serial}")
+        let avail: JVal = if st.unfinished.is_empty() {
+            .Null
+        } else {
+            match verify_fetched(dir) {
+                .Ok(m) => unfinished_json(m, st.clone()),
+                .Err(_) => .Obj([
+                    ("version", .Str(inst.version.clone())),
+                    ("serial", .Num("${inst.serial}")),
+                    ("date", .Null),
+                    ("notes", .Null),
+                    ("download_bytes", .Num("0")),
+                    ("unfinished", jval_str_arr(st.unfinished.clone())),
+                ]),
+            }
+        }
+        rep = jval_set(rep, "available", avail)
+    }
+    rep = jval_set(rep, "installed", .Obj([
+        ("version", .Str(inst.version.clone())),
+        ("serial", .Num("${inst.serial}")),
+    ]))
+    rep = jval_set(rep, "interrupted", interrupted_json())
+    rep = jval_set(rep, "restart_needed", jval_opt_bool(restart_needed()))
+    rep = jval_set(rep, "app_updates", kept_json(inst, st))
+    if os_release() is .Ok(os) {
+        rep = set_support(rep, os)
+    }
+    write_report(rep)
+}
+
+fn rejected_report(os: OsRelease, inst: Installed, st: State, error: UpdErr, automatic: bool) -> JVal needs { UpdSys, std.mem.Arena } {
+    let line = replace_all(error.msg, "\n", " ")
+    let sup_end: Option<str> = match support_days_left(os.clone()) {
+        .Some(_) => os.support_end.clone(),
+        .None => .None,
+    }
+    .Obj([
+        ("schema", .Num("1")),
+        ("os", .Str(os.id.clone())),
+        ("installed", .Obj([
+            ("version", .Str(inst.version.clone())),
+            ("serial", .Num("${inst.serial}")),
+        ])),
+        ("available", .Null),
+        ("interrupted", interrupted_json()),
+        ("restart_needed", jval_opt_bool(restart_needed())),
+        ("automatic", .Bool(automatic)),
+        ("support_end", jval_opt_str(sup_end)),
+        ("support_state", jval_opt_str(support_state(os))),
+        ("checked_at", .Str(now_rfc3339())),
+        ("channel", .Obj([("error", .Str(line))])),
+        ("revocations", .Str("unchecked".clone())),
+        ("app_updates", kept_json(inst, st)),
+    ])
+}
+
+pub fn stale_message_of(rep: JVal) -> Option<str> {
+    let ch = jval_get(rep, "channel")?
+    let st = jval_get(ch, "stale")?
+    jval_get_str(st, "message")
+}
+
+pub fn run_check(json_mode: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let rep = match check_report() {
+        .Ok(r) => r,
+        .Err(e) => {
+            if !json_mode {
+                if local_support() is .Some(.Some((st, end))) {
+                    if support_line(.Some(st), end) is .Some(line) {
+                        println_out(line)
+                    }
+                }
+                if !apply_running() {
+                    if interrupted_line(interrupted_json()) is .Some(line) {
+                        println_out(line)
+                    }
+                }
+                if restart_line(restart_needed()) is .Some(line) {
+                    println_out(line)
+                }
+            }
+            return .Err(e)
+        },
+    }
+    if json_mode {
+        println_out(jval_to_string(rep))
+    } else {
+        if jval_get_bool(rep.clone(), "automatic") == .Some(false) {
+            println_out("Automatic checks are off (${config_path()}: check = off); this check was asked for.")
+        }
+        if stale_message_of(rep.clone()) is .Some(msg) {
+            println_out(msg)
+        }
+        let s_state = jval_get_str(rep.clone(), "support_state")
+        let s_end = jval_get_str(rep.clone(), "support_end") ?? "".clone()
+        if support_line(s_state, s_end) is .Some(line) {
+            println_out(line)
+        }
+        if jval_get_str(rep.clone(), "revocations") == .Some("unchecked".clone()) {
+            let rdate = match jval_get(rep.clone(), "revocation_list") {
+                .Some(rl) => jval_get_str(rl, "date") ?? "".clone(),
+                .None => "".clone(),
+            }
+            println_out("The list of withdrawn release keys could not be checked online; the list this computer knows ($rdate) was used.")
+        }
+        if jval_get(rep.clone(), "revocation_list") is .Some(rl) {
+            if jval_get_arr(rl, "notes") is .Some(ns) {
+                for n in ns {
+                    eprintln_err("update: ${jval_as_str(n) ?? ""}")
+                }
+            }
+        }
+        print_app_update_notes(rep.clone())
+        if jval_get(rep.clone(), "interrupted") is .Some(inter) {
+            if interrupted_line(inter) is .Some(line) {
+                println_out(line)
+            }
+        }
+        match release_line(rep.clone()) {
+            .Some(line) => println_out(line),
+            .None => {
+                let os_s = jval_get_str(rep.clone(), "os") ?? "".clone()
+                let inst_v = match jval_get(rep.clone(), "installed") {
+                    .Some(i) => jval_get_str(i, "version") ?? "".clone(),
+                    .None => "".clone(),
+                }
+                println_out("$os_s $inst_v is up to date")
+            },
+        }
+        for line in app_update_lines(rep.clone()) {
+            println_out(line)
+        }
+        if restart_line(jval_get_bool(rep, "restart_needed")) is .Some(line) {
+            println_out(line)
+        }
+    }
+    .Ok(())
+}
+
+fn release_line(rep: JVal) -> Option<str> needs { UpdSys, std.mem.Arena } {
+    let a = jval_get(rep.clone(), "available")?
+    if !jval_is_obj(a.clone()) { return .None }
+    let inst = jval_get(rep.clone(), "installed") ?? .Null
+    let os = jval_get_str(rep, "os") ?? "".clone()
+    let ver = jval_get_str(a.clone(), "version") ?? "".clone()
+    let a_ser = jval_get_u64(a.clone(), "serial") ?? 0u64
+    let i_ser = jval_get_u64(inst.clone(), "serial") ?? 0u64
+    if a_ser == i_ser {
+        let unf: Vec<str> = []
+        if jval_get_arr(a, "unfinished") is .Some(arr) {
+            for item in arr {
+                if jval_as_str(item) is .Some(s) { unf.push(s) }
+            }
+        }
+        let cmd = match ab_fact() {
+            .Ok(.Some(_)) => "ab update",
+            _ => "update apply",
+        }
+        .Some("$os $ver is partly installed; these still have to be updated: ${str_vec_join(unf, ", ")}. Run `$cmd` as root to finish it")
+    } else {
+        let i_ver = jval_get_str(inst, "version") ?? "".clone()
+        let mib = (jval_get_u64(a, "download_bytes") ?? 0u64) / 1048576u64
+        .Some("$os $ver is available (installed: $i_ver); download $mib MiB for the system itself, and the programs that changed while it installs")
+    }
+}
+
+fn log_notice(rep: JVal) needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if stale_message_of(rep.clone()) is .Some(msg) { eprintln_err("update: $msg") }
+    if jval_get(rep.clone(), "interrupted") is .Some(inter) {
+        if interrupted_line(inter) is .Some(l) { eprintln_err("update: $l") }
+    }
+    if release_line(rep.clone()) is .Some(l) { eprintln_err("update: $l") }
+    for l in app_update_lines(rep.clone()) { eprintln_err("update: $l") }
+    if restart_line(jval_get_bool(rep, "restart_needed")) is .Some(l) { eprintln_err("update: $l") }
+}
+
+fn log_restart(rep: JVal) needs { std.sys.Stdio } {
+    if restart_line(jval_get_bool(rep, "restart_needed")) is .Some(l) {
+        eprintln_err("update: $l")
+    }
+}
+
+fn print_app_update_notes(rep: JVal) needs { std.sys.Stdio } {
+    if jval_get_arr(rep, "app_update_notes") is .Some(arr) {
+        for n in arr {
+            eprintln_err("update: ${jval_as_str(n) ?? ""}")
+        }
+    }
+}
+
+fn write_report(rep: JVal) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let text = "${jval_to_string(rep)}\n"
+    let tb = std.bytes.of_str(text)
+    write_atomic(path_join(state_dir(), "available.json"), tb.view_of(), 0o644u32)
+}
+
+pub fn check_and_keep() -> Result<(JVal, Option<str>), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let os = os_release()?
+    let inst = installed()?
+    let st = state(inst.clone())
+    let automatic = automatic_check(false)?
+    let ch_res = load_channel(.BestEffort)
+    forget_withdrawn()?
+    let ch = ch_res?
+    let (ch2, held) = keep_channel_apps(ch, inst.clone())?
+    let rep = build_report(os, inst.clone(), st, ch2.clone(), automatic)
+    print_app_update_notes(rep.clone())
+    keep_report(rep.clone(), inst)?
+    let not_kept: Option<str> = match offer_refused(ch2.app_updates) {
+        .Some(r) => .Some(r),
+        .None => held,
+    }
+    .Ok((rep, not_kept))
+}
+
+fn keep_report(rep: JVal, inst: Installed) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    match installed() {
+        .Ok(now) if now.serial != inst.serial => refresh_report(now.clone(), state(now)),
+        _ => write_report(rep),
+    }
+}
+
+fn keep_channel_apps(ch: Verified, inst: Installed) -> Result<(Verified, Option<str>), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let out = ch.clone()
+    if out.revocations == "unchecked" && !skips_revocation_check() {
+        let (new_off, held_new) = offer_hold_back(out.app_updates)
+        out.app_updates = move new_off
+        let why: Option<str> = if held_new {
+            .Some("the channel's app updates were not kept (see above); what this computer had stays".clone())
+        } else {
+            .None
+        }
+        return .Ok((move out, why))
+    }
+    store_app_updates(out.clone(), inst)?
+    out.app_updates = offer_stored(out.app_updates)
+    .Ok((move out, .None))
+}
+
+pub fn run_notice(retry: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let automatic = automatic_check(false)?
+    let path = path_join(state_dir(), "available.json")
+    if !automatic {
+        eprintln_err("update: automatic checks are off (${config_path()}: check = off)")
+        if forget_withdrawn() is .Err(fe) {
+            eprintln_err("update: the kept app updates were not checked: ${fe.msg}")
+        }
+        let old_opt: Option<JVal> = match read_file_bytes(path) {
+            .Ok(b) => match jval_parse_bytes(b.view_of()) {
+                .Some(v) if jval_is_obj(v.clone()) => .Some(v),
+                _ => .None,
+            },
+            .Err(_) => .None,
+        }
+        if old_opt is .Some(old_in) {
+            let old = jval_set(old_in, "automatic", .Bool(false))
+            if installed() is .Ok(inst) {
+                old = jval_set(old, "app_updates", kept_json(inst.clone(), state(inst)))
+            }
+            old = jval_set(old, "restart_needed", jval_opt_bool(restart_needed()))
+            log_restart(old.clone())
+            if os_release() is .Ok(os) {
+                old = set_support(old, os)
+            }
+            write_report(old)?
+        } else if sys_exists(path) {
+            eprintln_err("update: $path is left as it is: it cannot be read as a report; remove it (`rm $path`); while `check = off` nothing writes a new report (the apps say nothing has checked); remove the `check = off` line and run `update notice` to write one")
+        }
+        return .Ok(())
+    }
+
+    let os = os_release()?
+    let inst = match installed() {
+        .Ok(i) => i,
+        .Err(e) => {
+            if e.is_not_found {
+                eprintln_err("update: no update check: ${e.msg}")
+                return .Ok(())
+            }
+            return .Err(e)
+        },
+    }
+    let st = state(inst.clone())
+    let ch_res = load_next(.BestEffort, inst.clone(), st.clone())
+    if retry {
+        if ch_res is .Err(ce) {
+            if is_mismatch(ce) {
+                UpdSys.ru_sleep_ms(360000u32) // 6 minutes
+                ch_res = load_next(.BestEffort, inst.clone(), st.clone())
+            }
+        }
+    }
+    if forget_withdrawn() is .Err(fe) {
+        eprintln_err("update: the kept app updates were not checked: ${fe.msg}")
+    }
+    let unreached = false
+    let rep: JVal = match ch_res {
+        .Ok(ch) => {
+            unreached = ch.freshness is .None
+            let ch_use = ch
+            match keep_channel_apps(ch_use.clone(), inst.clone()) {
+                .Ok((ch_new, _)) => { ch_use = ch_new },
+                .Err(ke) => eprintln_err("update: the channel's app updates were not kept: ${ke.msg}"),
+            }
+            let r = build_report(os, inst.clone(), st, ch_use, automatic)
+            print_app_update_notes(r.clone())
+            log_notice(r.clone())
+            r
+        },
+        .Err(e) => {
+            if e.is_key_fault { return .Err(e) }
+            if is_rejected(e.clone()) {
+                eprintln_err("update: the update channel was refused: ${e.msg}")
+                let r = rejected_report(os, inst.clone(), st, e, automatic)
+                log_restart(r.clone())
+                r
+            } else {
+                eprintln_err("update: could not check for an update: ${e.msg}")
+                let old_opt: Option<JVal> = match read_file_bytes(path) {
+                    .Ok(b) => match jval_parse_bytes(b.view_of()) {
+                        .Some(v) if jval_is_obj(v.clone()) => .Some(v),
+                        _ => .None,
+                    },
+                    .Err(_) => .None,
+                }
+                if old_opt is .Some(old_in) {
+                    let old = jval_set(old_in, "automatic", .Bool(automatic))
+                    old = jval_set(old, "attempted_at", .Str(now_rfc3339()))
+                    old = jval_set(old, "app_updates", kept_json(inst, st))
+                    old = jval_set(old, "restart_needed", jval_opt_bool(restart_needed()))
+                    log_restart(old.clone())
+                    old = set_support(old, os)
+                    let ch_old = jval_get(old.clone(), "channel") ?? .Null
+                    old = jval_set(old, "channel", mark_expired(ch_old))
+                    if stale_message_of(old.clone()) is .Some(msg) {
+                        eprintln_err("update: $msg")
+                    }
+                    write_report(old)?
+                }
+                if retry {
+                    if net_error(e) is .Some(ne) {
+                        if !ne.is_status {
+                            UpdSys.ru_exit(UNREACHED_EXIT)
+                        }
+                    }
+                }
+                return .Ok(())
+            }
+        },
+    }
+    keep_report(rep, inst)?
+    if retry && unreached {
+        UpdSys.ru_exit(UNREACHED_EXIT)
+    }
+    .Ok(())
+}

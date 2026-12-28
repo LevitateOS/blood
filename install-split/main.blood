@@ -1,0 +1,959 @@
+/// install-split: the install screen's terminal host (Blood port).
+///
+/// Full CLI, protocol, layout, VT100/OSC-52, dimming, smoke-check, and exit-code
+/// parity with `distro/builder/install-split-pane/src/main.rs`.
+namespace install_split
+
+const VERSION: str = "0.1.0"
+const PANE_TERM: str = "xterm-256color"
+const SMOKE_OK: str = "split-smoke:ok"
+const SMOKE_TIMEOUT_MS: u64 = 20000u64
+const SMOKE_QUIET_MS: u64 = 500u64
+const SMOKE_COLS: u16 = 80u16
+const SMOKE_ROWS: u16 = 24u16
+const INPUT_WAIT_MS: i32 = 30i32
+const SMOKE_POLL_MS: i32 = 50i32
+const DRAIN_MAX_READS: u64 = 8u64
+const DRAIN_MAX_BYTES: u64 = 65536u64
+const EXIT_REAP_WAIT_MS: i32 = 100i32
+
+const KEY_SWITCH: u8 = 0x1du8 // Ctrl-]
+const KEY_QUIT: u8 = 0x11u8   // Ctrl-q
+
+const SIDE_LEFT: u8 = 0u8
+const SIDE_RIGHT: u8 = 1u8
+
+fn side_name(side: u8) -> str {
+    if side == SIDE_LEFT { "left" } else { "right" }
+}
+
+fn look_roles_joined() -> str {
+    "surface, text, text_muted, rule, warn"
+}
+
+fn is_known_role(role: str) -> bool {
+    role == "surface"
+        || role == "text"
+        || role == "text_muted"
+        || role == "rule"
+        || role == "warn"
+}
+
+fn hex_digit(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+fn parse_hex(role: str, value: str) -> Result<Rgb, str> {
+    if value.len() != 7u64 || value.byte(0u64) != 35u8 { // '#'
+        return .Err("--look $role=$value: expected #RRGGBB")
+    }
+    let vals: [u8; 3] = [0u8; 3]
+    for i in 0..3u64 {
+        let hi = hex_digit(value.byte(1u64 + i * 2u64))
+        let lo = hex_digit(value.byte(2u64 + i * 2u64))
+        if hi < 0i32 || lo < 0i32 {
+            return .Err("--look $role=$value: expected #RRGGBB")
+        }
+        vals[i] = (hi * 16i32 + lo).to_u8()
+    }
+    .Ok(Rgb { r: vals[0], g: vals[1], b: vals[2] })
+}
+
+fn split_once_eq(s: str) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == 61u8 { // '='
+            return .Some((s[0..i].clone(), s[i + 1u64..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+fn find_role_color(names: Vec<str>, colors: Vec<Rgb>, target: str) -> Result<Rgb, str> {
+    for i in 0..names.len() {
+        if names[i] == target {
+            return .Ok(colors[i])
+        }
+    }
+    .Err("the install screen's colours are missing --look $target=#RRGGBB (the builder passes the distro's palette in the launcher; give all of: ${look_roles_joined()})")
+}
+
+fn parse_look(words: Vec<str>) -> Result<Look, str> {
+    let names: Vec<str> = []
+    let colors: Vec<Rgb> = []
+    for word in words {
+        let .Some((role, value)) = split_once_eq(word) else {
+            return .Err("--look $word: expected ROLE=#RRGGBB")
+        }
+        if !is_known_role(role) {
+            return .Err("--look $role: unknown role (known: ${look_roles_joined()})")
+        }
+        let col = parse_hex(role, value)?
+        names.push(role)
+        colors.push(col)
+    }
+    let surface = find_role_color(names.clone(), colors.clone(), "surface")?
+    let text = find_role_color(names.clone(), colors.clone(), "text")?
+    let label = find_role_color(names.clone(), colors.clone(), "text_muted")?
+    let rule = find_role_color(names.clone(), colors.clone(), "rule")?
+    let warn = find_role_color(names, colors, "warn")?
+    .Ok(Look {
+        surface,
+        bar: surface,
+        text,
+        label,
+        rule,
+        warn,
+    })
+}
+
+fn str_contains_slash(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 47u8 { return true }
+    }
+    false
+}
+
+fn program_exists(program: str) -> bool needs { std.sys.Env, SplitSys, std.mem.Arena } {
+    if str_contains_slash(program) {
+        return path_is_file(program)
+    }
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return false }
+    let start: u64 = 0u64
+    let n = path_env.len()
+    while start <= n {
+        let end = start
+        while end < n && path_env.byte(end) != 58u8 { // ':'
+            end += 1u64
+        }
+        let dir = path_env[start..end].clone()
+        let candidate = if dir.is_empty() {
+            program.clone()
+        } else {
+            "$dir/$program"
+        }
+        if path_is_file(candidate) {
+            return true
+        }
+        if end == n { break }
+        start = end + 1u64
+    }
+    false
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    println_out("Usage:")
+    println_out("  install-split --look ROLE=#RRGGBB... --left PROGRAM [ARGS...] --right PROGRAM [ARGS...]")
+    println_out("  install-split --smoke --look ROLE=#RRGGBB... --left PROGRAM [ARGS...] --right PROGRAM [ARGS...]")
+    println_out("")
+    println_out("Runs the left command (a root shell) beside the right one (the install guide).")
+    println_out("")
+    println_out("Options:")
+    println_out("  --look R=#H Palette colours, repeated, one per role: ${look_roles_joined()} (the builder")
+    println_out("              passes the distro's palette of its starting mode; required).")
+    println_out("  --smoke     Start both panes at the screen's pane sizes (this terminal's, or")
+    println_out("              an 80x24 console's without one) and check that each draws and")
+    println_out("              keeps running; prints '$SMOKE_OK ...' when they do.")
+    println_out("  --version   Print the version.")
+    println_out("")
+    println_out("Keys:")
+    println_out("  Ctrl-]    switch pane")
+    println_out("  Ctrl-q    quit")
+    println_out("  Enter     restart the focused pane's program after it exits")
+}
+
+struct ParsedArgs {
+    smoke: bool,
+    look: Look,
+    left: Vec<str>,
+    right: Vec<str>,
+}
+
+enum Cmd {
+    Help,
+    Version,
+    Run(ParsedArgs),
+}
+
+fn parse_args(args: Vec<str>) -> Result<Cmd, str> needs { std.sys.Env, SplitSys, std.mem.Arena } {
+    let smoke = false
+    let look_words: Vec<str> = []
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--smoke" {
+            smoke = true
+            i += 1u64
+        } else if arg == "--look" {
+            if i + 1u64 >= args.len() {
+                return .Err("--look needs ROLE=#RRGGBB")
+            }
+            look_words.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "-h" || arg == "--help" {
+            return .Ok(.Help)
+        } else if arg == "--version" {
+            return .Ok(.Version)
+        } else if arg == "--left" {
+            i += 1u64
+            while i < args.len() {
+                let word = args[i]
+                if word == "--right" {
+                    i += 1u64
+                    while i < args.len() {
+                        right.push(args[i].clone())
+                        i += 1u64
+                    }
+                    break
+                }
+                left.push(word.clone())
+                i += 1u64
+            }
+        } else {
+            return .Err("unknown option '$arg'. Use --help for usage.")
+        }
+    }
+    if left.len() == 0u64 {
+        return .Err("give both panes a command: --left PROGRAM [ARGS...] --right PROGRAM [ARGS...]")
+    }
+    if !program_exists(left[0]) {
+        return .Err("left pane: '${left[0]}' is not a program on PATH")
+    }
+    if right.len() == 0u64 {
+        return .Err("give both panes a command: --left PROGRAM [ARGS...] --right PROGRAM [ARGS...]")
+    }
+    if !program_exists(right[0]) {
+        return .Err("right pane: '${right[0]}' is not a program on PATH")
+    }
+    let look = parse_look(look_words)?
+    .Ok(.Run(ParsedArgs { smoke, look, left, right }))
+}
+
+struct Pane {
+    side: u8,
+    argv: Vec<str>,
+    cols: u16,
+    rows: u16,
+    vt: Vt100,
+    master_fd: i32,
+    child_pid: i32,
+    ended: str,
+    osc: OscScan,
+    pending_out: std.bytes.Bytes,
+}
+
+fn pane_new(side: u8, argv: Vec<str>, cols: u16, rows: u16) -> Pane {
+    Pane {
+        side,
+        argv: argv.clone(),
+        cols,
+        rows,
+        vt: vt_new(rows, cols),
+        master_fd: -1i32,
+        child_pid: -1i32,
+        ended: "",
+        osc: osc_scan_new(),
+        pending_out: std.bytes.Bytes.with_capacity(256u64),
+    }
+}
+
+fn pane_is_alive(p: Pane) -> bool {
+    p.master_fd >= 0i32 || p.child_pid > 0i32
+}
+
+fn pane_has_pending(p: Pane) -> bool {
+    p.pending_out.len() > 0u64
+}
+
+fn pane_stop(mut p: Pane) -> Result<(), str> needs { SplitSys } {
+    let err = ""
+    if p.pending_out.len() > 0u64 {
+        p.pending_out.clear()
+    }
+    if p.master_fd >= 0i32 {
+        let _ = SplitSys.is_close(p.master_fd)
+        p.master_fd = -1i32
+    }
+    if p.child_pid > 0i32 {
+        let pid = p.child_pid
+        let st: [i32; 1] = [0i32]
+        let wr = SplitSys.is_waitpid_nohang(pid, mut st)
+        if wr == pid {
+            p.child_pid = -1i32
+            return .Ok(())
+        }
+        if wr < 0i32 {
+            p.child_pid = -1i32
+            return .Err("wait failed: ${errno_text(SplitSys.is_errno())}")
+        }
+        let kr = SplitSys.is_kill(pid, SIGKILL)
+        if kr < 0i32 {
+            let ke = SplitSys.is_errno()
+            if ke != ESRCH {
+                err = "kill failed: ${errno_text(ke)}"
+            }
+        }
+        let br = SplitSys.is_waitpid_block(pid, mut st)
+        p.child_pid = -1i32
+        if br < 0i32 {
+            let we = "wait failed: ${errno_text(SplitSys.is_errno())}"
+            if err.is_empty() { err = we }
+        }
+    }
+    if !err.is_empty() { return .Err(err) }
+    .Ok(())
+}
+
+fn pane_end(mut p: Pane, reason: str) needs { SplitSys } {
+    match pane_stop(mut p) {
+        .Ok(()) => p.ended = reason.clone(),
+        .Err(err) => p.ended = "$reason; $err",
+    }
+}
+
+fn pane_start(mut p: Pane) needs { SplitSys, std.mem.Arena } {
+    match pane_stop(mut p) {
+        .Ok(()) => (),
+        .Err(err) => {
+            p.ended = "stopping the last run: $err"
+            return
+        },
+    }
+    p.vt = vt_new(p.rows, p.cols)
+    p.osc = osc_scan_new()
+    let master_out: [i32; 1] = [-1i32]
+    let slave_out: [i32; 1] = [-1i32]
+    if SplitSys.is_openpty(p.rows, p.cols, mut master_out, mut slave_out) < 0i32 {
+        p.ended = "open PTY: ${errno_text(SplitSys.is_errno())}"
+        return
+    }
+    let mfd = master_out[0]
+    let sfd = slave_out[0]
+    let packed = pack_argv(p.argv.clone())
+    let .Some(term_cs) = cstr_of(PANE_TERM) else {
+        let _ = SplitSys.is_close(mfd)
+        let _ = SplitSys.is_close(sfd)
+        p.ended = "start '${p.argv[0]}': invalid TERM"
+        return
+    }
+    let pid = SplitSys.is_spawn_pty(packed.0.view_of(), packed.0.len(), packed.1, term_cs, mfd, sfd)
+    let _ = SplitSys.is_close(sfd)
+    if pid < 0i32 {
+        let e = errno_text(SplitSys.is_errno())
+        let _ = SplitSys.is_close(mfd)
+        p.ended = "start '${p.argv[0]}': $e"
+        return
+    }
+    if SplitSys.is_set_nonblock(mfd, 1i32) < 0i32 {
+        let e = errno_text(SplitSys.is_errno())
+        let _ = SplitSys.is_close(mfd)
+        let _ = SplitSys.is_kill(pid, SIGKILL)
+        let st: [i32; 1] = [0i32]
+        let _ = SplitSys.is_waitpid_block(pid, mut st)
+        p.ended = "configure PTY non-blocking: $e"
+        return
+    }
+    p.master_fd = mfd
+    p.child_pid = pid
+    p.ended = ""
+}
+
+fn pane_close_reason(mut p: Pane, read_err: str) -> str needs { SplitSys } {
+    if !read_err.is_empty() {
+        return "read error: $read_err"
+    }
+    if p.child_pid > 0i32 {
+        let st: [i32; 1] = [0i32]
+        let wr = SplitSys.is_waitpid_timeout(p.child_pid, mut st, EXIT_REAP_WAIT_MS)
+        if wr < 0i32 {
+            return "wait failed: ${errno_text(SplitSys.is_errno())}"
+        }
+        if wr == p.child_pid {
+            let s = st[0]
+            p.child_pid = -1i32
+            if !wait_is_success(s) {
+                return "exit ${wait_exit_code(s)}"
+            }
+        }
+    }
+    "exited"
+}
+
+fn pane_drain_output(mut p: Pane) -> (bool, bool, bool) needs { SplitSys } {
+    // Returns (got_output, changed_state, may_have_more)
+    if p.master_fd < 0i32 { return (false, false, false) }
+    let got_output = false
+    let changed = false
+    let may_have_more = false
+    let reads: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let buf: [u8; 8192] = [0u8; 8192]
+    loop {
+        if reads >= DRAIN_MAX_READS || total_bytes >= DRAIN_MAX_BYTES {
+            may_have_more = true
+            break
+        }
+        let n = SplitSys.is_read_eintr(p.master_fd, mut buf, 8192u64)
+        reads += 1u64
+        if n > 0i64 {
+            let nu = n.to_u64()
+            let slice = buf[0..nu]
+            osc_scan_feed(mut p.osc, slice)
+            vt_process(mut p.vt, slice)
+            total_bytes += nu
+            got_output = true
+            changed = true
+        } else if n == 0i64 {
+            let reason = pane_close_reason(mut p, "")
+            pane_end(mut p, reason)
+            changed = true
+            break
+        } else {
+            let e = SplitSys.is_errno()
+            if e == EAGAIN {
+                break
+            } else if e == EIO {
+                let reason = pane_close_reason(mut p, "")
+                pane_end(mut p, reason)
+                changed = true
+                break
+            } else {
+                let reason = pane_close_reason(mut p, errno_text(e))
+                pane_end(mut p, reason)
+                changed = true
+                break
+            }
+        }
+    }
+    (got_output, changed, may_have_more)
+}
+
+fn pane_flush_pending(mut p: Pane) -> bool needs { SplitSys } {
+    // Returns true if pane state changed (ended on write error).
+    if p.master_fd < 0i32 || p.pending_out.len() == 0u64 { return false }
+    while p.pending_out.len() > 0u64 && p.master_fd >= 0i32 {
+        let len = p.pending_out.len()
+        let n = SplitSys.is_write_eintr(p.master_fd, p.pending_out.view_of(), len)
+        if n > 0i64 {
+            p.pending_out.consume(n.to_u64())
+        } else if n == 0i64 {
+            pane_end(mut p, "write error: short write")
+            return true
+        } else {
+            let e = SplitSys.is_errno()
+            if e == EAGAIN {
+                break
+            }
+            pane_end(mut p, "write error: ${errno_text(e)}")
+            return true
+        }
+    }
+    false
+}
+
+fn pane_write(mut p: Pane, data: [u8]) -> bool needs { SplitSys } {
+    // Returns true if pane state changed (ended on write error).
+    if p.master_fd < 0i32 || data.len() == 0u64 { return false }
+    if p.pending_out.len() > 0u64 {
+        p.pending_out.push_bytes(data)
+        return pane_flush_pending(mut p)
+    }
+    let off: u64 = 0u64
+    let total = data.len()
+    while off < total {
+        let n = SplitSys.is_write_eintr(p.master_fd, data[off..total], total - off)
+        if n < 0i64 {
+            let e = SplitSys.is_errno()
+            if e == EAGAIN {
+                p.pending_out.push_bytes(data[off..total])
+                return false
+            }
+            pane_end(mut p, "write error: ${errno_text(e)}")
+            return true
+        }
+        if n == 0i64 {
+            pane_end(mut p, "write error: short write")
+            return true
+        }
+        off += n.to_u64()
+    }
+    false
+}
+
+fn pane_resize(mut p: Pane, area: Rect) needs { SplitSys } {
+    let sz = pane_terminal_size(area)
+    p.cols = sz.0
+    p.rows = sz.1
+    vt_set_size(mut p.vt, p.rows, p.cols)
+    if p.master_fd >= 0i32 {
+        if SplitSys.is_set_winsize(p.master_fd, p.rows, p.cols) < 0i32 {
+            pane_end(mut p, "resize error: ${errno_text(SplitSys.is_errno())}")
+        }
+    }
+}
+
+fn tail_str(s: str) -> str {
+    let max_len: u64 = 4000u64
+    if s.len() <= max_len { return s.clone() }
+    let start = s.len() - max_len
+    while start < s.len() && (s.byte(start) & 0xc0u8) == 0x80u8 {
+        start += 1u64
+    }
+    s[start..s.len()].clone()
+}
+
+fn is_unicode_ws(cp: u32) -> bool {
+    cp == 0x20u32
+        || (cp >= 0x09u32 && cp <= 0x0du32)
+        || cp == 0x85u32
+        || cp == 0xa0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202fu32
+        || cp == 0x205fu32
+        || cp == 0x3000u32
+}
+
+fn utf8_char_len(cp: u32) -> u64 {
+    if cp < 0x80u32 { 1u64 }
+    else if cp < 0x800u32 { 2u64 }
+    else if cp < 0x10000u32 { 3u64 }
+    else { 4u64 }
+}
+
+fn trim_end_ws(s: str) -> str {
+    let off: u64 = 0u64
+    let end: u64 = 0u64
+    for cp in s.chars() {
+        off += utf8_char_len(cp)
+        if !is_unicode_ws(cp) {
+            end = off
+        }
+    }
+    s[0..end].clone()
+}
+
+fn run_smoke(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, std.mem.Arena } {
+    let dims = if SplitSys.is_isatty(STDOUT_FD) == 1i32 {
+        match get_winsize(STDOUT_FD) {
+            .Ok(d) => d,
+            .Err(e) => return .Err("read terminal size: $e"),
+        }
+    } else {
+        (SMOKE_COLS, SMOKE_ROWS)
+    }
+    let columns = dims.0
+    let rows = dims.1
+    let lo = screen_layout(Rect { x: 0u16, y: 0u16, width: columns, height: rows })
+    let lsz = pane_terminal_size(lo.left)
+    let rsz = pane_terminal_size(lo.right)
+    let left = pane_new(SIDE_LEFT, args.left, lsz.0, lsz.1)
+    let right = pane_new(SIDE_RIGHT, args.right, rsz.0, rsz.1)
+    pane_start(mut left)
+    pane_start(mut right)
+
+    let deadline = SplitSys.is_monotonic_ms() + SMOKE_TIMEOUT_MS
+    let left_has_out = false
+    let right_has_out = false
+    let left_last_ms: u64 = 0u64
+    let right_last_ms: u64 = 0u64
+
+    let more_output = false
+    loop {
+        let now = SplitSys.is_monotonic_ms()
+        let l_settled = !left.ended.is_empty() || (left_has_out && now >= left_last_ms && now - left_last_ms >= SMOKE_QUIET_MS)
+        let r_settled = !right.ended.is_empty() || (right_has_out && now >= right_last_ms && now - right_last_ms >= SMOKE_QUIET_MS)
+        if now >= deadline || (l_settled && r_settled) {
+            break
+        }
+        let fds: [i32; 2] = [left.master_fd, right.master_fd]
+        let evs: [i16; 2] = [POLLIN, POLLIN]
+        let revs: [i16; 2] = [0i16; 2]
+        let timeout = if more_output { 0i32 } else { SMOKE_POLL_MS }
+        let _ = SplitSys.is_poll(fds, evs, mut revs, 2u64, timeout)
+        more_output = false
+        if revs[0] != 0i16 {
+            let res = pane_drain_output(mut left)
+            if res.0 {
+                left_has_out = true
+                left_last_ms = SplitSys.is_monotonic_ms()
+            }
+            if res.2 { more_output = true }
+        }
+        if revs[1] != 0i16 {
+            let res = pane_drain_output(mut right)
+            if res.0 {
+                right_has_out = true
+                right_last_ms = SplitSys.is_monotonic_ms()
+            }
+            if res.2 { more_output = true }
+        }
+    }
+
+    let report: Vec<str> = []
+    let failed = false
+    // Check left
+    let l_report = smoke_check_one(mut left)
+    if l_report.0 { failed = true }
+    report.push(l_report.1)
+    // Check right
+    let r_report = smoke_check_one(mut right)
+    if r_report.0 { failed = true }
+    report.push(r_report.1)
+
+    if failed {
+        return .Err("split-smoke: failed on a ${columns}x${rows} console\n${report[0]}\n${report[1]}")
+    }
+    println_out("$SMOKE_OK ${report[0]} ${report[1]}")
+    .Ok(())
+}
+
+fn join_argv(argv: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..argv.len() {
+        if i > 0u64 { out.push_byte(32u8) }
+        out.push_str(argv[i])
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn smoke_check_one(mut p: Pane) -> (bool, str) needs { SplitSys } {
+    let screen = vt_contents(p.vt)
+    let is_empty = trim_end_ws(screen).is_empty()
+    let problem = if !p.ended.is_empty() {
+        "ended (${p.ended})"
+    } else if is_empty {
+        "drew nothing in ${SMOKE_TIMEOUT_MS / 1000u64}s"
+    } else {
+        ""
+    }
+    let stop_err = match pane_stop(mut p) {
+        .Ok(()) => "",
+        .Err(e) => e,
+    }
+    let size = "${p.cols}x${p.rows}"
+    if problem.is_empty() && stop_err.is_empty() {
+        (false, "${side_name(p.side)}=${p.argv[0]} ($size)")
+    } else {
+        let why = if !problem.is_empty() && !stop_err.is_empty() {
+            "$problem; $stop_err"
+        } else if !problem.is_empty() {
+            problem
+        } else {
+            stop_err
+        }
+        let body = tail_str(trim_end_ws(screen))
+        (true, "${side_name(p.side)} pane `${join_argv(p.argv)}` ($size): $why\nscreen:\n$body")
+    }
+}
+
+fn restore_terminal(saved_tty: [u8], has_raw: bool) needs { std.sys.Stdio, SplitSys } {
+    SplitSys.is_close_sigwinch()
+    SplitSys.is_restore_signals()
+    if has_raw {
+        if SplitSys.is_tty_restore(STDIN_FD, saved_tty) < 0i32 {
+            eprintln_err("install-split: leaving raw mode failed: ${errno_text(SplitSys.is_errno())}")
+        }
+    }
+    let leave = std.bytes.of_str("\x1b[?25h\x1b[?1049l")
+    if SplitSys.is_write_all(STDOUT_FD, leave.view_of(), leave.len()) < 0i32 {
+        eprintln_err("install-split: leaving the alternate screen failed: ${errno_text(SplitSys.is_errno())}")
+    }
+}
+
+fn flush_osc52(mut p: Pane) -> Result<(), str> needs { SplitSys } {
+    let seqs = osc_scan_take(mut p.osc)
+    for seq in seqs {
+        match write_all_stdout(seq.view_of()) {
+            .Ok(()) => (),
+            .Err(e) => return .Err("pass a pane's clipboard write to the terminal: $e"),
+        }
+    }
+    .Ok(())
+}
+
+fn read_terminal_size() -> Result<(u16, u16), str> needs { SplitSys } {
+    match get_winsize(STDOUT_FD) {
+        .Ok(d) => .Ok(d),
+        .Err(e) => match get_winsize(STDIN_FD) {
+            .Ok(d) => .Ok(d),
+            .Err(_) => .Err("read terminal size: $e"),
+        },
+    }
+}
+
+fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, std.mem.Arena } {
+    let saved_tty: [u8; 128] = [0u8; 128]
+    if SplitSys.is_tty_take_raw(STDIN_FD, mut saved_tty) < 0i32 {
+        return .Err("enable raw mode: ${errno_text(SplitSys.is_errno())}")
+    }
+    if SplitSys.is_install_signals() < 0i32 {
+        let e = errno_text(SplitSys.is_errno())
+        restore_terminal(saved_tty, true)
+        return .Err("install signal handlers: $e")
+    }
+    let winch_fd = SplitSys.is_install_sigwinch()
+    if winch_fd < 0i32 {
+        let e = errno_text(SplitSys.is_errno())
+        restore_terminal(saved_tty, true)
+        return .Err("install SIGWINCH handler: $e")
+    }
+    let enter = std.bytes.of_str("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
+    match write_all_stdout(enter.view_of()) {
+        .Ok(()) => (),
+        .Err(e) => {
+            restore_terminal(saved_tty, true)
+            return .Err("enter alternate screen: $e")
+        },
+    }
+    let dims = match read_terminal_size() {
+        .Ok(d) => d,
+        .Err(e) => {
+            restore_terminal(saved_tty, true)
+            return .Err(e)
+        },
+    }
+    let cols = dims.0
+    let rows = dims.1
+    let lo = screen_layout(Rect { x: 0u16, y: 0u16, width: cols, height: rows })
+    let lsz = pane_terminal_size(lo.left)
+    let rsz = pane_terminal_size(lo.right)
+    let left = pane_new(SIDE_LEFT, args.left, lsz.0, lsz.1)
+    let right = pane_new(SIDE_RIGHT, args.right, rsz.0, rsz.1)
+    pane_start(mut left)
+    pane_start(mut right)
+
+    let renderer = renderer_new()
+    let focus: u8 = SIDE_LEFT
+    let dirty = true
+    let more_output = false
+    let quit = false
+    let ui_err = ""
+    let prev_esc = false
+    let kbuf: [u8; 4096] = [0u8; 4096]
+
+    while !quit {
+        if SplitSys.is_exit_signal() != 0i32 {
+            quit = true
+            break
+        }
+        if dirty {
+            let frame = render_frame_diff(
+                mut renderer,
+                left.vt,
+                right.vt,
+                left.ended,
+                right.ended,
+                pane_is_alive(left),
+                pane_is_alive(right),
+                focus,
+                cols,
+                rows,
+                args.look,
+            )
+            if frame.len() > 0u64 {
+                match write_all_stdout(frame) {
+                    .Ok(()) => (),
+                    .Err(e) => {
+                        ui_err = "draw: $e"
+                        break
+                    },
+                }
+            }
+            dirty = false
+        }
+
+        let l_ev: i16 = if pane_has_pending(left) { POLLIN | POLLOUT } else { POLLIN }
+        let r_ev: i16 = if pane_has_pending(right) { POLLIN | POLLOUT } else { POLLIN }
+        let fds: [i32; 4] = [STDIN_FD, winch_fd, left.master_fd, right.master_fd]
+        let evs: [i16; 4] = [POLLIN, POLLIN, l_ev, r_ev]
+        let revs: [i16; 4] = [0i16; 4]
+        let poll_ms = if more_output { 0i32 } else { INPUT_WAIT_MS }
+        let pr = SplitSys.is_poll(fds, evs, mut revs, 4u64, poll_ms)
+        if pr < 0i32 {
+            ui_err = "poll terminal events: ${errno_text(SplitSys.is_errno())}"
+            break
+        }
+        if SplitSys.is_exit_signal() != 0i32 {
+            quit = true
+            break
+        }
+        more_output = false
+
+        if revs[1] != 0i16 {
+            SplitSys.is_drain_sigwinch(winch_fd)
+            if read_terminal_size() is .Ok(nd) {
+                if nd.0 != cols || nd.1 != rows {
+                    cols = nd.0
+                    rows = nd.1
+                    let nlo = screen_layout(Rect { x: 0u16, y: 0u16, width: cols, height: rows })
+                    pane_resize(mut left, nlo.left)
+                    pane_resize(mut right, nlo.right)
+                }
+            }
+            dirty = true
+        }
+
+        if (revs[2] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
+            let r = pane_drain_output(mut left)
+            if r.1 {
+                match flush_osc52(mut left) {
+                    .Ok(()) => (),
+                    .Err(e) => { ui_err = e; break },
+                }
+                dirty = true
+            }
+            if r.2 { more_output = true }
+        }
+        if (revs[2] & POLLOUT) != 0i16 {
+            if pane_flush_pending(mut left) {
+                dirty = true
+            }
+        }
+
+        if (revs[3] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
+            let r = pane_drain_output(mut right)
+            if r.1 {
+                match flush_osc52(mut right) {
+                    .Ok(()) => (),
+                    .Err(e) => { ui_err = e; break },
+                }
+                dirty = true
+            }
+            if r.2 { more_output = true }
+        }
+        if (revs[3] & POLLOUT) != 0i16 {
+            if pane_flush_pending(mut right) {
+                dirty = true
+            }
+        }
+
+        if revs[0] != 0i16 {
+            let n = SplitSys.is_read_eintr(STDIN_FD, mut kbuf, 4096u64)
+            if n > 0i64 {
+                let len = n.to_u64()
+                let fwd = std.bytes.Bytes.with_capacity(len)
+                for i in 0..len {
+                    let b = kbuf[i]
+                    if !prev_esc && b == KEY_QUIT {
+                        if fwd.len() > 0u64 {
+                            let ended = if focus == SIDE_LEFT {
+                                pane_write(mut left, fwd.view_of())
+                            } else {
+                                pane_write(mut right, fwd.view_of())
+                            }
+                            if ended { dirty = true }
+                            fwd.clear()
+                        }
+                        quit = true
+                        break
+                    } else if !prev_esc && b == KEY_SWITCH {
+                        if fwd.len() > 0u64 {
+                            let _ = if focus == SIDE_LEFT {
+                                pane_write(mut left, fwd.view_of())
+                            } else {
+                                pane_write(mut right, fwd.view_of())
+                            }
+                            fwd.clear()
+                        }
+                        focus = if focus == SIDE_LEFT { SIDE_RIGHT } else { SIDE_LEFT }
+                        dirty = true
+                        prev_esc = false
+                    } else if !prev_esc && (b == 0x0du8 || b == 0x0au8)
+                        && ((focus == SIDE_LEFT && !pane_is_alive(left))
+                            || (focus == SIDE_RIGHT && !pane_is_alive(right)))
+                    {
+                        if focus == SIDE_LEFT {
+                            pane_start(mut left)
+                        } else {
+                            pane_start(mut right)
+                        }
+                        dirty = true
+                        prev_esc = false
+                    } else {
+                        fwd.push_byte(b)
+                        prev_esc = b == 0x1bu8
+                    }
+                }
+                if !quit && fwd.len() > 0u64 {
+                    let ended = if focus == SIDE_LEFT {
+                        pane_write(mut left, fwd.view_of())
+                    } else {
+                        pane_write(mut right, fwd.view_of())
+                    }
+                    if ended { dirty = true }
+                }
+            } else if n == 0i64 {
+                break
+            } else {
+                let e = SplitSys.is_errno()
+                if e != EAGAIN {
+                    ui_err = "read terminal event: ${errno_text(e)}"
+                    break
+                }
+            }
+        }
+    }
+
+    let l_stop = pane_stop(mut left)
+    let r_stop = pane_stop(mut right)
+    restore_terminal(saved_tty, true)
+
+    if !ui_err.is_empty() {
+        return .Err(ui_err)
+    }
+    let stop_errs: Vec<str> = []
+    if l_stop is .Err(e) { stop_errs.push("left pane: $e") }
+    if r_stop is .Err(e) { stop_errs.push("right pane: $e") }
+    if stop_errs.len() == 2u64 {
+        return .Err("stopping the panes: ${stop_errs[0]}; ${stop_errs[1]}")
+    } else if stop_errs.len() == 1u64 {
+        return .Err("stopping the panes: ${stop_errs[0]}")
+    }
+    .Ok(())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, SplitSys, std.mem.Arena } {
+        let args = std.os.args()
+        match parse_args(args) {
+            .Ok(.Help) => {
+                print_help()
+                0u8
+            },
+            .Ok(.Version) => {
+                println_out("install-split $VERSION")
+                0u8
+            },
+            .Ok(.Run(parsed)) => {
+                let res = if parsed.smoke {
+                    run_smoke(parsed)
+                } else {
+                    run_ui(parsed)
+                }
+                match res {
+                    .Ok(()) => 0u8,
+                    .Err(msg) => {
+                        eprintln_err("Error: $msg")
+                        1u8
+                    },
+                }
+            },
+            .Err(msg) => {
+                eprintln_err("Error: $msg")
+                1u8
+            },
+        }
+    }
+}

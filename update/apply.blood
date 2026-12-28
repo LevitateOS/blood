@@ -1,0 +1,483 @@
+/// `update apply`: install a release on a mutable installation.
+/// Root only; an A/B installation is refused and pointed at `recab update`.
+/// Ported from tools/recupdate/src/apply.rs.
+namespace update
+
+const APPLY_STEPS: u32 = 5u32
+const INTENT_FILE: str = "applying.json"
+const APPLY_LOCK: str = "/run/lock/recupdate-apply.lock"
+
+@derive(Copy, Eq)
+pub enum ApplyStep {
+    ApplyRelease,
+    Boot,
+}
+
+fn step_to_str(s: ApplyStep) -> str {
+    match s {
+        .ApplyRelease => "apply-release",
+        .Boot => "boot",
+    }
+}
+
+fn step_from_str(s: str) -> Option<ApplyStep> {
+    if s == "apply-release" { .Some(.ApplyRelease) }
+    else if s == "boot" { .Some(.Boot) }
+    else { .None }
+}
+
+pub struct Intent {
+    schema: u32,
+    version: str,
+    serial: u64,
+    folder: str,
+    step: ApplyStep,
+    reinstall: bool,
+}
+
+pub fn intent_path() -> str needs { UpdSys, std.mem.Arena } {
+    path_join(state_dir(), INTENT_FILE)
+}
+
+pub fn read_intent() -> Result<Option<Intent>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let path = intent_path()
+    let text = match read_file_text(path) {
+        .Ok(t) => t,
+        .Err(e) if e == ENOENT => return .Ok(.None),
+        .Err(e) => return .Err(err_io("reading $path", e)),
+    }
+    let .Some(doc) = jval_parse(text) else {
+        return .Err(err_msg("$path is not JSON"))
+    }
+    let .Some(schema) = jval_get_u32(doc.clone(), "schema") else {
+        return .Err(err_msg("$path is not JSON"))
+    }
+    let .Some(version) = jval_get_str(doc.clone(), "version") else {
+        return .Err(err_msg("$path is not JSON"))
+    }
+    let .Some(serial) = jval_get_u64(doc.clone(), "serial") else {
+        return .Err(err_msg("$path is not JSON"))
+    }
+    let .Some(folder) = jval_get_str(doc.clone(), "folder") else {
+        return .Err(err_msg("$path is not JSON"))
+    }
+    let .Some(step_s) = jval_get_str(doc.clone(), "step") else {
+        return .Err(err_msg("$path is not JSON"))
+    }
+    let .Some(step) = step_from_str(step_s) else {
+        return .Err(err_msg("$path is not JSON"))
+    }
+    let reinstall = jval_get_bool(doc, "reinstall") ?? false
+    .Ok(.Some(Intent { schema, version, serial, folder, step, reinstall }))
+}
+
+fn write_intent(intent: Intent) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let obj: JVal = .Obj([
+        ("schema", .Num("${intent.schema}")),
+        ("version", .Str(intent.version.clone())),
+        ("serial", .Num("${intent.serial}")),
+        ("folder", .Str(intent.folder.clone())),
+        ("step", .Str(step_to_str(intent.step))),
+        ("reinstall", .Bool(intent.reinstall)),
+    ])
+    let text = "${jval_to_string(obj)}\n"
+    let tb = std.bytes.of_str(text)
+    write_atomic(intent_path(), tb.view_of(), 0o644u32)
+}
+
+fn clear_intent() -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let path = intent_path()
+    match sys_lstat(path) {
+        .Err(e) if e == ENOENT => .Ok(()),
+        .Err(e) => .Err(err_io("removing $path", e)),
+        .Ok(_) => {
+            remove_file_if_exists(path)?
+            sync_dir(state_dir())
+        },
+    }
+}
+
+fn remove_stale_temps() needs { UpdSys, std.mem.Arena } {
+    let prefix = ".$INTENT_FILE.tmp-"
+    let sdir = state_dir()
+    if sys_listdir(sdir) is .Ok(names) {
+        for nm in names {
+            if nm.starts_with(prefix) {
+                let _ = remove_file_if_exists(path_join(sdir, nm))
+            }
+        }
+    }
+}
+
+struct ApplyReport {
+    json: bool,
+}
+
+fn rep_step(r: ApplyReport, n: u32, text: str) needs { std.sys.Stdio } {
+    if r.json {
+        println_out("{\"event\":\"step\",\"n\":$n,\"of\":$APPLY_STEPS,\"text\":${jval_escape_str(text)}}")
+    } else {
+        println_out("Step $n of $APPLY_STEPS: $text")
+    }
+}
+
+fn rep_sub(r: ApplyReport, text: str) needs { std.sys.Stdio } {
+    if !r.json { println_out("  $text") }
+}
+
+fn rep_stale(r: ApplyReport, ch: Verified) needs { std.sys.Stdio } {
+    if ch.freshness is .Some(fr) {
+        if fr.stale is .Some(st) {
+            if r.json { eprintln_err(st.message) } else { println_out(st.message) }
+        }
+    }
+}
+
+fn rep_done(r: ApplyReport, restart_needed: bool, version: str, serial: u64, text: str) needs { std.sys.Stdio } {
+    if r.json {
+        println_out("{\"event\":\"done\",\"restart_needed\":$restart_needed,\"serial\":$serial,\"version\":${jval_escape_str(version)}}")
+    } else {
+        println_out(text)
+    }
+}
+
+fn rep_failed(r: ApplyReport, e: UpdErr) needs { std.sys.Stdio } {
+    if r.json {
+        let line = replace_all(e.msg, "\n", " ")
+        println_out("{\"error\":${jval_escape_str(line)},\"event\":\"failed\"}")
+    }
+}
+
+pub fn run_apply(json_mode: bool, reinstall: bool, allow_without_unlock: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let report = ApplyReport { json: json_mode }
+    match apply_cmd(report, reinstall, allow_without_unlock) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => {
+            rep_failed(report, e.clone())
+            .Err(e)
+        },
+    }
+}
+
+fn lock_apply() -> Result<i32, UpdErr> needs { UpdSys, std.mem.Arena } {
+    if path_parent(APPLY_LOCK) is .Some(parent) {
+        create_dir_all(parent)?
+    }
+    let .Some(lcs) = cstr_of(APPLY_LOCK) else { return .Err(err_msg("invalid lock path")) }
+    let fd = UpdSys.ru_open_write_nocreate(lcs)
+    if fd < 0i32 { return .Err(err_io("opening $APPLY_LOCK", -fd)) }
+    if UpdSys.ru_flock_ex_nb(fd) != 0i32 {
+        let _ = UpdSys.ru_close(fd)
+        return .Err(err_msg("another `update apply` is running"))
+    }
+    .Ok(fd)
+}
+
+pub fn apply_running() -> bool needs { UpdSys, std.mem.Arena } {
+    let .Some(lcs) = cstr_of(APPLY_LOCK) else { return false }
+    let fd = UpdSys.ru_open_ro(lcs)
+    if fd < 0i32 { return false }
+    let busy = UpdSys.ru_flock_sh_nb(fd) != 0i32
+    let _ = UpdSys.ru_close(fd)
+    busy
+}
+
+fn apply_fetch(r: ApplyReport, ch: Verified) -> Result<str, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let rk: FetchReportKind = if r.json { .ApplyJson } else { .ApplyText }
+    into_cache(ch, rk, r.json)
+}
+
+fn find_recipe_path() -> Result<str, UpdErr> needs { UpdSys, std.mem.Arena } {
+    match which("recipe") {
+        .Some(p) => .Ok(p),
+        .None => {
+            let pvar = get_env("PATH") ?? "".clone()
+            .Err(err_msg("update apply needs 'recipe' on PATH (searched: $pvar). It is part of the base system; nothing was changed. Run it from a root shell whose PATH includes /usr/bin."))
+        },
+    }
+}
+
+fn newer_release(r: ApplyReport, serial: u64) -> Result<Option<(Manifest, str)>, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let ch = load_channel(.Required)?
+    if ch.manifest.serial <= serial { return .Ok(.None) }
+    rep_stale(r, ch.clone())
+    let _ = find_recipe_path()?
+    rep_sub(r, "${ch.manifest.os} ${ch.manifest.version} is newer; downloading it instead")
+    let folder = apply_fetch(r, ch.clone())?
+    .Ok(.Some((ch.manifest, folder)))
+}
+
+fn apply_cmd(report: ApplyReport, reinstall_in: bool, allow_without_unlock: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if UpdSys.ru_geteuid() != 0u32 {
+        return .Err(err_msg("update apply must run as root"))
+    }
+    require_mutable()?
+    let lock_fd = lock_apply()?
+    let res = apply_locked(report, reinstall_in, allow_without_unlock)
+    let _ = UpdSys.ru_close(lock_fd)
+    res
+}
+
+fn apply_locked(report: ApplyReport, reinstall_in: bool, allow_without_unlock: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    remove_stale_temps()
+    let boot = boot_prepare()?
+    let intent_opt = read_intent()?
+    let recipe_opt: Option<str> = match intent_opt {
+        .Some(it) if it.step == .Boot => .None,
+        _ => .Some(find_recipe_path()?),
+    }
+    let resuming = intent_opt is .Some(_)
+    let reinstall = reinstall_in || match intent_opt {
+        .Some(it) => it.reinstall,
+        .None => false,
+    }
+
+    let (manifest, folder, step) = match intent_opt {
+        .Some(intent) => {
+            rep_step(report, 1u32, "Checking the downloaded release of the interrupted update (${intent.version} ${intent.serial})")
+            let newer: Option<(Manifest, str)> = match newer_release(report, intent.serial) {
+                .Ok(n) => n,
+                .Err(e) => {
+                    rep_sub(report, "${e.msg}; going on with the downloaded release")
+                    .None
+                },
+            }
+            if newer is .Some((nm, nf)) {
+                (nm, nf, ApplyStep.ApplyRelease)
+            } else {
+                let fetched_res = load_fetched(intent.folder)
+                let local_ok: Option<Manifest> = match fetched_res {
+                    .Ok(rel) if rel.manifest.serial == intent.serial => {
+                        let cl = lock_cache()?
+                        let rk: FetchReportKind = if report.json { .ApplyJson } else { .ApplyText }
+                        let ar = fetch_archives(intent.folder, rel.clone(), rk, report.json)
+                        let _ = UpdSys.ru_close(cl)
+                        match ar {
+                            .Ok(()) => .Some(rel.manifest),
+                            .Err(ae) => {
+                                rep_sub(report, "${ae.msg}; downloading the channel's release to finish the update")
+                                .None
+                            },
+                        }
+                    },
+                    .Ok(rel) => {
+                        rep_sub(report, "${intent.folder} holds serial ${rel.manifest.serial}, the update record names ${intent.serial}; downloading the channel's release to finish the update")
+                        .None
+                    },
+                    .Err(fe) => {
+                        rep_sub(report, "${fe.msg}; downloading the channel's release to finish the update")
+                        .None
+                    },
+                }
+                match local_ok {
+                    .Some(m) => (m, intent.folder.clone(), intent.step),
+                    .None => {
+                        let ip = intent_path()
+                        let ch = match load_channel(.Required) {
+                            .Ok(c) => c,
+                            .Err(e) => return .Err(err_msg("${e.msg}; the interrupted update is still recorded in $ip, run `update apply` again")),
+                        }
+                        rep_stale(report, ch.clone())
+                        let inst_now = match installed() {
+                            .Ok(i) => i,
+                            .Err(e) => return .Err(err_msg("${e.msg}; the interrupted update is still recorded in $ip, run `update apply` again")),
+                        }
+                        let unfinished = ch.manifest.serial == inst_now.serial && !state(inst_now.clone()).complete
+                        if ch.manifest.serial <= inst_now.serial && !reinstall && !unfinished {
+                            return .Err(err_msg("the channel holds ${ch.manifest.os} ${ch.manifest.version} (serial ${ch.manifest.serial}), which is not newer than the installed release ${inst_now.os} ${inst_now.version} (serial ${inst_now.serial}); the interrupted update to ${intent.version} (serial ${intent.serial}) is still recorded in $ip (pass --reinstall to apply the installed release again)"))
+                        }
+                        let f = match apply_fetch(report, ch.clone()) {
+                            .Ok(d) => d,
+                            .Err(e) => return .Err(err_msg("${e.msg}; the interrupted update is still recorded in $ip, run `update apply` again")),
+                        }
+                        (ch.manifest, f, ApplyStep.ApplyRelease)
+                    },
+                }
+            }
+        },
+        .None => {
+            rep_step(report, 1u32, "Downloading and checking the release")
+            let inst = match installed() {
+                .Ok(i) => i,
+                .Err(e) => return .Err(err_msg("${e.msg}; nothing on this system changed")),
+            }
+            let st = state(inst.clone())
+            let ch = match load_next(.Required, inst.clone(), st.clone()) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(err_msg("${e.msg}; nothing on this system changed")),
+            }
+            rep_stale(report, ch.clone())
+            let m = ch.manifest.clone()
+            if m.serial < inst.serial {
+                return .Err(err_msg("the channel holds ${m.os} ${m.version} (serial ${m.serial}), which is older than the installed release ${inst.os} (serial ${inst.serial}); refusing it"))
+            }
+            if m.serial == inst.serial && !reinstall && st.unfinished.is_empty() {
+                rep_done(report, false, inst.version, inst.serial, "${m.os} ${inst.version} is up to date; there is nothing to apply.")
+                return .Ok(())
+            }
+            let f = match apply_fetch(report, ch) {
+                .Ok(d) => d,
+                .Err(e) => return .Err(err_msg("${e.msg}; nothing on this system changed")),
+            }
+            (m, f, ApplyStep.ApplyRelease)
+        },
+    }
+
+    let resumed = resuming && step == .ApplyRelease && !reinstall
+    if resumed {
+        if installed() is .Ok(inst) {
+            if inst.serial == manifest.serial {
+                if read_state(inst) is .Ok(st) {
+                    if st.complete {
+                        recipe_opt = .None
+                        step = .Boot
+                    }
+                }
+            }
+        }
+    }
+    if step == .ApplyRelease && (recipe_opt is .None) {
+        recipe_opt = .Some(find_recipe_path()?)
+    }
+    if step == .ApplyRelease {
+        if boot_check_release(boot.clone(), folder, manifest.clone(), allow_without_unlock) is .Err(e) {
+            if resuming {
+                return .Err(err_msg("${e.msg}; the interrupted update is still recorded in ${intent_path()}"))
+            }
+            return .Err(err_msg("${e.msg}; nothing on this system changed"))
+        }
+    }
+
+    rep_step(report, 2u32, "Recording the update before changing anything")
+    let intent = Intent {
+        schema: 1u32,
+        version: manifest.version.clone(),
+        serial: manifest.serial,
+        folder: folder.clone(),
+        step,
+        reinstall,
+    }
+    if write_intent(intent.clone()) is .Err(e) {
+        return .Err(err_msg("${e.msg}; nothing on this system changed"))
+    }
+    apply_refresh_report()
+
+    let ip = intent_path()
+    match recipe_opt {
+        .Some(recipe) => {
+            rep_step(report, 3u32, "Applying the release to this system ($recipe)")
+            let args: Vec<str> = ["--system", "apply-release", folder.clone()]
+            if reinstall { args.push("--reinstall".clone()) }
+            if run_child_stream(report, recipe, args) is .Err(e) {
+                return .Err(err_msg("${e.msg}; the update is recorded in $ip: run `update apply` again to finish it"))
+            }
+            intent.step = .Boot
+            if write_intent(intent) is .Err(e) {
+                return .Err(err_msg("${e.msg}; the update is recorded in $ip: run `update apply` again to finish it"))
+            }
+        },
+        .None => rep_step(report, 3u32, "Applying the release to this system (already done)"),
+    }
+
+    rep_step(report, 4u32, "Installing the new kernel as the default boot entry")
+    let installed_boot = match boot_prepare() {
+        .Ok(bp) => match boot_install(bp, folder, manifest.clone(), allow_without_unlock) {
+            .Ok(bi) => bi,
+            .Err(e) => return .Err(err_msg("${e.msg}; the release is applied, but the previous kernel stays the default boot entry. The update is recorded in $ip: run `update apply` again to install the new kernel")),
+        },
+        .Err(e) => return .Err(err_msg("${e.msg}; the release is applied, but the previous kernel stays the default boot entry. The update is recorded in $ip: run `update apply` again to install the new kernel")),
+    }
+
+    rep_step(report, 5u32, "Removing the update record")
+    touch_release_record()
+    clear_intent()?
+    apply_refresh_report()
+    let boot_msg = match installed_boot.previous {
+        .Some(prev) => "the boot entry ${installed_boot.entry} is the default, and '$prev' stays in the boot menu as the previous kernel.",
+        .None => "the boot entry ${installed_boot.entry} stays as it is.",
+    }
+    rep_done(report, true, manifest.version, manifest.serial, "${manifest.os} ${manifest.version} (serial ${manifest.serial}) is installed. Restart to use it: $boot_msg")
+    .Ok(())
+}
+
+fn touch_release_record() needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let path = record_path()
+    match sys_stat(path) {
+        .Ok(st) => {
+            if cstr_of(path) is .Some(pcs) {
+                let rc = UpdSys.ru_chmod(pcs, st.perm())
+                if rc < 0i32 {
+                    eprintln_err("update: warning: a restart may not be announced: $path: ${errno_text(-rc)}")
+                }
+            }
+        },
+        .Err(e) => {
+            eprintln_err("update: warning: a restart may not be announced: $path: ${errno_text(e)}")
+        },
+    }
+}
+
+fn apply_refresh_report() needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if installed() is .Ok(now) {
+        if refresh_report(now.clone(), state(now)) is .Err(e) {
+            eprintln_err("update: warning: the kept report of the last check was not brought up to date: ${e.msg}")
+        }
+    }
+}
+
+fn run_child_stream(report: ApplyReport, exe: str, args: Vec<str>) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let shown = "$exe ${str_vec_join(args.clone(), " ")}"
+    let .Some(ecs) = cstr_of(exe) else { return .Err(err_msg("cannot run $shown")) }
+    let (abuf, an) = pack_args(args)
+    let pipe_err = if report.json { 1i32 } else { 0i32 }
+    let sslot = UpdSys.ru_spawn_stream(ecs, abuf.view_of(), abuf.len(), an, pipe_err)
+    if sslot < 0i32 {
+        return .Err(err_msg("cannot run $shown: ${errno_text(-sslot)}"))
+    }
+    let failure: Option<str> = .None
+    let out_slot: [u64; 1] = [0u64; 1]
+    loop {
+        let rc = UpdSys.ru_stream_read_line(sslot, mut out_slot)
+        if rc < 0i32 {
+            UpdSys.ru_stream_kill_and_close(sslot)
+            return .Err(err_msg("reading the output of $shown: ${errno_text(-rc)}"))
+        }
+        if rc == 0i32 { break }
+        let lslot = out_slot[0].to_i64().to_i32()
+        let line = read_dyn_buf_lossy(lslot)
+        match jval_parse(line) {
+            .Some(val) if jval_is_obj(val.clone()) => {
+                match jval_get_str(val.clone(), "event") {
+                    .Some("progress") => {
+                        if report.json { println_out(line) }
+                    },
+                    .Some("step") => {
+                        if jval_get_str(val, "text") is .Some(t) { rep_sub(report, t) }
+                    },
+                    .Some("failed") => {
+                        failure = jval_get_str(val, "error")
+                    },
+                    _ => {
+                        if report.json { eprintln_err(line) } else { println_out(line) }
+                    },
+                }
+            },
+            _ => {
+                if report.json { eprintln_err(line) } else { println_out(line) }
+            },
+        }
+    }
+    if pipe_err != 0i32 {
+        let eslot = UpdSys.ru_stream_read_stderr_dyn(sslot)
+        if eslot >= 0i32 {
+            let err_s = read_dyn_buf_lossy(eslot)
+            if !err_s.is_empty() { eprint_err(err_s) }
+        }
+    }
+    let status = UpdSys.ru_stream_wait(sslot)
+    if status == 0i32 { return .Ok(()) }
+    match failure {
+        .Some(msg) => .Err(err_msg("$shown failed: $msg")),
+        .None => .Err(err_msg("$shown failed (exit $status)")),
+    }
+}

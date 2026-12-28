@@ -306,12 +306,29 @@ int32_t rm_prctl_no_new_privs(void) { return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0,
 int32_t rm_prctl_get_no_new_privs(void) { return prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0); }
 int32_t rm_prctl_pdeathsig(int32_t sig) { return prctl(PR_SET_PDEATHSIG, (unsigned long)sig, 0, 0, 0); }
 
-int32_t rm_drop_all_caps(void) {
-    prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+int32_t rm_drop_bset_and_keepcaps(void) {
+    (void)prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+    int rc = 0;
     for (unsigned long cap = 0; cap < 64; cap++) {
-        if (prctl(PR_CAPBSET_READ, cap, 0, 0, 0) < 0) break;
-        (void)prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+        int present = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
+        if (present < 0) break;
+        if (present > 0 && prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) {
+            rc = -1;
+        }
     }
+    return rc;
+}
+
+int32_t rm_capbset_is_empty(void) {
+    for (unsigned long cap = 0; cap < 64; cap++) {
+        int present = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
+        if (present < 0) break;
+        if (present > 0) return 0;
+    }
+    return 1;
+}
+
+int32_t rm_drop_all_caps(void) {
     uint32_t header[2] = { 0x20080522U, 0U };
     uint32_t none[6] = { 0, 0, 0, 0, 0, 0 };
     return (int32_t)syscall(SYS_capset, header, none);
@@ -685,7 +702,7 @@ int32_t rm_memfd_seal(int32_t fd) {
 
 int32_t rm_read_file_dyn(const char *path, uint64_t max_bytes, uint64_t *out_handle, uint64_t *out_len) {
     *out_handle = 0; *out_len = 0;
-    int fd = rm_open(path, O_RDONLY | O_CLOEXEC, 0);
+    int fd = rm_open(path, O_RDONLY | O_NOCTTY | O_CLOEXEC, 0);
     if (fd < 0) return -1;
     rm_buf_t b = { NULL, 0, 0 };
     uint8_t tmp[8192];
@@ -706,16 +723,71 @@ int32_t rm_read_file_dyn(const char *path, uint64_t max_bytes, uint64_t *out_han
     return 0;
 }
 
-int32_t rm_write_atomic_mode(const char *path, const uint8_t *data, uint64_t len, uint32_t mode) {
-    size_t plen = strlen(path);
-    char *tmp = (char *)malloc(plen + 16);
+int32_t rm_read_file_nofollow_dyn(const char *path, uint64_t max_bytes, uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0; *out_len = 0;
+    int fd = rm_open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        int saved = S_ISREG(st.st_mode) ? errno : EINVAL;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    rm_buf_t b = { NULL, 0, 0 };
+    uint8_t tmp[8192];
+    int rc = 0;
+    for (;;) {
+        if (max_bytes > 0 && b.len >= max_bytes) break;
+        size_t want = sizeof(tmp);
+        if (max_bytes > 0 && max_bytes - b.len < want) want = (size_t)(max_bytes - b.len);
+        int64_t n = rm_read(fd, tmp, (uint64_t)want);
+        if (n < 0) { rc = -1; break; }
+        if (n == 0) break;
+        if (rm_buf_append(&b, tmp, (size_t)n) < 0) { errno = ENOMEM; rc = -1; break; }
+    }
+    int saved = errno;
+    close(fd);
+    if (rc < 0) { free(b.data); errno = saved; return -1; }
+    *out_handle = rm_buf_pack_handle(&b, out_len);
+    return 0;
+}
+
+int32_t rm_mkostemp_write(const char *target_path, const uint8_t *data, uint64_t len, uint32_t mode, uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0; *out_len = 0;
+    size_t plen = strlen(target_path);
+    char *tmp = (char *)malloc(plen + 8);
     if (!tmp) { errno = ENOMEM; return -1; }
-    snprintf(tmp, plen + 16, "%s.new", path);
-    unlink(tmp);
-    int fd = rm_open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    snprintf(tmp, plen + 8, "%s.XXXXXX", target_path);
+    int fd = mkostemp(tmp, O_CLOEXEC);
     if (fd < 0) { int e = errno; free(tmp); errno = e; return -1; }
     int rc = 0;
     if (len > 0 && rm_write_all(fd, data, len) < 0) rc = -1;
+    if (rc == 0 && fchmod(fd, (mode_t)mode) < 0) rc = -1;
+    if (rc == 0 && rm_fsync(fd) < 0) rc = -1;
+    int saved = errno;
+    close(fd);
+    if (rc != 0) {
+        unlink(tmp);
+        free(tmp);
+        errno = saved;
+        return -1;
+    }
+    rm_buf_t b = { (uint8_t *)tmp, strlen(tmp), plen + 8 };
+    *out_handle = rm_buf_pack_handle(&b, out_len);
+    return 0;
+}
+
+int32_t rm_write_atomic_owner_mode(const char *path, const uint8_t *data, uint64_t len, int32_t uid, int32_t gid, uint32_t mode) {
+    size_t plen = strlen(path);
+    char *tmp = (char *)malloc(plen + 8);
+    if (!tmp) { errno = ENOMEM; return -1; }
+    snprintf(tmp, plen + 8, "%s.XXXXXX", path);
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0) { int e = errno; free(tmp); errno = e; return -1; }
+    int rc = 0;
+    if (len > 0 && rm_write_all(fd, data, len) < 0) rc = -1;
+    if (rc == 0 && (uid >= 0 || gid >= 0) && fchown(fd, (uid_t)uid, (gid_t)gid) < 0) rc = -1;
     if (rc == 0 && fchmod(fd, (mode_t)mode) < 0) rc = -1;
     if (rc == 0 && rm_fsync(fd) < 0) rc = -1;
     int saved = errno;
@@ -726,6 +798,10 @@ int32_t rm_write_atomic_mode(const char *path, const uint8_t *data, uint64_t len
     free(tmp);
     errno = saved;
     return rc;
+}
+
+int32_t rm_write_atomic_mode(const char *path, const uint8_t *data, uint64_t len, uint32_t mode) {
+    return rm_write_atomic_owner_mode(path, data, len, -1, -1, mode);
 }
 
 /* -------------------- time & random -------------------- */
@@ -822,7 +898,8 @@ int64_t rm_clk_tck(void) {
 /* -------------------- poll, eventfd, epoll, inotify -------------------- */
 
 int32_t rm_poll(const int32_t *fds, const int16_t *events, int16_t *revents, uint64_t n, int32_t timeout_ms) {
-    struct pollfd *pfds = (struct pollfd *)malloc((size_t)(n ? n : 1) * sizeof(struct pollfd));
+    struct pollfd stack_pfds[4];
+    struct pollfd *pfds = (n <= 4) ? stack_pfds : (struct pollfd *)malloc((size_t)(n ? n : 1) * sizeof(struct pollfd));
     if (!pfds) return -1;
     for (uint64_t i = 0; i < n; i++) {
         pfds[i].fd = fds[i];
@@ -835,7 +912,7 @@ int32_t rm_poll(const int32_t *fds, const int16_t *events, int16_t *revents, uin
     } while (rc < 0 && errno == EINTR);
     int saved = errno;
     for (uint64_t i = 0; i < n; i++) revents[i] = pfds[i].revents;
-    free(pfds);
+    if (n > 4) free(pfds);
     errno = saved;
     return rc;
 }
@@ -843,12 +920,14 @@ int32_t rm_poll(const int32_t *fds, const int16_t *events, int16_t *revents, uin
 int32_t rm_eventfd_create(void) { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); }
 int32_t rm_eventfd_wake(int32_t fd) {
     uint64_t one = 1;
-    ssize_t n = write(fd, &one, sizeof(one));
+    ssize_t n;
+    do { n = write(fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
     return n == (ssize_t)sizeof(one) ? 0 : -1;
 }
 int32_t rm_eventfd_drain(int32_t fd) {
     uint64_t v = 0;
-    ssize_t n = read(fd, &v, sizeof(v));
+    ssize_t n;
+    do { n = read(fd, &v, sizeof(v)); } while (n < 0 && errno == EINTR);
     return n >= 0 ? 1 : 0;
 }
 
@@ -901,8 +980,12 @@ int32_t rm_unix_listen(const char *path, uint32_t mode) {
     if (plen >= sizeof(addr.sun_path)) { close(fd); errno = ENAMETOOLONG; return -1; }
     memcpy(addr.sun_path, path, plen + 1);
     unlink(path);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { int e = errno; close(fd); errno = e; return -1; }
-    if (mode > 0) (void)chmod(path, (mode_t)mode);
+    mode_t want = mode > 0 ? (mode_t)(mode & 0777) : (mode_t)0600;
+    mode_t prev = umask((~want) & 0777);
+    int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int be = errno;
+    (void)umask(prev);
+    if (brc < 0) { close(fd); errno = be; return -1; }
     if (listen(fd, 16) < 0) { int e = errno; close(fd); errno = e; return -1; }
     return fd;
 }
@@ -1005,6 +1088,9 @@ static char **unpack_argv(const uint8_t *buf, uint64_t len, uint64_t n) {
  * Captures stdout and stderr into unbounded dynamic heap buffers.
  * Returns exit code (0..255), 128+sig on signal, -124 on timeout, or -errno on spawn/exec error.
  */
+#define RM_RUN_OUT_CAP (16ULL * 1024ULL * 1024ULL + 1ULL)
+#define RM_RUN_ERR_CAP (1ULL * 1024ULL * 1024ULL + 1ULL)
+
 int32_t rm_run_cmd_dyn(
     const char *exe,
     const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
@@ -1014,10 +1100,12 @@ int32_t rm_run_cmd_dyn(
     uint64_t timeout_ms,
     int32_t new_setsid,
     uint64_t *out_handle, uint64_t *out_len,
-    uint64_t *err_handle, uint64_t *err_len
+    uint64_t *err_handle, uint64_t *err_len,
+    int32_t *out_signal
 ) {
     *out_handle = 0; *out_len = 0;
     *err_handle = 0; *err_len = 0;
+    if (out_signal) *out_signal = 0;
 
     int in_p[2] = { -1, -1 }, out_p[2] = { -1, -1 }, err_p[2] = { -1, -1 }, exec_p[2] = { -1, -1 };
     if (pipe2(out_p, O_CLOEXEC) < 0 || pipe2(err_p, O_CLOEXEC) < 0 || pipe2(exec_p, O_CLOEXEC) < 0) {
@@ -1134,7 +1222,7 @@ int32_t rm_run_cmd_dyn(
             uint64_t now = rm_now_boottime_ms();
             if (now >= deadline) {
                 timed_out = 1;
-                kill(pid, SIGKILL);
+                kill(new_setsid ? -pid : pid, SIGKILL);
                 break;
             }
             uint64_t rem = deadline - now;
@@ -1151,7 +1239,14 @@ int32_t rm_run_cmd_dyn(
             if (map[i] == 0) {
                 for (;;) {
                     ssize_t n = read(out_p[0], tmp, sizeof(tmp));
-                    if (n > 0) { (void)rm_buf_append(&outb, tmp, (size_t)n); continue; }
+                    if (n > 0) {
+                        if (outb.len < RM_RUN_OUT_CAP) {
+                            size_t keep = (size_t)n;
+                            if (RM_RUN_OUT_CAP - outb.len < keep) keep = (size_t)(RM_RUN_OUT_CAP - outb.len);
+                            (void)rm_buf_append(&outb, tmp, keep);
+                        }
+                        continue;
+                    }
                     if (n < 0 && errno == EINTR) continue;
                     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
                     close(out_p[0]); out_p[0] = -1; break;
@@ -1159,7 +1254,14 @@ int32_t rm_run_cmd_dyn(
             } else if (map[i] == 1) {
                 for (;;) {
                     ssize_t n = read(err_p[0], tmp, sizeof(tmp));
-                    if (n > 0) { (void)rm_buf_append(&errb, tmp, (size_t)n); continue; }
+                    if (n > 0) {
+                        if (errb.len < RM_RUN_ERR_CAP) {
+                            size_t keep = (size_t)n;
+                            if (RM_RUN_ERR_CAP - errb.len < keep) keep = (size_t)(RM_RUN_ERR_CAP - errb.len);
+                            (void)rm_buf_append(&errb, tmp, keep);
+                        }
+                        continue;
+                    }
                     if (n < 0 && errno == EINTR) continue;
                     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
                     close(err_p[0]); err_p[0] = -1; break;
@@ -1190,7 +1292,10 @@ int32_t rm_run_cmd_dyn(
     *err_handle = rm_buf_pack_handle(&errb, err_len);
     if (timed_out) return -124;
     if (WIFEXITED(st)) return WEXITSTATUS(st);
-    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    if (WIFSIGNALED(st)) {
+        if (out_signal) *out_signal = WTERMSIG(st);
+        return 128 + WTERMSIG(st);
+    }
     return 1;
 }
 

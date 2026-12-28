@@ -1,0 +1,277 @@
+/// `update fetch`: download and verify the release's files.
+/// Ported from tools/recupdate/src/fetch.rs.
+namespace update
+
+pub const DEFAULT_CACHE_DIR: str = "/var/cache/recupdate"
+const RECAB_LOCK: str = "/run/lock/recab.lock"
+
+pub fn cache_dir() -> str needs { UpdSys, std.mem.Arena } {
+    env_path("RECUPDATE_CACHE_DIR", DEFAULT_CACHE_DIR)
+}
+
+@derive(Copy, Eq)
+pub enum FetchReportKind {
+    Silent,
+    Fetch,
+    ApplyText,
+    ApplyJson,
+}
+
+pub fn emit_fetch_step(kind: FetchReportKind, n: u32, text: str) needs { std.sys.Stdio } {
+    match kind {
+        .Silent => (),
+        .Fetch => eprintln_err("[${n + 1u32}/4] $text"),
+        .ApplyText => println_out("  $text"),
+        .ApplyJson => (),
+    }
+}
+
+pub fn run_fetch(json_mode: bool, reinstall: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    match fetch_cmd(json_mode, reinstall) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => {
+            if json_mode {
+                let line = first_line(e.msg)
+                let msg = if line.is_empty() { "failed".clone() } else { line }
+                println_out("{\"error\":${jval_escape_str(msg)},\"event\":\"failed\"}")
+            }
+            .Err(e)
+        },
+    }
+}
+
+fn fetch_step(json_mode: bool, n: u32, text: str) needs { std.sys.Stdio } {
+    if json_mode {
+        println_out("{\"event\":\"step\",\"n\":$n,\"of\":4,\"text\":${jval_escape_str(text)}}")
+    } else {
+        eprintln_err("[$n/4] $text")
+    }
+}
+
+fn fetch_cmd(json_mode: bool, reinstall: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    fetch_step(json_mode, 1u32, "Checking the release channel")
+    let inst = installed()?
+    let st = state(inst.clone())
+    let channel = load_next(.Required, inst.clone(), st.clone())?
+    let m = channel.manifest
+    let ok_serial = m.serial > inst.serial || (m.serial == inst.serial && (reinstall || !st.unfinished.is_empty()))
+    if !ok_serial {
+        let hint = if reinstall { "" } else { " (pass --reinstall to fetch the installed release again)" }
+        return .Err(err_msg("the channel holds ${m.os} ${m.version} (serial ${m.serial}), which is not newer than the installed release ${inst.os} (serial ${inst.serial}); nothing to fetch$hint"))
+    }
+    if channel.freshness is .Some(fr) {
+        if fr.stale is .Some(stale) {
+            if json_mode {
+                println_out(stale.message)
+            } else {
+                eprintln_err(stale.message)
+            }
+        }
+    }
+    let rkind: FetchReportKind = if json_mode { .Silent } else { .Fetch }
+    let dir = into_cache(channel, rkind, json_mode)?
+    if json_mode {
+        println_out("{\"event\":\"done\",\"restart_needed\":false,\"serial\":${m.serial},\"version\":${jval_escape_str(m.version)}}")
+    } else {
+        eprintln_err("fetched ${m.os} ${m.version} (serial ${m.serial}) into $dir")
+    }
+    .Ok(())
+}
+
+pub fn into_cache(channel: Verified, rkind: FetchReportKind, json_progress: bool) -> Result<str, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let m = channel.manifest
+    let cache = cache_dir()
+    let dir = path_join(cache, "${m.serial}")
+    let lock_fd = lock_cache()?
+    let res = into_cache_locked(cache, dir, channel, rkind, json_progress)
+    let _ = UpdSys.ru_close(lock_fd)
+    res
+}
+
+fn into_cache_locked(cache: str, dir: str, channel: Verified, rkind: FetchReportKind, json_progress: bool) -> Result<str, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let m = channel.manifest
+    create_dir_all(dir)?
+    if cstr_of(cache) is .Some(ccs) { let _ = UpdSys.ru_chmod(ccs, 0o755u32) }
+    if cstr_of(dir) is .Some(dcs) { let _ = UpdSys.ru_chmod(dcs, 0o755u32) }
+
+    let keep_intent: Option<str> = match read_intent() {
+        .Ok(.Some(intent)) => .Some(intent.folder.clone()),
+        _ => .None,
+    }
+    if installed() is .Ok(inst) {
+        let held = path_join(cache, "${inst.serial}")
+        let keep_held: Option<str> = if sys_exists(path_join(held, "release.json")) && !state(inst).unfinished.is_empty() {
+            .Some(held)
+        } else {
+            .None
+        }
+        let keeps: Vec<str> = [dir.clone()]
+        if keep_intent is .Some(ki) { keeps.push(ki.clone()) }
+        if keep_held is .Some(kh) { keeps.push(kh.clone()) }
+        let _ = remove_releases(cache, keeps)
+    }
+    require_room(cache, dir, m)?
+    fetch_archives(dir, channel.clone(), rkind, json_progress)?
+
+    write_atomic(path_join(dir, "release.json"), channel.bytes.view_of(), 0o644u32)?
+    write_atomic(path_join(dir, "release.json.sig"), channel.sig.view_of(), 0o644u32)?
+
+    let final_keeps: Vec<str> = [dir.clone()]
+    if keep_intent is .Some(ki) { final_keeps.push(ki.clone()) }
+    let _ = remove_releases(cache, final_keeps)
+    .Ok(dir.clone())
+}
+
+fn recab_busy_elsewhere() -> bool needs { UpdSys, std.mem.Arena } {
+    let .Some(lcs) = cstr_of(RECAB_LOCK) else { return false }
+    let fd = UpdSys.ru_open_ro(lcs)
+    if fd < 0i32 { return false }
+    if UpdSys.ru_flock_sh_nb(fd) == 0i32 {
+        let _ = UpdSys.ru_close(fd)
+        return false
+    }
+    let text = match read_file_bytes_fd(fd) {
+        .Ok(b) => utf8_lossy(b.view_of()),
+        .Err(_) => "".clone(),
+    }
+    let _ = UpdSys.ru_close(fd)
+    let ppid = "${UpdSys.ru_getppid()}"
+    let holder = match split_once(text, 32u8) {
+        .Some((pid_s, _)) => pid_s,
+        .None => text,
+    }
+    holder != ppid
+}
+
+fn remove_releases(cache: str, keep: Vec<str>) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    if recab_busy_elsewhere() { return .Ok(()) }
+    let names = sys_listdir(cache)
+    if names is .Ok(list) {
+        for name in list {
+            if is_all_ascii_digits(name) {
+                let p = path_join(cache, name)
+                if !str_vec_contains(keep.clone(), p) {
+                    if sys_stat(p) is .Ok(st) {
+                        if st.is_dir() {
+                            let _ = remove_dir_all(p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn missing_bytes(dir: str, name: str, size: u64) -> u64 needs { UpdSys, std.mem.Arena } {
+    let full = path_join(dir, name)
+    match sys_stat(full) {
+        .Ok(st) if st.size == size => 0u64,
+        _ => {
+            let part_sz = match sys_stat(path_join(dir, "$name.part")) {
+                .Ok(st) => st.size,
+                .Err(_) => 0u64,
+            }
+            if size > part_sz { size - part_sz } else { 0u64 }
+        },
+    }
+}
+
+fn require_room(cache: str, dir: str, m: Manifest) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let need = missing_bytes(dir, "base.tar.zst", m.base.size)
+        + missing_bytes(dir, "boot.tar.zst", m.boot.size)
+        + missing_bytes(dir, "recipes.tar.zst", m.recipes.size)
+    let free = sys_free_bytes(cache)?
+    if need > free {
+        let need_mib = (need + 1048575u64) / 1048576u64
+        let free_mib = free / 1048576u64
+        return .Err(err_msg("the download needs $need_mib MiB more, but $cache has $free_mib MiB free; free space there and run this again"))
+    }
+    .Ok(())
+}
+
+pub fn lock_cache() -> Result<i32, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let cache = cache_dir()
+    create_dir_all(cache)?
+    let .Some(ccs) = cstr_of(cache) else { return .Err(err_msg("invalid cache path '$cache'")) }
+    let fd = UpdSys.ru_open_dir_ro(ccs)
+    if fd < 0i32 { return .Err(err_io("opening $cache", -fd)) }
+    if UpdSys.ru_flock_ex_nb(fd) != 0i32 {
+        eprintln_err("update: waiting for another download into $cache")
+        let rc = UpdSys.ru_flock_ex(fd)
+        if rc < 0i32 {
+            let _ = UpdSys.ru_close(fd)
+            return .Err(err_io("locking $cache", -rc))
+        }
+    }
+    .Ok(fd)
+}
+
+pub fn fetch_archives(dir: str, release: Verified, rkind: FetchReportKind, json_progress: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let m = release.manifest
+    emit_fetch_step(rkind, 1u32, "Downloading the base")
+    if json_progress && rkind == .Silent {
+        println_out("{\"event\":\"step\",\"n\":2,\"of\":4,\"text\":\"Downloading the base\"}")
+    }
+    get_archive(dir, "base.tar.zst", m.base, release.plain_http, progress_for(json_progress, m.base.size))?
+    emit_fetch_step(rkind, 2u32, "Downloading the boot files")
+    if json_progress && rkind == .Silent {
+        println_out("{\"event\":\"step\",\"n\":3,\"of\":4,\"text\":\"Downloading the boot files\"}")
+    }
+    get_archive(dir, "boot.tar.zst", m.boot, release.plain_http, progress_for(json_progress, m.boot.size))?
+    emit_fetch_step(rkind, 3u32, "Downloading the recipes")
+    if json_progress && rkind == .Silent {
+        println_out("{\"event\":\"step\",\"n\":4,\"of\":4,\"text\":\"Downloading the recipes\"}")
+    }
+    get_archive(dir, "recipes.tar.zst", m.recipes, release.plain_http, progress_for(json_progress, m.recipes.size))?
+    .Ok(())
+}
+
+fn progress_for(json_progress: bool, total: u64) -> DownloadProgress {
+    if json_progress { progress_json(total) } else { progress_none() }
+}
+
+pub fn get_archive(dir: str, name: str, archive: Archive, plain_http: bool, prog: DownloadProgress) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if archive.sha256.len() != 64u64 || !is_all_hex(archive.sha256) {
+        return .Err(err_msg("the manifest's sha256 for $name is not a SHA-256"))
+    }
+    let want = ascii_lower(archive.sha256)
+    let file = path_join(dir, name)
+    if sys_stat(file) is .Ok(st) {
+        if st.size == archive.size {
+            if sha256_file(file)? == want {
+                emit_progress(prog, archive.size)
+                return .Ok(())
+            }
+        }
+    }
+    let allowed = archive.url.starts_with("https://") || (plain_http && archive.url.starts_with("http://"))
+    if !allowed {
+        return .Err(err_msg("the manifest's address for $name is not allowed: ${archive.url} (https is required; http is accepted only when the channel itself is an http:// address)"))
+    }
+    let part = path_join(dir, "$name.part")
+    loop {
+        let resumed = sys_exists(part)
+        let got = download(archive.url, part, archive.size, prog)?
+        if got == want { break }
+        remove_file_if_exists(part)?
+        if !resumed {
+            return .Err(err_msg("$name has SHA-256 $got, the signed manifest says $want; the download was removed"))
+        }
+    }
+    if cstr_of(part) is .Some(pcs) {
+        let _ = UpdSys.ru_chmod(pcs, 0o644u32)
+    }
+    let .Some(pcs) = cstr_of(part) else { return .Err(err_msg("invalid path '$part'")) }
+    let .Some(fcs) = cstr_of(file) else { return .Err(err_msg("invalid path '$file'")) }
+    let rc = UpdSys.ru_rename(pcs, fcs)
+    if rc < 0i32 { return .Err(err_io("renaming $part", -rc)) }
+    .Ok(())
+}
+
+fn is_all_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    true
+}

@@ -1,0 +1,865 @@
+/// App updates: a program of the release that may also change between two releases,
+/// with an update signed like one.
+/// Ported from tools/recupdate/src/app_updates.rs.
+namespace update
+
+const RECORD_FILE: str = "update.json"
+const APP_FILE_LIMIT: u64 = 32768u64 // 32 KiB
+const HELD_BACK: str = "the channel's app updates were not kept: the list of withdrawn release keys could not be checked; connect to the network and run `update app-updates` again, or pass --skip-revocation-check (or set RECUPDATE_SKIP_REVOCATION_CHECK=1)"
+
+pub fn app_names() -> [str; 13] {
+    [
+        "firefox",
+        "firewall",
+        "login-screen",
+        "rec-apps",
+        "recab",
+        "recab-gui",
+        "recagent",
+        "recboot",
+        "recipe",
+        "recmcp",
+        "recupdate",
+        "updater-gui",
+        "web-console",
+    ]
+}
+
+fn is_allowed_app_name(name: str) -> bool {
+    for n in app_names() {
+        if n == name { return true }
+    }
+    false
+}
+
+fn is_group(name: str) -> bool {
+    name == "firefox" || name == "firewall" || name == "login-screen" || name == "rec-apps" || name == "web-console"
+}
+
+fn has_pins(name: str) -> bool {
+    name == "firefox" || name == "firewall"
+}
+
+fn group_names_joined() -> str {
+    "firefox, firewall, login-screen, rec-apps, web-console".clone()
+}
+
+fn all_names_joined() -> str {
+    "firefox, firewall, login-screen, rec-apps, recab, recab-gui, recagent, recboot, recipe, recmcp, recupdate, updater-gui, web-console".clone()
+}
+
+struct AppFileEntry {
+    path: str,
+    sha256: str,
+}
+
+struct AppEntry {
+    name: str,
+    app_version: str,
+    version: str,
+    date: str,
+    notes: str,
+    files: Vec<AppFileEntry>, // sorted by path
+}
+
+struct AppRecord {
+    schema: u32,
+    os: str,
+    serial: u64,
+    channel: u64,
+    number: u64,
+    signer: str,
+    apps: Vec<AppEntry>,
+}
+
+fn record_place_serial(r: AppRecord) -> u64 {
+    if r.channel > r.serial { r.channel } else { r.serial }
+}
+
+fn app_file_entries_eq(a: Vec<AppFileEntry>, b: Vec<AppFileEntry>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].sha256 != b[i].sha256 { return false }
+    }
+    true
+}
+
+fn app_entry_eq(a: AppEntry, b: AppEntry) -> bool {
+    a.name == b.name
+        && a.app_version == b.app_version
+        && a.version == b.version
+        && a.date == b.date
+        && a.notes == b.notes
+        && app_file_entries_eq(a.files.clone(), b.files.clone())
+}
+
+fn app_entries_eq(a: Vec<AppEntry>, b: Vec<AppEntry>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !app_entry_eq(a[i].clone(), b[i].clone()) { return false }
+    }
+    true
+}
+
+struct FileText {
+    path: str,
+    text: str,
+}
+
+struct AppSet {
+    record: AppRecord,
+    texts: Vec<FileText>,
+    more: Vec<str>,
+}
+
+pub struct Offer {
+    set: Option<AppSet>,
+    kept: Option<AppRecord>,
+    notes: Vec<str>,
+    refused: bool,
+}
+
+pub fn offer_empty() -> Offer {
+    Offer { set: .None, kept: .None, notes: [], refused: false }
+}
+
+fn apps_dir() -> str needs { UpdSys, std.mem.Arena } {
+    path_join(state_dir(), "app-updates")
+}
+
+fn plain(text: str) -> bool {
+    let n = text.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for i in 0..n {
+        let b = text.byte(i)
+        let ok = is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 43u8 || b == 126u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn sort_file_entries(mut v: Vec<AppFileEntry>) {
+    let n = v.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && str_cmp(v[j - 1u64].path, v[j].path) > 0i32 {
+            let tmp = v[j - 1u64].clone()
+            v[j - 1u64] = v[j].clone()
+            v[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn find_file_text(texts: Vec<FileText>, path: str) -> Option<str> {
+    for ft in texts {
+        if ft.path == path { return .Some(ft.text.clone()) }
+    }
+    .None
+}
+
+fn check_app(val: JVal, name: str) -> Result<(AppEntry, Vec<FileText>), UpdErr> {
+    let .Some(app_version) = jval_get_str(val.clone(), "app_version") else {
+        return .Err(err_msg("$name cannot be read"))
+    }
+    let .Ok(version_opt) = jval_get_opt_str(val.clone(), "version") else {
+        return .Err(err_msg("$name cannot be read"))
+    }
+    let .Some(date) = jval_get_str(val.clone(), "date") else {
+        return .Err(err_msg("$name cannot be read"))
+    }
+    let .Ok(notes) = jval_req_or_default_str(val.clone(), "notes") else {
+        return .Err(err_msg("$name cannot be read"))
+    }
+    let .Some(files_arr) = jval_get_arr(val, "files") else {
+        return .Err(err_msg("$name cannot be read"))
+    }
+    if !plain(app_version) {
+        return .Err(err_msg("$name has no usable app_version"))
+    }
+    if date.len() != 10u64 || (parse_rfc3339(date) is .None) {
+        return .Err(err_msg("$name has no date (YYYY-MM-DD)"))
+    }
+    if !notes.is_empty() {
+        let ok_notes = notes.len() <= 512u64 && notes.starts_with("https://")
+        if ok_notes {
+            for i in 0..notes.len() {
+                if !is_ascii_graphic(notes.byte(i)) { ok_notes = false; break }
+            }
+        }
+        if !ok_notes {
+            return .Err(err_msg("the notes of $name are not an https address"))
+        }
+    }
+    let pins = has_pins(name)
+    let wanted: Vec<str> = if pins {
+        ["$name.rhai", "$name.pins"]
+    } else {
+        ["$name.rhai"]
+    }
+    let wanted_str = if pins { "$name.rhai and $name.pins" } else { "$name.rhai" }
+
+    let texts: Vec<FileText> = []
+    for fval in files_arr {
+        let .Some(fp) = jval_get_str(fval.clone(), "path") else {
+            return .Err(err_msg("$name cannot be read"))
+        }
+        let .Some(ft) = jval_get_str(fval, "text") else {
+            return .Err(err_msg("$name cannot be read"))
+        }
+        if !str_vec_contains(wanted.clone(), fp) {
+            return .Err(err_msg("$name brings the file ${jval_escape_str(fp)}; only $wanted_str are taken"))
+        }
+        if ft.trim().is_empty() || ft.len() > APP_FILE_LIMIT {
+            return .Err(err_msg("$fp is empty or larger than $APP_FILE_LIMIT bytes"))
+        }
+        if find_file_text(texts.clone(), fp) is .Some(_) {
+            return .Err(err_msg("$fp is there twice"))
+        }
+        texts.push(FileText { path: fp, text: ft })
+    }
+    for w in wanted {
+        if find_file_text(texts.clone(), w) is .None {
+            return .Err(err_msg("$name brings no $w"))
+        }
+    }
+    let version = if !is_group(name) {
+        app_version.clone()
+    } else if !pins {
+        match version_opt {
+            .Some(v) if plain(v) => v,
+            _ => return .Err(err_msg("$name has no version of its recipe")),
+        }
+    } else {
+        let pins_text = find_file_text(texts.clone(), wanted[1]) ?? "".clone()
+        let found_v: Option<str> = .None
+        for line in pins_text.lines() {
+            if strip_prefix(line, "version ") is .Some(rest) {
+                let v = rest.trim()
+                if plain(v) {
+                    found_v = .Some(v.clone())
+                    break
+                }
+            }
+        }
+        match found_v {
+            .Some(v) => v,
+            .None => return .Err(err_msg("${wanted[1]} has no version line")),
+        }
+    }
+    let files: Vec<AppFileEntry> = []
+    for ft in texts {
+        files.push(AppFileEntry {
+            path: ft.path.clone(),
+            sha256: sha256_hex_str(ft.text),
+        })
+    }
+    sort_file_entries(mut files)
+    .Ok((AppEntry { name: name.clone(), app_version, version, date, notes, files }, move texts))
+}
+
+fn read_set(value: JVal, m: Manifest, serial: u64, signer: str, mut notes: Vec<str>) -> Result<AppSet, UpdErr> {
+    let .Some(number) = jval_get_u64(value.clone(), "number") else {
+        return .Err(err_msg("app_updates cannot be read"))
+    }
+    let .Some(apps_arr) = jval_get_arr(value.clone(), "apps") else {
+        return .Err(err_msg("app_updates cannot be read"))
+    }
+    let more_arr: Vec<JVal> = match jval_get(value, "more") {
+        .None => [],
+        .Some(mv) => match jval_as_arr(mv) {
+            .Some(a) => a,
+            .None => return .Err(err_msg("app_updates cannot be read")),
+        },
+    }
+    if number == 0u64 {
+        return .Err(err_msg("app_updates has no number"))
+    }
+
+    let rec_apps: Vec<AppEntry> = []
+    let all_texts: Vec<FileText> = []
+    let more_names: Vec<str> = []
+    let seen_more: Vec<str> = []
+    let seen_apps: Vec<str> = []
+
+    // Process `more` first (takes precedence over `apps`).
+    for pass in 0..2 {
+        let is_more = pass == 0
+        let list = if is_more { more_arr.clone() } else { apps_arr.clone() }
+        for item in list {
+            let .Some(name) = jval_get_str(item.clone(), "name") else {
+                return .Err(err_msg("an app update has no name"))
+            }
+            if !is_allowed_app_name(name) {
+                notes.push("ignored the app update of ${jval_escape_str(name)}: only ${all_names_joined()} may change between releases")
+                continue
+            }
+            if is_more {
+                if str_vec_contains(seen_more.clone(), name) {
+                    return .Err(err_msg("$name is there twice"))
+                }
+                seen_more.push(name.clone())
+            } else {
+                if str_vec_contains(seen_apps.clone(), name) {
+                    return .Err(err_msg("$name is there twice"))
+                }
+                seen_apps.push(name.clone())
+            }
+            let already = false
+            for a in rec_apps {
+                if a.name == name { already = true; break }
+            }
+            if already { continue }
+            let .Ok(min_serial_opt) = jval_get_opt_u64(item.clone(), "min_serial") else {
+                return .Err(err_msg("app_updates cannot be read"))
+            }
+            let min_serial = min_serial_opt ?? m.serial
+            if min_serial > serial { continue }
+            let (entry, texts) = check_app(item, name)?
+            if is_more { more_names.push(entry.name.clone()) }
+            rec_apps.push(move entry)
+            for ft in texts {
+                all_texts.push(ft.clone())
+            }
+        }
+    }
+
+    .Ok(AppSet {
+        record: AppRecord {
+            schema: 1u32,
+            os: m.os.clone(),
+            serial,
+            channel: m.serial,
+            number,
+            signer: signer.clone(),
+            apps: move rec_apps,
+        },
+        texts: move all_texts,
+        more: move more_names,
+    })
+}
+
+fn parse_record(bytes: [u8]) -> Option<AppRecord> {
+    let doc = jval_parse_bytes(bytes)?
+    let schema = jval_get_u32(doc.clone(), "schema")?
+    let os = jval_get_str(doc.clone(), "os")?
+    let serial = jval_get_u64(doc.clone(), "serial")?
+    let .Ok(channel) = jval_req_or_default_u64(doc.clone(), "channel", 0u64) else {
+        return .None
+    }
+    let number = jval_get_u64(doc.clone(), "number")?
+    let signer = jval_get_str(doc.clone(), "signer")?
+    let apps_arr = jval_get_arr(doc, "apps")?
+    let apps: Vec<AppEntry> = []
+    for item in apps_arr {
+        let name = jval_get_str(item.clone(), "name")?
+        let app_version = jval_get_str(item.clone(), "app_version")?
+        let version = jval_get_str(item.clone(), "version")?
+        let date = jval_get_str(item.clone(), "date")?
+        let notes = jval_get_str(item.clone(), "notes")?
+        let files: Vec<AppFileEntry> = []
+        match jval_get(item, "files") {
+            .Some(.Obj(flds)) => {
+                for f in flds {
+                    let sha = jval_as_str(f.1)?
+                    files.push(AppFileEntry { path: f.0.clone(), sha256: sha })
+                }
+            },
+            _ => return .None,
+        }
+        sort_file_entries(mut files)
+        apps.push(AppEntry { name, app_version, version, date, notes, files })
+    }
+    .Some(AppRecord { schema, os, serial, channel, number, signer, apps })
+}
+
+fn record_to_json(r: AppRecord) -> JVal {
+    let apps_j: Vec<JVal> = []
+    for a in r.apps {
+        let files_flds: Vec<(str, JVal)> = []
+        for f in a.files {
+            files_flds.push((f.path.clone(), .Str(f.sha256.clone())))
+        }
+        apps_j.push(.Obj([
+            ("name", .Str(a.name.clone())),
+            ("app_version", .Str(a.app_version.clone())),
+            ("version", .Str(a.version.clone())),
+            ("date", .Str(a.date.clone())),
+            ("notes", .Str(a.notes.clone())),
+            ("files", .Obj(move files_flds)),
+        ]))
+    }
+    .Obj([
+        ("schema", .Num("${r.schema}")),
+        ("os", .Str(r.os.clone())),
+        ("serial", .Num("${r.serial}")),
+        ("channel", .Num("${r.channel}")),
+        ("number", .Num("${r.number}")),
+        ("signer", .Str(r.signer.clone())),
+        ("apps", .Arr(move apps_j)),
+    ])
+}
+
+fn kept_record(serial: u64) -> Option<AppRecord> needs { UpdSys, std.mem.Arena } {
+    let path = path_join(path_join(apps_dir(), "$serial"), RECORD_FILE)
+    let bytes = match read_file_bytes(path) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let rec = parse_record(bytes.view_of())?
+    if rec.schema == 1u32 && rec.serial == serial { .Some(rec) } else { .None }
+}
+
+fn version_numbers(version: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = 0u64
+    let n = version.len()
+    while i < n {
+        while i < n && !is_ascii_digit(version.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && is_ascii_digit(version.byte(i)) { i += 1u64 }
+        if parse_u64_strict(version[start..i]) is .Some(num) {
+            out.push(num)
+        }
+    }
+    out
+}
+
+fn version_newer(offered: str, installed: str) -> bool {
+    let a = version_numbers(offered)
+    let b = version_numbers(installed)
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] > b[i] { return true }
+        if a[i] < b[i] { return false }
+    }
+    a.len() > b.len()
+}
+
+fn follows(set: AppSet, kept: Option<AppRecord>) -> Result<(), UpdErr> {
+    let .Some(k) = kept else { return .Ok(()) }
+    let s = set.record
+    let s_rel = record_place_serial(s.clone())
+    let k_rel = record_place_serial(k.clone())
+    if s_rel < k_rel || (s_rel == k_rel && s.number < k.number) {
+        return .Err(err_msg("refused the channel's app updates: their number ${s.number} (release $s_rel) is lower than ${k.number} (release $k_rel), which this computer had before"))
+    }
+    if s_rel > k_rel || (s_rel == k_rel && s.number > k.number) {
+        return .Ok(())
+    }
+    for had in k.apps {
+        let matched = false
+        let name_present = false
+        for app in s.apps {
+            if app.name == had.name {
+                name_present = true
+                if app_entry_eq(app.clone(), had.clone()) {
+                    matched = true
+                    break
+                }
+                if str_vec_contains(set.more.clone(), app.name) && version_newer(app.version, had.version) {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched && s.channel > s.serial && !name_present {
+            matched = true
+        }
+        if !matched {
+            return .Err(err_msg("refused the channel's app updates: number ${s.number} is here already with other content"))
+        }
+    }
+    .Ok(())
+}
+
+fn carry(mut set: AppSet, kept: AppRecord) -> AppSet needs { UpdSys, std.mem.Arena } {
+    let folder = path_join(apps_dir(), "${kept.serial}")
+    for app in kept.apps {
+        let exists = false
+        for nw in set.record.apps {
+            if nw.name == app.name { exists = true; break }
+        }
+        if exists { continue }
+        let ok = true
+        let carried_texts: Vec<FileText> = []
+        for f in app.files {
+            match read_file_text(path_join(folder, f.path)) {
+                .Ok(t) if sha256_hex_str(t) == f.sha256 => {
+                    carried_texts.push(FileText { path: f.path.clone(), text: t })
+                },
+                _ => {
+                    ok = false
+                    break
+                },
+            }
+        }
+        if ok {
+            set.record.apps.push(app.clone())
+            for ct in carried_texts {
+                set.texts.push(ct.clone())
+            }
+        }
+    }
+    set.clone()
+}
+
+pub fn app_updates_offer(trust: Trust, inst: Installed, m: Manifest, signer: str) -> Offer needs { UpdSys, std.mem.Arena } {
+    let kept_opt: Option<AppRecord> = match kept_record(inst.serial) {
+        .Some(k) if !trust_is_withdrawn(trust, k.signer) => .Some(k),
+        _ => .None,
+    }
+    let notes: Vec<str> = []
+    if m.serial < inst.serial {
+        return Offer { set: .None, kept: kept_opt, notes, refused: false }
+    }
+    let .Some(val) = m.app_updates else {
+        return Offer { set: .None, kept: kept_opt, notes, refused: false }
+    }
+    let set_res = read_set(val, m.clone(), inst.serial, signer, mut notes)
+    match set_res {
+        .Err(e) => {
+            notes.push("refused the channel's app updates: ${e.msg}")
+            Offer { set: .None, kept: kept_opt, notes, refused: true }
+        },
+        .Ok(set_in) => {
+            let set = set_in
+            if m.serial > inst.serial && !set.record.apps.is_empty() {
+                if kept_opt is .Some(k) {
+                    if k.signer == signer {
+                        set = carry(mut set, k)
+                    }
+                }
+            }
+            match follows(set.clone(), kept_opt.clone()) {
+                .Err(e) => {
+                    notes.push(e.msg)
+                    Offer { set: .None, kept: kept_opt, notes, refused: true }
+                },
+                .Ok(()) => {
+                    if m.serial > inst.serial && set.record.apps.is_empty() {
+                        Offer { set: .None, kept: kept_opt, notes, refused: false }
+                    } else {
+                        Offer { set: .Some(move set), kept: kept_opt, notes, refused: false }
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn pending_apps(rec: Option<AppRecord>, st: State) -> Vec<AppEntry> {
+    let out: Vec<AppEntry> = []
+    let .Some(r) = rec else { return out }
+    for app in r.apps {
+        if std.Map.get_cloned_str(st.apps, app.name) is .Some(inst_ver) {
+            if version_newer(app.version, inst_ver) {
+                out.push(app.clone())
+            }
+        }
+    }
+    out
+}
+
+fn listed_json(rec: Option<AppRecord>, st: State, stored: bool) -> JVal {
+    let arr: Vec<JVal> = []
+    for app in pending_apps(rec, st) {
+        arr.push(.Obj([
+            ("name", .Str(app.name.clone())),
+            ("app_version", .Str(app.app_version.clone())),
+            ("date", .Str(app.date.clone())),
+            ("notes", .Str(app.notes.clone())),
+            ("stored", .Bool(stored)),
+        ]))
+    }
+    .Arr(move arr)
+}
+
+pub fn offer_json(off: Offer, st: State) -> JVal {
+    match off.set {
+        .Some(set) => {
+            let same = match off.kept {
+                .Some(k) => record_place_serial(k.clone()) == record_place_serial(set.record.clone())
+                    && k.number == set.record.number
+                    && app_entries_eq(k.apps, set.record.apps.clone()),
+                .None => false,
+            }
+            listed_json(.Some(set.record.clone()), st, same)
+        },
+        .None => listed_json(off.kept, st, true),
+    }
+}
+
+pub fn offer_refused(off: Offer) -> Option<str> {
+    if off.refused {
+        .Some("the channel's app updates were refused; what this computer had stays".clone())
+    } else {
+        .None
+    }
+}
+
+pub fn offer_hold_back(off: Offer) -> (Offer, bool) {
+    let .Some(set) = off.set.clone() else { return (off.clone(), false) }
+    let same = match off.kept.clone() {
+        .Some(k) => record_place_serial(k.clone()) == record_place_serial(set.record.clone())
+            && k.number == set.record.number
+            && app_entries_eq(k.apps.clone(), set.record.apps.clone()),
+        .None => false,
+    }
+    let is_new = !set.record.apps.is_empty() && !same
+    let out = off.clone()
+    if is_new {
+        out.notes.push(HELD_BACK.clone())
+    }
+    (out, is_new)
+}
+
+pub fn offer_stored(off: Offer) -> Offer {
+    let out = off.clone()
+    if off.set is .Some(set) {
+        out.kept = .Some(set.record.clone())
+    }
+    out
+}
+
+pub fn kept_json(inst: Installed, st: State) -> JVal needs { UpdSys, std.mem.Arena } {
+    listed_json(kept_record(inst.serial), st, true)
+}
+
+fn app_title(name: str) -> str {
+    if name == "firefox" { "Firefox".clone() }
+    else if name == "recab-gui" { "The Recab app".clone() }
+    else if name == "updater-gui" { "The Updater app".clone() }
+    else if name == "rec-apps" { "The Recipe app (with Recdirstat)".clone() }
+    else if name == "web-console" { "The web console (recweb)".clone() }
+    else if name == "login-screen" { "The login screen (reclogin)".clone() }
+    else if name == "firewall" { "The firewall (recfirewall)".clone() }
+    else { name.clone() }
+}
+
+pub fn has_kept(serial: u64) -> bool needs { UpdSys, std.mem.Arena } {
+    kept_record(serial) is .Some(_)
+}
+
+pub struct AppNotice {
+    key: str,
+    title: str,
+    body: str,
+}
+
+pub fn app_notices(inst: Installed, st: State) -> Vec<AppNotice> needs { UpdSys, std.mem.Arena } {
+    let out: Vec<AppNotice> = []
+    for app in pending_apps(kept_record(inst.serial), st) {
+        let t = app_title(app.name)
+        out.push(AppNotice {
+            key: "${app.name} ${app.version}",
+            title: "$t ${app.app_version} is available",
+            body: "Update it by itself in the Recipe app, or run recipe --system update ${app.name} as root.",
+        })
+    }
+    out
+}
+
+pub fn app_update_lines(report: JVal) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = jval_get_arr(report, "app_updates") else { return out }
+    for app in arr {
+        let name = jval_get_str(app.clone(), "name") ?? "".clone()
+        let ver = jval_get_str(app.clone(), "app_version") ?? "".clone()
+        let date = jval_get_str(app.clone(), "date") ?? "".clone()
+        let stored = jval_get_bool(app, "stored") ?? false
+        let first = if stored { "" } else { "update app-updates && " }
+        let app_too = if stored { ", or use the Recipe app" } else { "" }
+        out.push("${app_title(name)} $ver is available for this release ($date); run `${first}recipe --system update $name` as root$app_too")
+    }
+    out
+}
+
+pub fn forget_withdrawn() -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let dir = apps_dir()
+    let entries = match sys_listdir(dir) {
+        .Ok(ns) => ns,
+        .Err(_) => return .Ok(()),
+    }
+    let trust = load_trust(.Offline)?
+    for name in entries {
+        let .Some(serial) = parse_u64_strict(name) else { continue }
+        let .Some(rec) = kept_record(serial) else { continue }
+        if trust_is_withdrawn(trust.clone(), rec.signer) {
+            let p = path_join(dir, name)
+            remove_dir_all(p)?
+            let names: Vec<str> = []
+            for a in rec.apps { names.push(a.name.clone()) }
+            eprintln_err("update: dropped the app updates kept for serial ${rec.serial}: the release key ${rec.signer} that signed them was withdrawn. A program already installed from them stays (${str_vec_join(names, ", ")}): `recipe --system install NAME` puts the release's own back for ${group_names_joined()}, and a tool of the base stays until its next update or system release")
+        }
+    }
+    .Ok(())
+}
+
+fn replace_dir_atomic(fresh: str, place: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let .Some(fcs) = cstr_of(fresh) else { return .Err(err_msg("invalid path '$fresh'")) }
+    let .Some(pcs) = cstr_of(place) else { return .Err(err_msg("invalid path '$place'")) }
+    match sys_lstat(place) {
+        .Err(_) => {
+            let rc = UpdSys.ru_rename(fcs, pcs)
+            if rc < 0i32 { return .Err(err_io("creating $place", -rc)) }
+            .Ok(())
+        },
+        .Ok(_) => {
+            let rc = UpdSys.ru_rename_exchange(fcs, pcs)
+            if rc < 0i32 { return .Err(err_io("replacing $place", -rc)) }
+            .Ok(())
+        },
+    }
+}
+
+pub fn store_app_updates(channel: Verified, inst: Installed) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let .Some(set) = channel.app_updates.set else { return .Ok(()) }
+    let dir = apps_dir()
+    create_dir_all(dir)?
+    let .Some(dcs) = cstr_of(dir) else {
+        return .Err(err_msg("invalid app-updates directory '$dir'"))
+    }
+    let _ = UpdSys.ru_chmod(dcs, 0o755u32)
+    let lock_fd = UpdSys.ru_open_dir_ro(dcs)
+    if lock_fd < 0i32 {
+        return .Err(err_io("opening $dir", -lock_fd))
+    }
+    let lrc = UpdSys.ru_flock_ex(lock_fd)
+    if lrc < 0i32 {
+        let _ = UpdSys.ru_close(lock_fd)
+        return .Err(err_io("cannot lock $dir", -lrc))
+    }
+    let place = path_join(dir, "${set.record.serial}")
+    let kept = kept_record(set.record.serial)
+    if follows(set.clone(), kept.clone()) is .Err(fe) {
+        let _ = UpdSys.ru_close(lock_fd)
+        return .Err(fe)
+    }
+    let intact = match kept {
+        .Some(k) => {
+            let same_meta = record_place_serial(k.clone()) == record_place_serial(set.record.clone())
+                && k.number == set.record.number
+                && k.signer == set.record.signer
+                && app_entries_eq(k.apps.clone(), set.record.apps.clone())
+            if !same_meta {
+                false
+            } else {
+                let all_ok = true
+                for a in k.apps {
+                    for f in a.files {
+                        match read_file_bytes(path_join(place, f.path)) {
+                            .Ok(bs) => {
+                                if sha256_hex_slice(bs.view_of()) != f.sha256 {
+                                    all_ok = false
+                                    break
+                                }
+                            },
+                            _ => { all_ok = false; break },
+                        }
+                    }
+                    if !all_ok { break }
+                }
+                all_ok
+            }
+        },
+        .None => false,
+    }
+    if !intact {
+        let fresh = path_join(dir, ".${set.record.serial}.new")
+        let _ = remove_dir_all(fresh)
+        let .Some(fcs) = cstr_of(fresh) else {
+            let _ = UpdSys.ru_close(lock_fd)
+            return .Err(err_msg("invalid path '$fresh'"))
+        }
+        let mk = UpdSys.ru_mkdir(fcs, 0o755u32)
+        if mk < 0i32 {
+            let _ = UpdSys.ru_close(lock_fd)
+            return .Err(err_io("creating $fresh", -mk))
+        }
+        let _ = UpdSys.ru_chmod(fcs, 0o755u32)
+        for ft in set.texts {
+            let fb = std.bytes.of_str(ft.text)
+            if write_atomic(path_join(fresh, ft.path), fb.view_of(), 0o644u32) is .Err(we) {
+                let _ = UpdSys.ru_close(lock_fd)
+                return .Err(we)
+            }
+        }
+        let rec_text = "${jval_to_pretty(record_to_json(set.record))}\n"
+        let rb = std.bytes.of_str(rec_text)
+        if write_atomic(path_join(fresh, RECORD_FILE), rb.view_of(), 0o644u32) is .Err(we) {
+            let _ = UpdSys.ru_close(lock_fd)
+            return .Err(we)
+        }
+        if replace_dir_atomic(fresh, place) is .Err(re) {
+            let _ = UpdSys.ru_close(lock_fd)
+            return .Err(re)
+        }
+        let _ = remove_dir_all(fresh)
+        if sync_dir(dir) is .Err(se) {
+            let _ = UpdSys.ru_close(lock_fd)
+            return .Err(se)
+        }
+    }
+    // On a mutable installation, prune sets for older serials.
+    if ab_fact() is .Ok(.None) {
+        if sys_listdir(dir) is .Ok(names) {
+            for nm in names {
+                if parse_u64_strict(nm) is .Some(s) {
+                    if s < inst.serial {
+                        let _ = remove_dir_all(path_join(dir, nm))
+                    }
+                }
+            }
+        }
+    }
+    let _ = UpdSys.ru_close(lock_fd)
+    .Ok(())
+}
+
+pub fn run_app_updates(json_mode: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if UpdSys.ru_geteuid() != 0u32 {
+        return .Err(err_msg("update app-updates must run as root"))
+    }
+    let (report, not_kept) = check_and_keep()?
+    let inst_j = jval_get(report.clone(), "installed") ?? .Null
+    let apps_j = jval_get(report.clone(), "app_updates") ?? .Arr([])
+    let notes_j = jval_get(report.clone(), "app_update_notes") ?? .Arr([])
+    let out_j: JVal = .Obj([
+        ("schema", .Num("1")),
+        ("installed", inst_j),
+        ("app_updates", apps_j),
+        ("app_update_notes", notes_j),
+    ])
+    if json_mode {
+        println_out(jval_to_string(out_j))
+    } else {
+        let ls = app_update_lines(report.clone())
+        let avail_s: u64 = match jval_get(report.clone(), "available") {
+            .Some(a) => jval_get_u64(a, "serial") ?? 0u64,
+            .None => 0u64,
+        }
+        let inst_s: u64 = match jval_get(report, "installed") {
+            .Some(i) => jval_get_u64(i, "serial") ?? 0u64,
+            .None => 0u64,
+        }
+        let newer = avail_s > inst_s
+        if ls.is_empty() && (not_kept is .None) {
+            if newer {
+                println_out("No app update for this release that is not installed already; a newer system release is available and brings its own")
+            } else {
+                println_out("No app update that is not installed already")
+            }
+        }
+        for line in ls {
+            println_out(line)
+        }
+    }
+    match not_kept {
+        .Some(why) => .Err(err_msg(why)),
+        .None => .Ok(()),
+    }
+}

@@ -1,0 +1,586 @@
+/// ANSI/truecolor rendering for install-split: two side-by-side vt100 panes,
+/// truecolor dimming on the unfocused pane, bottom keycap bar with notices,
+/// and cursor positioning.
+namespace install_split
+
+/// How far a pane without the keyboard fades toward its background, in percent.
+pub const DIM_PERCENT: i32 = 45i32
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+@derive(Copy)
+pub struct Look {
+    /// The screen surface a dimmed pane fades toward.
+    pub surface: Rgb,
+    /// The key bar's background (same surface role).
+    pub bar: Rgb,
+    /// A keycap's text, and default foreground when dimming.
+    pub text: Rgb,
+    /// The key bar's labels (`text_muted`).
+    pub label: Rgb,
+    /// A keycap's cell (`rule`).
+    pub rule: Rgb,
+    /// A pane's notice on the key bar (`warn`).
+    pub warn: Rgb,
+}
+
+@derive(Copy, Eq)
+struct ResolvedStyle {
+    fg_kind: u8,
+    fg_r: u8,
+    fg_g: u8,
+    fg_b: u8,
+    bg_kind: u8,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+    mods: u8, // bit 0: bold, bit 1: dim, bit 2: italic, bit 3: underline, bit 4: strike
+}
+
+/// xterm's 256-color RGB table (matches `rgb_of` in Rust `main.rs`).
+pub fn xterm_rgb(idx: u8) -> Rgb {
+    if idx < 16u8 {
+        match idx {
+            0u8 => Rgb { r: 0u8, g: 0u8, b: 0u8 },
+            1u8 => Rgb { r: 205u8, g: 0u8, b: 0u8 },
+            2u8 => Rgb { r: 0u8, g: 205u8, b: 0u8 },
+            3u8 => Rgb { r: 205u8, g: 205u8, b: 0u8 },
+            4u8 => Rgb { r: 0u8, g: 0u8, b: 238u8 },
+            5u8 => Rgb { r: 205u8, g: 0u8, b: 205u8 },
+            6u8 => Rgb { r: 0u8, g: 205u8, b: 205u8 },
+            7u8 => Rgb { r: 229u8, g: 229u8, b: 229u8 },
+            8u8 => Rgb { r: 127u8, g: 127u8, b: 127u8 },
+            9u8 => Rgb { r: 255u8, g: 0u8, b: 0u8 },
+            10u8 => Rgb { r: 0u8, g: 255u8, b: 0u8 },
+            11u8 => Rgb { r: 255u8, g: 255u8, b: 0u8 },
+            12u8 => Rgb { r: 92u8, g: 92u8, b: 255u8 },
+            13u8 => Rgb { r: 255u8, g: 0u8, b: 255u8 },
+            14u8 => Rgb { r: 0u8, g: 255u8, b: 255u8 },
+            _ => Rgb { r: 255u8, g: 255u8, b: 255u8 },
+        }
+    } else if idx < 232u8 {
+        let n = idx - 16u8
+        let r = cube_level(n / 36u8)
+        let g = cube_level((n / 6u8) % 6u8)
+        let b = cube_level(n % 6u8)
+        Rgb { r, g, b }
+    } else {
+        let grey = 8u8 + (idx - 232u8) * 10u8
+        Rgb { r: grey, g: grey, b: grey }
+    }
+}
+
+fn cube_level(v: u8) -> u8 {
+    if v == 0u8 { 0u8 } else { 55u8 + v * 40u8 }
+}
+
+fn mix_chan(a: u8, b: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    (ai + (bi - ai) * DIM_PERCENT / 100i32).to_u8()
+}
+
+/// `from` moved `DIM_PERCENT` of the way toward `toward`.
+pub fn fade(from: Rgb, toward: Rgb) -> Rgb {
+    Rgb {
+        r: mix_chan(from.r, toward.r),
+        g: mix_chan(from.g, toward.g),
+        b: mix_chan(from.b, toward.b),
+    }
+}
+
+fn color_to_rgb(kind: u8, r: u8, g: u8, b: u8, fallback: Rgb) -> Rgb {
+    if kind == COLOR_RGB {
+        Rgb { r, g, b }
+    } else if kind == COLOR_IDX {
+        xterm_rgb(r)
+    } else {
+        fallback
+    }
+}
+
+fn resolve_cell_style(cell: Cell, dim: bool, look: Look) -> ResolvedStyle {
+    let fk = cell.fg_kind
+    let fr = cell.fg_r
+    let fg = cell.fg_g
+    let fb = cell.fg_b
+    let bk = cell.bg_kind
+    let br = cell.bg_r
+    let bg = cell.bg_g
+    let bb = cell.bg_b
+    if (cell.attrs & ATTR_INVERSE) != 0u8 {
+        let tk = fk; let tr = fr; let tg = fg; let tb = fb
+        fk = bk; fr = br; fg = bg; fb = bb
+        bk = tk; br = tr; bg = tg; bb = tb
+    }
+    if dim {
+        let toward = color_to_rgb(bk, br, bg, bb, look.surface)
+        let from = color_to_rgb(fk, fr, fg, fb, look.text)
+        let faded = fade(from, toward)
+        fk = COLOR_RGB
+        fr = faded.r
+        fg = faded.g
+        fb = faded.b
+    }
+    let mods: u8 = 0u8
+    if (cell.attrs & ATTR_BOLD) != 0u8 { mods = mods | 1u8 }
+    if (cell.attrs & ATTR_DIM) != 0u8 && !dim { mods = mods | 2u8 }
+    if (cell.attrs & ATTR_ITALIC) != 0u8 { mods = mods | 4u8 }
+    if (cell.attrs & ATTR_UNDERLINE) != 0u8 { mods = mods | 8u8 }
+    if (cell.attrs & ATTR_STRIKE) != 0u8 { mods = mods | 16u8 }
+    ResolvedStyle {
+        fg_kind: fk, fg_r: fr, fg_g: fg, fg_b: fb,
+        bg_kind: bk, bg_r: br, bg_g: bg, bg_b: bb,
+        mods,
+    }
+}
+
+fn push_u32_dec(mut buf: std.bytes.Bytes, v: u32) {
+    if v >= 10000u32 {
+        buf.push_byte((48u32 + (v / 10000u32) % 10u32).to_u8())
+    }
+    if v >= 1000u32 {
+        buf.push_byte((48u32 + (v / 1000u32) % 10u32).to_u8())
+    }
+    if v >= 100u32 {
+        buf.push_byte((48u32 + (v / 100u32) % 10u32).to_u8())
+    }
+    if v >= 10u32 {
+        buf.push_byte((48u32 + (v / 10u32) % 10u32).to_u8())
+    }
+    buf.push_byte((48u32 + v % 10u32).to_u8())
+}
+
+fn emit_cursor_to(mut buf: std.bytes.Bytes, row1: u16, col1: u16) {
+    buf.push_str("\x1b[")
+    push_u32_dec(mut buf, row1.to_u32())
+    buf.push_byte(59u8) // ';'
+    push_u32_dec(mut buf, col1.to_u32())
+    buf.push_byte(72u8) // 'H'
+}
+
+fn emit_sgr(mut buf: std.bytes.Bytes, s: ResolvedStyle) {
+    buf.push_str("\x1b[0")
+    if (s.mods & 1u8) != 0u8 { buf.push_str(";1") }
+    if (s.mods & 2u8) != 0u8 { buf.push_str(";2") }
+    if (s.mods & 4u8) != 0u8 { buf.push_str(";3") }
+    if (s.mods & 8u8) != 0u8 { buf.push_str(";4") }
+    if (s.mods & 16u8) != 0u8 { buf.push_str(";9") }
+    if s.fg_kind == COLOR_IDX {
+        buf.push_str(";38;5;")
+        push_u32_dec(mut buf, s.fg_r.to_u32())
+    } else if s.fg_kind == COLOR_RGB {
+        buf.push_str(";38;2;")
+        push_u32_dec(mut buf, s.fg_r.to_u32())
+        buf.push_byte(59u8)
+        push_u32_dec(mut buf, s.fg_g.to_u32())
+        buf.push_byte(59u8)
+        push_u32_dec(mut buf, s.fg_b.to_u32())
+    }
+    if s.bg_kind == COLOR_IDX {
+        buf.push_str(";48;5;")
+        push_u32_dec(mut buf, s.bg_r.to_u32())
+    } else if s.bg_kind == COLOR_RGB {
+        buf.push_str(";48;2;")
+        push_u32_dec(mut buf, s.bg_r.to_u32())
+        buf.push_byte(59u8)
+        push_u32_dec(mut buf, s.bg_g.to_u32())
+        buf.push_byte(59u8)
+        push_u32_dec(mut buf, s.bg_b.to_u32())
+    }
+    buf.push_byte(109u8) // 'm'
+}
+
+fn emit_fg_bg_rgb(mut buf: std.bytes.Bytes, fg: Rgb, bg: Rgb) {
+    buf.push_str("\x1b[0;38;2;")
+    push_u32_dec(mut buf, fg.r.to_u32())
+    buf.push_byte(59u8)
+    push_u32_dec(mut buf, fg.g.to_u32())
+    buf.push_byte(59u8)
+    push_u32_dec(mut buf, fg.b.to_u32())
+    buf.push_str(";48;2;")
+    push_u32_dec(mut buf, bg.r.to_u32())
+    buf.push_byte(59u8)
+    push_u32_dec(mut buf, bg.g.to_u32())
+    buf.push_byte(59u8)
+    push_u32_dec(mut buf, bg.b.to_u32())
+    buf.push_byte(109u8)
+}
+
+pub struct Renderer {
+    pub width: u16,
+    pub height: u16,
+    pub has_prev: bool,
+    pub prev_left: Vec<Cell>,
+    pub prev_right: Vec<Cell>,
+    pub prev_left_tails: std.BTreeMap<u64, str>,
+    pub prev_right_tails: std.BTreeMap<u64, str>,
+    pub prev_focus: u8,
+    pub prev_left_ended: str,
+    pub prev_right_ended: str,
+    pub prev_cur_show: bool,
+    pub prev_cur_r: u16,
+    pub prev_cur_c: u16,
+    pub out: std.bytes.Bytes,
+}
+
+pub fn renderer_new() -> Renderer {
+    Renderer {
+        width: 0u16,
+        height: 0u16,
+        has_prev: false,
+        prev_left: [],
+        prev_right: [],
+        prev_left_tails: std.BTreeMap.new(),
+        prev_right_tails: std.BTreeMap.new(),
+        prev_focus: 0u8,
+        prev_left_ended: "",
+        prev_right_ended: "",
+        prev_cur_show: false,
+        prev_cur_r: 0u16,
+        prev_cur_c: 0u16,
+        out: std.bytes.Bytes.with_capacity(4096u64),
+    }
+}
+
+fn ensure_cell_buf(mut buf: Vec<Cell>, count: u64) {
+    buf = std.Vec.with_capacity(count)
+    for _ in 0..count {
+        buf.push(blank_cell())
+    }
+}
+
+fn tail_at(tails: std.BTreeMap<u64, str>, idx: u64) -> str {
+    if tails.is_empty() { return "" }
+    match tails.get_cloned(idx) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+fn sync_tail(mut prev_tails: std.BTreeMap<u64, str>, pidx: u64, cur_tails: std.BTreeMap<u64, str>, cidx: u64) {
+    if cur_tails.is_empty() {
+        if !prev_tails.is_empty() {
+            let _ = prev_tails.remove(pidx)
+        }
+        return
+    }
+    match cur_tails.get_cloned(cidx) {
+        .Some(s) => prev_tails.insert(move pidx, move s),
+        .None => {
+            if !prev_tails.is_empty() {
+                let _ = prev_tails.remove(pidx)
+            }
+        },
+    }
+}
+
+fn render_pane_diff(
+    mut buf: std.bytes.Bytes,
+    scr: VtScreen,
+    mut prev_cells: Vec<Cell>,
+    mut prev_tails: std.BTreeMap<u64, str>,
+    area: Rect,
+    dim: bool,
+    force_all: bool,
+    look: Look,
+) {
+    if area.width == 0u16 || area.height == 0u16 { return }
+    let scr_cols = scr.cols.to_u64()
+    let area_w = area.width.to_u64()
+    let max_cols = if scr_cols < area_w { scr_cols } else { area_w }
+    let max_rows = if scr.rows < area.height { scr.rows.to_u64() } else { area.height.to_u64() }
+    let any_tails = !scr.tails.is_empty() || !prev_tails.is_empty()
+    let has_style = false
+    let prev_style = ResolvedStyle {
+        fg_kind: 0u8, fg_r: 0u8, fg_g: 0u8, fg_b: 0u8,
+        bg_kind: 0u8, bg_r: 0u8, bg_g: 0u8, bg_b: 0u8,
+        mods: 0u8,
+    }
+    for row in 0..max_rows {
+        let row_off = row * scr_cols
+        let prev_off = row * area_w
+        let cursor_at: i32 = -1i32
+        let col: u64 = 0u64
+        while col < max_cols {
+            let idx = row_off + col
+            let pidx = prev_off + col
+            let cell = scr.cells[idx]
+            let dirty = force_all
+                || cell != prev_cells[pidx]
+                || (any_tails && tail_at(scr.tails, idx) != tail_at(prev_tails, pidx))
+            if !dirty {
+                col += 1u64
+                continue
+            }
+            let draw_col = col
+            if (cell.attrs & ATTR_WIDE_CONT) != 0u8 && draw_col > 0u64 {
+                draw_col -= 1u64
+            }
+            let d_idx = row_off + draw_col
+            let d_pidx = prev_off + draw_col
+            let d_cell = scr.cells[d_idx]
+            if cursor_at != draw_col.to_i32() {
+                emit_cursor_to(mut buf, area.y + row.to_u16() + 1u16, area.x + draw_col.to_u16() + 1u16)
+            }
+            let style = resolve_cell_style(d_cell, dim, look)
+            if !has_style || style != prev_style {
+                emit_sgr(mut buf, style)
+                prev_style = style
+                has_style = true
+            }
+            let ch = if d_cell.ch == 0u32 || (d_cell.attrs & ATTR_HIDDEN) != 0u8 { 32u32 } else { d_cell.ch }
+            let is_wide = draw_col + 1u64 < scr_cols && (scr.cells[d_idx + 1u64].attrs & ATTR_WIDE_CONT) != 0u8
+            if is_wide && draw_col + 1u64 == max_cols {
+                ch = 32u32
+                is_wide = false
+            }
+            push_utf8(mut buf, ch)
+            if !scr.tails.is_empty() && d_cell.ch != 0u32 && (d_cell.attrs & ATTR_HIDDEN) == 0u8 {
+                if scr.tails.get_cloned(d_idx) is .Some(tail) {
+                    buf.push_str(tail)
+                }
+            }
+            prev_cells[d_pidx] = d_cell
+            if any_tails {
+                sync_tail(mut prev_tails, d_pidx, scr.tails, d_idx)
+            }
+            if is_wide {
+                prev_cells[d_pidx + 1u64] = scr.cells[d_idx + 1u64]
+                if any_tails && !prev_tails.is_empty() {
+                    let _ = prev_tails.remove(d_pidx + 1u64)
+                }
+                cursor_at = draw_col.to_i32() + 2i32
+                col = draw_col + 2u64
+            } else {
+                cursor_at = draw_col.to_i32() + 1i32
+                col = draw_col + 1u64
+            }
+        }
+        if force_all && max_cols < area_w {
+            emit_cursor_to(mut buf, area.y + row.to_u16() + 1u16, area.x + max_cols.to_u16() + 1u16)
+            buf.push_str("\x1b[0m")
+            has_style = false
+            let pad = max_cols
+            while pad < area_w {
+                buf.push_byte(32u8)
+                prev_cells[prev_off + pad] = blank_cell()
+                pad += 1u64
+            }
+        }
+    }
+    if force_all && max_rows < area.height.to_u64() {
+        buf.push_str("\x1b[0m")
+        for row in max_rows..area.height.to_u64() {
+            emit_cursor_to(mut buf, area.y + row.to_u16() + 1u16, area.x + 1u16)
+            let prev_off = row * area_w
+            for pad in 0..area_w {
+                buf.push_byte(32u8)
+                prev_cells[prev_off + pad] = blank_cell()
+            }
+        }
+    }
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+fn take_chars(s: str, max_chars: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n: u64 = 0u64
+    for cp in s.chars() {
+        if n >= max_chars { break }
+        push_utf8(mut out, cp)
+        n += 1u64
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn push_clipped_seg(mut buf: std.bytes.Bytes, s: str, cur_x: u64, max_w: u64) -> u64 {
+    if cur_x >= max_w { return cur_x }
+    let avail = max_w - cur_x
+    let len = char_count(s)
+    if len <= avail {
+        buf.push_str(s)
+        cur_x + len
+    } else {
+        let cut = take_chars(s, avail)
+        buf.push_str(cut)
+        max_w
+    }
+}
+
+fn render_key_bar(
+    mut buf: std.bytes.Bytes,
+    area: Rect,
+    left_ended: str,
+    right_ended: str,
+    look: Look,
+) {
+    if area.height == 0u16 || area.width == 0u16 { return }
+    let row1 = area.y + 1u16
+    emit_cursor_to(mut buf, row1, area.x + 1u16)
+    emit_fg_bg_rgb(mut buf, look.label, look.bar)
+    for _ in 0..area.width.to_u64() {
+        buf.push_byte(32u8)
+    }
+
+    // Keycaps on the right: " Ctrl-] " " switch pane"  "  "  " Ctrl-q " " quit"
+    let k1_cap = " Ctrl-] "
+    let k1_act = " switch pane"
+    let k2_cap = " Ctrl-q "
+    let k2_act = " quit"
+    let keys_w: u64 = char_count(k1_cap) + char_count(k1_act) + 2u64 + char_count(k2_cap) + char_count(k2_act)
+    let area_w = area.width.to_u64()
+    let keys_offset: u64 = if keys_w >= area_w { 0u64 } else { area_w - keys_w }
+    let keys_start = area.x.to_u64() + keys_offset
+
+    emit_cursor_to(mut buf, row1, (keys_start + 1u64).to_u16())
+    let cur_x = keys_offset
+    emit_fg_bg_rgb(mut buf, look.text, look.rule)
+    cur_x = push_clipped_seg(mut buf, k1_cap, cur_x, area_w)
+    if cur_x < area_w {
+        emit_fg_bg_rgb(mut buf, look.label, look.bar)
+        cur_x = push_clipped_seg(mut buf, k1_act, cur_x, area_w)
+    }
+    if cur_x < area_w {
+        cur_x = push_clipped_seg(mut buf, "  ", cur_x, area_w)
+    }
+    if cur_x < area_w {
+        emit_fg_bg_rgb(mut buf, look.text, look.rule)
+        cur_x = push_clipped_seg(mut buf, k2_cap, cur_x, area_w)
+    }
+    if cur_x < area_w {
+        emit_fg_bg_rgb(mut buf, look.label, look.bar)
+        let _ = push_clipped_seg(mut buf, k2_act, cur_x, area_w)
+    }
+
+    // Ended-pane notice on the left.
+    let has_l = !left_ended.is_empty()
+    let has_r = !right_ended.is_empty()
+    if !has_l && !has_r { return }
+    let notice = if has_l && has_r {
+        "Terminal ended ($left_ended), Docs ended ($right_ended).  Enter restarts"
+    } else if has_l {
+        "Terminal ended ($left_ended).  Enter restarts"
+    } else {
+        "Docs ended ($right_ended).  Enter restarts"
+    }
+    let avail = if keys_start > area.x.to_u64() { keys_start - area.x.to_u64() } else { 0u64 }
+    let room = if avail > 3u64 { avail - 3u64 } else { 0u64 }
+    if room <= 1u64 { return }
+    let shown = if char_count(notice) > room {
+        let cut = take_chars(notice, room - 1u64)
+        "$cut…"
+    } else {
+        notice
+    }
+    emit_cursor_to(mut buf, row1, area.x + 2u16)
+    emit_fg_bg_rgb(mut buf, look.warn, look.bar)
+    buf.push_str(shown)
+}
+
+pub fn render_frame_diff(
+    mut r: Renderer,
+    left_vt: Vt100,
+    right_vt: Vt100,
+    left_ended: str,
+    right_ended: str,
+    left_alive: bool,
+    right_alive: bool,
+    focus: u8, // 0 = left, 1 = right
+    width: u16,
+    height: u16,
+    look: Look,
+) -> [u8] {
+    let lo = screen_layout(Rect { x: 0u16, y: 0u16, width, height })
+    let resized = !r.has_prev || r.width != width || r.height != height
+    if resized {
+        r.width = width
+        r.height = height
+        ensure_cell_buf(mut r.prev_left, lo.left.width.to_u64() * lo.left.height.to_u64())
+        ensure_cell_buf(mut r.prev_right, lo.right.width.to_u64() * lo.right.height.to_u64())
+        r.prev_left_tails.clear()
+        r.prev_right_tails.clear()
+    }
+
+    let left_dim = focus != 0u8
+    let right_dim = focus != 1u8
+    let force_left = resized || (r.prev_focus != 0u8) != left_dim
+    let force_right = resized || (r.prev_focus != 1u8) != right_dim
+    let redraw_bar = resized || left_ended != r.prev_left_ended || right_ended != r.prev_right_ended
+
+    r.out.clear()
+    r.out.push_str("\x1b[?25l")
+    let header_len = r.out.len()
+
+    let left_scr = if left_vt.in_alt { left_vt.alt } else { left_vt.primary }
+    render_pane_diff(mut r.out, left_scr, mut r.prev_left, mut r.prev_left_tails, lo.left, left_dim, force_left, look)
+
+    let right_scr = if right_vt.in_alt { right_vt.alt } else { right_vt.primary }
+    render_pane_diff(mut r.out, right_scr, mut r.prev_right, mut r.prev_right_tails, lo.right, right_dim, force_right, look)
+
+    if redraw_bar {
+        render_key_bar(mut r.out, lo.footer, left_ended, right_ended, look)
+    }
+
+    let drew_anything = r.out.len() > header_len
+    if drew_anything {
+        r.out.push_str("\x1b[0m")
+    }
+
+    let show = false
+    let cur_r: u16 = 0u16
+    let cur_c: u16 = 0u16
+    if focus == 0u8 && left_alive && !left_vt.hide_cursor {
+        let pos = vt_cursor_pos(left_vt)
+        if pos.0 < lo.left.height && pos.1 < lo.left.width {
+            cur_r = lo.left.y + pos.0 + 1u16
+            cur_c = lo.left.x + pos.1 + 1u16
+            show = true
+        }
+    } else if focus == 1u8 && right_alive && !right_vt.hide_cursor {
+        let pos = vt_cursor_pos(right_vt)
+        if pos.0 < lo.right.height && pos.1 < lo.right.width {
+            cur_r = lo.right.y + pos.0 + 1u16
+            cur_c = lo.right.x + pos.1 + 1u16
+            show = true
+        }
+    }
+
+    let cur_changed = !r.has_prev || show != r.prev_cur_show || (show && (cur_r != r.prev_cur_r || cur_c != r.prev_cur_c))
+    if !drew_anything && !cur_changed {
+        r.out.clear()
+    } else if !drew_anything {
+        r.out.clear()
+        if show {
+            emit_cursor_to(mut r.out, cur_r, cur_c)
+            r.out.push_str("\x1b[?25h")
+        } else {
+            r.out.push_str("\x1b[?25l")
+        }
+    } else if show {
+        emit_cursor_to(mut r.out, cur_r, cur_c)
+        r.out.push_str("\x1b[?25h")
+    }
+
+    r.has_prev = true
+    r.prev_focus = focus
+    r.prev_left_ended = left_ended.clone()
+    r.prev_right_ended = right_ended.clone()
+    r.prev_cur_show = show
+    r.prev_cur_r = cur_r
+    r.prev_cur_c = cur_c
+
+    r.out.view_of()
+}

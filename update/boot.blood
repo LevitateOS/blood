@@ -1,0 +1,1011 @@
+/// What `update apply` reads and writes outside Recipe: whether this is a mutable
+/// installation, and the boot step on its EFI system partition.
+/// Ported from tools/recupdate/src/boot.rs (incorporating the subset of recboot,
+/// recinit, recpart, and target-root contracts used by recupdate).
+namespace update
+
+// External contracts mirrored from recpart, recinit, and recboot.
+const ESP_MOUNT: str = "/boot"
+const STATE_MOUNT: str = "/var"
+const IMMUTABLE_CONFIG: str = "usr/lib/recab/immutable"
+const IMMUTABLE_OPTION: str = "recab.immutable"
+const LUKS_INIT_MARKER: str = "# recinit-luks2-v1"
+const LUKS_CRYPTSETUP: str = "usr/sbin/cryptsetup"
+const ESP_GPT_TYPE: str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+const ESP_MBR_TYPE: str = "0xef"
+const LOADER_GUID: str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+const EFI_ATTRIBUTES: u32 = 0x7u32
+
+const LOADER_CONF: str = "loader/loader.conf"
+const ENTRIES_DIR: str = "loader/entries"
+const KERNEL_FILE: str = "vmlinuz"
+const INITRD_FILE: str = "initramfs.img"
+const BOOT_FILES_DIR: str = "/run/recupdate/boot-files"
+const CMDLINE: str = "/proc/cmdline"
+const EFI_DIR: str = "/sys/firmware/efi"
+const EFIVARS: str = "/sys/firmware/efi/efivars"
+const VAR_SELECTED: str = "LoaderEntrySelected"
+const MAX_BOOT_DECOMPRESSED: u64 = 536870912u64 // 512 MiB
+const MAX_INITRD_DECOMPRESSED: u64 = 536870912u64 // 512 MiB
+
+/// What shows this is an A/B installation, or None on a mutable one.
+pub fn ab_fact() -> Result<Option<str>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let cmdline = match read_file_text(CMDLINE) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(err_io("reading $CMDLINE", e)),
+    }
+    let record = "$STATE_MOUNT/lib/recab/installation.json"
+    let marker = "/$IMMUTABLE_CONFIG"
+    for w in split_ws(cmdline) {
+        if w == IMMUTABLE_OPTION {
+            return .Ok(.Some("the kernel command line carries $IMMUTABLE_OPTION".clone()))
+        }
+    }
+    match sys_lexists(record) {
+        .Ok(true) => return .Ok(.Some("$record exists".clone())),
+        .Err(e) => return .Err(err_io("checking $record", e)),
+        _ => (),
+    }
+    match sys_lexists(marker) {
+        .Ok(true) => return .Ok(.Some("$marker exists".clone())),
+        .Err(e) => return .Err(err_io("checking $marker", e)),
+        _ => (),
+    }
+    .Ok(.None)
+}
+
+pub fn require_mutable() -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    if ab_fact()? is .Some(fact) {
+        return .Err(err_msg("this is an A/B installation ($fact); update it with `recab update`, which installs the release into the other root and starts it at the next boot"))
+    }
+    .Ok(())
+}
+
+struct BootEntry {
+    lines: Vec<str>,
+}
+
+fn entry_kv(line_in: str) -> Option<(str, str)> {
+    let line = line_in.trim()
+    if line.is_empty() || line.starts_with("#") { return .None }
+    match split_once_ws(line) {
+        .Some((k, v)) => .Some((k, v.trim().clone())),
+        .None => .Some((line.clone(), "".clone())),
+    }
+}
+
+fn entry_values(e: BootEntry, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in e.lines {
+        if entry_kv(line) is .Some((k, v)) {
+            if k == key { out.push(v) }
+        }
+    }
+    out
+}
+
+fn entry_options(e: BootEntry) -> str {
+    str_vec_join(entry_values(e, "options"), " ")
+}
+
+fn entry_title(e: BootEntry) -> Option<str> {
+    let vs = entry_values(e, "title")
+    if vs.is_empty() { .None } else { .Some(vs[0].clone()) }
+}
+
+fn entry_boot_files(e: BootEntry) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys: [str; 4] = ["linux", "efi", "initrd", "devicetree"]
+    for k in keys {
+        for v in entry_values(e.clone(), k) {
+            let ws = split_ws(v)
+            if !ws.is_empty() {
+                out.push(trim_start_char(ws[0], 47u8))
+            }
+        }
+    }
+    out
+}
+
+fn entry_dirs(e: BootEntry) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in entry_boot_files(e) {
+        if split_once(f, 47u8) is .Some((d, _)) {
+            out.push(ascii_lower(d))
+        }
+    }
+    out
+}
+
+fn root_word(cmdline: str) -> Option<str> {
+    let last: Option<str> = .None
+    for w in split_ws(cmdline) {
+        if strip_prefix(w, "root=") is .Some(val) {
+            last = .Some(val)
+        }
+    }
+    last
+}
+
+fn loader_with_default(text: Option<str>, entry: str) -> str {
+    let lines: Vec<str> = ["default $entry"]
+    match text {
+        .Some(t) => {
+            for line in t.lines() {
+                let is_default = match entry_kv(line) {
+                    .Some((k, _)) => k == "default",
+                    .None => false,
+                }
+                if !is_default {
+                    lines.push(line.clone())
+                }
+            }
+        },
+        .None => lines.push("timeout 1".clone()),
+    }
+    let has_editor = false
+    for line in lines {
+        if entry_kv(line) is .Some((k, _)) {
+            if k == "editor" { has_editor = true; break }
+        }
+    }
+    if !has_editor { lines.push("editor 0".clone()) }
+    "${str_vec_join(lines, "\n")}\n"
+}
+
+// ---- systemd-boot EFI variables (mirrored from recboot::vars) ----
+
+@derive(Copy, Eq)
+enum LoaderVar { Default, OneShot, Selected }
+
+fn loader_var_name(v: LoaderVar) -> str {
+    match v {
+        .Default => "LoaderEntryDefault",
+        .OneShot => "LoaderEntryOneShot",
+        .Selected => "LoaderEntrySelected",
+    }
+}
+
+fn utf16_encode_nul(s: str) -> Vec<u8> {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64 + 2u64)
+    let i = 0u64
+    let n = bs.len()
+    while i < n {
+        let b0 = bs.byte(i)
+        let cp: u32 = if b0 < 0x80u8 {
+            i += 1u64
+            b0.to_u32()
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let v = ((b0 & 0x1Fu8).to_u32() << 6u32) | (bs.byte(i + 1u64) & 0x3Fu8).to_u32()
+            i += 2u64
+            v
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let v = ((b0 & 0x0Fu8).to_u32() << 12u32) | ((bs.byte(i + 1u64) & 0x3Fu8).to_u32() << 6u32) | (bs.byte(i + 2u64) & 0x3Fu8).to_u32()
+            i += 3u64
+            v
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let v = ((b0 & 0x07u8).to_u32() << 18u32) | ((bs.byte(i + 1u64) & 0x3Fu8).to_u32() << 12u32) | ((bs.byte(i + 2u64) & 0x3Fu8).to_u32() << 6u32) | (bs.byte(i + 3u64) & 0x3Fu8).to_u32()
+            i += 4u64
+            v
+        } else {
+            i += 1u64
+            0xFFFDu32
+        }
+        if cp <= 0xFFFFu32 {
+            out.push_byte((cp & 0xFFu32).to_u8())
+            out.push_byte(((cp >> 8u32) & 0xFFu32).to_u8())
+        } else {
+            let x = cp - 0x10000u32
+            let hi = 0xD800u32 + (x >> 10u32)
+            let lo = 0xDC00u32 + (x & 0x3FFu32)
+            out.push_byte((hi & 0xFFu32).to_u8())
+            out.push_byte(((hi >> 8u32) & 0xFFu32).to_u8())
+            out.push_byte((lo & 0xFFu32).to_u8())
+            out.push_byte(((lo >> 8u32) & 0xFFu32).to_u8())
+        }
+    }
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn utf16_decode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2u64)
+    let i = 0u64
+    let n = data.len()
+    while i + 1u64 < n {
+        let u = data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32)
+        i += 2u64
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let lo = data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32)
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 2u64
+                let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                jp_push_utf8(mut out, cp)
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            jp_push_utf8(mut out, 0xFFFDu32)
+        } else {
+            jp_push_utf8(mut out, u)
+        }
+    }
+    utf8_lossy(out.view_of())
+}
+
+fn efi_can_write() -> Result<(), str> needs { UpdSys, std.mem.Arena } {
+    match sys_stat(EFI_DIR) {
+        .Ok(s) if s.is_dir() => (),
+        _ => return .Err("'$EFI_DIR' is missing: this machine did not start through UEFI"),
+    }
+    match sys_stat(EFIVARS) {
+        .Ok(s) if s.is_dir() => (),
+        _ => return .Err("efivarfs is not mounted at '$EFIVARS'"),
+    }
+    let .Some(ecs) = cstr_of(EFIVARS) else {
+        return .Err("invalid efivarfs path '$EFIVARS'")
+    }
+    let is_efi = UpdSys.ru_is_efivarfs(ecs)
+    if is_efi < 0i32 {
+        return .Err("cannot check '$EFIVARS': ${errno_text(-is_efi)}")
+    }
+    if is_efi == 0i32 {
+        return .Err("efivarfs is not mounted at '$EFIVARS'")
+    }
+    let mounts = match mount_table() {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e.msg),
+    }
+    let .Some(m) = mount_at(mounts, EFIVARS) else {
+        return .Err("efivarfs is not mounted at '$EFIVARS'")
+    }
+    if !is_rw(m) {
+        return .Err("efivarfs is mounted read-only at '$EFIVARS'")
+    }
+    .Ok(())
+}
+
+fn get_loader_var(v: LoaderVar) -> Result<Option<str>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let p = path_join(EFIVARS, "${loader_var_name(v)}-$LOADER_GUID")
+    match read_file_bytes(p) {
+        .Ok(bs) => {
+            if bs.len() <= 4u64 { return .Ok(.None) }
+            let s = utf16_decode(bs.view_of()[4..bs.len()]).trim().clone()
+            if s.is_empty() { .Ok(.None) } else { .Ok(.Some(s)) }
+        },
+        .Err(e) if e == ENOENT => .Ok(.None),
+        .Err(e) => .Err(err_io("reading EFI variable ${loader_var_name(v)}", e)),
+    }
+}
+
+fn set_loader_var(v: LoaderVar, val: Option<str>) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let p = path_join(EFIVARS, "${loader_var_name(v)}-$LOADER_GUID")
+    let .Some(pcs) = cstr_of(p) else { return .Err(err_msg("invalid EFI variable path")) }
+    match val {
+        .None => {
+            let rc = UpdSys.ru_remove_efivar(pcs)
+            if rc < 0i32 && -rc != ENOENT {
+                return .Err(err_io("removing EFI variable ${loader_var_name(v)}", -rc))
+            }
+            .Ok(())
+        },
+        .Some(s) => {
+            let payload = utf16_encode_nul(s)
+            let buf = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+            buf.push_byte((EFI_ATTRIBUTES & 0xFFu32).to_u8())
+            buf.push_byte(((EFI_ATTRIBUTES >> 8u32) & 0xFFu32).to_u8())
+            buf.push_byte(((EFI_ATTRIBUTES >> 16u32) & 0xFFu32).to_u8())
+            buf.push_byte(((EFI_ATTRIBUTES >> 24u32) & 0xFFu32).to_u8())
+            buf.push_bytes(payload.view_of())
+            let vec = std.bytes.Bytes.into_vec(move buf)
+            if read_file_bytes(p) is .Ok(existing) {
+                if bytes_eq(existing.view_of(), vec.view_of()) {
+                    return .Ok(())
+                }
+            }
+            let rc = UpdSys.ru_write_efivar(pcs, vec.view_of(), vec.len())
+            if rc < 0i32 {
+                return .Err(err_io("writing EFI variable ${loader_var_name(v)}", -rc))
+            }
+            .Ok(())
+        },
+    }
+}
+
+fn mount_at(table: Vec<Mount>, point: str) -> Option<Mount> {
+    let i = table.len()
+    while i > 0u64 {
+        i -= 1u64
+        if table[i].mount_point == point {
+            return .Some(table[i].clone())
+        }
+    }
+    .None
+}
+
+fn is_rw(m: Mount) -> bool {
+    for opt in split_by(m.options, 44u8) { // ','
+        if opt == "rw" { return true }
+    }
+    false
+}
+
+fn blkid_tag(device: str, tag: str) -> Result<Option<str>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let out = run_capture("blkid", ["-s", tag.clone(), "-o", "value", device.clone()])
+    if out.spawn_err is .Some(se) {
+        return .Err(err_io("running blkid on $device", se))
+    }
+    if !out.ok {
+        return .Ok(.None)
+    }
+    let val = out.stdout.trim().clone()
+    if val.is_empty() { .Ok(.None) } else { .Ok(.Some(val)) }
+}
+
+fn device_with_tag(tag: str, value: str) -> Result<Option<str>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let out = run_capture("blkid", ["-t", "$tag=$value", "-o", "device"])
+    if out.spawn_err is .Some(se) {
+        return .Err(err_io("running blkid -t $tag=$value", se))
+    }
+    if !out.ok { return .Ok(.None) }
+    let line = first_line(out.stdout).trim().clone()
+    if line.is_empty() { .Ok(.None) } else { .Ok(.Some(line)) }
+}
+
+pub struct Boot {
+    esp: str,
+    prefix: str,
+    name: str,
+    booted_id: str,
+    booted: BootEntry,
+}
+
+pub struct BootInstalled {
+    entry: str,
+    previous: Option<str>,
+}
+
+fn is_valid_prefix(p: str) -> bool {
+    if p.is_empty() { return false }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if !(is_ascii_alnum(b) || b == 95u8 || b == 45u8) { return false }
+    }
+    true
+}
+
+pub fn boot_prepare() -> Result<Boot, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let os = os_release()?
+    let prefix = ascii_lower(os.id)
+    if !is_valid_prefix(prefix) {
+        return .Err(err_msg("the os-release ID '${os.id}' cannot name boot entries"))
+    }
+    let table = mount_table()?
+    let esp_canon = sys_canonicalize(ESP_MOUNT) ?? ESP_MOUNT.clone()
+    let .Some(mount) = mount_at(table, esp_canon) else {
+        return .Err(err_msg("checking the EFI system partition: '$ESP_MOUNT' is not a mount point; mount the EFI system partition there"))
+    }
+    let device = sys_canonicalize(mount.source) ?? mount.source.clone()
+    if mount.fstype != "vfat" {
+        return .Err(err_msg("checking the EFI system partition: '$ESP_MOUNT' is ${mount.fstype} on $device, not an EFI system partition"))
+    }
+    // Warn if partition type is not ESP (running level: never a gate).
+    if blkid_tag(device, "PART_ENTRY_TYPE") is .Ok(.Some(ptype)) {
+        if !eq_ignore_ascii_case(ptype, ESP_GPT_TYPE) && !eq_ignore_ascii_case(ptype, ESP_MBR_TYPE) {
+            eprintln_err("update: warning: '$ESP_MOUNT' is vfat on $device with partition type $ptype, not an EFI system partition")
+        }
+    }
+    if !is_rw(mount) {
+        return .Err(err_msg("the EFI system partition is mounted read-only at $ESP_MOUNT; remount it read-write (`mount -o remount,rw $ESP_MOUNT`) and run `update apply` again"))
+    }
+    if efi_can_write() is .Err(why) {
+        return .Err(err_msg("the firmware's boot variables cannot be written ($why), so the new kernel could not be made the default boot entry; mount efivarfs read-write (`mount -t efivarfs efivarfs $EFIVARS`, or `mount -o remount,rw $EFIVARS`) and run `update apply` again"))
+    }
+    let (booted_id, booted) = find_booted(ESP_MOUNT, prefix)?
+    .Ok(Boot {
+        esp: ESP_MOUNT.clone(),
+        prefix,
+        name: os.name,
+        booted_id,
+        booted,
+    })
+}
+
+fn entry_files(esp: str) -> Result<Vec<str>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let dir = path_join(esp, ENTRIES_DIR)
+    let raw = match sys_listdir(dir) {
+        .Ok(ns) => ns,
+        .Err(e) => return .Err(err_io("reading $dir", e)),
+    }
+    let names: Vec<str> = []
+    for nm in raw {
+        if ascii_lower(nm).ends_with(".conf") {
+            names.push(nm.clone())
+        }
+    }
+    str_vec_sort(mut names)
+    .Ok(names)
+}
+
+fn entry_stem(name: str) -> str {
+    if ascii_lower(name).ends_with(".conf") {
+        name[0u64..(name.len() - 5u64)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+fn is_own_stem(prefix: str, st_in: str) -> bool {
+    let st = ascii_lower(st_in)
+    if st == prefix { return true }
+    if strip_prefix(st, prefix) is .Some(rest) {
+        if strip_prefix(rest, "-") is .Some(ser) {
+            return is_all_ascii_digits(ser)
+        }
+    }
+    false
+}
+
+fn read_boot_entry(esp: str, name: str) -> Result<BootEntry, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let p = path_join(path_join(esp, ENTRIES_DIR), name)
+    let text = match read_file_text(p) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(err_io("reading $p", e)),
+    }
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.clone()) }
+    .Ok(BootEntry { lines })
+}
+
+fn find_booted(esp: str, prefix: str) -> Result<(str, BootEntry), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let cmdline = match read_file_text(CMDLINE) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(err_io("reading $CMDLINE", e)),
+    }
+    let .Some(root) = root_word(cmdline) else {
+        return .Err(err_msg("the kernel command line has no root="))
+    }
+    let names = entry_files(esp)?
+    let entries_path = path_join(esp, ENTRIES_DIR)
+    let id = match get_loader_var(.Selected)? {
+        .Some(selected) => {
+            let wanted = ascii_lower(entry_stem(selected))
+            let found: Option<str> = .None
+            for n in names {
+                if ascii_lower(entry_stem(n)) == wanted {
+                    found = .Some(n.clone())
+                    break
+                }
+            }
+            match found {
+                .Some(fid) => fid,
+                .None => return .Err(err_msg("systemd-boot started entry '$selected', which is not in $entries_path; update keeps the entry the system started from as the fallback, so it needs that entry")),
+            }
+        },
+        .None => {
+            let matching: Vec<str> = []
+            for name in names {
+                if is_own_stem(prefix, entry_stem(name)) {
+                    let e = read_boot_entry(esp, name)?
+                    if root_word(entry_options(e)) == .Some(root.clone()) {
+                        matching.push(name.clone())
+                    }
+                }
+            }
+            if matching.is_empty() {
+                return .Err(err_msg("no boot entry in $entries_path boots root=$root, the root this system runs from"))
+            }
+            if matching.len() > 1u64 {
+                return .Err(err_msg("systemd-boot did not say which entry it started ($VAR_SELECTED is unset), and ${matching.len()} entries boot root=$root (${str_vec_join(matching, ", ")}); start the system once through systemd-boot and run `update apply` again"))
+            }
+            matching[0].clone()
+        },
+    }
+    let entry = read_boot_entry(esp, id)?
+    let e_root = root_word(entry_options(entry.clone()))
+    if e_root != .Some(root.clone()) {
+        let shown = e_root ?? "nothing".clone()
+        return .Err(err_msg("the booted entry $id names root=$shown, but the running kernel's is root=$root"))
+    }
+    if entry_values(entry.clone(), "linux").is_empty() {
+        return .Err(err_msg("the booted entry $id loads no kernel (linux line); update copies its format"))
+    }
+    .Ok((id, entry))
+}
+
+fn boot_new_dir(b: Boot, m: Manifest) -> Result<Option<str>, UpdErr> {
+    let dir_name = "${b.prefix}-${m.serial}"
+    if eq_ignore_ascii_case(entry_stem(b.booted_id), dir_name) {
+        return .Ok(.None)
+    }
+    if str_vec_contains(entry_dirs(b.booted), ascii_lower(dir_name)) {
+        return .Err(err_msg("the booted entry ${b.booted_id} loads files from /$dir_name, which this update would replace; refusing to change the files the system runs from"))
+    }
+    .Ok(.Some(dir_name))
+}
+
+fn folder_size(dir: str) -> u64 needs { UpdSys, std.mem.Arena } {
+    let total = 0u64
+    if sys_listdir(dir) is .Ok(names) {
+        for nm in names {
+            if sys_stat(path_join(dir, nm)) is .Ok(st) {
+                if st.is_file() { total += st.size }
+            }
+        }
+    }
+    total
+}
+
+fn boot_still_needed(b: Boot) -> Result<Vec<str>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let names: Vec<str> = [entry_stem(b.booted_id)]
+    if get_loader_var(.Default)? is .Some(def) {
+        names.push(entry_stem(def))
+    }
+    if read_file_optional_text(path_join(b.esp, LOADER_CONF))? is .Some(conf) {
+        for line in conf.lines() {
+            if entry_kv(line) is .Some((k, v)) {
+                if k == "default" { names.push(entry_stem(v)) }
+            }
+        }
+    }
+    .Ok(names)
+}
+
+fn boot_unneeded(b: Boot, keep: Vec<str>) -> Result<(Vec<str>, Vec<str>), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let entries: Vec<str> = []
+    let unread = false
+    let used = entry_dirs(b.booted.clone())
+    for name in entry_files(b.esp)? {
+        let st = entry_stem(name)
+        let kept = false
+        for k in keep {
+            if eq_ignore_ascii_case(k, st) { kept = true; break }
+        }
+        if is_own_stem(b.prefix, st) && !kept {
+            entries.push(path_join(path_join(b.esp, ENTRIES_DIR), name))
+        } else {
+            match read_boot_entry(b.esp, name) {
+                .Ok(e) => {
+                    for d in entry_dirs(e) { used.push(d.clone()) }
+                },
+                .Err(err) => {
+                    eprintln_err("update: warning: older kernel directories stay: ${err.msg}")
+                    unread = true
+                },
+            }
+        }
+    }
+    if unread {
+        return .Ok((entries, []))
+    }
+    let dirs: Vec<str> = []
+    if sys_listdir(b.esp) is .Ok(list) {
+        for nm in list {
+            if is_own_stem(b.prefix, nm) {
+                let full = path_join(b.esp, nm)
+                if sys_stat(full) is .Ok(st) {
+                    if st.is_dir() && !str_vec_contains(used.clone(), ascii_lower(nm)) {
+                        dirs.push(full)
+                    }
+                }
+            }
+        }
+    }
+    .Ok((entries, dirs))
+}
+
+fn boot_prune(b: Boot, keep: Vec<str>) needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let res = boot_unneeded(b.clone(), keep)
+    match res {
+        .Err(e) => eprintln_err("update: warning: could not remove older kernels: ${e.msg}"),
+        .Ok((entries, dirs)) => {
+            for p in entries {
+                if remove_file_if_exists(p) is .Err(e) {
+                    eprintln_err("update: warning: could not remove $p: ${e.msg}")
+                }
+            }
+            let _ = sync_dir(path_join(b.esp, ENTRIES_DIR))
+            for d in dirs {
+                if remove_dir_all(d) is .Err(e) {
+                    eprintln_err("update: warning: could not remove $d: ${e.msg}")
+                }
+            }
+            let _ = sync_dir(b.esp)
+        },
+    }
+}
+
+fn boot_make_default(b: Boot, id: str) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let conf = path_join(b.esp, LOADER_CONF)
+    let before = read_file_optional_text(conf)?
+    let new_conf = loader_with_default(before.clone(), id)
+    let ncb = std.bytes.of_str(new_conf)
+    write_atomic(conf, ncb.view_of(), 0o644u32)?
+    if set_loader_var(.Default, .Some(id.clone())) is .Err(e) {
+        match before {
+            .Some(old_t) => {
+                let ob = std.bytes.of_str(old_t)
+                let _ = write_atomic(conf, ob.view_of(), 0o644u32)
+            },
+            .None => {
+                let _ = remove_file_if_exists(conf)
+            },
+        }
+        return .Err(err_wrap(e, "setting systemd-boot's default entry"))
+    }
+    if get_loader_var(.OneShot) is .Ok(.Some(_)) {
+        if set_loader_var(.OneShot, .None) is .Err(e) {
+            eprintln_err("update: warning: could not clear LoaderEntryOneShot: ${e.msg}")
+        }
+    }
+    .Ok(())
+}
+
+fn root_encrypted() -> Result<bool, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let cmdline = match read_file_text(CMDLINE) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(err_io("reading $CMDLINE", e)),
+    }
+    let .Some(root) = root_word(cmdline) else {
+        return .Err(err_msg("the kernel command line has no root="))
+    }
+    if root.starts_with("/dev/mapper/") { return .Ok(true) }
+    let device = if root.starts_with("/dev/") {
+        root.clone()
+    } else if split_once(root, 61u8) is .Some((tag, val)) {
+        match device_with_tag(ascii_upper(tag), val)? {
+            .Some(d) => d,
+            .None => return .Err(err_msg("no device matches root=$root")),
+        }
+    } else {
+        return .Err(err_msg("unsupported root=$root (PARTUUID=, UUID=, LABEL= or /dev/...)"))
+    }
+    match blkid_tag(device, "TYPE")? {
+        .Some(k) => .Ok(k == "crypto_LUKS"),
+        .None => .Ok(false),
+    }
+}
+
+fn parse_hex_u64_slice(bs: [u8]) -> Option<u64> {
+    let v = 0u64
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+        else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+        else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+        else { return .None }
+        v = (v << 4u64) | d
+    }
+    .Some(v)
+}
+
+fn strip_dot_slashes(s: str) -> str {
+    let cur = s.clone()
+    loop {
+        match strip_prefix(cur, "./") {
+            .Some(rest) => { cur = rest },
+            .None => return cur,
+        }
+    }
+}
+
+fn is_all_zero(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        if bs[i] != 0u8 { return false }
+    }
+    true
+}
+
+fn cpio_skip_prefix(data: [u8]) -> u64 {
+    let pos = 0u64
+    let n = data.len()
+    while pos + 110u64 <= n && bytes_eq_str(data[pos..(pos + 6u64)], "070701") {
+        let .Some(count) = parse_hex_u64_slice(data[(pos + 94u64)..(pos + 102u64)]) else { break }
+        let .Some(size) = parse_hex_u64_slice(data[(pos + 54u64)..(pos + 62u64)]) else { break }
+        let name_start = pos + 110u64
+        if count == 0u64 || count > n - name_start { break }
+        let name_pad = (4u64 - ((110u64 + count) % 4u64)) % 4u64
+        if name_pad > (n - name_start) - count { break }
+        let is_trailer = bytes_eq_str(data[name_start..(name_start + count - 1u64)], "TRAILER!!!")
+        let data_start = name_start + count + name_pad
+        let data_pad = (4u64 - (size % 4u64)) % 4u64
+        if size > n - data_start || data_pad > (n - data_start) - size { break }
+        let next = data_start + size + data_pad
+        pos = next
+        if is_trailer {
+            while pos < n && data[pos] == 0u8 { pos += 1u64 }
+            if pos + 6u64 > n || !bytes_eq_str(data[pos..(pos + 6u64)], "070701") {
+                return pos
+            }
+        }
+    }
+    pos
+}
+
+fn check_luks_unlock_initramfs(path: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let raw = match read_file_bytes(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(err_io("reading $path", e)),
+    }
+    let view = raw.view_of()
+    if view.len() < 6u64 { return .Err(err_msg("initramfs is too short")) }
+    let is_cpio = bytes_eq_str(view[0..6], "070701")
+    let start = if is_cpio { cpio_skip_prefix(view) } else { 0u64 }
+    let tail = view[start..view.len()]
+    let use_view = false
+    let uncomp: Vec<u8> = []
+    if tail.len() >= 4u64 && tail[0] == 0x28u8 && tail[1] == 0xB5u8 && tail[2] == 0x2Fu8 && tail[3] == 0xFDu8 {
+        uncomp = zstd_decompress_verified(tail, path, MAX_INITRD_DECOMPRESSED)?
+    } else if tail.len() >= 2u64 && tail[0] == 0x1Fu8 && tail[1] == 0x8Bu8 {
+        uncomp = std.compress.gzip.decompress(tail, MAX_INITRD_DECOMPRESSED) catch {
+            _ => return .Err(err_msg("invalid gzip initramfs stream")),
+        }
+    } else if is_cpio && (tail.is_empty() || is_all_zero(tail) || (tail.len() >= 6u64 && bytes_eq_str(tail[0..6], "070701"))) {
+        use_view = true
+    } else {
+        return .Err(err_msg("unsupported initramfs compression (expected gzip, zstd, or uncompressed cpio)"))
+    }
+
+    let arch = if use_view { view } else { uncomp.view_of() }
+    let pos = 0u64
+    let n = arch.len()
+    let has_marker = false
+    let has_cryptsetup = false
+    while pos + 110u64 <= n {
+        if !bytes_eq_str(arch[pos..(pos + 6u64)], "070701") { break }
+        let .Some(mode) = parse_hex_u64_slice(arch[(pos + 14u64)..(pos + 22u64)]) else { break }
+        let .Some(size) = parse_hex_u64_slice(arch[(pos + 54u64)..(pos + 62u64)]) else { break }
+        let .Some(count) = parse_hex_u64_slice(arch[(pos + 94u64)..(pos + 102u64)]) else { break }
+        if count == 0u64 || count > 4096u64 { break }
+        let name_start = pos + 110u64
+        if count > n - name_start { break }
+        let name_pad = (4u64 - ((110u64 + count) % 4u64)) % 4u64
+        if name_pad > (n - name_start) - count { break }
+        let data_start = name_start + count + name_pad
+        let data_pad = (4u64 - (size % 4u64)) % 4u64
+        if size > n - data_start || data_pad > (n - data_start) - size { break }
+        let name_bytes = arch[name_start..(name_start + count - 1u64)]
+        if bytes_eq_str(name_bytes, "TRAILER!!!") {
+            pos = data_start + size + data_pad
+            while pos < n && arch[pos] == 0u8 { pos += 1u64 }
+            continue
+        }
+        let raw_name = utf8_lossy(name_bytes)
+        let nm = trim_start_char(strip_dot_slashes(raw_name), 47u8)
+        let ftype = mode & 0o170000u64
+        if ftype == 0o100000u64 {
+            if nm == LUKS_CRYPTSETUP { has_cryptsetup = true }
+            if nm == "init" && size <= 1048576u64 {
+                let init_text = utf8_lossy(arch[data_start..(data_start + size)])
+                for line in init_text.lines() {
+                    if line == LUKS_INIT_MARKER { has_marker = true; break }
+                }
+            }
+        }
+        pos = data_start + size + data_pad
+    }
+    if has_marker && has_cryptsetup {
+        return .Ok(())
+    }
+    let missing: Vec<str> = []
+    if !has_marker { missing.push(LUKS_INIT_MARKER.clone()) }
+    if !has_cryptsetup { missing.push(LUKS_CRYPTSETUP.clone()) }
+    .Err(err_msg("missing ${str_vec_join(missing, " and ")}"))
+}
+
+fn check_boot_unlock(dir: str, allow_without_unlock: bool) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    if root_encrypted()? && !allow_without_unlock {
+        if check_luks_unlock_initramfs(path_join(dir, INITRD_FILE)) is .Err(e) {
+            return .Err(err_msg("this release's initramfs cannot unlock the encrypted root (${e.msg}); the system would not boot. Override: --allow-initramfs-without-unlock (for a person who will replace the initramfs before the first boot)"))
+        }
+    }
+    .Ok(())
+}
+
+fn boot_files_size(dir: str) -> Result<u64, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let total = 0u64
+    let names: [str; 2] = [KERNEL_FILE, INITRD_FILE]
+    for nm in names {
+        let p = path_join(dir, nm)
+        let st = match sys_stat(p) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(err_io("reading $p", e)),
+        }
+        total += st.size
+    }
+    .Ok(total)
+}
+
+/// Unpack `boot.tar.zst`, verify its SHA-256 against the manifest, and ensure it
+/// holds exactly the two top-level regular files `vmlinuz` and `initramfs.img`.
+fn unpack_boot_archive(folder: str, m: Manifest) -> Result<str, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let archive = path_join(folder, "boot.tar.zst")
+    let want = ascii_lower(m.boot.sha256)
+    let _ = remove_dir_all(BOOT_FILES_DIR)
+    create_dir_all(BOOT_FILES_DIR)?
+
+    let raw = match read_file_bytes(archive) {
+        .Ok(b) => b,
+        .Err(e) => {
+            let _ = remove_dir_all(BOOT_FILES_DIR)
+            return .Err(err_io("opening $archive", e))
+        },
+    }
+    let got = sha256_hex_slice(raw.view_of())
+    if got != want {
+        let _ = remove_dir_all(BOOT_FILES_DIR)
+        return .Err(err_msg("$archive has SHA-256 $got, but release.json says $want"))
+    }
+    let tar_bytes = match zstd_decompress_verified(raw.view_of(), archive, MAX_BOOT_DECOMPRESSED) {
+        .Ok(b) => b,
+        .Err(e) => {
+            let _ = remove_dir_all(BOOT_FILES_DIR)
+            return .Err(e)
+        },
+    }
+    let tv = tar_bytes.view_of()
+    let pos = 0u64
+    let n = tv.len()
+    let found: Vec<str> = []
+    let pax_path: Option<str> = .None
+    let gnu_path: Option<str> = .None
+    while pos + 512u64 <= n {
+        let hdr = tv[pos..(pos + 512u64)]
+        if tar_is_zero_block(hdr) { break }
+        let .Some(size) = tar_parse_octal(hdr[124..136]) else {
+            let _ = remove_dir_all(BOOT_FILES_DIR)
+            return .Err(err_msg("$archive has an invalid tar entry size"))
+        }
+        let typeflag = hdr[156]
+        let data_start = pos + 512u64
+        if size > n - data_start {
+            let _ = remove_dir_all(BOOT_FILES_DIR)
+            return .Err(err_msg("$archive ends inside a tar entry"))
+        }
+        let rem = size % 512u64
+        let pad = if rem == 0u64 { 0u64 } else { 512u64 - rem }
+        if pad > (n - data_start) - size {
+            let _ = remove_dir_all(BOOT_FILES_DIR)
+            return .Err(err_msg("$archive ends inside a tar entry"))
+        }
+        let data = tv[data_start..(data_start + size)]
+        pos = data_start + size + pad
+
+        if typeflag == 120u8 { // 'x'
+            let parsed = tar_parse_pax_kv(data, pax_path.clone(), .None)
+            pax_path = parsed.0
+            continue
+        }
+        if typeflag == 103u8 { // 'g'
+            continue
+        }
+        if typeflag == 76u8 {
+            gnu_path = .Some(tar_cstr(data))
+            continue
+        }
+        let raw_path = match pax_path {
+            .Some(p) => p,
+            .None => match gnu_path {
+                .Some(p) => p,
+                .None => tar_cstr(hdr[0..100]),
+            },
+        }
+        pax_path = .None
+        gnu_path = .None
+
+        let nm = trim_end_char(strip_dot_slashes(raw_path), 47u8)
+        let is_dir = typeflag == 53u8
+        let is_file = typeflag == 48u8 || typeflag == 0u8
+        if (nm.is_empty() || nm == ".") && is_dir { continue }
+        if !is_file || (nm != KERNEL_FILE && nm != INITRD_FILE) || str_vec_contains(found.clone(), nm) {
+            let _ = remove_dir_all(BOOT_FILES_DIR)
+            return .Err(err_msg("$archive holds '$raw_path'; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
+        }
+        let dest = path_join(BOOT_FILES_DIR, nm)
+        if write_file_simple(dest, data, 0o644u32) is .Err(we) {
+            let _ = remove_dir_all(BOOT_FILES_DIR)
+            return .Err(err_wrap(we, "unpacking $nm from $archive"))
+        }
+        found.push(nm)
+    }
+    let required: [str; 2] = [KERNEL_FILE, INITRD_FILE]
+    for nm in required {
+        if !str_vec_contains(found.clone(), nm) {
+            let _ = remove_dir_all(BOOT_FILES_DIR)
+            return .Err(err_msg("$archive has no $nm; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
+        }
+    }
+    .Ok(BOOT_FILES_DIR.clone())
+}
+
+pub fn boot_check_release(b: Boot, folder: str, m: Manifest, allow_without_unlock: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if boot_new_dir(b.clone(), m.clone())? is .None { return .Ok(()) }
+    let files_dir = unpack_boot_archive(folder, m)?
+    if check_boot_unlock(files_dir, allow_without_unlock) is .Err(e) {
+        let _ = remove_dir_all(files_dir)
+        return .Err(e)
+    }
+    let need = match boot_files_size(files_dir) {
+        .Ok(s) => s,
+        .Err(e) => { let _ = remove_dir_all(files_dir); return .Err(e) },
+    }
+    let _ = remove_dir_all(files_dir)
+    let free = sys_free_bytes(b.esp)?
+    let removable = 0u64
+    if boot_still_needed(b.clone()) is .Ok(keep) {
+        if boot_unneeded(b, keep) is .Ok((_, dirs)) {
+            for d in dirs { removable += folder_size(d) }
+        }
+    }
+    if need > free + removable {
+        let need_mib = (need + 1048575u64) / 1048576u64
+        let free_mib = free / 1048576u64
+        let rem_mib = removable / 1048576u64
+        return .Err(err_msg("the new kernel and initramfs need $need_mib MiB, but the EFI system partition has $free_mib MiB free and $rem_mib MiB of older kernels of this system to remove; free space on $ESP_MOUNT"))
+    }
+    .Ok(())
+}
+
+pub fn boot_install(b: Boot, folder: str, m: Manifest, allow_without_unlock: bool) -> Result<BootInstalled, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let .Some(dir_name) = boot_new_dir(b.clone(), m.clone())? else {
+        return .Ok(BootInstalled { entry: b.booted_id.clone(), previous: .None })
+    }
+    let entry_name = "$dir_name.conf"
+    let files_dir = unpack_boot_archive(folder, m.clone())?
+    if check_boot_unlock(files_dir, allow_without_unlock) is .Err(e) {
+        let _ = remove_dir_all(files_dir)
+        return .Err(e)
+    }
+    let sz_res = boot_files_size(files_dir)
+    let free_res = sys_free_bytes(b.esp)
+    if sz_res is .Ok(need) && free_res is .Ok(free) {
+        if free < need {
+            if boot_still_needed(b.clone()) is .Ok(keep) {
+                boot_prune(b.clone(), keep)
+            }
+        }
+    }
+    let dir = path_join(b.esp, dir_name)
+    let entry_path = path_join(path_join(b.esp, ENTRIES_DIR), entry_name)
+    let write_res: Result<(), UpdErr> = {
+        let ok = create_dir_all(dir)
+        if ok is .Err(e) {
+            .Err(e)
+        } else {
+            let options = entry_options(b.booted.clone())
+            let cp_err: Option<UpdErr> = .None
+            let pair: [str; 2] = [INITRD_FILE, KERNEL_FILE]
+            for nm in pair {
+                if copy_durable(path_join(files_dir, nm), path_join(dir, nm)) is .Err(ce) {
+                    cp_err = .Some(ce)
+                    break
+                }
+            }
+            if cp_err is .Some(ce) {
+                .Err(ce)
+            } else if sync_dir(dir) is .Err(se) {
+                .Err(se)
+            } else {
+                let text = "title ${b.name} ${m.version}\nlinux /$dir_name/$KERNEL_FILE\ninitrd /$dir_name/$INITRD_FILE\noptions $options\n"
+                let tb = std.bytes.of_str(text)
+                if write_atomic(entry_path, tb.view_of(), 0o644u32) is .Err(we) {
+                    .Err(we)
+                } else {
+                    boot_make_default(b.clone(), entry_name)
+                }
+            }
+        }
+    }
+    let _ = remove_dir_all(files_dir)
+    if write_res is .Err(e) {
+        let _ = remove_file_if_exists(entry_path)
+        let _ = remove_dir_all(dir)
+        return .Err(err_wrap(e, "the new kernel was not installed; ${b.booted_id} stays the default boot entry"))
+    }
+    boot_prune(b.clone(), [entry_stem(entry_name), entry_stem(b.booted_id)])
+    let prev_title = entry_title(b.booted) ?? entry_stem(b.booted_id)
+    .Ok(BootInstalled { entry: entry_name, previous: .Some(prev_title) })
+}

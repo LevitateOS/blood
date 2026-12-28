@@ -1,0 +1,560 @@
+/// The manifest, the keys, the signature, and the installed release.
+/// Ported from tools/recupdate/src/release.rs.
+namespace update
+
+pub const DEFAULT_KEYS_DIR: str = "/usr/share/levitate/release-keys"
+pub const DEFAULT_RELEASE_FILE: str = "/usr/lib/levitate/release.json"
+pub const DEFAULT_CONFIG_FILE: str = "/etc/recupdate.conf"
+pub const CHANNEL_FILE_LIMIT: u64 = 65536u64 // 64 KiB
+
+/// The settings file, `/etc/recupdate.conf` (or `RECUPDATE_CONFIG`, for tests).
+pub fn config_path() -> str needs { UpdSys, std.mem.Arena } {
+    env_path("RECUPDATE_CONFIG", DEFAULT_CONFIG_FILE)
+}
+
+/// Whether the automatic check runs: `check = on` or `check = off` in the settings file.
+pub fn automatic_check(tolerant: bool) -> Result<bool, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let path = config_path()
+    let text = match read_file_text(path) {
+        .Ok(t) => t,
+        .Err(e) if e == ENOENT => return .Ok(true),
+        .Err(_) if tolerant => return .Ok(true),
+        .Err(e) => return .Err(err_io("cannot read $path", e)),
+    }
+    let automatic = true
+    let check_seen = false
+    let number = 0u64
+    for raw_line in text.lines() {
+        number += 1u64
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some((key_raw, val_raw)) = split_once(line, 61u8) else { // '='
+            return .Err(err_msg("$path:$number: \"$line\" is not a setting; the file takes one line, check = on or check = off"))
+        }
+        let key = key_raw.trim()
+        let value = val_raw.trim()
+        if key == "check" {
+            if value == "on" || value == "off" {
+                if check_seen {
+                    return .Err(err_msg("$path:$number: a second check line; the file takes one line, check = on or check = off (comments are whole lines, starting with #)"))
+                }
+                check_seen = true
+                automatic = value == "on"
+            } else {
+                return .Err(err_msg("$path:$number: check = $value is neither on nor off; write check = on, check = off, or remove the line"))
+            }
+        } else {
+            return .Err(err_msg("$path:$number: \"$key\" is not a setting this update knows; the file takes one line, check = on or check = off"))
+        }
+    }
+    .Ok(automatic)
+}
+
+pub struct Archive {
+    url: str,
+    sha256: str,
+    size: u64,
+}
+
+pub struct Part {
+    name: str,
+    category: str,
+    url: str,
+    sha256: str,
+    size: u64,
+}
+
+pub fn part_archive(p: Part) -> Archive {
+    Archive { url: p.url.clone(), sha256: p.sha256.clone(), size: p.size }
+}
+
+pub struct Manifest {
+    schema: u32,
+    os: str,
+    version: str,
+    serial: u64,
+    date: str,
+    base: Archive,
+    boot: Archive,
+    recipes: Archive,
+    notes: str,
+    parts: Vec<Part>,
+    channel: Option<ChannelInfo>,
+    app_updates: Option<JVal>,
+}
+
+pub fn manifest_download_bytes(m: Manifest) -> u64 {
+    m.base.size + m.boot.size + m.recipes.size
+}
+
+fn parse_archive(v: JVal) -> Option<Archive> {
+    let url = jval_get_str(v.clone(), "url")?
+    let sha256 = jval_get_str(v.clone(), "sha256")?
+    let size = jval_get_u64(v, "size")?
+    .Some(Archive { url, sha256, size })
+}
+
+fn parse_part(v: JVal) -> Option<Part> {
+    let name = jval_get_str(v.clone(), "name")?
+    let category = jval_get_str(v.clone(), "category")?
+    let url = jval_get_str(v.clone(), "url")?
+    let sha256 = jval_get_str(v.clone(), "sha256")?
+    let size = jval_get_u64(v, "size")?
+    .Some(Part { name, category, url, sha256, size })
+}
+
+fn parse_channel_info(v: JVal) -> Option<ChannelInfo> {
+    if !jval_is_obj(v.clone()) { return .None }
+    let .Ok(name) = jval_get_opt_str(v.clone(), "name") else { return .None }
+    let .Ok(issued) = jval_req_or_default_str(v.clone(), "issued") else { return .None }
+    let .Ok(expires) = jval_req_or_default_str(v, "expires") else { return .None }
+    .Some(ChannelInfo { name, issued, expires })
+}
+
+fn parse_manifest(bytes: [u8], what: str) -> Result<Manifest, UpdErr> {
+    let .Some(doc) = jval_parse_bytes(bytes) else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(schema) = jval_get_u32(doc.clone(), "schema") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(os) = jval_get_str(doc.clone(), "os") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(version) = jval_get_str(doc.clone(), "version") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(serial) = jval_get_u64(doc.clone(), "serial") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Ok(date) = jval_req_or_default_str(doc.clone(), "date") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(base_v) = jval_get(doc.clone(), "base") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(base) = parse_archive(base_v) else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(boot_v) = jval_get(doc.clone(), "boot") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(boot) = parse_archive(boot_v) else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(recipes_v) = jval_get(doc.clone(), "recipes") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Some(recipes) = parse_archive(recipes_v) else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let .Ok(notes) = jval_req_or_default_str(doc.clone(), "notes") else {
+        return .Err(err_msg("$what is not a release manifest"))
+    }
+    let parts: Vec<Part> = []
+    if jval_get(doc.clone(), "parts") is .Some(pv) {
+        let .Some(arr) = jval_as_arr(pv) else {
+            return .Err(err_msg("$what is not a release manifest"))
+        }
+        for item in arr {
+            let .Some(p) = parse_part(item) else {
+                return .Err(err_msg("$what is not a release manifest"))
+            }
+            parts.push(move p)
+        }
+    }
+    let channel: Option<ChannelInfo> = match jval_get(doc.clone(), "channel") {
+        .Some(.Null) | .None => .None,
+        .Some(cv) => {
+            let .Some(ci) = parse_channel_info(cv) else {
+                return .Err(err_msg("$what is not a release manifest"))
+            }
+            .Some(ci)
+        },
+    }
+    let app_updates: Option<JVal> = match jval_get(doc, "app_updates") {
+        .Some(.Null) | .None => .None,
+        .Some(av) => .Some(av),
+    }
+    .Ok(Manifest {
+        schema, os, version, serial, date,
+        base, boot, recipes, notes, parts, channel, app_updates,
+    })
+}
+
+pub struct Verified {
+    manifest: Manifest,
+    bytes: Vec<u8>,
+    sig: Vec<u8>,
+    plain_http: bool,
+    revocations: str,
+    list_date: str,
+    revocation_notes: Vec<str>,
+    freshness: Option<Freshness>,
+    app_updates: Offer,
+}
+
+pub struct OsRelease {
+    id: str,
+    name: str,
+    support_end: Option<str>,
+}
+
+fn os_release_field(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        if strip_prefix(line, key) is .Some(rest) {
+            if strip_prefix(rest, "=") is .Some(val_raw) {
+                let v = trim_quotes(val_raw.trim()).trim()
+                return .Some(v.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn os_release() -> Result<OsRelease, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let text = match read_file_text("/etc/os-release") {
+        .Ok(t) => t,
+        .Err(_) => match read_file_text("/usr/lib/os-release") {
+            .Ok(t2) => t2,
+            .Err(_) => return .Err(err_msg("cannot read /etc/os-release or /usr/lib/os-release")),
+        },
+    }
+    let .Some(id) = os_release_field(text, "ID") else {
+        return .Err(err_msg("os-release has no ID"))
+    }
+    let name = os_release_field(text, "NAME") ?? id.clone()
+    let support_end: Option<str> = match os_release_field(text, "SUPPORT_END") {
+        .Some(v) if !v.is_empty() => Option.Some(v),
+        _ => Option.None,
+    }
+    .Ok(OsRelease { id, name, support_end })
+}
+
+pub struct Installed {
+    os: str,
+    version: str,
+    serial: u64,
+}
+
+pub fn record_path() -> str needs { UpdSys, std.mem.Arena } {
+    env_path("RECUPDATE_RELEASE_FILE", DEFAULT_RELEASE_FILE)
+}
+
+pub fn installed() -> Result<Installed, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let path = record_path()
+    let text = match read_file_text(path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(err_io("cannot read the installed release record $path", e)),
+    }
+    let .Some(doc) = jval_parse(text) else {
+        return .Err(err_msg("$path is not a release manifest"))
+    }
+    let .Some(os) = jval_get_str(doc.clone(), "os") else {
+        return .Err(err_msg("$path is not a release manifest"))
+    }
+    let .Some(version) = jval_get_str(doc.clone(), "version") else {
+        return .Err(err_msg("$path is not a release manifest"))
+    }
+    let .Some(serial) = jval_get_u64(doc, "serial") else {
+        return .Err(err_msg("$path is not a release manifest"))
+    }
+    .Ok(Installed { os, version, serial })
+}
+
+pub fn channel_url(os_id: str) -> str needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    env_source("RECUPDATE_CHANNEL_URL") ?? "https://raw.githubusercontent.com/LevitateOS/releases/main/channels/$os_id/stable.json"
+}
+
+pub fn is_mismatch(e: UpdErr) -> bool {
+    e.is_no_key_fits
+}
+
+pub fn is_rejected(e: UpdErr) -> bool {
+    e.is_channel_rejected
+}
+
+fn verify_manifest(
+    trust: Trust,
+    os: OsRelease,
+    bytes: [u8],
+    sig_text: [u8],
+    what: str,
+    sig_what: str,
+) -> Result<(Manifest, str), UpdErr> needs { UpdSys, std.sys.Stdio } {
+    let signer = trust_verify(trust, bytes, sig_text, what, sig_what)?
+    let manifest = parse_manifest(bytes, what)?
+    if manifest.schema != 1u32 {
+        return .Err(err_msg("$what has schema ${manifest.schema}, this update understands schema 1"))
+    }
+    if manifest.os != os.id {
+        return .Err(err_msg("the release is for ${manifest.os}, this system is ${os.id}"))
+    }
+    .Ok((move manifest, signer))
+}
+
+fn download_channel_pair(url: str, sig_url: str) -> Result<(Vec<u8>, Vec<u8>), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let bytes = get_bounded(url, CHANNEL_FILE_LIMIT)?
+    let sig = get_bounded(sig_url, CHANNEL_FILE_LIMIT)?
+    .Ok((move bytes, move sig))
+}
+
+pub fn load_channel(need: Need) -> Result<Verified, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let os = os_release()?
+    let inst = installed()?
+    let trust = load_trust(need)?
+    let url = channel_url(os.id)
+    let sig_url = "$url.sig"
+    let (bytes, sig_text) = download_channel_pair(url, sig_url)?
+    let checked = verify_manifest(trust.clone(), os.clone(), bytes.view_of(), sig_text.view_of(), url, sig_url)
+    // Right after a release is published one file can be cached stale: retry both once.
+    if checked is .Err(ce) {
+        if is_mismatch(ce) {
+            let pair2 = download_channel_pair(url, sig_url)?
+            bytes = pair2.0
+            sig_text = pair2.1
+            checked = verify_manifest(trust.clone(), os.clone(), bytes.view_of(), sig_text.view_of(), url, sig_url)
+        }
+    }
+    let (manifest, signer) = match checked {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            let wrapped = if is_mismatch(e.clone()) {
+                err_wrap(e, "a release published in the last few minutes can cause this, so try again shortly")
+            } else {
+                e
+            }
+            return .Err(err_mark_channel_rejected(wrapped))
+        },
+    }
+    if manifest.channel is .Some(ch) {
+        if ch.name is .Some(cname) {
+            if cname != "stable" {
+                return .Err(err_mark_channel_rejected(err_msg("$url is the channel ${jval_escape_str(cname)}, not stable; refusing it")))
+            }
+        }
+    }
+    if manifest.serial < inst.serial {
+        return .Err(err_mark_channel_rejected(err_msg("the channel's serial ${manifest.serial} is lower than the installed serial ${inst.serial}; refusing it")))
+    }
+    let fr = freshness(os.id, manifest.channel.clone(), signer, trust.clone())
+    let app_off = app_updates_offer(trust.clone(), inst, manifest.clone(), signer)
+    .Ok(Verified {
+        plain_http: url.starts_with("http://"),
+        manifest: move manifest,
+        bytes: move bytes,
+        sig: move sig_text,
+        revocations: trust_revocations(trust.clone()),
+        list_date: trust.list_date.clone(),
+        revocation_notes: trust.notes.clone(),
+        freshness: .Some(fr),
+        app_updates: move app_off,
+    })
+}
+
+pub struct State {
+    unfinished: Vec<str>,
+    complete: bool,
+    apps: std.Map<str, str>,
+    schema_version: u32,
+    serial: Option<u64>,
+}
+
+pub fn state_answered(s: State) -> bool { s.serial is .Some(_) }
+
+pub fn state_completed() -> State {
+    State {
+        unfinished: [],
+        complete: true,
+        apps: std.Map.new(),
+        schema_version: 0u32,
+        serial: .None,
+    }
+}
+
+pub fn state(inst: Installed) -> State needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    match read_state(inst.clone()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            eprintln_err("update: whether ${inst.version} is installed as a whole is not known: ${e.msg}")
+            State {
+                unfinished: [],
+                complete: true,
+                apps: std.Map.new(),
+                schema_version: 1u32,
+                serial: .None,
+            }
+        },
+    }
+}
+
+pub fn read_state(inst: Installed) -> Result<State, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let .Some(recipe) = which("recipe") else {
+        return .Err(err_msg("'recipe' is not on PATH"))
+    }
+    let out = run_capture(recipe, ["--system", "release-state", "--json"])
+    if out.spawn_err is .Some(se) {
+        return .Err(err_io("running $recipe", se))
+    }
+    if !out.ok {
+        return .Err(err_msg("$recipe --system release-state --json failed (exit ${out.exit_code}): ${out.stderr.trim()}"))
+    }
+    let .Some(doc) = jval_parse_bytes(out.stdout_bytes.view_of()) else {
+        return .Err(err_msg("recipe --system release-state --json printed no state this update reads"))
+    }
+    let .Some(sv) = jval_get_u32(doc.clone(), "schema_version") else {
+        return .Err(err_msg("recipe --system release-state --json printed no state this update reads"))
+    }
+    let .Some(complete) = jval_get_bool(doc.clone(), "complete") else {
+        return .Err(err_msg("recipe --system release-state --json printed no state this update reads"))
+    }
+    let unfinished: Vec<str> = []
+    if jval_get(doc.clone(), "unfinished") is .Some(uv) {
+        let .Some(arr) = jval_as_arr(uv) else {
+            return .Err(err_msg("recipe --system release-state --json printed no state this update reads"))
+        }
+        for item in arr {
+            let .Some(nm) = jval_as_str(item) else {
+                return .Err(err_msg("recipe --system release-state --json printed no state this update reads"))
+            }
+            unfinished.push(nm)
+        }
+    }
+    let .Ok(serial) = jval_get_opt_u64(doc.clone(), "serial") else {
+        return .Err(err_msg("recipe --system release-state --json printed no state this update reads"))
+    }
+    let apps: std.Map<str, str> = std.Map.new()
+    if jval_get(doc, "apps") is .Some(av) {
+        match av {
+            .Obj(fields) => {
+                for f in fields {
+                    let .Some(ver) = jval_as_str(f.1) else {
+                        return .Err(err_msg("recipe --system release-state --json printed no state this update reads"))
+                    }
+                    let _ = std.Map.insert(mut apps, f.0.clone(), ver)
+                }
+            },
+            _ => return .Err(err_msg("recipe --system release-state --json printed no state this update reads")),
+        }
+    }
+    if sv != 1u32 || serial != .Some(inst.serial) {
+        return .Err(err_msg("recipe --system release-state speaks of another release or schema"))
+    }
+    .Ok(State {
+        unfinished,
+        complete,
+        apps: move apps,
+        schema_version: sv,
+        serial,
+    })
+}
+
+pub fn load_next(need: Need, inst: Installed, st: State) -> Result<Verified, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    match load_channel(need) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            if st.unfinished.is_empty() || is_rejected(e.clone()) {
+                return .Err(e)
+            }
+            let dir = path_join(cache_dir(), "${inst.serial}")
+            match load_fetched(dir) {
+                .Ok(fetched) if fetched.manifest.serial == inst.serial => {
+                    eprintln_err("update: ${e.msg}; going on with ${fetched.manifest.version}, which was downloaded before")
+                    .Ok(fetched)
+                },
+                _ => .Err(e),
+            }
+        },
+    }
+}
+
+pub fn release_base_url(os_id: str, serial: u64) -> str needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let base = env_source("RECUPDATE_RELEASE_BASE_URL") ?? "https://github.com/LevitateOS/releases/releases/download/$os_id-$serial/"
+    if base.ends_with("/") { base } else { "$base/" }
+}
+
+fn read_local(path: str, name: str) -> Result<Vec<u8>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let st = match sys_stat(path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_io("cannot read $path (the folder must hold $name)", e)),
+    }
+    if !st.is_file() || st.size > CHANNEL_FILE_LIMIT {
+        return .Err(err_msg("$path is not a file of at most $CHANNEL_FILE_LIMIT bytes"))
+    }
+    match read_file_bytes(path) {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(err_io("reading $path", e)),
+    }
+}
+
+pub fn load_medium_release(from: Option<str>) -> Result<Verified, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let os = os_release()?
+    let need: Need = match from {
+        .Some(_) => .Offline,
+        .None => .BestEffort,
+    }
+    let inst = installed()?
+    if inst.os != os.id {
+        return .Err(err_msg("the installed release record is for ${inst.os}, this system is ${os.id}"))
+    }
+    let trust = load_trust(need)?
+    let (bytes, sig_text, what, sig_what, plain_http) = match from {
+        .Some(dir) => {
+            let p1 = path_join(dir, "release.json")
+            let p2 = path_join(dir, "release.json.sig")
+            let b = read_local(p1, "release.json")?
+            let s = read_local(p2, "release.json.sig")?
+            (move b, move s, p1, p2, false)
+        },
+        .None => {
+            let base = release_base_url(os.id, inst.serial)
+            let url = "${base}release.json"
+            let sig_url = "$url.sig"
+            let b = get_bounded(url, CHANNEL_FILE_LIMIT)?
+            let s = get_bounded(sig_url, CHANNEL_FILE_LIMIT)?
+            (move b, move s, url, sig_url, base.starts_with("http://"))
+        },
+    }
+    let (manifest, _) = verify_manifest(trust.clone(), os, bytes.view_of(), sig_text.view_of(), what, sig_what)?
+    eprintln_err("update: ${trust_list_line(trust.clone())}")
+    if manifest.serial != inst.serial {
+        return .Err(err_msg("$what is serial ${manifest.serial}, this medium was built from serial ${inst.serial}; refusing it"))
+    }
+    .Ok(Verified {
+        plain_http,
+        manifest: move manifest,
+        bytes: move bytes,
+        sig: move sig_text,
+        revocations: trust_revocations(trust.clone()),
+        list_date: trust.list_date.clone(),
+        revocation_notes: trust.notes.clone(),
+        freshness: .None,
+        app_updates: offer_empty(),
+    })
+}
+
+pub fn verify_fetched(dir: str) -> Result<Manifest, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    .Ok(load_fetched(dir)?.manifest)
+}
+
+pub fn load_fetched(dir: str) -> Result<Verified, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let os = os_release()?
+    let trust = load_trust(.Offline)?
+    let path = path_join(dir, "release.json")
+    let sig_path = path_join(dir, "release.json.sig")
+    let bytes = read_local(path, "release.json")?
+    let sig_text = read_local(sig_path, "release.json.sig")?
+    let (manifest, _) = verify_manifest(trust.clone(), os, bytes.view_of(), sig_text.view_of(), path, sig_path)?
+    eprintln_err("update: ${trust_list_line(trust.clone())}")
+    .Ok(Verified {
+        plain_http: false,
+        manifest: move manifest,
+        bytes: move bytes,
+        sig: move sig_text,
+        revocations: trust_revocations(trust.clone()),
+        list_date: trust.list_date.clone(),
+        revocation_notes: trust.notes.clone(),
+        freshness: .None,
+        app_updates: offer_empty(),
+    })
+}

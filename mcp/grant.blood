@@ -57,9 +57,13 @@ pub fn grant_allow_command(exe_path: str, what: str) -> str needs { McpSys } {
     this_as_admin(exe_path, "allow $what")
 }
 
+pub fn grant_naming_this_cached(this_prefix: str, text: str) -> str {
+    text.replace("`sudo mcp ", this_prefix).replace("`doas mcp ", this_prefix)
+}
+
 pub fn grant_naming_this(exe_path: str, text: str) -> str needs { McpSys } {
     let this = "`${as_admin(typed(exe_path))} "
-    text.replace("`sudo mcp ", this).replace("`doas mcp ", this)
+    grant_naming_this_cached(this, text)
 }
 
 pub struct Grant {
@@ -403,9 +407,12 @@ pub fn grant_record(line: str) -> Result<(), str> needs { McpSys } {
         for gl in split_by(grps, 10u8) {
             let fs = split_by(gl, 58u8)
             if fs.len() >= 3u64 && fs[0] == "wheel" {
-                let wg = std.num.parse_u64(fs[2]) catch { _ => 0u64 }
-                let _ = McpSys.rm_fchown(fd, 0i32, wg.to_i32())
-                let _ = McpSys.rm_fchmod(fd, 0o640u32)
+                let wg_ok = true
+                let wg = std.num.parse_u64(fs[2]) catch { _ => { wg_ok = false; 0u64 } }
+                if wg_ok {
+                    let _ = McpSys.rm_fchown(fd, 0i32, wg.to_i32())
+                    let _ = McpSys.rm_fchmod(fd, 0o640u32)
+                }
                 break
             }
         }
@@ -580,23 +587,10 @@ fn grant_give(exe_path: str, g: Grant) -> Result<(), str> needs { McpSys } {
     }
     let rule_text = "# Written by `mcp allow`, and removed by `mcp allow none`.\n# What the helper does for ${g.name} is in ${grant_file(g.uid)}.\n$rule_line"
     let rpath = grant_rule_file(g.uid)
-    let rtmp = "$rpath.new"
-    let _ = remove_file_path(rtmp)
     let rbs = std.bytes.of_str(rule_text)
-    let fd = provide { std.mem.Arena } {
-        match cstr_of(rtmp) {
-            .Some(cs) => McpSys.rm_open(cs, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600u32),
-            .None => -1i32,
-        }
-    }
-    if fd < 0i32 { return .Err("Nothing was allowed: could not write $rtmp: ${errno_text(McpSys.rm_errno())}") }
-    let w_ok = McpSys.rm_write_all(fd, rbs.view_of(), rbs.len()) == 0i32
-        && McpSys.rm_fchmod(fd, 0o440u32) == 0i32
-        && McpSys.rm_fsync(fd) == 0i32
-    let _ = McpSys.rm_close(fd)
-    if !w_ok {
-        let _ = remove_file_path(rtmp)
-        return .Err("Nothing was allowed: could not write $rpath")
+    let rtmp = match mkostemp_write(rpath, rbs.view_of(), 0o440u32) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("Nothing was allowed: could not write $rpath: $e"),
     }
     let chk_args: Vec<str> = if doas { ["-C", rtmp.clone()] } else { ["-c", "-f", rtmp.clone()] }
     let empty_in: Vec<u8> = []
@@ -609,12 +603,14 @@ fn grant_give(exe_path: str, g: Grant) -> Result<(), str> needs { McpSys } {
     }
     if rename_path(rtmp.clone(), rpath) is .Err(e) {
         let _ = remove_file_path(rtmp)
+        let _ = grant_remove(g.uid, "taken back, because a new one could not be written")
+        grant_on_disk()
         return .Err("Nothing was allowed: $e")
     }
     let _ = sync_dir_of_path(rpath)
     let gtext = "${jval_to_pretty(grant_to_json(g))}\n"
     let gbs = std.bytes.of_str(gtext)
-    if write_atomic_mode(grant_file(g.uid), gbs.view_of(), 0o600u32) is .Err(e) {
+    if write_atomic_mode(grant_file(g.uid), gbs.view_of(), 0o644u32) is .Err(e) {
         let _ = grant_remove(g.uid, "taken back, because a new one could not be written")
         grant_on_disk()
         return .Err("Nothing was allowed: $e")
@@ -697,17 +693,32 @@ pub fn grant_allow_cli(exe_path: str, asked: AllowArgs) -> Result<(), str> needs
         if asked.time.is_some() || asked.until_removed {
             return .Err("Say what to allow: `${grant_allow_command(exe_path, level_str(grant_least()))}`.")
         }
+        if asked.account.is_some() {
+            return .Err("`--account` requires a level: `prepare`, `change`, or `none`.")
+        }
         return grant_list(exe_path, asked.as_json)
+    }
+    let level_val: Option<Level> = match choice {
+        "prepare" => .Some(.Prepare),
+        "change" => .Some(.Change),
+        "none" => .None,
+        _ => return .Err("Unknown level `$choice`: use `prepare`, `change`, or `none`."),
+    }
+    if asked.as_json {
+        return .Err("`--json` cannot be used with a level.")
     }
     if choice == "none" && (asked.time.is_some() || asked.until_removed) {
         return .Err("`none` takes no time: it is at once.")
+    }
+    if asked.time.is_some() && asked.until_removed {
+        return .Err("`--for` cannot be used with `--until-removed`.")
     }
     if euid() != 0u32 {
         return .Err("This needs root. Run `${grant_allow_command(exe_path, choice)}`.")
     }
     as_root()?
     let (uid, name) = account_of(asked.account)?
-    if choice == "none" {
+    let .Some(chosen_level) = level_val else {
         let taken = grant_remove(uid, "taken back")?
         println_out("The agent of `$name` may no longer change this system. A run it has started goes on to its end.")
         println_out("This took back mcp's grant only: other ${admin_name(detect_admin())} rights of `$name` are as they were.")
@@ -731,7 +742,7 @@ pub fn grant_allow_cli(exe_path: str, asked: AllowArgs) -> Result<(), str> needs
         schema_version: GRANT_SCHEMA,
         uid,
         name,
-        level: if choice == "change" { .Change } else { .Prepare },
+        level: chosen_level,
         granted,
         until,
     }

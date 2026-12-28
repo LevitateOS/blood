@@ -5,6 +5,7 @@ pub extern service AbSys {
     fn rab_buf_len(slot: i32) -> u64 = "rab_buf_len"
     fn rab_buf_copy_slice(slot: i32, off: u64, @ptr mut dst: [u8], cap: u64) -> i64 = "rab_buf_copy_slice"
     fn rab_buf_free(slot: i32) = "rab_buf_free"
+    fn rab_buf_free_zero(slot: i32) = "rab_buf_free_zero"
 
     fn rab_geteuid() -> u32 = "rab_geteuid"
     fn rab_getpid() -> i32 = "rab_getpid"
@@ -147,6 +148,7 @@ pub extern service AbSys {
 
     fn rab_isatty(fd: i32) -> i32 = "rab_isatty"
     fn rab_read_secret_dyn(prompt: std.ffi.CStr, @ptr mut out_len: [u64]) -> i32 = "rab_read_secret_dyn"
+    fn rab_wipe_and_remove_file(path: std.ffi.CStr) -> i32 = "rab_wipe_and_remove_file"
     fn rab_read_stdin_dyn(@ptr mut out_len: [u64]) -> i32 = "rab_read_stdin_dyn"
     fn rab_read_stdin_line_dyn(@ptr mut out_len: [u64]) -> i32 = "rab_read_stdin_line_dyn"
 
@@ -288,6 +290,25 @@ pub fn read_dyn_buf_bytes(slot: i32, total: u64) -> std.bytes.Bytes needs { AbSy
         off += n
     }
     AbSys.rab_buf_free(slot)
+    out
+}
+
+pub fn read_dyn_buf_bytes_zero(slot: i32, total: u64) -> std.bytes.Bytes needs { AbSys } {
+    let out = std.bytes.Bytes.with_capacity(total)
+    if total == 0u64 {
+        AbSys.rab_buf_free_zero(slot)
+        return out
+    }
+    let chunk = [0u8; 8192]
+    let off = 0u64
+    while off < total {
+        let got = AbSys.rab_buf_copy_slice(slot, off, mut chunk, 8192u64)
+        if got <= 0i64 { break }
+        let n = got.to_u64()
+        out.push_bytes(chunk[0..n])
+        off += n
+    }
+    AbSys.rab_buf_free_zero(slot)
     out
 }
 
@@ -571,12 +592,41 @@ pub fn read_file_text_lossy(path: str) -> Result<str, i32> needs { AbSys, std.me
     .Ok(utf8_lossy(bs.view_of()))
 }
 
-pub fn sys_mkdir_all(path: str) -> Result<(), i32> needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(path) catch {
-        e => {
-            if e.kind is .Denied { return .Err(EACCES) }
-            return .Err(EIO)
-        },
+pub fn sys_mkdir_all(path: str) -> Result<(), i32> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    if path.is_empty() || path == "/" || path == "." { return .Ok(()) }
+    if sys_stat(path) is .Ok(st) {
+        if st.is_dir() { return .Ok(()) }
+        return .Err(EEXIST)
+    }
+    let start = if path.byte(0u64) == 47u8 { 1u64 } else { 0u64 }
+    let cur = if start == 1u64 { "/".clone() } else { "".clone() }
+    let n = path.len()
+    let i = start
+    while i <= n {
+        if i == n || path.byte(i) == 47u8 {
+            if i > start {
+                let comp = path[start..i].clone()
+                if comp != "." {
+                    cur = if cur.is_empty() { comp } else if cur == "/" { "/$comp" } else { "$cur/$comp" }
+                    let .Some(cs) = cstr_of(cur) else { return .Err(EINVAL) }
+                    let rc = AbSys.rab_mkdir_mode(cs, 0o755u32)
+                    if rc < 0i32 {
+                        let e = -rc
+                        if e == EEXIST {
+                            match sys_stat(cur) {
+                                .Ok(st) if st.is_dir() => (),
+                                .Ok(_) => return .Err(ENOTDIR),
+                                .Err(se) => return .Err(se),
+                            }
+                        } else {
+                            return .Err(e)
+                        }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
     }
     .Ok(())
 }
@@ -1137,7 +1187,13 @@ pub fn str_contains(s: str, needle: str) -> bool {
 
 pub fn pad_left_zero(v: i64, width: u64) -> str {
     let neg = v < 0i64
-    let abs_s = if neg { "${-v}" } else { "$v" }
+    let abs_s = if v == -9223372036854775808i64 {
+        "9223372036854775808".clone()
+    } else if neg {
+        "${-v}"
+    } else {
+        "$v"
+    }
     let out = std.bytes.Bytes.with_capacity(width + 2u64)
     if neg { out.push_byte(45u8) }
     while out.len() + abs_s.len() < (if neg { width + 1u64 } else { width }) {
@@ -1170,6 +1226,7 @@ pub fn parse_octal_u32(s: str) -> Option<u32> {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b < 48u8 || b > 55u8 { return .None }
+        if v > 0x1FFFFFFFu32 { return .None }
         v = (v << 3u32) | (b - 48u8).to_u32()
     }
     .Some(v)

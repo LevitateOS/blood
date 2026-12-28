@@ -78,6 +78,14 @@ pub fn efi_can_write(efi: Efi) -> Result<(), str> needs { AbSys, std.mem.Arena }
     if AbSys.rab_statvfs_info(cs, mut out_flags) < 0i32 {
         return .Err("cannot inspect ${efi.efivars}")
     }
+    let fs_type: [u64; 1] = [0u64]
+    if AbSys.rab_statfs_type(cs, mut fs_type) < 0i32 {
+        return .Err("cannot inspect filesystem type of ${efi.efivars}")
+    }
+    // EFIVARFS_MAGIC = 0xde5e81e4
+    if fs_type[0] != 0xde5e81e4u64 {
+        return .Err("${efi.efivars} is not efivarfs")
+    }
     // Check writable via efivarfs read-only check: try opening directory not reliable, check mountinfo
     let table = tr_mount_table()
     if table is .Ok(mounts) {
@@ -395,6 +403,23 @@ pub fn boot_menu_text(name: str, fallback: str, why: str) -> str {
     "the firmware boot entry for '$name' could not be written ($why); the firmware can still start it from $fallback via the boot menu ($FIRMWARE_MENU_KEYS)"
 }
 
+fn parse_boot_order(stdout: str) -> Vec<str> {
+    let order: Option<str> = .None
+    for line in stdout.lines() {
+        if strip_prefix(line.trim(), "BootOrder:") is .Some(rest) {
+            order = .Some(rest.trim().clone())
+        }
+    }
+    let ids: Vec<str> = []
+    if order is .Some(ord) {
+        for raw in split_by(ord, 44u8) {
+            let t = raw.trim()
+            if !t.is_empty() { ids.push(t.clone()) }
+        }
+    }
+    ids
+}
+
 pub fn boot_layout_firmware(
     l: BootLayout,
     efi: Efi,
@@ -406,6 +431,17 @@ pub fn boot_layout_firmware(
     }
     if fw_cannot_name(esp.clone()) is .Some(why) {
         return .Ok(.CannotWrite(why))
+    }
+    let before_order: Vec<str> = []
+    if !first {
+        let before = run_capture("efibootmgr", [])
+        if before.spawn_err is .Some(_) {
+            return .Ok(.CannotWrite("efibootmgr is not available".clone()))
+        }
+        if !before.ok {
+            return .Ok(.CannotWrite("efibootmgr failed: ${before.stderr.trim()}"))
+        }
+        before_order = parse_boot_order(before.stdout)
     }
     let disk = (esp.disk ?? "").clone()
     let part_num = esp.number ?? 1u32
@@ -424,23 +460,31 @@ pub fn boot_layout_firmware(
         return .Ok(.CannotWrite("efibootmgr failed: ${out.stderr.trim()}"))
     }
     if !first {
-        // When host already runs its own A/B install, move the newly added entry to the end of BootOrder
-        let bo = run_capture("efibootmgr", [])
-        if bo.ok {
-            let order: Option<str> = .None
-            for line in bo.stdout.lines() {
-                if strip_prefix(line.trim(), "BootOrder:") is .Some(rest) {
-                    order = .Some(rest.trim().clone())
-                }
+        // Move only the newly created entry ID to the end of the previous BootOrder.
+        let after_order = parse_boot_order(out.stdout)
+        if after_order.is_empty() {
+            let bo = run_capture("efibootmgr", [])
+            if !bo.ok {
+                return .Err(err_generic("efibootmgr failed to read BootOrder after --create: ${bo.stderr.trim()}"))
             }
-            if order is .Some(ord) {
-                let ids = split_by(ord, 44u8)
-                if ids.len() >= 2u64 {
-                    let rotated: Vec<str> = []
-                    for i in 1..ids.len() { rotated.push(ids[i].trim().clone()) }
-                    rotated.push(ids[0].trim().clone())
-                    let _ = run_capture("efibootmgr", ["--bootorder", str_vec_join(rotated, ",")])
-                }
+            after_order = parse_boot_order(bo.stdout)
+        }
+        let added: Vec<str> = []
+        for id in after_order {
+            if !str_vec_contains(before_order.clone(), id) {
+                added.push(id.clone())
+            }
+        }
+        if !added.is_empty() {
+            let next_order: Vec<str> = []
+            for id in before_order { next_order.push(id.clone()) }
+            for id in added { next_order.push(id.clone()) }
+            let set_out = run_capture("efibootmgr", ["--bootorder", str_vec_join(next_order, ",")])
+            if set_out.spawn_err is .Some(e) {
+                return .Err(err_io("running efibootmgr --bootorder", e))
+            }
+            if !set_out.ok {
+                return .Err(err_generic("efibootmgr --bootorder failed: ${set_out.stderr.trim()}"))
             }
         }
     }

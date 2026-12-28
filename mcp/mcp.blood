@@ -136,6 +136,8 @@ pub struct McpHost {
     pub out_fd: i32,
     pub pending_lines: Vec<Vec<u8>>,
     pub line_buf: Vec<u8>,
+    pub line_looked: u64,
+    pub line_too_long: bool,
     pub line_eof: bool,
     pub closed: bool,
 }
@@ -180,16 +182,17 @@ fn mcp_send_fd(fd: i32, msg: JVal) -> bool needs { McpSys } {
 fn mcp_read_next_line_fd(
     in_fd: i32,
     mut read_buf: Vec<u8>,
+    mut looked: u64,
+    mut too_long: bool,
     mut eof: bool,
     timeout_ms: i32,
-) -> (Option<Option<Vec<u8>>>, Vec<u8>, bool) needs { McpSys } {
+) -> Option<Option<Vec<u8>>> needs { McpSys } {
     // Returns:
     //   .Some(.Some(line)) -> got a non-empty line
     //   .Some(.None)       -> got a line > 1 MiB (too long)
     //   .None              -> EOF or timeout
-    let too_long = false
     while true {
-        let i = 0u64
+        let i = looked
         while i < read_buf.len() {
             if read_buf[i] == 10u8 {
                 let line: Vec<u8> = []
@@ -204,49 +207,69 @@ fn mcp_read_next_line_fd(
                     rest.push(read_buf[r])
                     r += 1u64
                 }
+                let was_too_long = too_long
                 read_buf = rest
-                if too_long || line.len() > MCP_LONGEST_LINE {
-                    return (.Some(.None), read_buf.clone(), eof)
+                looked = 0u64
+                too_long = false
+                if was_too_long || line.len() > MCP_LONGEST_LINE {
+                    return .Some(.None)
                 }
                 let trimmed = trim_ascii_bytes(line.view_of())
                 if trimmed.len() > 0u64 {
-                    return (.Some(.Some(trimmed)), read_buf.clone(), eof)
+                    return .Some(.Some(trimmed))
                 }
-                too_long = false
                 i = 0u64
                 continue
             }
             i += 1u64
         }
+        looked = read_buf.len()
         if read_buf.len() > MCP_LONGEST_LINE {
             too_long = true
             read_buf = []
+            looked = 0u64
         }
         if eof {
             let rem = read_buf.clone()
             read_buf = []
-            if too_long || rem.len() > MCP_LONGEST_LINE {
-                return (.Some(.None), read_buf.clone(), eof)
+            looked = 0u64
+            let was_too_long = too_long
+            too_long = false
+            if was_too_long || rem.len() > MCP_LONGEST_LINE {
+                return .Some(.None)
             }
             let trimmed = trim_ascii_bytes(rem.view_of())
             if trimmed.len() > 0u64 {
-                return (.Some(.Some(trimmed)), read_buf.clone(), eof)
+                return .Some(.Some(trimmed))
             }
-            return (.None, read_buf.clone(), eof)
+            return .None
         }
         let fds = [in_fd]
-        let evs = [1i16]
+        let evs = [POLLIN]
         let revs = [0i16]
         let pr = McpSys.rm_poll(fds, evs, mut revs, 1u64, timeout_ms)
         if pr == 0i32 {
-            return (.None, read_buf.clone(), eof)
+            return .None
         }
         if pr < 0i32 {
+            let e = McpSys.rm_errno()
+            if e == EINTR || e == EAGAIN { continue }
+            eof = true
+            return .None
+        }
+        if (revs[0] & POLLNVAL) != 0i16 {
+            eof = true
+            return .None
+        }
+        let tmp = [0u8; 65536]
+        let nread = McpSys.rm_read(in_fd, mut tmp, 65536u64)
+        if nread < 0i64 {
+            let e = McpSys.rm_errno()
+            if e == EINTR || e == EAGAIN { continue }
+            eof = true
             continue
         }
-        let tmp = vec_zero_u8(65536u64)
-        let nread = McpSys.rm_read(in_fd, mut tmp, 65536u64)
-        if nread <= 0i64 {
+        if nread == 0i64 {
             eof = true
             continue
         }
@@ -257,7 +280,7 @@ fn mcp_read_next_line_fd(
             ri += 1u64
         }
     }
-    (.None, read_buf.clone(), eof)
+    .None
 }
 
 fn trim_ascii_bytes(bs: [u8]) -> Vec<u8> {
@@ -308,9 +331,7 @@ pub fn mcp_host_ask(mut h: McpHost, request: JVal, until_ms: u64) -> Heard needs
         }
         let rem = until_ms - now
         let wait_ms = if rem > 100u64 { 100i32 } else { rem.to_i32() }
-        let (got, new_buf, new_eof) = mcp_read_next_line_fd(h.in_fd, mut h.line_buf, mut h.line_eof, wait_ms)
-        h.line_buf = new_buf
-        h.line_eof = new_eof
+        let got = mcp_read_next_line_fd(h.in_fd, mut h.line_buf, mut h.line_looked, mut h.line_too_long, mut h.line_eof, wait_ms)
         match got {
             .None => {
                 if h.line_eof { return .TakenBack }
@@ -331,16 +352,23 @@ pub fn mcp_host_ask(mut h: McpHost, request: JVal, until_ms: u64) -> Heard needs
                     return .Error
                 }
                 if method_o == .Some("notifications/cancelled") {
-                    h.taken_back = true
-                    let _ = mcp_send_fd(h.out_fd, jval_obj([
-                        ("jsonrpc", jval_str("2.0")),
-                        ("method", jval_str("notifications/cancelled")),
-                        ("params", jval_obj([
-                            ("requestId", jval_str(id)),
-                            ("reason", jval_str("The question is no longer open.")),
-                        ])),
-                    ]))
-                    return .TakenBack
+                    let cancel_rid: Option<str> = match jval_get(msg, "params") {
+                        .Some(p) => jval_get_str(p, "requestId"),
+                        .None => .None,
+                    }
+                    if cancel_rid == .Some(id.clone()) {
+                        h.taken_back = true
+                        let _ = mcp_send_fd(h.out_fd, jval_obj([
+                            ("jsonrpc", jval_str("2.0")),
+                            ("method", jval_str("notifications/cancelled")),
+                            ("params", jval_obj([
+                                ("requestId", jval_str(id)),
+                                ("reason", jval_str("The question is no longer open.")),
+                            ])),
+                        ]))
+                        return .TakenBack
+                    }
+                    continue
                 }
                 h.pending_lines.push(line)
             },
@@ -386,14 +414,13 @@ fn mcp_abilities_modern() -> JVal {
     let ext = jval_get(ab, "extensions") ?? jval_empty_obj()
     ext = jval_set(ext, TASKS_KEY, jval_empty_obj())
     ext = jval_set(ext, SKILLS_KEY, jval_obj([("directoryRead", jval_bool(true))]))
-    ext = jval_set(ext, EVENTS_KEY, jval_empty_obj())
     jval_set(ab, "extensions", ext)
 }
 
-fn mcp_who(surface: Surface, icon: bool) -> JVal needs { McpSys } {
+fn mcp_who_cached(surface: Surface, system_name: str, icon: bool) -> JVal needs { McpSys } {
     let who = jval_obj([
         ("name", jval_str(surface.program)),
-        ("title", jval_str(mcp_system_name())),
+        ("title", jval_str(system_name)),
         ("version", jval_str(surface.version)),
     ])
     if icon {
@@ -407,22 +434,35 @@ fn mcp_who(surface: Surface, icon: bool) -> JVal needs { McpSys } {
     who
 }
 
-fn mcp_whole(surface: Surface, modern: bool, result: JVal) -> JVal needs { McpSys } {
+fn mcp_who(surface: Surface, icon: bool) -> JVal needs { McpSys } {
+    mcp_who_cached(surface, mcp_system_name(), icon)
+}
+
+fn mcp_whole_cached(surface: Surface, system_name: str, modern: bool, result: JVal) -> JVal needs { McpSys } {
     if !modern { return result.clone() }
     let r = result.clone()
     if jval_get(r, "resultType").is_none() {
         r = jval_set(r, "resultType", jval_str("complete"))
     }
-    jval_set(r, "_meta", jval_obj([(MCP_SERVER_KEY, mcp_who(surface, false))]))
+    jval_set(r, "_meta", jval_obj([(MCP_SERVER_KEY, mcp_who_cached(surface, system_name, false))]))
 }
 
-fn mcp_kept(surface: Surface, modern: bool, result: JVal) -> JVal needs { McpSys } {
+fn mcp_whole(surface: Surface, modern: bool, result: JVal) -> JVal needs { McpSys } {
+    if !modern { return result.clone() }
+    mcp_whole_cached(surface, mcp_system_name(), modern, result)
+}
+
+fn mcp_kept_cached(surface: Surface, system_name: str, modern: bool, result: JVal) -> JVal needs { McpSys } {
     let r = result.clone()
     if modern {
         r = jval_set(r, "ttlMs", jval_u64(MCP_KEEP_MILLIS))
         r = jval_set(r, "cacheScope", jval_str("private"))
     }
-    mcp_whole(surface, modern, r)
+    mcp_whole_cached(surface, system_name, modern, r)
+}
+
+fn mcp_kept(surface: Surface, modern: bool, result: JVal) -> JVal needs { McpSys } {
+    mcp_kept_cached(surface, mcp_system_name(), modern, result)
 }
 
 fn mcp_clean_all(v: JVal) -> JVal {
@@ -476,7 +516,7 @@ fn mcp_answer_schema(tool: ToolSpec) -> JVal {
     schema
 }
 
-fn mcp_listed(exe_path: str, tool: ToolSpec, host_asks: bool) -> JVal needs { McpSys } {
+fn mcp_listed(this_prefix: str, system_name: str, is_openrc: bool, tool: ToolSpec, host_asks: bool) -> JVal {
     let sides: Vec<JVal> = []
     for s in tool.visible_to {
         sides.push(jval_str(if s == .Agent { "model" } else { "app" }))
@@ -487,11 +527,10 @@ fn mcp_listed(exe_path: str, tool: ToolSpec, host_asks: bool) -> JVal needs { Mc
     }
     let meta = jval_obj([("ui", pages)])
     if tool.name == "show" {
-        let sys_n = mcp_system_name()
         meta = jval_set(meta, "com.google.antigravity/ui", jval_obj([
             ("entrypoints", .Arr([
-                jval_obj([("type", jval_str("aux_pane")), ("title", jval_str(sys_n))]),
-                jval_obj([("type", jval_str("global")), ("title", jval_str(sys_n))]),
+                jval_obj([("type", jval_str("aux_pane")), ("title", jval_str(system_name))]),
+                jval_obj([("type", jval_str("global")), ("title", jval_str(system_name))]),
             ])),
         ]))
     }
@@ -501,8 +540,8 @@ fn mcp_listed(exe_path: str, tool: ToolSpec, host_asks: bool) -> JVal needs { Mc
     jval_obj([
         ("name", jval_str(tool.name)),
         ("title", jval_str(tool.title)),
-        ("description", jval_str(grant_naming_this(exe_path, tool.description))),
-        ("inputSchema", tools_input_schema(tool.name)),
+        ("description", jval_str(grant_naming_this_cached(this_prefix, tool.description))),
+        ("inputSchema", tools_input_schema_for(tool.name, is_openrc)),
         ("outputSchema", mcp_answer_schema(tool)),
         ("annotations", jval_obj([
             ("title", jval_str(tool.title)),
@@ -623,11 +662,15 @@ struct ServerState {
     host_asks: bool,
     answers: Answers,
     pages: str,
+    this_prefix: str,
+    offered_tools: Vec<ToolSpec>,
     begun: TasksBegun,
     in_fd: i32,
     out_fd: i32,
     older: Option<Speaks>,
     line_buf: Vec<u8>,
+    line_looked: u64,
+    line_too_long: bool,
     line_eof: bool,
     pending_lines: Vec<Vec<u8>>,
     closed: bool,
@@ -686,8 +729,8 @@ fn srv_answer(
         return .Ok(.Some(jval_obj([
             ("protocolVersion", jval_str(version)),
             ("capabilities", mcp_abilities_here()),
-            ("serverInfo", mcp_who(st.surface, true)),
-            ("instructions", jval_str(instructions_text(mcp_system_name(), st.app.exe_path))),
+            ("serverInfo", mcp_who_cached(st.surface, st.app.system_name, true)),
+            ("instructions", jval_str(instructions_text_cached(st.app.system_name, st.app.os_name, st.app.exe_path, st.app.has_rules, st.app.firewalld_instead, st.this_prefix))),
         ])))
     }
     if method == "ping" && !says_modern {
@@ -697,36 +740,37 @@ fn srv_answer(
     let modern = speaks.modern
     let result = match method {
         "server/discover" => {
-            let res = mcp_kept(st.surface, modern, jval_obj([
+            let res = mcp_kept_cached(st.surface, st.app.system_name, modern, jval_obj([
                 ("supportedVersions", mcp_versions_json()),
                 ("capabilities", mcp_abilities_modern()),
-                ("instructions", jval_str(instructions_text(mcp_system_name(), st.app.exe_path))),
+                ("instructions", jval_str(instructions_text_cached(st.app.system_name, st.app.os_name, st.app.exe_path, st.app.has_rules, st.app.firewalld_instead, st.this_prefix))),
             ]))
             let rmeta = jval_get(res, "_meta") ?? jval_empty_obj()
-            rmeta = jval_set(rmeta, MCP_SERVER_KEY, mcp_who(st.surface, true))
+            rmeta = jval_set(rmeta, MCP_SERVER_KEY, mcp_who_cached(st.surface, st.app.system_name, true))
             jval_set(res, "_meta", rmeta)
         },
         "tools/list" => {
+            let is_orc = st.app.init_kind == .Openrc
             let tools_jv: Vec<JVal> = []
-            for t in tools_offered(st.app) {
-                tools_jv.push(mcp_listed(st.app.exe_path, t, st.host_asks))
+            for t in st.offered_tools {
+                tools_jv.push(mcp_listed(st.this_prefix, st.app.system_name, is_orc, t, st.host_asks))
             }
-            mcp_kept(st.surface, modern, jval_obj([("tools", .Arr(move tools_jv))]))
+            mcp_kept_cached(st.surface, st.app.system_name, modern, jval_obj([("tools", .Arr(move tools_jv))]))
         },
         "resources/list" => {
             let resources: Vec<JVal> = [
                 jval_obj([
                     ("uri", jval_str(MCP_PAGES)),
                     ("name", jval_str("app")),
-                    ("title", jval_str(mcp_system_name())),
-                    ("description", jval_str("The pages of ${mcp_system_name()}: its software, runs, storage and sources.")),
+                    ("title", jval_str(st.app.system_name)),
+                    ("description", jval_str("The pages of ${st.app.system_name}: its software, runs, storage and sources.")),
                     ("mimeType", jval_str(MCP_PAGES_TYPE)),
                 ]),
             ]
             for r in skills_resources() {
                 resources.push(r.clone())
             }
-            mcp_kept(st.surface, modern, jval_obj([("resources", .Arr(move resources))]))
+            mcp_kept_cached(st.surface, st.app.system_name, modern, jval_obj([("resources", .Arr(move resources))]))
         },
         "resources/read" => mcp_kept(st.surface, modern, srv_page(st, params, modern)?),
         "resources/templates/list" => mcp_kept(st.surface, modern, jval_obj([("resourceTemplates", jval_empty_arr())])),
@@ -789,6 +833,8 @@ fn srv_answer(
                 out_fd: st.out_fd,
                 pending_lines: st.pending_lines.clone(),
                 line_buf: st.line_buf.clone(),
+                line_looked: st.line_looked,
+                line_too_long: st.line_too_long,
                 line_eof: st.line_eof,
                 closed: st.closed,
             }
@@ -810,6 +856,8 @@ fn srv_answer(
             st.answers = caller.host.answers
             st.pending_lines = caller.host.pending_lines
             st.line_buf = caller.host.line_buf
+            st.line_looked = caller.host.line_looked
+            st.line_too_long = caller.host.line_too_long
             st.line_eof = caller.host.line_eof
             st.closed = caller.host.closed
             if caller.host.task_id is .Some(tid) {
@@ -876,7 +924,17 @@ fn srv_hear(mut st: ServerState, line: [u8]) needs { McpSys, std.sys.Fs } {
     let id_opt = jval_get(msg, "id")
     let usable = match id_opt {
         .Some(.Str(_)) => true,
-        .Some(.Num(ns)) => !ns.contains(".") && !ns.contains("e") && !ns.contains("E"),
+        .Some(.Num(ns)) => {
+            if ns.contains(".") || ns.contains("e") || ns.contains("E") {
+                false
+            } else {
+                let fits_u64 = true
+                let _ = std.num.parse_u64(ns) catch { _ => { fits_u64 = false; 0u64 } }
+                let fits_i64 = true
+                let _ = std.num.parse_i64(ns) catch { _ => { fits_i64 = false; 0i64 } }
+                fits_u64 || fits_i64
+            }
+        },
         _ => false,
     }
     let method_opt = jval_get_str(msg, "method")
@@ -896,6 +954,10 @@ fn srv_hear(mut st: ServerState, line: [u8]) needs { McpSys, std.sys.Fs } {
     }
     let .Some(id) = id_opt else {
         // Notification: never answered.
+        if method == "notifications/cancelled" {
+            // Single-threaded server: no background stream/elicitation to cancel outside mcp_host_ask.
+            return
+        }
         return
     }
     if !usable {
@@ -945,8 +1007,8 @@ pub fn mcp_serve_with(
         .Ok(p) => p,
         .Err(why) => return .Err("The pages could not be made: $why"),
     }
-    let _ = tools_has_rules_with(app)
-    let _ = firewalld_instead_with(app)
+    let this_prefix = "`${admin_name(app.admin_kind)} ${app.typed_exe} "
+    let offered_tools = tools_offered(app)
     let answers = answers_new()?
     let (in_fd, out_fd) = mcp_own_streams()?
     defer {
@@ -960,11 +1022,15 @@ pub fn mcp_serve_with(
         host_asks,
         answers,
         pages,
+        this_prefix,
+        offered_tools,
         begun: tasks_begun_new(),
         in_fd,
         out_fd,
         older: .None,
         line_buf: [],
+        line_looked: 0u64,
+        line_too_long: false,
         line_eof: false,
         pending_lines: [],
         closed: false,
@@ -982,9 +1048,7 @@ pub fn mcp_serve_with(
             srv_hear(mut st, line.view_of())
             continue
         }
-        let (got, new_buf, new_eof) = mcp_read_next_line_fd(st.in_fd, mut st.line_buf, mut st.line_eof, 1000i32)
-        st.line_buf = new_buf
-        st.line_eof = new_eof
+        let got = mcp_read_next_line_fd(st.in_fd, mut st.line_buf, mut st.line_looked, mut st.line_too_long, mut st.line_eof, 1000i32)
         match got {
             .None => {
                 if st.line_eof { break }

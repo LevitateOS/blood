@@ -115,7 +115,7 @@ fn run_locked(dir: str) -> bool needs { McpSys } {
     let p = path_join(dir, "run.json")
     let fd = provide { std.mem.Arena } {
         match cstr_of(p) {
-            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_CLOEXEC, 0u32),
+            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0u32),
             .None => -1i32,
         }
     }
@@ -263,31 +263,78 @@ fn run_lines_from(path: str, mut offset: u64, from: u64) -> Vec<OutputLine> need
     let lines: Vec<OutputLine> = []
     let fd = provide { std.mem.Arena } {
         match cstr_of(path) {
-            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_CLOEXEC, 0u32),
+            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0u32),
             .None => -1i32,
         }
     }
     if fd < 0i32 { return lines }
     defer { let _ = McpSys.rm_close(fd) }
     let _ = McpSys.rm_lseek(fd, offset.to_i64(), SEEK_SET)
-    let raw = read_fd_all(fd, 0u64)
-    let view = raw.view_of()
-    let start = 0u64
-    for i in 0..view.len() {
-        if lines.len() >= RUN_LINES_PER_READ { break }
-        if view[i] == 10u8 {
-            offset += (i + 1u64 - start)
-            if jval_parse_bytes(view[start..i]) is .Some(jv) {
-                if output_line_from_json(jv) is .Some(ol) {
-                    if output_line_num(ol) >= from {
-                        lines.push(move ol)
+    let buf = [0u8; 8192]
+    let carry = std.bytes.Bytes.with_capacity(256u64)
+    let max_scan = RUN_OUTPUT_LIMIT + RUN_SPARE + 65536u64
+    let scanned = 0u64
+    while lines.len() < RUN_LINES_PER_READ && scanned < max_scan {
+        let n = McpSys.rm_read(fd, mut buf, 8192u64)
+        if n < 0i64 {
+            if McpSys.rm_errno() == EINTR { continue }
+            break
+        }
+        if n == 0i64 { break }
+        let nu = n.to_u64()
+        scanned += nu
+        let start = 0u64
+        let i = 0u64
+        while i < nu && lines.len() < RUN_LINES_PER_READ {
+            if buf[i] == 10u8 {
+                if carry.len() == 0u64 {
+                    offset += (i + 1u64 - start)
+                    if jval_parse_bytes(buf[start..i]) is .Some(jv) {
+                        if output_line_from_json(jv) is .Some(ol) {
+                            if output_line_num(ol) >= from { lines.push(move ol) }
+                        }
                     }
+                } else {
+                    carry.push_bytes(buf[start..i])
+                    offset += carry.len() + 1u64
+                    if jval_parse_bytes(carry.view_of()) is .Some(jv) {
+                        if output_line_from_json(jv) is .Some(ol) {
+                            if output_line_num(ol) >= from { lines.push(move ol) }
+                        }
+                    }
+                    carry = std.bytes.Bytes.with_capacity(256u64)
                 }
+                start = i + 1u64
             }
-            start = i + 1u64
+            i += 1u64
+        }
+        if lines.len() < RUN_LINES_PER_READ && start < nu {
+            carry.push_bytes(buf[start..nu])
         }
     }
     lines
+}
+
+fn run_open_control(dir: str, listen: bool) -> (i32, i32) needs { McpSys } {
+    let dirfd = provide { std.mem.Arena } {
+        match cstr_of(dir) {
+            .Some(cd) => McpSys.rm_open(cd, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0u32),
+            .None => -1i32,
+        }
+    }
+    if dirfd < 0i32 { return (-1i32, -1i32) }
+    let short_path = "/proc/self/fd/$dirfd/control"
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(short_path) {
+            .Some(cs) => if listen { McpSys.rm_unix_listen(cs, 0o600u32) } else { McpSys.rm_unix_connect(cs) },
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 {
+        let _ = McpSys.rm_close(dirfd)
+        return (-1i32, -1i32)
+    }
+    (dirfd, fd)
 }
 
 pub fn run_stop(app: AppState, id: str) -> Result<(), Failure> needs { McpSys } {
@@ -304,17 +351,14 @@ pub fn run_stop(app: AppState, id: str) -> Result<(), Failure> needs { McpSys } 
         }
         return .Err(failure_new(.NeedsAdmin, "This run is the administrator's, and only administrator access stops it."))
     }
-    let sock_path = path_join(dir, "control")
-    let fd = provide { std.mem.Arena } {
-        match cstr_of(sock_path) {
-            .Some(cs) => McpSys.rm_unix_connect(cs),
-            .None => -1i32,
-        }
-    }
+    let (dirfd, fd) = run_open_control(dir, false)
     if fd < 0i32 {
         return .Err(failure_new(.Gone, "That run has already ended."))
     }
-    defer { let _ = McpSys.rm_close(fd) }
+    defer {
+        let _ = McpSys.rm_close(fd)
+        if dirfd >= 0i32 { let _ = McpSys.rm_close(dirfd) }
+    }
     let msg = std.bytes.of_str("stop")
     if McpSys.rm_write_all(fd, msg.view_of(), msg.len()) < 0i32 {
         return .Err(failure_new(.Gone, "That run has already ended."))
@@ -427,6 +471,13 @@ pub fn run_detach(task: RunTask, b: Beginner) -> Result<str, str> needs { McpSys
     }
     let _ = McpSys.rm_close(out_fd)
 
+    let (ctrl_dirfd, ctrl_lfd) = run_open_control(dir, true)
+    if ctrl_lfd < 0i32 {
+        remove_dir_all(dir)
+        return .Err("could not make run control socket in $dir")
+    }
+    let _ = McpSys.rm_set_nonblock(ctrl_lfd, 1i32)
+
     let id = path_file_name(dir)
     let lv_opt: Option<str> = match b.level { .Some(l) => .Some(level_str(l)), .None => .None }
     let rec = RunRecord {
@@ -445,10 +496,17 @@ pub fn run_detach(task: RunTask, b: Beginner) -> Result<str, str> needs { McpSys
     let tmp_rj = path_join(dir, "run.json.new")
     let lock_fd = match run_create_file(tmp_rj, 0o600u32) {
         .Ok(fd) => fd,
-        .Err(e) => { remove_dir_all(dir); return .Err("could not make run.json: $e") },
+        .Err(e) => {
+            let _ = McpSys.rm_close(ctrl_lfd)
+            let _ = McpSys.rm_close(ctrl_dirfd)
+            remove_dir_all(dir)
+            return .Err("could not make run.json: $e")
+        },
     }
     if McpSys.rm_flock_ex_nb(lock_fd) != 0i32 {
         let _ = McpSys.rm_close(lock_fd)
+        let _ = McpSys.rm_close(ctrl_lfd)
+        let _ = McpSys.rm_close(ctrl_dirfd)
         remove_dir_all(dir)
         return .Err("could not lock run.json")
     }
@@ -458,30 +516,29 @@ pub fn run_detach(task: RunTask, b: Beginner) -> Result<str, str> needs { McpSys
     let _ = McpSys.rm_fsync(lock_fd)
     if rename_path(tmp_rj, path_join(dir, "run.json")) is .Err(e) {
         let _ = McpSys.rm_close(lock_fd)
+        let _ = McpSys.rm_close(ctrl_lfd)
+        let _ = McpSys.rm_close(ctrl_dirfd)
         remove_dir_all(dir)
         return .Err("could not write run.json: $e")
     }
     let _ = sync_dir_path(dir)
 
-    // Pre-allocate end.json.new room for full-disk safety
-    if run_create_file(path_join(dir, "end.json.new"), mode) is .Ok(efd) {
-        let pad = std.Vec.filled(RUN_END_ROOM, 32u8)
-        let _ = McpSys.rm_write_all(efd, pad.view_of(), RUN_END_ROOM)
-        let _ = McpSys.rm_close(efd)
-    }
-
     let pid = McpSys.rm_fork()
     if pid < 0i32 {
         let _ = McpSys.rm_close(lock_fd)
+        let _ = McpSys.rm_close(ctrl_lfd)
+        let _ = McpSys.rm_close(ctrl_dirfd)
         remove_dir_all(dir)
         return .Err("could not detach: ${errno_text(McpSys.rm_errno())}")
     }
     if pid > 0i32 {
-        // Parent returns run id; child keeps lock_fd alive until completion.
+        // Parent returns run id; child keeps lock_fd and control listener alive until completion.
         let _ = McpSys.rm_close(lock_fd)
+        let _ = McpSys.rm_close(ctrl_lfd)
+        let _ = McpSys.rm_close(ctrl_dirfd)
         return .Ok(id)
     }
-    // Detached child runs the command, records output.jsonl + end.json, and exits.
+    // Detached child runs the command, streams output.jsonl, handles control `stop`, writes end.json, and exits.
     let _ = McpSys.rm_setsid()
     let devnull = provide { std.mem.Arena } {
         match cstr_of("/dev/null") {
@@ -495,13 +552,35 @@ pub fn run_detach(task: RunTask, b: Beginner) -> Result<str, str> needs { McpSys
         let _ = McpSys.rm_dup2(devnull, 2i32)
         if devnull > 2i32 { let _ = McpSys.rm_close(devnull) }
     }
-    run_execute_child(task, is_root, dir)
+    run_execute_child(task, is_root, dir, ctrl_lfd)
+    let _ = McpSys.rm_close(ctrl_lfd)
+    let _ = McpSys.rm_close(ctrl_dirfd)
+    let _ = remove_file_path(path_join(dir, "control"))
     let _ = McpSys.rm_close(lock_fd)
     McpSys.rm_exit_raw(0i32)
     .Ok(id)
 }
 
-fn run_execute_child(task: RunTask, is_root: bool, dir: str) needs { McpSys } {
+fn run_emit_stream_line(out_fd: i32, mut seq: u64, mut bytes_written: u64, limit: u64, line: [u8], parse_events: bool) needs { McpSys } {
+    if bytes_written >= limit || out_fd < 0i32 { return }
+    let end = line.len()
+    if end > 0u64 && line[end - 1u64] == 13u8 { end -= 1u64 }
+    if end == 0u64 { return }
+    let clean_l = from_utf8_lossy_slice(line[0..end])
+    if clean_l.is_empty() { return }
+    if parse_events {
+        match jval_parse(clean_l) {
+            .Some(ev) if jval_is_obj(ev) => run_append_output(out_fd, .Event { n: seq, at: run_unix_secs(), event: ev }),
+            _ => run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() }),
+        }
+    } else {
+        run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() })
+    }
+    seq += 1u64
+    bytes_written += end + 32u64
+}
+
+fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) needs { McpSys } {
     let out_fd = provide { std.mem.Arena } {
         match cstr_of(path_join(dir, "output.jsonl")) {
             .Some(cs) => McpSys.rm_open(cs, O_WRONLY | O_APPEND | O_CLOEXEC, 0o600u32),
@@ -513,82 +592,231 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str) needs { McpSys } {
         run_write_end(dir, is_root, .Some(RUN_NOT_STARTED), .None, .None)
         return
     }
-    let exe = task.command[0].clone()
-    let args: Vec<str> = []
-    for i in 1..task.command.len() { args.push(task.command[i].clone()) }
     let cwd = "/"
     let stdin_data: Vec<u8> = []
+    let has_shell_input = false
     let is_shell = task.shell.is_some()
     if task.shell is .Some(sh) {
         cwd = sh.folder
-        if sh.input is .Some(inp) { stdin_data = std.bytes.of_str(inp) }
+        if sh.input is .Some(inp) {
+            stdin_data = std.bytes.of_str(inp)
+            has_shell_input = true
+        }
     }
-    let res = run_cmd_full(exe, args, [], false, cwd, stdin_data.view_of(), 0u64, is_shell)
+    let need_stdin_pipe = task.stoppable || has_shell_input
+    let in_p = [-1i32; 2]; let out_p = [-1i32; 2]; let err_p = [-1i32; 2]
+    if McpSys.rm_pipe_cloexec(mut out_p) < 0i32 || McpSys.rm_pipe_cloexec(mut err_p) < 0i32 {
+        if out_p[0] >= 0i32 { let _ = McpSys.rm_close(out_p[0]); let _ = McpSys.rm_close(out_p[1]) }
+        run_write_end(dir, is_root, .Some(RUN_NOT_STARTED), .None, .None)
+        return
+    }
+    if need_stdin_pipe {
+        if McpSys.rm_pipe_cloexec(mut in_p) < 0i32 {
+            let _ = McpSys.rm_close(out_p[0]); let _ = McpSys.rm_close(out_p[1])
+            let _ = McpSys.rm_close(err_p[0]); let _ = McpSys.rm_close(err_p[1])
+            run_write_end(dir, is_root, .Some(RUN_NOT_STARTED), .None, .None)
+            return
+        }
+    }
+    let exe = task.command[0].clone()
+    let (args_buf, args_n) = pack_strings(task.command)
+    let empty_env: Vec<str> = []
+    let (env_buf, env_n) = pack_strings(empty_env)
+    let child_stdin = if need_stdin_pipe { in_p[0] } else { -1i32 }
+    let child_pid = provide { std.mem.Arena } {
+        match cstr_of(exe) {
+            .None => -ENOENT,
+            .Some(cexe) => match cstr_of(cwd) {
+                .None => -ENOENT,
+                .Some(ccwd) => McpSys.rm_spawn_packed(
+                    cexe,
+                    args_buf.view_of(), args_buf.len(), args_n,
+                    env_buf.view_of(), env_buf.len(), env_n, 0i32,
+                    ccwd,
+                    child_stdin, out_p[1], err_p[1],
+                    if is_shell { 1i32 } else { 0i32 }, 0i32, 0i32,
+                ),
+            },
+        }
+    }
+    if in_p[0] >= 0i32 { let _ = McpSys.rm_close(in_p[0]) }
+    let _ = McpSys.rm_close(out_p[1])
+    let _ = McpSys.rm_close(err_p[1])
+
     let seq = 1u64
     let bytes_written = 0u64
-    let events_stdout = task.events == .Stdout && !is_shell
-    if res.spawn_err != 0i32 {
+    if child_pid < 0i32 {
+        if in_p[1] >= 0i32 { let _ = McpSys.rm_close(in_p[1]) }
+        let _ = McpSys.rm_close(out_p[0])
+        let _ = McpSys.rm_close(err_p[0])
         if out_fd >= 0i32 {
-            run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: "`${run_shown(task.command)}` could not start: ${errno_text(res.spawn_err)}" })
+            run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: "`${run_shown(task.command)}` could not start: ${errno_text(-child_pid)}" })
         }
         run_write_end(dir, is_root, .Some(RUN_NOT_STARTED), .None, .None)
         return
     }
+    let stop_fd = in_p[1]
+    if has_shell_input && stop_fd >= 0i32 {
+        let _ = McpSys.rm_write_all(stop_fd, stdin_data.view_of(), stdin_data.len())
+        if !task.stoppable {
+            let _ = McpSys.rm_close(stop_fd)
+            stop_fd = -1i32
+        }
+    }
+    let out_rfd = out_p[0]
+    let err_rfd = err_p[0]
+    let _ = McpSys.rm_set_nonblock(out_rfd, 1i32)
+    let _ = McpSys.rm_set_nonblock(err_rfd, 1i32)
+    let listen_fd = ctrl_lfd
+    let events_stdout = task.events == .Stdout && !is_shell
+    let capture_answer = !is_shell && !events_stdout
+    let ans_buf = std.bytes.Bytes.with_capacity(256u64)
+    let ans_overflow = false
+    let out_line = std.bytes.Bytes.with_capacity(256u64)
+    let err_line = std.bytes.Bytes.with_capacity(256u64)
+    let tmp = [0u8; 8192]
+
+    while out_rfd >= 0i32 || err_rfd >= 0i32 {
+        let fds = [0i32; 3]
+        let evs = [0i16; 3]
+        let revs = [0i16; 3]
+        let map = [0i32; 3]
+        let nf = 0u64
+        if out_rfd >= 0i32 { fds[nf] = out_rfd; evs[nf] = POLLIN; map[nf] = 0i32; nf += 1u64 }
+        if err_rfd >= 0i32 { fds[nf] = err_rfd; evs[nf] = POLLIN; map[nf] = 1i32; nf += 1u64 }
+        if listen_fd >= 0i32 { fds[nf] = listen_fd; evs[nf] = POLLIN; map[nf] = 2i32; nf += 1u64 }
+        let pr = McpSys.rm_poll(fds, evs, mut revs, nf, 500i32)
+        if pr < 0i32 {
+            let e = McpSys.rm_errno()
+            if e == EINTR || e == EAGAIN { continue }
+            break
+        }
+        if pr == 0i32 { continue }
+        for idx in 0..nf {
+            if revs[idx] == 0i16 { continue }
+            if map[idx] == 0i32 {
+                while out_rfd >= 0i32 {
+                    let n = McpSys.rm_read(out_rfd, mut tmp, 8192u64)
+                    if n > 0i64 {
+                        let nu = n.to_u64()
+                        let v = tmp[0..nu]
+                        if capture_answer && !ans_overflow {
+                            if ans_buf.len() + nu <= RUN_ANSWER_LIMIT {
+                                ans_buf.push_bytes(v)
+                            } else {
+                                ans_overflow = true
+                            }
+                        }
+                        if !capture_answer {
+                            let start = 0u64
+                            for bi in 0..nu {
+                                if v[bi] == 10u8 {
+                                    if out_line.len() == 0u64 {
+                                        run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT, v[start..bi], events_stdout)
+                                    } else {
+                                        out_line.push_bytes(v[start..bi])
+                                        run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT, out_line.view_of(), events_stdout)
+                                        out_line = std.bytes.Bytes.with_capacity(256u64)
+                                    }
+                                    start = bi + 1u64
+                                }
+                            }
+                            if start < nu && bytes_written < RUN_OUTPUT_LIMIT && out_line.len() < RUN_OUTPUT_LIMIT {
+                                out_line.push_bytes(v[start..nu])
+                            }
+                        }
+                        continue
+                    }
+                    if n < 0i64 {
+                        let e = McpSys.rm_errno()
+                        if e == EINTR { continue }
+                        if e == EAGAIN { break }
+                    }
+                    let _ = McpSys.rm_close(out_rfd)
+                    out_rfd = -1i32
+                    break
+                }
+            } else if map[idx] == 1i32 {
+                while err_rfd >= 0i32 {
+                    let n = McpSys.rm_read(err_rfd, mut tmp, 8192u64)
+                    if n > 0i64 {
+                        let nu = n.to_u64()
+                        let v = tmp[0..nu]
+                        let start = 0u64
+                        for bi in 0..nu {
+                            if v[bi] == 10u8 {
+                                if err_line.len() == 0u64 {
+                                    run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT + RUN_SPARE, v[start..bi], !events_stdout && !is_shell)
+                                } else {
+                                    err_line.push_bytes(v[start..bi])
+                                    run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT + RUN_SPARE, err_line.view_of(), !events_stdout && !is_shell)
+                                    err_line = std.bytes.Bytes.with_capacity(256u64)
+                                }
+                                start = bi + 1u64
+                            }
+                        }
+                        if start < nu && bytes_written < RUN_OUTPUT_LIMIT + RUN_SPARE && err_line.len() < RUN_OUTPUT_LIMIT + RUN_SPARE {
+                            err_line.push_bytes(v[start..nu])
+                        }
+                        continue
+                    }
+                    if n < 0i64 {
+                        let e = McpSys.rm_errno()
+                        if e == EINTR { continue }
+                        if e == EAGAIN { break }
+                    }
+                    let _ = McpSys.rm_close(err_rfd)
+                    err_rfd = -1i32
+                    break
+                }
+            } else if map[idx] == 2i32 {
+                let cfd = McpSys.rm_unix_accept(listen_fd)
+                if cfd >= 0i32 {
+                    let cbuf = [0u8; 64]
+                    let cn = McpSys.rm_read(cfd, mut cbuf, 64u64)
+                    let _ = McpSys.rm_close(cfd)
+                    if cn > 0i64 {
+                        let msg = from_utf8_lossy_slice(cbuf[0..cn.to_u64()])
+                        if msg.starts_with("stop") {
+                            if stop_fd >= 0i32 {
+                                let _ = McpSys.rm_close(stop_fd)
+                                stop_fd = -1i32
+                            }
+                            listen_fd = -1i32
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if stop_fd >= 0i32 { let _ = McpSys.rm_close(stop_fd) }
+    if out_rfd >= 0i32 { let _ = McpSys.rm_close(out_rfd) }
+    if err_rfd >= 0i32 { let _ = McpSys.rm_close(err_rfd) }
+
     let ans: Option<JVal> = .None
-    if !is_shell && !events_stdout {
-        let out_txt = res.stdout_lossy()
+    if capture_answer && !ans_overflow && ans_buf.len() > 0u64 {
+        let out_txt = from_utf8_lossy_slice(ans_buf.view_of())
         if jval_parse(out_txt.trim()) is .Some(jv) {
             ans = .Some(move jv)
         } else {
             for line in split_by(out_txt, 10u8) {
-                if bytes_written < RUN_OUTPUT_LIMIT && out_fd >= 0i32 {
-                    let clean_l = trim_end_char(line, 13u8)
-                    if !clean_l.is_empty() {
-                        run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() })
-                        seq += 1u64
-                        bytes_written += clean_l.len() + 32u64
-                    }
-                }
+                let lbs = std.bytes.of_str(line)
+                run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT, lbs.view_of(), false)
             }
         }
-    } else {
-        for line in split_by(res.stdout_lossy(), 10u8) {
-            if bytes_written < RUN_OUTPUT_LIMIT && out_fd >= 0i32 {
-                let clean_l = trim_end_char(line, 13u8)
-                if !clean_l.is_empty() {
-                    if events_stdout {
-                        match jval_parse(clean_l) {
-                            .Some(ev) if jval_is_obj(ev) => run_append_output(out_fd, .Event { n: seq, at: run_unix_secs(), event: ev }),
-                            _ => run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() }),
-                        }
-                    } else {
-                        run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() })
-                    }
-                    seq += 1u64
-                    bytes_written += clean_l.len() + 32u64
-                }
-            }
-        }
+    } else if !capture_answer && out_line.len() > 0u64 {
+        run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT, out_line.view_of(), events_stdout)
     }
-    for line in split_by(res.stderr_lossy(), 10u8) {
-        if bytes_written < RUN_OUTPUT_LIMIT + RUN_SPARE && out_fd >= 0i32 {
-            let clean_l = trim_end_char(line, 13u8)
-            if !clean_l.is_empty() {
-                if !events_stdout && !is_shell {
-                    match jval_parse(clean_l) {
-                        .Some(ev) if jval_is_obj(ev) => run_append_output(out_fd, .Event { n: seq, at: run_unix_secs(), event: ev }),
-                        _ => run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() }),
-                    }
-                } else {
-                    run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() })
-                }
-                seq += 1u64
-                bytes_written += clean_l.len() + 32u64
-            }
-        }
+    if err_line.len() > 0u64 {
+        run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT + RUN_SPARE, err_line.view_of(), !events_stdout && !is_shell)
     }
-    let sig: Option<i32> = if res.status > 128i32 { .Some(res.status - 128i32) } else { .None }
-    run_write_end(dir, is_root, .Some(res.status), sig, ans)
+
+    let st = [0i32; 1]
+    let _ = McpSys.rm_waitpid(child_pid, 0i32, mut st)
+    let code: Option<i32> = if McpSys.rm_wait_exited(st[0]) == 1i32 { .Some(McpSys.rm_wait_exit_code(st[0])) } else { .None }
+    let tsig = McpSys.rm_wait_term_sig(st[0])
+    let sig: Option<i32> = if tsig > 0i32 { .Some(tsig) } else { .None }
+    run_write_end(dir, is_root, code, sig, ans)
 }
 
 pub fn run_main_cli(w: Whose) -> u8 needs { McpSys, std.sys.Fs } {

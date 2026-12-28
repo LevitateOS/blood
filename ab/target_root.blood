@@ -55,7 +55,9 @@ pub fn tr_mount_table_at(path: str) -> Result<Vec<Mount>, AbErr> needs { AbSys, 
     for line in text.lines() {
         if line.is_empty() { continue }
         let fields = split_ws(line)
-        if fields.len() < 7u64 { continue }
+        if fields.len() < 7u64 {
+            return .Err(err_generic("malformed mountinfo line in '$path'"))
+        }
         let sep = 0u64
         let found_sep = false
         for i in 6..fields.len() {
@@ -65,16 +67,32 @@ pub fn tr_mount_table_at(path: str) -> Result<Vec<Mount>, AbErr> needs { AbSys, 
                 break
             }
         }
-        if !found_sep || sep + 3u64 >= fields.len() { continue }
+        if !found_sep || sep + 3u64 >= fields.len() {
+            return .Err(err_generic("malformed mountinfo line in '$path'"))
+        }
         let dev_parts = split_once(fields[2], 58u8)
         let (maj, min) = match dev_parts {
-            .Some((a, b)) => (parse_u32_strict(a) ?? 0u32, parse_u32_strict(b) ?? 0u32),
-            .None => (0u32, 0u32),
+            .Some((a, b)) => match (parse_u32_strict(a), parse_u32_strict(b)) {
+                (.Some(ma), .Some(mi)) => (ma, mi),
+                _ => return .Err(err_generic("invalid device number in mountinfo '$path'")),
+            },
+            .None => return .Err(err_generic("invalid device number in mountinfo '$path'")),
         }
         let opts: Vec<str> = []
-        opts.push(fields[5].clone())
+        let seen_opts: std.Set<str> = std.Set.new()
+        for part in split_by(fields[5], 44u8) {
+            if !part.is_empty() && !std.Set.contains_str(seen_opts, part) {
+                let _ = std.Set.insert(mut seen_opts, part.clone())
+                opts.push(part.clone())
+            }
+        }
         for i in (sep + 3u64)..fields.len() {
-            if !fields[i].is_empty() { opts.push(fields[i].clone()) }
+            for part in split_by(fields[i], 44u8) {
+                if !part.is_empty() && !std.Set.contains_str(seen_opts, part) {
+                    let _ = std.Set.insert(mut seen_opts, part.clone())
+                    opts.push(part.clone())
+                }
+            }
         }
         out.push(Mount {
             mount_point: unescape_octal(fields[4]),
@@ -110,7 +128,7 @@ pub fn tr_exists(path: str) -> Result<bool, AbErr> needs { AbSys, std.mem.Arena 
 }
 
 pub fn tr_metadata(path: str) -> Result<Option<StatInfo>, AbErr> needs { AbSys, std.mem.Arena } {
-    match sys_stat(path) {
+    match sys_lstat(path) {
         .Ok(st) => .Ok(.Some(st)),
         .Err(e) if e == ENOENT => .Ok(.None),
         .Err(e) => .Err(err_io("reading metadata of '$path'", e)),
@@ -157,7 +175,9 @@ pub fn tr_device_with_tag(tag: str, value: str) -> Result<Option<str>, AbErr> ne
         return .Err(err_io("running blkid", e))
     }
     if out.code == 2i32 { return .Ok(.None) }
-    if !out.ok { return .Ok(.None) }
+    if !out.ok {
+        return .Err(err_generic("blkid -t $tag=$value failed (${out.status_text()}): ${out.stderr.trim()}"))
+    }
     let devs: Vec<str> = []
     for l in out.stdout.lines() {
         let t = l.trim()
@@ -189,17 +209,20 @@ pub fn tr_filesystem_device(partition: str) -> Result<str, AbErr> needs { AbSys,
     let name = path_file_name(canon)
     if name.is_empty() { return .Ok(canon) }
     let holders = tr_dir_names("/sys/class/block/$name/holders")?
-    for h in holders {
-        let dm_uuid = tr_read_optional("/sys/class/block/$h/dm/uuid")?
-        if dm_uuid is .Some(u) {
-            if u.trim().starts_with("CRYPT-") {
-                let dm_name = tr_read_optional("/sys/class/block/$h/dm/name")?
-                if dm_name is .Some(n) {
-                    let t = n.trim()
-                    if !t.is_empty() { return .Ok("/dev/mapper/$t") }
-                }
-                return .Ok("/dev/$h")
+    if holders.is_empty() { return .Ok(canon) }
+    if holders.len() > 1u64 {
+        return .Err(err_generic("partition '$partition' has ${holders.len()} active holders"))
+    }
+    let h = holders[0].clone()
+    let dm_uuid = tr_read_optional("/sys/class/block/$h/dm/uuid")?
+    if dm_uuid is .Some(u) {
+        if u.trim().starts_with("CRYPT-") {
+            let dm_name = tr_read_optional("/sys/class/block/$h/dm/name")?
+            if dm_name is .Some(n) {
+                let t = n.trim()
+                if !t.is_empty() { return .Ok("/dev/mapper/$t") }
             }
+            return .Ok("/dev/$h")
         }
     }
     .Ok(canon)
@@ -207,15 +230,22 @@ pub fn tr_filesystem_device(partition: str) -> Result<str, AbErr> needs { AbSys,
 
 pub fn tr_partuuid(device: str) -> Result<Option<str>, AbErr> needs { AbSys, std.mem.Arena } {
     let backing = tr_backing_partition(device)?
-    match tr_blkid_probe_tag(backing, "PART_ENTRY_UUID")? {
-        .Some(v) => .Ok(.Some(v)),
-        .None => tr_blkid_tag(backing, "PARTUUID"),
+    match tr_blkid_probe_tag(backing, "PART_ENTRY_UUID") {
+        .Ok(.Some(v)) => .Ok(.Some(v)),
+        .Ok(.None) => tr_blkid_tag(backing, "PARTUUID"),
+        .Err(e) => {
+            if !tr_is_root() {
+                tr_blkid_tag(backing, "PARTUUID")
+            } else {
+                .Err(e)
+            }
+        },
     }
 }
 
 pub fn tr_sync_dir(dir: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
     let .Some(cs) = cstr_of(dir) else { return .Err(err_generic("invalid dir path '$dir'")) }
-    let fd = AbSys.rab_open_ro(cs)
+    let fd = AbSys.rab_open_dir_nofollow(cs)
     if fd < 0i32 { return .Err(err_io("opening directory '$dir'", -fd)) }
     let rc = AbSys.rab_fsync(fd)
     let _ = AbSys.rab_close(fd)
@@ -278,9 +308,11 @@ pub fn tr_write_durable_bytes(path: str, data: [u8], mode: Option<u32>) -> Resul
         return .Err(err_io("renaming '$tmp' to '$path'", -rn))
     }
     let rfd = AbSys.rab_open_ro(c_dst)
-    if rfd >= 0i32 {
-        let _ = AbSys.rab_fsync(rfd)
-        let _ = AbSys.rab_close(rfd)
+    if rfd < 0i32 { return .Err(err_io("reopening '$path' to sync", -rfd)) }
+    let rfs = AbSys.rab_fsync(rfd)
+    let _ = AbSys.rab_close(rfd)
+    if rfs < 0i32 && -rfs != EINVAL {
+        return .Err(err_io("syncing '$path' after rename", -rfs))
     }
     tr_sync_dir(parent)
 }
@@ -296,9 +328,11 @@ pub fn tr_rename_durable(from: str, to: str) -> Result<(), AbErr> needs { AbSys,
     let rn = AbSys.rab_rename(c_from, c_to)
     if rn < 0i32 { return .Err(err_io("renaming '$from' to '$to'", -rn)) }
     let rfd = AbSys.rab_open_ro(c_to)
-    if rfd >= 0i32 {
-        let _ = AbSys.rab_fsync(rfd)
-        let _ = AbSys.rab_close(rfd)
+    if rfd < 0i32 { return .Err(err_io("reopening '$to' to sync", -rfd)) }
+    let rfs = AbSys.rab_fsync(rfd)
+    let _ = AbSys.rab_close(rfd)
+    if rfs < 0i32 && -rfs != EINVAL {
+        return .Err(err_io("syncing '$to' after rename", -rfs))
     }
     let parent = path_parent(to)
     if !parent.is_empty() { tr_sync_dir(parent)? }
@@ -319,8 +353,19 @@ pub fn tr_copy_durable(from: str, to: str) -> Result<(), AbErr> needs { std.sys.
     let .Some(c_tmp) = cstr_of(tmp) else { return .Err(err_generic("invalid path '$tmp'")) }
     let src_fd = AbSys.rab_open_ro(c_from)
     if src_fd < 0i32 { return .Err(err_io("opening '$from'", -src_fd)) }
-    let _ = AbSys.rab_remove_file(c_tmp)
-    let dst_fd = AbSys.rab_open_write_create_new(c_tmp, 0o644u32)
+    let file_mode: u32 = match sys_fstat(src_fd) {
+        .Ok(st) => st.perm(),
+        .Err(e) => {
+            let _ = AbSys.rab_close(src_fd)
+            return .Err(err_io("stat '$from'", e))
+        },
+    }
+    let rm = AbSys.rab_remove_file(c_tmp)
+    if rm < 0i32 && -rm != ENOENT {
+        let _ = AbSys.rab_close(src_fd)
+        return .Err(err_io("removing stale temp file '$tmp'", -rm))
+    }
+    let dst_fd = AbSys.rab_open_write_create_new(c_tmp, file_mode)
     if dst_fd < 0i32 {
         let _ = AbSys.rab_close(src_fd)
         return .Err(err_io("creating '$tmp'", -dst_fd))
@@ -331,6 +376,12 @@ pub fn tr_copy_durable(from: str, to: str) -> Result<(), AbErr> needs { std.sys.
         let _ = AbSys.rab_close(dst_fd)
         let _ = AbSys.rab_remove_file(c_tmp)
         return .Err(err_io("copying '$from' to '$tmp'", -cp))
+    }
+    let cm = AbSys.rab_fchmod(dst_fd, file_mode)
+    if cm < 0i32 {
+        let _ = AbSys.rab_close(dst_fd)
+        let _ = AbSys.rab_remove_file(c_tmp)
+        return .Err(err_io("setting mode of '$tmp'", -cm))
     }
     let fs = AbSys.rab_fsync(dst_fd)
     let _ = AbSys.rab_close(dst_fd)

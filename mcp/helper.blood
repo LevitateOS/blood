@@ -282,15 +282,31 @@ fn helper_save_settings(uid: u32, ctx: OpContext) -> Result<bool, Failure> needs
     .Ok(true)
 }
 
-fn helper_answer(app: AppState, account: Option<u32>) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
+struct HelperRestart {
+    read: ReadOp,
+    op_name: str,
+    args: JVal,
+    uid: u32,
+    needed: Level,
+    held: Vec<i32>,
+}
+
+fn helper_takes_long(req: JVal) -> bool {
+    match jval_get_str(req, "op") {
+        .Some("recab.changes") | .Some("recab.copy-plan") | .Some("recab.boot-other") | .Some("firewall.change") => true,
+        _ => false,
+    }
+}
+
+fn helper_answer(app: AppState, account: Option<u32>) -> (Result<JVal, Failure>, Option<HelperRestart>) needs { McpSys, std.sys.Fs } {
     McpSys.rm_reset_sigalrm_and_alarm(HELPER_ANSWERING_SECS)
-    let uid = helper_who_asks(app.exe_path, account)?
-    let line = helper_hear()?
+    let uid = match helper_who_asks(app.exe_path, account) { .Ok(u) => u, .Err(f) => return (.Err(f), .None) }
+    let line = match helper_hear() { .Ok(l) => l, .Err(f) => return (.Err(f), .None) }
     let .Some(req) = jval_parse(line) else {
-        return .Err(ops_bad_request("The request is not one JSON line of the form {\"op\": NAME, \"args\": {…}, \"by\": \"agent\" or \"page\", \"confirmed_by\": \"person\" or \"host\"} or {\"stop\": RUN}."))
+        return (.Err(ops_bad_request("The request is not one JSON line of the form {\"op\": NAME, \"args\": {…}, \"by\": \"agent\" or \"page\", \"confirmed_by\": \"person\" or \"host\"} or {\"stop\": RUN}.")), .None)
     }
     if jval_get_str(req, "stop") is .Some(stop_id) {
-        let g = helper_grant_of(uid, grant_least(), app.exe_path)?
+        let g = match helper_grant_of(uid, grant_least(), app.exe_path) { .Ok(v) => v, .Err(f) => return (.Err(f), .None) }
         let ok_own = false
         if run_valid_id(stop_id) {
             if run_read_record(path_join(ROOT_RUNS, stop_id)) is .Some(rec) {
@@ -298,94 +314,147 @@ fn helper_answer(app: AppState, account: Option<u32>) -> Result<JVal, Failure> n
             }
         }
         if !ok_own {
-            return .Err(failure_new(.Refused, "Nothing was stopped: `${chars_take(stop_id, 64u64)}` is no run that this account's agent started with root's rights."))
+            return (.Err(failure_new(.Refused, "Nothing was stopped: `${chars_take(stop_id, 64u64)}` is no run that this account's agent started with root's rights.")), .None)
         }
-        run_stop(app, stop_id)?
+        if run_stop(app, stop_id) is .Err(f) { return (.Err(f), .None) }
         note(uid, "$stop_id stopped, level ${level_str(g.level)}")
-        return .Ok(jval_empty_obj())
+        return (.Ok(jval_empty_obj()), .None)
     }
-    let .Some(op_name) = jval_get_str(req, "op") else {
-        return .Err(ops_bad_request("The request is missing `op`."))
-    }
-    if op_name == "recab.changes" || op_name == "recab.copy-plan" || op_name == "recab.boot-other" || op_name == "firewall.change" {
+    if helper_takes_long(req) {
         McpSys.rm_reset_sigalrm_and_alarm(HELPER_COMPARING_SECS)
     }
+    let .Some(op_name) = jval_get_str(req, "op") else {
+        return (.Err(ops_bad_request("The request is missing `op`.")), .None)
+    }
     let args = jval_get(req, "args") ?? jval_empty_obj()
-    let by = by_parse(jval_get_str(req, "by") ?? "agent") ?? .Agent
+    let by_s = jval_get_str(req, "by") ?? "agent"
+    let .Some(by) = by_parse(by_s) else {
+        return (.Err(ops_bad_request("`by` is `agent` or `page`.")), .None)
+    }
     if by == .Browser {
-        return .Err(ops_bad_request("`by` is `agent` or `page`."))
+        return (.Err(ops_bad_request("`by` is `agent` or `page`.")), .None)
     }
     let cb = jval_get_str(req, "confirmed_by")
     if cb is .Some(c) {
         if c != "person" && c != "host" {
-            return .Err(ops_bad_request("`confirmed_by` is `person`, `host` or not there."))
+            return (.Err(ops_bad_request("`confirmed_by` is `person`, `host` or not there.")), .None)
         }
     }
-    let (op, needed) = helper_row(op_name, args)?
-    let g = helper_grant_of(uid, needed, app.exe_path)?
+    let (op, needed) = match helper_row(op_name, args) { .Ok(p) => p, .Err(f) => return (.Err(f), .None) }
+    let g = match helper_grant_of(uid, needed, app.exe_path) { .Ok(v) => v, .Err(f) => return (.Err(f), .None) }
     let ctx = OpContext { program: "mcp", exe_path: app.exe_path.clone(), dev: false, by, store: .None, approvals: [] }
-    let prepared = ops_prepare(op, args, ctx)?
-    if !op.changes {
+    let prepared = match ops_prepare(op, args, ctx) { .Ok(p) => p, .Err(f) => return (.Err(f), .None) }
+    let is_read_no_change = match prepared {
+        .Read(r) => !r.changes,
+        .Run(_) => false,
+    }
+    if is_read_no_change {
         if op_name == "recab.changes" || op_name == "recab.copy-plan" {
-            let lfd = limits_nobody_writes()?
+            let lfd = match limits_nobody_writes() { .Ok(fd) => fd, .Err(f) => return (.Err(f), .None) }
             if lfd >= 0i32 { let _ = McpSys.rm_close(lfd) }
         }
-        match prepared {
-            .Read(r) => return ops_read_run(r),
-            .Run(_) => return .Err(ops_failed("read started a run")),
+        return match prepared {
+            .Read(r) => (ops_read_run(r), .None),
+            .Run(_) => (.Err(ops_failed("read started a run")), .None),
         }
     }
-    let lock_fd = helper_one_change()?
-    defer { if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) } }
+    let lock_fd = match helper_one_change() { .Ok(f) => f, .Err(f) => return (.Err(f), .None) }
     let progs: Vec<str> = match prepared {
         .Run(t) => if !t.command.is_empty() { [t.command[0].clone()] } else { [] },
         .Read(r) => read_programs(r),
     }
     if progs.is_empty() {
-        return .Err(failure_new(.Refused, "Nothing was changed: `$op_name` names no program."))
+        if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+        return (.Err(failure_new(.Refused, "Nothing was changed: `$op_name` names no program.")), .None)
     }
     for p in progs {
         if root_alone(p) is .Err(why) {
-            return .Err(failure_new(.Refused, "Nothing was changed: $why."))
+            if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+            return (.Err(failure_new(.Refused, "Nothing was changed: $why.")), .None)
         }
     }
     if op_name == "recipe.source-add" {
         if helper_everyone_source(args) is .Err(why) {
-            return .Err(failure_new(.Refused, "Nothing was changed: $why."))
+            if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+            return (.Err(failure_new(.Refused, "Nothing was changed: $why.")), .None)
         }
     } else if !(op_name == "recab.copy" || op_name == "recab.update" || op_name == "recipe.install" || op_name == "recipe.update" || op_name == "recipe.remove" || op_name == "recipe.recover" || op_name == "recipe.source-remove" || op_name == "recipe.refresh" || op_name == "recipe.cleanup" || op_name == "recipe.cleanup-logs" || op_name == "release.apply") {
-        limits_check(op_name, args, uid)?
+        if limits_check(op_name, args, uid) is .Err(f) {
+            if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+            return (.Err(f), .None)
+        }
     }
-    let _ = helper_grant_of(uid, needed, app.exe_path)?
+    if helper_grant_of(uid, needed, app.exe_path) is .Err(f) {
+        if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+        return (.Err(f), .None)
+    }
     match prepared {
         .Run(task) => {
+            defer { if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) } }
             let t = RunTask { confirmed_by: cb, ..task }
             let id = match run_detach(t, Beginner { whose: Whose { root: true, user: .Some(g.name.clone()), root_runs: .None }, level: .Some(g.level) }) {
                 .Ok(i) => i,
-                .Err(e) => return .Err(ops_failed("The change could not start: $e")),
+                .Err(e) => return (.Err(ops_failed("The change could not start: $e")), .None),
             }
             note(uid, "$op_name started as $id, level ${level_str(g.level)}, with ${helper_logged_args(args)}")
-            .Ok(.Obj([("run", jval_str(id))]))
+            (.Ok(.Obj([("run", jval_str(id))])), .None)
         },
         .Read(r) => {
             if op_name == "system.restart" {
-                let held = limits_all_rests()?
-                note(uid, "system.restart begins, level ${level_str(g.level)}")
-                McpSys.rm_sleep_ms((LIMITS_BEFORE_RESTART_SECS * 1000u64).to_u32())
-                let _ = ops_read_run(r)
-                for h in held { let _ = McpSys.rm_close(h) }
-                return .Ok(.Obj([("restarts_in_secs", jval_u64(LIMITS_BEFORE_RESTART_SECS))]))
+                let held = match limits_all_rests() {
+                    .Ok(h) => h,
+                    .Err(f) => {
+                        if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+                        return (.Err(f), .None)
+                    },
+                }
+                if lock_fd >= 0i32 { held.push(lock_fd) }
+                note(uid, "system.restart scheduled, level ${level_str(g.level)}")
+                return (
+                    .Ok(.Obj([("restarts_in_secs", jval_u64(LIMITS_BEFORE_RESTART_SECS))])),
+                    .Some(HelperRestart { read: r, op_name, args, uid, needed, held }),
+                )
             }
+            defer { if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) } }
             let ch_settings = op_name == "firewall.change" || firewalld_changes(op_name)
                 || (op_name == "services.do" && (jval_get_str(args, "action") == .Some("enable") || jval_get_str(args, "action") == .Some("disable")))
             if ch_settings && grant_roots() == .Ok(.Two) {
-                let _ = helper_save_settings(uid, ctx)?
+                match helper_save_settings(uid, ctx) {
+                    .Ok(true) => {
+                        if helper_grant_of(uid, needed, app.exe_path) is .Err(f) {
+                            return (.Err(f), .None)
+                        }
+                    },
+                    .Ok(false) => {},
+                    .Err(f) => return (.Err(f.clone()), .None),
+                }
             }
             note(uid, "$op_name begins, level ${level_str(g.level)}, with ${helper_logged_args(args)}")
-            let v = ops_read_run(r)?
-            .Ok(v)
+            (ops_read_run(r), .None)
         },
     }
+}
+
+fn helper_read_one_line(fd: i32, max_bytes: u64) -> Vec<u8> needs { McpSys } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let buf = [0u8; 4096]
+    while out.len() < max_bytes {
+        let n = McpSys.rm_read(fd, mut buf, 4096u64)
+        if n < 0i64 {
+            if McpSys.rm_errno() == EINTR { continue }
+            break
+        }
+        if n == 0i64 { break }
+        let view = buf[0..n.to_u64()]
+        let nl = -1i64
+        for i in 0..view.len() { if view[i] == 10u8 { nl = i.to_i64(); break } }
+        if nl >= 0i64 {
+            out.push_bytes(view[0..(nl.to_u64() + 1u64)])
+            break
+        }
+        out.push_bytes(view)
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn helper_main_cli(app: AppState, account: Option<u32>) -> u8 needs { McpSys, std.sys.Fs } {
@@ -405,28 +474,80 @@ pub fn helper_main_cli(app: AppState, account: Option<u32>) -> u8 needs { McpSys
             .Ok(r) => r,
             .Err(f) => { print_out(helper_answer_line(.None, .Some(f))); return 0u8 },
         }
-        McpSys.rm_reset_sigalrm_and_alarm(HELPER_COMPARING_SECS)
-        let in_bs = std.bytes.of_str("$req\n")
-        let cmd: Vec<str> = if is_orc {
-            [app.exe_path.clone(), HELPER_ARG, "$uid"]
+        let long_req = match jval_parse(req) { .Some(jv) => helper_takes_long(jv), .None => false }
+        McpSys.rm_reset_sigalrm_and_alarm(if long_req { HELPER_COMPARING_SECS } else { HELPER_ANSWERING_SECS })
+        let exe: str = if is_orc { app.exe_path.clone() } else { ops_tool("systemd-run") }
+        let argv: Vec<str> = if is_orc {
+            [exe.clone(), HELPER_ARG, "$uid"]
         } else {
             [
-                ops_tool("systemd-run"), "--quiet", "--pipe", "--collect",
+                exe.clone(), "--quiet", "--pipe", "--collect",
                 "--property=ExitType=cgroup", "--property=OOMPolicy=continue",
                 "--setenv=HOME=/root", "--setenv=LC_ALL=C.UTF-8",
                 app.exe_path.clone(), HELPER_ARG, "$uid",
             ]
         }
-        let exe = cmd[0].clone()
-        let args: Vec<str> = []
-        for i in 1..cmd.len() { args.push(cmd[i].clone()) }
-        let res = run_cmd_full(exe, args, ["HOME=/root", "LC_ALL=C.UTF-8", "PATH=$USUAL_PATH"], true, "/", in_bs.view_of(), (HELPER_COMPARING_SECS.to_u64() + 10u64) * 1000u64, is_orc)
-        let out_s = res.stdout_lossy()
-        if out_s.contains("\n") {
-            print_out(out_s)
+        let env_vars: Vec<str> = if is_orc {
+            ["HOME=/root", "LC_ALL=C.UTF-8", "PATH=$USUAL_PATH"]
         } else {
-            print_out(helper_answer_line(.None, .Some(ops_failed("The helper ended without an answer. What was asked for may have started: look at the list of runs before you ask again."))))
+            []
         }
+        let in_p = [0i32; 2]; let out_p = [0i32; 2]; let err_p = [0i32; 2]
+        if McpSys.rm_pipe_cloexec(mut in_p) < 0i32 || McpSys.rm_pipe_cloexec(mut out_p) < 0i32 || McpSys.rm_pipe_cloexec(mut err_p) < 0i32 {
+            if in_p[0] >= 0i32 { let _ = McpSys.rm_close(in_p[0]); let _ = McpSys.rm_close(in_p[1]) }
+            if out_p[0] >= 0i32 { let _ = McpSys.rm_close(out_p[0]); let _ = McpSys.rm_close(out_p[1]) }
+            print_out(helper_answer_line(.None, .Some(ops_failed("Nothing was changed: pipe failed."))))
+            return 0u8
+        }
+        let (args_buf, args_n) = pack_strings(argv)
+        let (env_buf, env_n) = pack_strings(env_vars)
+        let pid = provide { std.mem.Arena } {
+            match cstr_of(exe) {
+                .None => -ENOENT,
+                .Some(cexe) => match cstr_of("/") {
+                    .None => -ENOENT,
+                    .Some(ccwd) => McpSys.rm_spawn_packed(
+                        cexe,
+                        args_buf.view_of(), args_buf.len(), args_n,
+                        env_buf.view_of(), env_buf.len(), env_n, 1i32,
+                        ccwd,
+                        in_p[0], out_p[1], err_p[1],
+                        if is_orc { 1i32 } else { 0i32 }, 0i32, 0i32,
+                    ),
+                },
+            }
+        }
+        let _ = McpSys.rm_close(in_p[0])
+        let _ = McpSys.rm_close(out_p[1])
+        let _ = McpSys.rm_close(err_p[1])
+        if pid < 0i32 {
+            let _ = McpSys.rm_close(in_p[1])
+            let _ = McpSys.rm_close(out_p[0])
+            let _ = McpSys.rm_close(err_p[0])
+            print_out(helper_answer_line(.None, .Some(ops_with_cmd(ops_failed("Nothing was changed: $exe could not start: ${errno_text(-pid)}"), argv))))
+            return 0u8
+        }
+        let in_bs = std.bytes.of_str("$req\n")
+        let _ = McpSys.rm_write_all(in_p[1], in_bs.view_of(), in_bs.len())
+        let _ = McpSys.rm_close(in_p[1])
+        let line_bs = helper_read_one_line(out_p[0], HELPER_LONGEST_REQ)
+        let _ = McpSys.rm_close(out_p[0])
+        if !line_bs.is_empty() && line_bs[line_bs.len() - 1u64] == 10u8 {
+            let _ = McpSys.rm_close(err_p[0])
+            if !is_orc {
+                let _ = McpSys.rm_kill(pid, 9i32)
+                let st = [0i32; 1]
+                let _ = McpSys.rm_waitpid(pid, 0i32, mut st)
+            }
+            print_out(from_utf8_lossy(line_bs))
+            return 0u8
+        }
+        let err_bs = read_fd_all(err_p[0], HELPER_LONGEST_REQ)
+        let _ = McpSys.rm_close(err_p[0])
+        let st = [0i32; 1]
+        let _ = McpSys.rm_waitpid(pid, 0i32, mut st)
+        let said = ops_tail(from_utf8_lossy(err_bs)) ?? "nothing"
+        print_out(helper_answer_line(.None, .Some(ops_with_cmd(ops_failed("The system manager gave no answer. It said: $said\nWhat was asked for may have started: look at the list of runs before you ask again."), argv))))
         return 0u8
     }
     if detect_init() != .Systemd {
@@ -435,9 +556,29 @@ pub fn helper_main_cli(app: AppState, account: Option<u32>) -> u8 needs { McpSys
             return 0u8
         }
     }
-    match helper_answer(app, account) {
+    let (res, after) = helper_answer(app, account)
+    McpSys.rm_reset_sigalrm_and_alarm(HELPER_TALKING_SECS)
+    match res {
         .Ok(v) => print_out(helper_answer_line(.Some(v), .None)),
         .Err(f) => print_out(helper_answer_line(.None, .Some(f))),
+    }
+    if after is .Some(rst) {
+        McpSys.rm_reset_sigalrm_and_alarm(HELPER_ANSWERING_SECS)
+        McpSys.rm_sleep_ms((LIMITS_BEFORE_RESTART_SECS * 1000u64).to_u32())
+        let grant_ok = helper_grant_of(rst.uid, rst.needed, app.exe_path)
+        if grant_ok is .Ok(_) {
+            match limits_restart() {
+                .Ok(()) => {
+                    if ops_read_run(rst.read) is .Err(f) {
+                        note(rst.uid, "${rst.op_name} failed: ${f.text}")
+                    }
+                },
+                .Err(f) => note(rst.uid, "${rst.op_name} refused: ${f.text}"),
+            }
+        } else if grant_ok is .Err(f) {
+            note(rst.uid, "${rst.op_name} refused: ${f.text}")
+        }
+        for h in rst.held { let _ = McpSys.rm_close(h) }
     }
     0u8
 }

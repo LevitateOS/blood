@@ -1,0 +1,253 @@
+/// `update notify-user`: one desktop notification per new serial per user, one when the
+/// installed release is only partly installed, one per new version of an app update, one per
+/// new channel warning, one per support warning, and one per broken package from after-update.
+/// Ported from tools/recupdate/src/notify.rs.
+namespace update
+
+fn memory_dir() -> str needs { UpdSys, std.mem.Arena } {
+    let base = match get_env("XDG_STATE_HOME") {
+        .Some(v) if !v.is_empty() => v,
+        _ => match get_env("HOME") {
+            .Some(h) if !h.is_empty() => path_join(h, ".local/state"),
+            _ => "/tmp".clone(),
+        },
+    }
+    path_join(base, "recupdate")
+}
+
+fn memory_file() -> str needs { UpdSys, std.mem.Arena } {
+    path_join(memory_dir(), "last-notified")
+}
+
+fn warning_memory_file() -> str needs { UpdSys, std.mem.Arena } {
+    path_join(memory_dir(), "last-warning")
+}
+
+fn support_memory_file() -> str needs { UpdSys, std.mem.Arena } {
+    path_join(memory_dir(), "last-support-warning")
+}
+
+fn after_update_memory_file() -> str needs { UpdSys, std.mem.Arena } {
+    path_join(memory_dir(), "after-update-notified")
+}
+
+fn notify_once(memory: str, key: str, title: str, body: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    if read_file_text(memory) is .Ok(t) {
+        if t.trim() == key { return .Ok(()) }
+    }
+    notify_send(title, body)?
+    let md = memory_dir()
+    create_dir_all(md)?
+    let kb = std.bytes.of_str("$key\n")
+    write_file_simple(memory, kb.view_of(), 0o644u32)
+}
+
+fn warn_user(report: JVal) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let channel = jval_get(report.clone(), "channel") ?? .Null
+    if jval_get_str(channel.clone(), "error") is .Some(error) {
+        notify_once(
+            warning_memory_file(),
+            "error: $error",
+            "The update channel could not be verified",
+            "$error. Updates are not shown until this is solved; see ${channel_help_url()}",
+        )?
+    } else if jval_get(channel, "stale") is .Some(stale) {
+        if jval_get_str(stale.clone(), "reason") is .Some(reason) {
+            let msg = jval_get_str(stale, "message") ?? reason.clone()
+            notify_once(
+                warning_memory_file(),
+                "stale: $reason",
+                "The update channel is out of date",
+                msg,
+            )?
+        }
+    }
+
+    let local: Option<(str, str)> = match local_support() {
+        .Some(opt) => opt,
+        .None => match jval_get_str(report.clone(), "support_state") {
+            .Some(s) if s == "ending" || s == "ended" => {
+                .Some((s, jval_get_str(report, "support_end") ?? "".clone()))
+            },
+            _ => .None,
+        },
+    }
+    if local is .Some((st, end)) {
+        let (title, verb) = if st == "ending" {
+            ("Support for this release line is ending", "ends")
+        } else {
+            ("Support for this release line has ended", "ended")
+        }
+        notify_once(
+            support_memory_file(),
+            "support: $st:$end",
+            title,
+            "Support for this release line $verb on $end. Update to the latest release to stay supported.",
+        )?
+    }
+    .Ok(())
+}
+
+fn notify_app_updates(inst: Installed, st: State) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    for n in app_notices(inst, st) {
+        let nm = match split_once(n.key, 32u8) {
+            .Some((first, _)) => first,
+            .None => "".clone(),
+        }
+        notify_once(path_join(memory_dir(), "last-app-update-$nm"), n.key, n.title, n.body)?
+    }
+    .Ok(())
+}
+
+fn gv_quote(text: str) -> str {
+    let s = replace_all(text, "\\", "\\\\")
+    let s2 = replace_all(s, "'", "\\'")
+    "'$s2'"
+}
+
+fn notify_after_update() -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let .Some(rep) = read_after_update_report() else { return .Ok(()) }
+    if rep.entries.is_empty() || !is_checked(rep.serial) { return .Ok(()) }
+    let inst = installed()?
+    if rep.serial != inst.serial { return .Ok(()) }
+    let memory = after_update_memory_file()
+    if read_file_text(memory) is .Ok(t) {
+        if parse_u64_strict(t.trim()) == .Some(rep.serial) {
+            return .Ok(())
+        }
+    }
+    let shown = 0u64
+    for entry in rep.entries {
+        match notify_send("'${entry.package}' needs attention after the update", entry_message(entry.clone())) {
+            .Ok(()) => shown += 1u64,
+            .Err(e) => eprintln_err("update: notify-user: the notice for '${entry.package}' was not shown: ${e.msg}"),
+        }
+    }
+    if shown == 0u64 { return .Ok(()) }
+    create_dir_all(memory_dir())?
+    let wb = std.bytes.of_str("${rep.serial}\n")
+    write_file_simple(memory, wb.view_of(), 0o644u32)
+}
+
+pub fn run_notify_user() -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if notify_after_update() is .Err(e) {
+        eprintln_err("update: notify-user: the after-update notices were not shown: ${e.msg}")
+    }
+    let path = path_join(state_dir(), "available.json")
+    let rep: JVal = match read_file_text(path) {
+        .Ok(text) => match jval_parse(text) {
+            .Some(v) => v,
+            .None => {
+                if warn_user(.Null) is .Err(we) {
+                    eprintln_err("update: notify-user: the channel warning was not shown: ${we.msg}")
+                }
+                return .Err(err_msg("$path is not JSON"))
+            },
+        },
+        .Err(_) => .Null,
+    }
+    if warn_user(rep.clone()) is .Err(e) {
+        eprintln_err("update: notify-user: the channel warning was not shown: ${e.msg}")
+    }
+    let name = match os_release() {
+        .Ok(o) => o.name,
+        .Err(_) => "The system".clone(),
+    }
+    let (app, command) = match ab_fact() {
+        .Ok(.Some(_)) => ("the Recab app", "recab update"),
+        _ => ("the updater", "update apply"),
+    }
+    let inst = installed()?
+    let st = if is_checked_matching_receipt(inst.serial) && !has_kept(inst.serial) {
+        state_completed()
+    } else {
+        state(inst.clone())
+    }
+    if notify_app_updates(inst.clone(), st.clone()) is .Err(e) {
+        eprintln_err("update: notify-user: the app update was not shown: ${e.msg}")
+    }
+    if restart_needed() == .Some(true) {
+        if notify_once(
+            path_join(memory_dir(), "last-restart"),
+            "${inst.serial}",
+            "$name ${inst.version} is installed",
+            "Restart the computer, so that the updated kernel and services run.",
+        ) is .Err(e) {
+            eprintln_err("update: notify-user: the restart notice was not shown: ${e.msg}")
+        }
+    }
+
+    let newer_opt: Option<u64> = match jval_get(rep.clone(), "available") {
+        .Some(av) => match jval_get_u64(av, "serial") {
+            .Some(s) if s > inst.serial => .Some(s),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let (seen, title, body) = if newer_opt is .Some(serial) {
+        let ver = match jval_get(rep, "available") {
+            .Some(av) => jval_get_str(av, "version") ?? "".clone(),
+            .None => "".clone(),
+        }
+        ("$serial", "$name $ver is available", "Open $app to update.")
+    } else if !st.unfinished.is_empty() {
+        (
+            "${inst.serial} unfinished",
+            "$name ${inst.version} is partly installed",
+            "The system itself is updated; the desktop programs still have to be. Open $app to finish the update, or run $command as root.",
+        )
+    } else {
+        return .Ok(())
+    }
+
+    let memory = memory_file()
+    if read_file_text(memory) is .Ok(t) {
+        if t.trim() == seen { return .Ok(()) }
+    }
+    notify_send(title, body)?
+    if path_parent(memory) is .Some(dir) {
+        create_dir_all(dir)?
+    }
+    let sb = std.bytes.of_str("$seen\n")
+    write_file_simple(memory, sb.view_of(), 0o644u32)
+}
+
+fn notify_send(title: str, body: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let deadline = UpdSys.ru_mono_ms() + 30000u64
+    loop {
+        let out = if which("notify-send") is .Some(_) {
+            run_capture("notify-send", [
+                "-a", "update",
+                "-i", "system-software-update",
+                title.clone(),
+                body.clone(),
+            ])
+        } else if which("gdbus") is .Some(_) {
+            run_capture("gdbus", [
+                "call",
+                "--session",
+                "--dest", "org.freedesktop.Notifications",
+                "--object-path", "/org/freedesktop/Notifications",
+                "--method", "org.freedesktop.Notifications.Notify",
+                "update",
+                "0",
+                "system-software-update",
+                gv_quote(title),
+                gv_quote(body),
+                "[]",
+                "{}",
+                "-1",
+            ])
+        } else {
+            return .Err(err_msg("neither notify-send nor gdbus is installed; cannot show the notification"))
+        }
+        if out.spawn_err is .Some(se) {
+            return .Err(err_io("running the notification program", se))
+        }
+        if out.ok { return .Ok(()) }
+        if UpdSys.ru_mono_ms() >= deadline {
+            return .Err(err_msg("the notification program failed (exit ${out.exit_code}): ${out.stderr.trim()}"))
+        }
+        UpdSys.ru_sleep_ms(500u32)
+    }
+}

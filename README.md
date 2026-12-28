@@ -1,6 +1,6 @@
 # Blood OS Tools (`LevitateOS/blood`)
 
-Ports of 13 standalone tool packages (19 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
+Ports of 15 standalone tool packages (21 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
 
 > **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These ports are for evaluation and benchmarking and do not replace the Rust tools shipped in LevitateOS, EmberOS, or AcornOS releases.
 
@@ -25,6 +25,8 @@ Ports of 13 standalone tool packages (19 binaries) from [LevitateOS](https://git
 | `strap/` | `strap`, `chroot`, `setup` | EROFS rootfs extractor (8-worker pthread pool), bind-mounted `chroot`, and system configurator (`inspect`, `plan`, `apply`, `x11-keyboard`) with durable `apply.json` progress, thin C shim `sys_shim.c` |
 | `ab/` | `ab` | A/B root image & update manager (`status`, `copy`, `update`, `changes`, `compare`, `check`, `verify`, `take`, etc.) with pure Blood state/ledger/plan logic, thin C shim `sys_shim.c` |
 | `mcp/` | `mcp` | Stdio JSON-RPC 2.0 MCP server (`allow`, `connect`, 26 tools) using `std.crypto` HMAC-SHA256/SHA-256 (**pre-alpha unaudited crypto caveat**), thin C shim `sys_shim.c` |
+| `install-split/` | `install-split` | Live-ISO split-pane terminal host (`--look`, `--smoke`, PTY multiplexing, VT100/ANSI emulator, combining/ZWJ clusters, OSC 52 passthrough, truecolor dimming, frame diffing, `POLLOUT` write queue, `SIGWINCH`), thin C shim `sys_shim.c` |
+| `update/` | `update` | Signed release checker/downloader/updater (8 subcommands, Ed25519 + revocation union, `channel-seen.json`, `curl -q --proto/--proto-redir` HTTPS transport, streaming tar + `std.compress.zstd`, `RENAME_EXCHANGE`, `efivarfs` check) — **uses pre-alpha unaudited `std.crypto` for Ed25519/SHA-256** |
 
 ## Build
 
@@ -52,6 +54,8 @@ blood build chroot.main --release -o .artifacts/blood/chroot
 blood build setup.main --release -o .artifacts/blood/setup
 blood build ab.main --release -o .artifacts/blood/ab
 blood build mcp.main --release -o .artifacts/blood/mcp
+blood build install_split.main --release -o .artifacts/blood/install-split
+blood build update.main --release -o .artifacts/blood/update
 ```
 
 ## Parity & Benchmarks
@@ -73,7 +77,7 @@ REAL_KERNEL=/path/to/vmlinuz \
 python3 bench/compare.py
 ```
 
-See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 206/206 parity checklist and Rust vs Blood benchmark results.
+See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 228/228 parity checklist and Rust vs Blood benchmark results.
 
 ## Prebuilt Publishing & Promotion
 
@@ -87,7 +91,7 @@ cargo xtask prebuilt get blood ab
 cargo xtask prebuilt publish blood ab
 ```
 
-Current `blood` family names: `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `mcp`, `firewall`, and `agent`. `release-key` is intentionally excluded (see warning above).
+Current `blood` family names (10 of 12 `TOOLS`): `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `update`, `mcp`, `firewall`, `agent`, and `install-split`. `release-key` is intentionally excluded (see warning above). Only `levitate-recipe` (future `blood/recipe`) and `recweb` remain unported.
 
 When a Blood port is proven ready to replace its Rust counterpart, flipping its `backend` from `Backend::Rust` to `Backend::Blood` in `distro/builder/src/recipe/tools.rs` compiles and publishes it under `tools/<rec*>` for LevitateOS, EmberOS, AcornOS (once Blood supports static musl), and Blood OS alike, and automatically retires its `blood/<name>` entry.
 

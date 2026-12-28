@@ -1,0 +1,542 @@
+/// `update fetch-parts`: download category parts of the release this medium was built from,
+/// verify them against the signed manifest, and unpack them into Recipe's offline package cache.
+/// Ported from tools/recupdate/src/parts.rs.
+///
+/// NOTE: Blood v0.0.25 `std.compress.zstd` is buffer-based rather than a streaming Read adapter;
+/// SHA-256 is verified over the full compressed bytes before decompressing and unpacking.
+/// Parts are processed sequentially rather than across 3 scoped OS threads.
+namespace update
+
+pub const DEFAULT_RECIPE_CACHE_DIR: str = "/usr/share/recipe/cache"
+const MAX_PART_DECOMPRESSED: u64 = 2147483648u64 // 2 GiB safety bound
+
+pub struct PartsArgs {
+    json: bool,
+    categories: Vec<str>,
+    from: Option<str>,
+    list: bool,
+}
+
+fn recipe_cache_dir() -> str needs { UpdSys, std.mem.Arena } {
+    env_path("RECUPDATE_RECIPE_CACHE_DIR", DEFAULT_RECIPE_CACHE_DIR)
+}
+
+pub fn run_parts(args: PartsArgs) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let json_flag = args.json
+    match go_parts(args) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => {
+            if json_flag {
+                let line = first_line(e.msg)
+                let msg = if line.is_empty() { "failed".clone() } else { line }
+                println_out("{\"error\":${jval_escape_str(msg)},\"event\":\"failed\"}")
+            }
+            .Err(e)
+        },
+    }
+}
+
+fn check_part_name(what: str, name: str) -> Result<(), UpdErr> {
+    if name.is_empty() || name == "." || name == ".." {
+        return .Err(err_msg("the manifest's part $what ${jval_escape_str(name)} is not a plain name"))
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            return .Err(err_msg("the manifest's part $what ${jval_escape_str(name)} is not a plain name"))
+        }
+    }
+    .Ok(())
+}
+
+fn sha_ok(sha: str) -> bool {
+    if sha.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        if !is_ascii_hexdigit(sha.byte(i)) { return false }
+    }
+    true
+}
+
+fn done_file(dir: str, part: Part) -> str {
+    path_join(dir, "${part.name}.done")
+}
+
+fn is_part_present(dir: str, part: Part) -> bool needs { UpdSys, std.mem.Arena } {
+    if !sha_ok(part.sha256) { return false }
+    match read_file_text(done_file(dir, part)) {
+        .Ok(text) => eq_ignore_ascii_case(text.trim(), part.sha256),
+        .Err(_) => false,
+    }
+}
+
+fn emit_parts_step(json_mode: bool, n: u64, total_steps: u64, text: str) needs { std.sys.Stdio } {
+    if json_mode {
+        println_out("{\"event\":\"step\",\"n\":$n,\"of\":$total_steps,\"text\":${jval_escape_str(text)}}")
+    } else {
+        eprintln_err("[$n/$total_steps] $text")
+    }
+}
+
+fn go_parts(args: PartsArgs) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let json_mode = args.json && !args.list
+    let release = load_medium_release(args.from.clone())?
+    let m = release.manifest
+
+    for part in m.parts {
+        check_part_name("name", part.name)?
+        check_part_name("category", part.category)?
+    }
+    for wanted_cat in args.categories {
+        let found = false
+        for p in m.parts {
+            if p.category == wanted_cat { found = true; break }
+        }
+        if !found {
+            let cats: Vec<str> = []
+            for p in m.parts { cats.push(p.category.clone()) }
+            return .Err(err_msg("the release has no part for the category $wanted_cat; its categories are: ${str_vec_join(cats, ", ")}"))
+        }
+    }
+    let wanted: Vec<Part> = []
+    for p in m.parts {
+        if args.categories.is_empty() || str_vec_contains(args.categories.clone(), p.category) {
+            wanted.push(p.clone())
+        }
+    }
+
+    let dir = path_join(path_join(cache_dir(), "parts"), "${m.serial}")
+
+    if args.list {
+        let arr: Vec<JVal> = []
+        for p in wanted {
+            arr.push(.Obj([
+                ("name", .Str(p.name.clone())),
+                ("category", .Str(p.category.clone())),
+                ("size", .Num("${p.size}")),
+                ("present", .Bool(is_part_present(dir, p))),
+            ]))
+        }
+        println_out(jval_to_string(.Obj([("parts", .Arr(move arr))])))
+        return .Ok(())
+    }
+
+    let total_steps = 1u64 + wanted.len()
+    emit_parts_step(json_mode, 1u64, total_steps, "Verified the release's signed manifest")
+    let recipe_cache = recipe_cache_dir()
+    create_dir_all(recipe_cache)?
+    create_dir_all(dir)?
+
+    let total_all_bytes = 0u64
+    for p in wanted { total_all_bytes += p.size }
+    let agg_done = 0u64
+
+    for i in 0..wanted.len() {
+        let part = wanted[i]
+        let n = i + 2u64
+        if is_part_present(dir, part.clone()) {
+            emit_parts_step(json_mode, n, total_steps, "The ${part.category} part is already unpacked")
+            agg_done += part.size
+            if json_mode {
+                println_out("{\"done\":$agg_done,\"event\":\"progress\",\"total\":$total_all_bytes}")
+            }
+            continue
+        }
+        emit_parts_step(json_mode, n, total_steps, "Fetching the ${part.category} part")
+        if !sha_ok(part.sha256) || part.url.is_empty() {
+            return .Err(err_msg("the manifest does not publish the part ${part.name} (no address or SHA-256 yet)"))
+        }
+        let want = ascii_lower(part.sha256)
+        let file_name = "${part.name}.tar.zst"
+        let stage_dir = path_join(recipe_cache, ".part-stage-${part.name}")
+        let _ = remove_dir_all(stage_dir)
+        create_dir_all(stage_dir)?
+
+        let res = match args.from.clone() {
+            .Some(from_dir) => {
+                let path = path_join(from_dir, file_name)
+                let st = match sys_stat(path) {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        let _ = remove_dir_all(stage_dir)
+                        return .Err(err_io("cannot read $path (the folder must hold $file_name)", e))
+                    },
+                }
+                if !st.is_file() || st.size != part.size {
+                    let _ = remove_dir_all(stage_dir)
+                    return .Err(err_msg("$path is ${st.size} bytes, the signed manifest says ${part.size}"))
+                }
+                // `unpack_tar_zst_file` verifies `raw.len() == part.size` and
+                // SHA-256 against `want` before decompressing or writing anything.
+                unpack_tar_zst_file(path, stage_dir, part.size, want)
+            },
+            .None => {
+                let prog = if json_mode {
+                    progress_json_offset(agg_done, total_all_bytes)
+                } else {
+                    progress_none()
+                }
+                if get_archive(dir, file_name, part_archive(part.clone()), release.plain_http, prog) is .Err(e) {
+                    let _ = remove_dir_all(stage_dir)
+                    return .Err(e)
+                }
+                let cached = path_join(dir, file_name)
+                let ures = unpack_tar_zst_file(cached, stage_dir, part.size, want)
+                if ures is .Ok(_) {
+                    let _ = remove_file_if_exists(cached)
+                }
+                ures
+            },
+        }
+        if res is .Err(e) {
+            let _ = remove_dir_all(stage_dir)
+            return .Err(e)
+        }
+        agg_done += part.size
+        if json_mode {
+            println_out("{\"done\":$agg_done,\"event\":\"progress\",\"total\":$total_all_bytes}")
+        }
+        let known: std.Set<str> = std.Set.new()
+        if merge_staged(stage_dir, recipe_cache, mut known) is .Err(me) {
+            let _ = remove_dir_all(stage_dir)
+            return .Err(me)
+        }
+        let _ = remove_dir_all(stage_dir)
+        let wb = std.bytes.of_str(want)
+        write_atomic(done_file(dir, part), wb.view_of(), 0o644u32)?
+    }
+
+    if json_mode {
+        println_out("{\"event\":\"done\",\"restart_needed\":false,\"serial\":${m.serial},\"version\":${jval_escape_str(m.version)}}")
+    } else {
+        eprintln_err("the parts of ${m.os} ${m.version} (serial ${m.serial}) are in $recipe_cache")
+    }
+    .Ok(())
+}
+
+// ---- Pure Blood tar.zst extraction ----
+
+pub fn zstd_decompress_verified(raw: [u8], label: str, max_out: u64) -> Result<Vec<u8>, UpdErr> {
+    let pos = 0u64
+    let n = raw.len()
+    while pos < n {
+        let (_info, frame_len) = std.compress.zstd.scan_frame(raw[pos..n]) catch {
+            _ => return .Err(err_msg("invalid or trailing bytes in zstd stream $label")),
+        }
+        if frame_len == 0u64 || frame_len > n - pos {
+            return .Err(err_msg("invalid zstd frame length in $label"))
+        }
+        pos += frame_len
+    }
+    let out = std.compress.zstd.decompress(raw, max_out) catch {
+        _ => return .Err(err_msg("failed to decompress $label")),
+    }
+    .Ok(out)
+}
+
+pub fn tar_cstr(bs: [u8]) -> str {
+    let end = bs.len()
+    for i in 0..bs.len() {
+        if bs[i] == 0u8 { end = i; break }
+    }
+    utf8_lossy(bs[0..end])
+}
+
+pub fn tar_parse_octal(bs: [u8]) -> Option<u64> {
+    let i = 0u64
+    let n = bs.len()
+    while i < n && (bs[i] == 32u8 || bs[i] == 0u8) { i += 1u64 }
+    if i >= n { return .Some(0u64) }
+    // Handle GNU base-256 binary encoding (high bit set)
+    if (bs[i] & 0x80u8) != 0u8 {
+        let v = 0u64
+        if n > i && (bs[i] & 0x40u8) != 0u8 { return .None } // negative
+        v = (bs[i] & 0x7Fu8).to_u64()
+        i += 1u64
+        while i < n {
+            if v > 72057594037927935u64 { return .None }
+            v = (v << 8u64) | bs[i].to_u64()
+            i += 1u64
+        }
+        return .Some(v)
+    }
+    let v = 0u64
+    while i < n && bs[i] != 0u8 && bs[i] != 32u8 {
+        let b = bs[i]
+        if b < 48u8 || b > 55u8 { return .None }
+        if v > 2305843009213693951u64 { return .None }
+        v = (v << 3u64) | (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(v)
+}
+
+pub fn tar_is_zero_block(blk: [u8]) -> bool {
+    for i in 0..blk.len() {
+        if blk[i] != 0u8 { return false }
+    }
+    true
+}
+
+pub fn tar_parse_pax_kv(data: [u8], path_in: Option<str>, link_in: Option<str>) -> (Option<str>, Option<str>) {
+    let path_out = path_in.clone()
+    let link_out = link_in.clone()
+    let pos = 0u64
+    let n = data.len()
+    while pos < n {
+        let sp = pos
+        while sp < n && data[sp] != 32u8 { sp += 1u64 }
+        if sp >= n { break }
+        let .Some(rec_len) = parse_u64_strict(utf8_lossy(data[pos..sp])) else { break }
+        if rec_len > n - pos || rec_len <= (sp - pos) + 1u64 { break }
+        let rec = data[(sp + 1u64)..(pos + rec_len)]
+        // Strip trailing newline
+        let rec_end = if !rec.is_empty() && rec[rec.len() - 1u64] == 10u8 { rec.len() - 1u64 } else { rec.len() }
+        let rec_s = utf8_lossy(rec[0..rec_end])
+        if split_once(rec_s, 61u8) is .Some((k, v)) {
+            if k == "path" { path_out = .Some(v) }
+            else if k == "linkpath" { link_out = .Some(v) }
+        }
+        pos += rec_len
+    }
+    (path_out, link_out)
+}
+
+pub fn clean_relative(raw: str) -> Option<str> {
+    if raw.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    for seg in split_by(raw, 47u8) {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { return .None }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() { return .None }
+    .Some(str_vec_join(parts, "/"))
+}
+
+fn link_stays_inside(at_rel: str, target: str) -> bool {
+    if target.starts_with("/") { return false }
+    let at_parts = split_by(at_rel, 47u8)
+    let depth = (at_parts.len().to_i64()) - 1i64
+    for seg in split_by(target, 47u8) {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { depth -= 1i64 }
+        else { depth += 1i64 }
+        if depth < 0i64 { return false }
+    }
+    true
+}
+
+fn make_dirs_nosym(root: str, rel: str, mut known: std.Set<str>) -> Result<str, UpdErr> needs { UpdSys, std.mem.Arena } {
+    if rel.is_empty() { return .Ok(root.clone()) }
+    let full = path_join(root, rel)
+    if std.Set.contains_str(known, full) { return .Ok(full) }
+    let cur = root.clone()
+    for seg in split_by(rel, 47u8) {
+        if seg.is_empty() || seg == "." { continue }
+        cur = path_join(cur, seg)
+        if std.Set.contains_str(known, cur) { continue }
+        match sys_lstat(cur) {
+            .Ok(st) if st.is_dir() => {
+                let _ = std.Set.insert(mut known, cur.clone())
+            },
+            .Ok(_) => return .Err(err_msg("$cur exists and is not a folder; the part would be written through it")),
+            .Err(e) if e == ENOENT => {
+                let .Some(ccs) = cstr_of(cur) else { return .Err(err_msg("invalid path '$cur'")) }
+                let rc = UpdSys.ru_mkdir(ccs, 0o755u32)
+                if rc < 0i32 { return .Err(err_io("creating $cur", -rc)) }
+                let _ = UpdSys.ru_chmod(ccs, 0o755u32)
+                let _ = std.Set.insert(mut known, cur.clone())
+            },
+            .Err(e) => return .Err(err_io("reading $cur", e)),
+        }
+    }
+    .Ok(cur)
+}
+
+fn unpack_tar_zst_file(archive_path: str, dest: str, expected_size: u64, want_sha256: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let raw = match read_file_bytes(archive_path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(err_io("opening $archive_path", e)),
+    }
+    if raw.len() != expected_size {
+        return .Err(err_msg("$archive_path is ${raw.len()} bytes, the signed manifest says $expected_size"))
+    }
+    let got = sha256_hex_slice(raw.view_of())
+    if got != want_sha256 {
+        return .Err(err_msg("$archive_path has SHA-256 $got, the signed manifest says $want_sha256"))
+    }
+    let tar_bytes = zstd_decompress_verified(raw.view_of(), archive_path, MAX_PART_DECOMPRESSED)?
+    create_dir_all(dest)?
+    let tv = tar_bytes.view_of()
+    let pos = 0u64
+    let n = tv.len()
+    let known: std.Set<str> = std.Set.new()
+    let pax_path: Option<str> = .None
+    let pax_link: Option<str> = .None
+    let gnu_path: Option<str> = .None
+    let gnu_link: Option<str> = .None
+
+    while pos + 512u64 <= n {
+        let hdr = tv[pos..(pos + 512u64)]
+        if tar_is_zero_block(hdr) { break }
+        let .Some(mode_u64) = tar_parse_octal(hdr[100..108]) else {
+            return .Err(err_msg("$archive_path has an invalid tar mode"))
+        }
+        let .Some(size) = tar_parse_octal(hdr[124..136]) else {
+            return .Err(err_msg("$archive_path has an invalid tar entry size"))
+        }
+        let typeflag = hdr[156]
+        let data_start = pos + 512u64
+        if size > n - data_start {
+            return .Err(err_msg("$archive_path ends inside a tar entry"))
+        }
+        let rem = size % 512u64
+        let pad = if rem == 0u64 { 0u64 } else { 512u64 - rem }
+        if pad > (n - data_start) - size {
+            return .Err(err_msg("$archive_path ends inside a tar entry"))
+        }
+        let data = tv[data_start..(data_start + size)]
+        pos = data_start + size + pad
+
+        // PAX extended header
+        if typeflag == 120u8 { // 'x'
+            let parsed = tar_parse_pax_kv(data, pax_path, pax_link)
+            pax_path = parsed.0
+            pax_link = parsed.1
+            continue
+        }
+        // PAX global header (ignored)
+        if typeflag == 103u8 { // 'g'
+            continue
+        }
+        // GNU long name / long link
+        if typeflag == 76u8 { // 'L'
+            gnu_path = .Some(tar_cstr(data))
+            continue
+        }
+        if typeflag == 75u8 { // 'K'
+            gnu_link = .Some(tar_cstr(data))
+            continue
+        }
+
+        let name_part = tar_cstr(hdr[0..100])
+        let prefix = if bytes_eq_str(hdr[257..262], "ustar") { tar_cstr(hdr[345..500]) } else { "".clone() }
+        let raw_path = match pax_path {
+            .Some(p) => p,
+            .None => match gnu_path {
+                .Some(p) => p,
+                .None => if prefix.is_empty() { name_part } else { "$prefix/$name_part" },
+            },
+        }
+        let raw_link = match pax_link {
+            .Some(l) => l,
+            .None => match gnu_link {
+                .Some(l) => l,
+                .None => tar_cstr(hdr[157..257]),
+            },
+        }
+        pax_path = .None
+        pax_link = .None
+        gnu_path = .None
+        gnu_link = .None
+
+        let is_dir = typeflag == 53u8 // '5'
+        let is_file = typeflag == 48u8 || typeflag == 0u8 // '0' or '\0'
+        let is_sym = typeflag == 50u8 // '2'
+
+        let rel = match clean_relative(raw_path) {
+            .Some(r) => r,
+            .None => {
+                if is_dir && !raw_path.starts_with("/") {
+                    let check_root = clean_relative(path_join(raw_path, "x"))
+                    if check_root is .Some(_) { continue }
+                }
+                return .Err(err_msg("$archive_path holds the path ${jval_escape_str(raw_path)}, which is absolute or leaves the cache folder; part archives hold paths relative to it"))
+            },
+        }
+        if is_dir {
+            let _ = make_dirs_nosym(dest, rel, mut known)?
+            continue
+        }
+        let parent_rel = match path_parent(rel) {
+            .Some(p) if p != "." => p,
+            _ => "".clone(),
+        }
+        let folder = make_dirs_nosym(dest, parent_rel, mut known)?
+        let target = path_join(folder, path_file_name(rel))
+        match sys_lstat(target) {
+            .Ok(st) if st.is_dir() => {
+                return .Err(err_msg("$target is a folder where $archive_path holds a file"))
+            },
+            .Ok(_) => remove_file_if_exists(target)?,
+            .Err(e) if e == ENOENT => (),
+            .Err(e) => return .Err(err_io("reading $target", e)),
+        }
+        if is_file {
+            let mode = (mode_u64.to_u32()) & 0o777u32
+            let .Some(tcs) = cstr_of(target) else { return .Err(err_msg("invalid path '$target'")) }
+            let fd = UpdSys.ru_open_write_create_new_nofollow(tcs, mode)
+            if fd < 0i32 { return .Err(err_io("creating $target", -fd)) }
+            let wr = UpdSys.ru_write_fd(fd, data, size)
+            let _ = UpdSys.ru_close(fd)
+            if wr < 0i64 { return .Err(err_io("unpacking $rel from $archive_path", (-wr).to_i32())) }
+        } else if is_sym {
+            if !link_stays_inside(rel, raw_link) {
+                return .Err(err_msg("$archive_path holds the link $rel -> $raw_link, which points outside the cache folder"))
+            }
+            let .Some(lcs) = cstr_of(raw_link) else { return .Err(err_msg("invalid symlink target")) }
+            let .Some(tcs) = cstr_of(target) else { return .Err(err_msg("invalid symlink path")) }
+            let rc = UpdSys.ru_symlink(lcs, tcs)
+            if rc < 0i32 { return .Err(err_io("creating $target", -rc)) }
+        } else {
+            return .Err(err_msg("$archive_path holds $rel of a kind part archives do not carry (files, folders and links only)"))
+        }
+    }
+    .Ok(())
+}
+
+fn merge_staged(stage_dir: str, dest: str, mut known: std.Set<str>) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let stack: Vec<str> = ["".clone()]
+    while !stack.is_empty() {
+        let rel_dir = stack[stack.len() - 1u64].clone()
+        let _ = stack.pop() catch { _ => break }
+        let src_dir = if rel_dir.is_empty() { stage_dir.clone() } else { path_join(stage_dir, rel_dir) }
+        let names = match sys_listdir(src_dir) {
+            .Ok(ns) => ns,
+            .Err(e) => return .Err(err_io("reading staged folder $src_dir", e)),
+        }
+        for name in names {
+            let rel = if rel_dir.is_empty() { name.clone() } else { path_join(rel_dir, name) }
+            let src_path = path_join(stage_dir, rel)
+            let st = match sys_lstat(src_path) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(err_io("stat $src_path", e)),
+            }
+            if st.is_dir() {
+                let _ = make_dirs_nosym(dest, rel, mut known)?
+                stack.push(rel)
+            } else {
+                let parent_rel = match path_parent(rel) {
+                    .Some(p) if p != "." => p,
+                    _ => "".clone(),
+                }
+                let folder = make_dirs_nosym(dest, parent_rel, mut known)?
+                let target = path_join(folder, path_file_name(rel))
+                match sys_lstat(target) {
+                    .Ok(mst) if mst.is_dir() => {
+                        return .Err(err_msg("$target is a folder where a part holds a file"))
+                    },
+                    .Ok(_) => remove_file_if_exists(target)?,
+                    .Err(e) if e == ENOENT => (),
+                    .Err(e) => return .Err(err_io("reading $target", e)),
+                }
+                let .Some(scs) = cstr_of(src_path) else { return .Err(err_msg("invalid path '$src_path'")) }
+                let .Some(tcs) = cstr_of(target) else { return .Err(err_msg("invalid path '$target'")) }
+                let rc = UpdSys.ru_rename(scs, tcs)
+                if rc < 0i32 { return .Err(err_io("moving $src_path to $target", -rc)) }
+            }
+        }
+    }
+    .Ok(())
+}

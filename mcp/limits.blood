@@ -120,9 +120,21 @@ fn limits_kept_openrc(name: str) -> Option<str> needs { McpSys, std.sys.Fs } {
     .None
 }
 
-fn limits_show_unit(unit: str) -> Result<std.Map<str, Vec<str>>, Failure> needs { McpSys } {
+const LIMITS_COMMANDS: Vec<str> = [
+    "ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost",
+    "ExecReload", "ExecStop", "ExecStopPost",
+]
+const LIMITS_GO_ALONG: Vec<str> = ["RequiredBy", "RequisiteOf", "BoundBy", "ConsistsOf"]
+const LIMITS_COME_ALONG: Vec<str> = [
+    "Requires", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure",
+]
+const LIMITS_AT_THE_END: Vec<str> = ["OnSuccess", "OnFailure"]
+const LIMITS_MOST_UNITS: u64 = 400u64
+
+fn limits_show_units(units: Vec<str>) -> Result<Vec<std.Map<str, Vec<str>>>, Failure> needs { McpSys } {
     let props = "Id,Names,Description,LoadState,ActiveState,UnitFileState,Transient,FragmentPath,DropInPaths,User,Group,SupplementaryGroups,AmbientCapabilities,Environment,EnvironmentFiles,WorkingDirectory,RootDirectory,RootImage,Conflicts,ConflictedBy,ExecCondition,ExecStartPre,ExecStart,ExecStartPost,ExecReload,ExecStop,ExecStopPost,RequiredBy,RequisiteOf,BoundBy,ConsistsOf,Requires,Wants,BindsTo,Upholds,Triggers,OnSuccess,OnFailure"
-    let cmd: Vec<str> = [ops_tool("systemctl"), "show", "--no-pager", "--property=$props", "--", unit.clone()]
+    let cmd: Vec<str> = [ops_tool("systemctl"), "show", "--no-pager", "--property=$props", "--"]
+    for u in units { cmd.push(u.clone()) }
     let dl = McpSys.rm_now_boottime_ms() + OPS_READ_LIMIT_SECS * 1000u64
     let out = match ops_exec(cmd, dl) {
         .Ok(o) => o,
@@ -131,15 +143,20 @@ fn limits_show_unit(unit: str) -> Result<std.Map<str, Vec<str>>, Failure> needs 
     if !exec_out_ok(out) {
         return .Err(ops_with_cmd(ops_failed("Nothing was changed: ${out.stderr.trim()}"), out.argv))
     }
-    let m: std.Map<str, Vec<str>> = std.Map.new()
-    for line in split_by(out.stdout, 10u8) {
-        if split_once(line, 61u8) is .Some((k, v)) {
-            let list = std.Map.get_cloned_str(m, k) ?? []
-            list.push(v)
-            std.Map.insert(mut m, k, move list)
+    let result: Vec<std.Map<str, Vec<str>>> = []
+    for block in split_by_str(out.stdout, "\n\n") {
+        if block.trim().is_empty() { continue }
+        let m: std.Map<str, Vec<str>> = std.Map.new()
+        for line in split_by(block, 10u8) {
+            if split_once(line, 61u8) is .Some((k, v)) {
+                let list = std.Map.get_cloned_str(m, k) ?? []
+                list.push(v)
+                std.Map.insert(mut m, k, move list)
+            }
         }
+        result.push(move m)
     }
-    .Ok(move m)
+    .Ok(move result)
 }
 
 fn limits_unit_one(m: std.Map<str, Vec<str>>, k: str) -> str {
@@ -149,7 +166,380 @@ fn limits_unit_one(m: std.Map<str, Vec<str>>, k: str) -> str {
     }
 }
 
-pub fn limits_service(action: str, unit: str, _caller_uid: u32) -> Result<LimitService, Failure> needs { McpSys, std.sys.Fs } {
+fn limits_unit_words(m: std.Map<str, Vec<str>>, keys: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        if std.Map.get_cloned_str(m, k) is .Some(xs) {
+            for line in xs {
+                for w in split_ws(line) {
+                    if !w.is_empty() { out.push(w.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn limits_unit_lines(m: std.Map<str, Vec<str>>, k: str) -> Vec<str> {
+    std.Map.get_cloned_str(m, k) ?? []
+}
+
+fn limits_unit_running(m: std.Map<str, Vec<str>>) -> bool {
+    let st = limits_unit_one(m, "ActiveState")
+    st == "active" || st == "activating" || st == "reloading"
+}
+
+fn limits_kept_or_fw(unit: str) -> Option<str> needs { McpSys } {
+    if firewalld_keeps(unit) {
+        return .Some("without it every port is open at once")
+    }
+    limits_kept(unit)
+}
+
+fn limits_is_path_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 47u8 || b == 46u8 || b == 95u8 || b == 45u8
+        || b == 43u8 || b == 64u8 || b == 37u8 || b == 126u8
+}
+
+fn limits_paths_in(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i = 0u64
+    let before: u8 = 32u8
+    while i < n {
+        let b = line.byte(i)
+        if b == 47u8 && !limits_is_path_byte(before) {
+            let end = i
+            while end < n && limits_is_path_byte(line.byte(end)) { end += 1u64 }
+            out.push(line[i..end].clone())
+            i = end
+            before = 47u8
+            continue
+        }
+        before = b
+        i += 1u64
+    }
+    out
+}
+
+fn limits_written_by_a_person(at: str, st: FileStat, owner: Option<u32>) -> Result<bool, str> needs { McpSys } {
+    let uid = st.uid
+    let in_dyn = uid >= 61184u32 && uid <= 65519u32
+    let is_owner = match owner { .Some(o) => o == uid, .None => false }
+    if uid >= 1000u32 && !in_dyn && !is_owner {
+        return .Err("$at belongs to a person")
+    }
+    if stat_is_symlink(st) || stat_is_chr(st) || stat_is_sock(st) || (st.mode & 0o022u64) == 0u64 {
+        return .Ok(false)
+    }
+    if stat_is_dir(st) && (st.mode & 0o1000u64) != 0u64 {
+        return .Ok(true)
+    }
+    .Err("others than root can write to $at")
+}
+
+fn limits_not_a_persons(raw_path: str, owner: Option<u32>) -> Result<(), str> needs { McpSys } {
+    let path = raw_path.clone()
+    for r in ["/proc/self/root", "/proc/thread-self/root"] {
+        if strip_prefix(path, r) is .Some(rest) {
+            path = if rest.starts_with("/") { rest } else { "/$rest" }
+            break
+        }
+    }
+    if path.starts_with("/proc/self") || path.starts_with("/proc/thread-self") {
+        return .Ok(())
+    }
+    let ahead: Vec<str> = []
+    if path.starts_with("/") { ahead.push("/") }
+    for part in split_by(path, 47u8) {
+        if !part.is_empty() && part != "." { ahead.push(part.clone()) }
+    }
+    let at = "/"
+    let idx = 0u64
+    let links = 0u64
+    let shared = false
+    while idx < ahead.len() {
+        let part = ahead[idx].clone()
+        idx += 1u64
+        if part == "/" {
+            at = "/"
+            continue
+        }
+        if part == ".." {
+            at = path_parent(at)
+            continue
+        }
+        at = if at == "/" { "/$part" } else { "$at/$part" }
+        let st = match lstat_path(at) {
+            .Ok(s) => s,
+            .Err(e) if e == ENOENT => {
+                if shared { return .Err("$at is not there, and anybody can make it") }
+                return .Ok(())
+            },
+            .Err(e) if e == EACCES => {
+                if euid() != 0u32 { return .Ok(()) }
+                return .Err("$at cannot be read (${errno_text(e)})")
+            },
+            .Err(e) => return .Err("$at cannot be read (${errno_text(e)})"),
+        }
+        shared = limits_written_by_a_person(at, st, owner)?
+        if stat_is_symlink(st) {
+            links += 1u64
+            if links > 40u64 {
+                return .Err("$path leads through too many links")
+            }
+            let target = match read_link_path(at) {
+                .Ok(t) => t,
+                .Err(e) => return .Err("$at cannot be read (${errno_text(e)})"),
+            }
+            at = path_parent(at)
+            let new_ahead: Vec<str> = []
+            if target.starts_with("/") { new_ahead.push("/") }
+            for tp in split_by(target, 47u8) {
+                if !tp.is_empty() && tp != "." { new_ahead.push(tp.clone()) }
+            }
+            let k = idx
+            while k < ahead.len() {
+                new_ahead.push(ahead[k].clone())
+                k += 1u64
+            }
+            ahead = move new_ahead
+            idx = 0u64
+        }
+    }
+    .Ok(())
+}
+
+fn limits_unit_has_plus_or_bang(text: str) -> bool {
+    for line in split_by(text, 10u8) {
+        if split_once(line, 61u8) is .Some((k, v)) {
+            if k.trim().starts_with("Exec") {
+                let vt = v.trim()
+                for i in 0..vt.len() {
+                    let b = vt.byte(i)
+                    if b == 43u8 || b == 33u8 { return true }
+                    if b != 64u8 && b != 45u8 && b != 58u8 && b != 124u8 { break }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn limits_runs_only_its_own(unit: std.Map<str, Vec<str>>, caller: u32) -> Result<(), (str, str)> needs { McpSys } {
+    let files = limits_unit_words(unit, ["FragmentPath", "DropInPaths"])
+    if files.is_empty() {
+        return .Err(("root's", "it has no unit file that could be looked at"))
+    }
+    for fp in files {
+        if root_alone(fp) is .Err(why) {
+            return .Err(("root's", why))
+        }
+    }
+    let more = false
+    for fp in files {
+        match ops_read_regular(fp) {
+            .Ok(bs) => {
+                if limits_unit_has_plus_or_bang(from_utf8_lossy(bs)) {
+                    more = true; break
+                }
+            },
+            .Err(_) => { more = true; break },
+        }
+    }
+    let runs_as = limits_unit_one(unit, "User")
+    let roots_rights = more || runs_as.is_empty() || runs_as == "root" || runs_as == "0"
+    let num_ok = true
+    let num_u = std.num.parse_u64(runs_as) catch { _ => { num_ok = false; 0u64 } }
+    let account: Option<u32> = if num_ok {
+        .Some(num_u.to_u32())
+    } else {
+        match account_named(runs_as) {
+            .Ok(.Some(acc)) => .Some(acc.uid),
+            _ => .None,
+        }
+    }
+    let group = limits_unit_one(unit, "Group")
+    let no_more = (group.is_empty() || group == runs_as)
+        && limits_unit_one(unit, "SupplementaryGroups").is_empty()
+        && limits_unit_one(unit, "AmbientCapabilities").is_empty()
+    if !roots_rights && account == .Some(caller) && no_more {
+        return .Ok(())
+    }
+    let (whose, owner): (str, Option<u32>) = if roots_rights {
+        ("root's", .None)
+    } else if account == .Some(caller) {
+        ("more than `$runs_as`'s", .None)
+    } else {
+        ("`$runs_as`'s", account)
+    }
+    let named: std.Set<str> = std.Set.new()
+    for cmd_k in LIMITS_COMMANDS {
+        for line in limits_unit_lines(unit, cmd_k) {
+            let clean_l = match split_once_str(line, " ; ignore_errors=") {
+                .Some((a, _)) => a,
+                .None => line,
+            }
+            for p in limits_paths_in(clean_l) { let _ = std.Set.insert(mut named, p.clone()) }
+        }
+    }
+    for prop in ["Environment", "EnvironmentFiles", "WorkingDirectory", "RootDirectory", "RootImage"] {
+        for line in limits_unit_lines(unit, prop) {
+            for p in limits_paths_in(line) { let _ = std.Set.insert(mut named, p.clone()) }
+        }
+    }
+    for p in named.items_view() {
+        if limits_not_a_persons(p, owner) is .Err(why) {
+            return .Err((whose, why))
+        }
+    }
+    .Ok(())
+}
+
+fn limits_not_the_callers(unit: std.Map<str, Vec<str>>, caller: u32) -> Result<(), str> needs { McpSys } {
+    let id = limits_unit_one(unit, "Id")
+    match limits_runs_only_its_own(unit, caller) {
+        .Ok(()) => .Ok(()),
+        .Err((whose, why)) => .Err("`$id` runs with $whose rights, and $why. Whoever can write there would decide what it does"),
+    }
+}
+
+fn limits_others(ids: Vec<str>, along: Vec<str>, starts: bool, action: str, caller: u32) -> Result<(), str> needs { McpSys } {
+    let asked = std.text.join(ids, "`, `")
+    let seen: std.Set<str> = std.Set.new()
+    let against: std.Set<str> = std.Set.new()
+    let at_the_end: std.Set<str> = std.Set.new()
+    let next: Vec<str> = []
+    for id in ids {
+        let _ = std.Set.insert(mut seen, id.clone())
+        next.push(id.clone())
+    }
+    while !next.is_empty() {
+        let round = next.clone()
+        next = []
+        let units = match limits_show_units(round) {
+            .Ok(us) => us,
+            .Err(f) => return .Err(f.text),
+        }
+        for unit in units {
+            let name = limits_unit_one(unit, "Id")
+            let is_service = name.ends_with(".service")
+            if !str_vec_contains(ids, name) {
+                let stays = limits_unit_running(unit) == starts && !(action == "enable" && is_service)
+                if stays || limits_unit_one(unit, "LoadState") != "loaded" {
+                    continue
+                }
+                if !starts {
+                    if limits_kept_or_fw(name) is .Some(why) {
+                        return .Err("`$name` would stop with `$asked`, and $why")
+                    }
+                }
+                if is_service && limits_kept_or_fw(name).is_none() {
+                    if limits_not_the_callers(unit, caller) is .Err(why) {
+                        return .Err("$why. `$name` goes along with `$asked`")
+                    }
+                }
+            }
+            if starts {
+                for each in limits_unit_words(unit, ["Conflicts", "ConflictedBy"]) {
+                    if limits_kept_or_fw(each).is_some() {
+                        let _ = std.Set.insert(mut against, each.clone())
+                    }
+                }
+            } else {
+                for each in limits_unit_words(unit, LIMITS_AT_THE_END) {
+                    let _ = std.Set.insert(mut at_the_end, each.clone())
+                }
+            }
+            for other in limits_unit_words(unit, along) {
+                if !std.Set.contains_str(seen, other) {
+                    let _ = std.Set.insert(mut seen, other.clone())
+                    next.push(other.clone())
+                }
+            }
+        }
+        if seen.len() > LIMITS_MOST_UNITS {
+            return .Err("more than $LIMITS_MOST_UNITS other units hang on `$asked`, which is more than this looks through")
+        }
+    }
+    if !at_the_end.is_empty() {
+        let ends: Vec<str> = []
+        for e in at_the_end.items_view() { ends.push(e.clone()) }
+        let end_units = match limits_show_units(ends.clone()) {
+            .Ok(us) => us,
+            .Err(f) => return .Err(f.text),
+        }
+        for unit in end_units {
+            let name = limits_unit_one(unit, "Id")
+            if limits_unit_one(unit, "LoadState") == "loaded" && name.ends_with(".service") && limits_kept_or_fw(name).is_none() {
+                if limits_not_the_callers(unit, caller) is .Err(why) {
+                    return .Err("$why. `$name` starts when `$asked` ends")
+                }
+            }
+        }
+        limits_others(ends, LIMITS_COME_ALONG, true, "start", caller)?
+    }
+    if !against.is_empty() {
+        let ags: Vec<str> = []
+        for a in against.items_view() { ags.push(a.clone()) }
+        let ag_units = match limits_show_units(ags) {
+            .Ok(us) => us,
+            .Err(f) => return .Err(f.text),
+        }
+        for unit in ag_units {
+            let name = limits_unit_one(unit, "Id")
+            if limits_unit_running(unit) {
+                if limits_kept_or_fw(name) is .Some(why) {
+                    return .Err("`$name` would stop when `$asked` starts, and $why")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn limits_also(unit: std.Map<str, Vec<str>>, action: str, caller: u32) -> Result<(), str> needs { McpSys } {
+    let along: Vec<str> = []
+    for path in limits_unit_words(unit, ["FragmentPath", "DropInPaths"]) {
+        let text = match ops_read_regular(path) {
+            .Ok(bs) => from_utf8_lossy(bs),
+            .Err(why) => return .Err("$path cannot be read ($why)"),
+        }
+        for line in split_by(text, 10u8) {
+            if split_once(line, 61u8) is .Some((k, v)) {
+                if k.trim() != "Also" { continue }
+                for each in split_ws(v) {
+                    if limits_kept(each) is .Some(why) {
+                        return .Err("`$each` goes with it, and $why")
+                    }
+                    if firewalld_keeps(each) {
+                        return .Err("`$each` goes with it")
+                    }
+                    if each.contains("@") || each.contains("%") {
+                        return .Err("`$each` goes with it, an instance of a template")
+                    }
+                    along.push(each.clone())
+                }
+            }
+        }
+    }
+    if action != "enable" || along.is_empty() { return .Ok(()) }
+    let units = match limits_show_units(along.clone()) {
+        .Ok(us) => us,
+        .Err(f) => return .Err(f.text),
+    }
+    for u in units {
+        let name = limits_unit_one(u, "Id")
+        if name.ends_with(".service") && limits_unit_one(u, "LoadState") == "loaded" {
+            if limits_not_the_callers(u, caller) is .Err(why) {
+                return .Err("$why. `$name` is enabled with it")
+            }
+        }
+    }
+    limits_others(along, LIMITS_COME_ALONG, true, action, caller)
+}
+
+pub fn limits_service(action: str, unit: str, caller_uid: u32) -> Result<LimitService, Failure> needs { McpSys, std.sys.Fs } {
     if detect_init() == .Openrc {
         let .Some(nm) = openrc_name_of(unit) else {
             return .Err(failure_new(.Refused, "Nothing was changed: `${chars_take(unit, 128u64)}` is no name of a service that a grant reaches."))
@@ -194,7 +584,11 @@ pub fn limits_service(action: str, unit: str, _caller_uid: u32) -> Result<LimitS
         }
     }
     let name = if unit.ends_with(".service") { unit.clone() } else { "$unit.service" }
-    let info = limits_show_unit(name)?
+    let found_list = limits_show_units([name.clone()])?
+    if found_list.is_empty() {
+        return .Err(ops_failed("Nothing was changed: systemd said nothing about `$name`."))
+    }
+    let info = found_list[0].clone()
     let load = limits_unit_one(info, "LoadState")
     if load == "not-found" {
         return .Err(ops_bad_request("There is no service `$name` here. `system` with `part` `services` lists them."))
@@ -206,8 +600,7 @@ pub fn limits_service(action: str, unit: str, _caller_uid: u32) -> Result<LimitS
         return .Err(failure_new(.Refused, "Nothing was changed: systemd could not read `$name` (it says `$load`). $term"))
     }
     let id = limits_unit_one(info, "Id")
-    let all_names: Vec<str> = [id.clone()]
-    for w in split_ws(limits_unit_one(info, "Names")) { all_names.push(w.clone()) }
+    let all_names = limits_unit_words(info, ["Id", "Names"])
     for each in all_names {
         if each.contains("@") {
             return .Err(failure_new(.Refused, "Nothing was changed: `$name` is `$each`, an instance of a template. $term"))
@@ -222,12 +615,23 @@ pub fn limits_service(action: str, unit: str, _caller_uid: u32) -> Result<LimitS
     if (action == "stop" || action == "disable") && firewalld_keeps(id) {
         return .Err(failure_new(.Refused, "Nothing was changed: without the firewall every port is open at once. `firewall` opens one of them. $term"))
     }
-    let frag = limits_unit_one(info, "FragmentPath")
-    if frag.is_empty() {
-        return .Err(failure_new(.Refused, "Nothing was changed: `$id` has no unit file that could be looked at. $term"))
+    if limits_not_the_callers(info, caller_uid) is .Err(why) {
+        return .Err(failure_new(.Refused, "Nothing was changed: $why. $term"))
     }
-    if root_alone(frag) is .Err(why) {
-        return .Err(failure_new(.Refused, "Nothing was changed: `$id` runs with root's rights, and $why. $term"))
+    if action == "start" || action == "restart" || action == "enable" {
+        if limits_others([id.clone()], LIMITS_COME_ALONG, true, action, caller_uid) is .Err(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: $why. $term"))
+        }
+    }
+    if action == "stop" || action == "restart" {
+        if limits_others([id.clone()], LIMITS_GO_ALONG, false, action, caller_uid) is .Err(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: $why. $term"))
+        }
+    }
+    if action == "enable" || action == "disable" {
+        if limits_also(info, action, caller_uid) is .Err(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: $why. $term"))
+        }
     }
     .Ok(LimitService {
         unit: id,

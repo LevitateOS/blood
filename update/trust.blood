@@ -1,0 +1,810 @@
+/// Which signatures count: release keys with their roles, the list of withdrawn keys,
+/// and how fresh the channel is.
+/// Ported from tools/recupdate/src/trust.rs.
+///
+/// SECURITY CAVEAT: Blood `v0.0.25` is pre-alpha and its `std.crypto`
+/// (Ed25519 verify, SHA-256) is UNAUDITED. Do NOT trust this port in
+/// production until `std.crypto` has been independently audited.
+namespace update
+
+pub const REVOCATION_FILE: str = "revoked.json"
+pub const DEFAULT_REVOCATION_URL: str = "https://raw.githubusercontent.com/LevitateOS/releases/main/channels/revoked.json"
+const REMEMBERED: str = "revoked.signed"
+const CHANNEL_SEEN: str = "channel-seen.json"
+const NO_ROOT_KEY: str = "this system has no root key, so it cannot refuse a withdrawn release key"
+const CLOCK_SLACK_SECS: i64 = 86400i64
+
+/// Where the user reads what a stale channel means and how to check the current release.
+pub fn channel_help_url() -> str needs { UpdSys, std.mem.Arena } {
+    let site = match os_release() {
+        .Ok(os) if os.id == "emberos" => "/ember",
+        .Ok(os) if os.id == "acornos" => "/acorn",
+        _ => "",
+    }
+    "https://levitateos.org$site/security/channel"
+}
+
+// ------------------------------------------------------------------ overrides
+
+pub fn set_overrides(skip_revocation_check: bool, trust_revoked_key: Option<str>) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let env_skip = match get_env("RECUPDATE_SKIP_REVOCATION_CHECK") {
+        .Some(v) => !v.is_empty() && v != "0",
+        .None => false,
+    }
+    let env_trust: Option<str> = match get_env("RECUPDATE_TRUST_REVOKED_KEY") {
+        .Some(v) if !v.is_empty() => Option.Some(v),
+        _ => Option.None,
+    }
+    let skip_val = if skip_revocation_check || env_skip { 1i32 } else { 0i32 }
+    let trust_str = match trust_revoked_key {
+        .Some(s) => s,
+        .None => env_trust ?? "".clone(),
+    }
+    let .Some(cs) = cstr_of(trust_str) else {
+        return .Err(err_msg("--trust-revoked-key / RECUPDATE_TRUST_REVOKED_KEY contains an invalid NUL byte"))
+    }
+    UpdSys.ru_set_overrides(skip_val, cs)
+    .Ok(())
+}
+
+pub fn skips_revocation_check() -> bool needs { UpdSys } {
+    UpdSys.ru_get_skip_revocation() != 0i32
+}
+
+pub fn trust_revoked_key_override() -> Option<str> needs { UpdSys } {
+    let slot = UpdSys.ru_get_trust_revoked_key()
+    if slot < 0i32 { return .None }
+    let s = read_dyn_buf_lossy(slot)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+// ------------------------------------------------------------------ keys
+
+pub struct TrustedKey {
+    name: str,
+    root: bool,
+    raw: [u8; 32],
+}
+
+fn key_verifies(k: TrustedKey, bytes: [u8], sig: [u8]) -> bool {
+    std.crypto.ed25519_verify_bytes(k.raw, bytes, sig) is .Valid
+}
+
+pub fn keys_dir() -> str needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    env_source("RECUPDATE_KEYS_DIR") ?? DEFAULT_KEYS_DIR.clone()
+}
+
+fn decode_b64_text(bytes: [u8]) -> Result<Vec<u8>, UpdErr> {
+    let .Some(text) = str_from_bytes_utf8(bytes) else {
+        return .Err(err_msg("not text"))
+    }
+    let tb = std.bytes.of_str(text.trim())
+    match base64_decode_strict(tb.view_of()) {
+        .Some(raw) => .Ok(raw),
+        .None => .Err(err_msg("not valid base64")),
+    }
+}
+
+/// Every `*.pub` of the key folder, sorted by name; none is an error.
+pub fn keys() -> Result<Vec<TrustedKey>, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let dir = keys_dir()
+    let entries = match sys_listdir(dir) {
+        .Ok(ns) => ns,
+        .Err(e) => return .Err(err_io("cannot read the key folder $dir", e)),
+    }
+    let names: Vec<str> = []
+    for name in entries {
+        if name.ends_with(".pub") && name != ".pub" {
+            names.push(name.clone())
+        }
+    }
+    str_vec_sort(mut names)
+    let out: Vec<TrustedKey> = []
+    for name in names {
+        let path = path_join(dir, name)
+        let raw_bytes = match read_file_bytes(path) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(err_mark_key_fault(err_io("key $path", e))),
+        }
+        let decoded = match decode_b64_text(raw_bytes.view_of()) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(err_mark_key_fault(err_wrap(e, "key $path"))),
+        }
+        if decoded.len() != 32u64 {
+            return .Err(err_mark_key_fault(err_msg("key $path is not 32 bytes")))
+        }
+        let raw: [u8; 32] = [0u8; 32]
+        for j in 0..32u64 { raw[j] = decoded[j] }
+        let stem = strip_suffix(name, ".pub") ?? name.clone()
+        out.push(TrustedKey {
+            root: stem.ends_with(".root"),
+            name: stem,
+            raw,
+        })
+    }
+    if out.is_empty() {
+        return .Err(err_msg("no release key (*.pub) in $dir; refusing to trust any release"))
+    }
+    .Ok(out)
+}
+
+/// The lines of a `.sig` file, each a 64-byte signature. Lines that are not one are skipped;
+/// none at all is an error.
+fn signature_lines(sig_text: [u8], sig_what: str) -> Result<Vec<Vec<u8>>, UpdErr> {
+    let .Some(text) = str_from_bytes_utf8(sig_text) else {
+        return .Err(err_msg("signature $sig_what is not text"))
+    }
+    let lines: Vec<Vec<u8>> = []
+    let bad: Option<str> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let lb = std.bytes.of_str(line)
+        match base64_decode_strict(lb.view_of()) {
+            .Some(raw) => {
+                if raw.len() == 64u64 {
+                    lines.push(move raw)
+                } else {
+                    bad = .Some("is not 64 bytes".clone())
+                }
+            },
+            .None => {
+                bad = .Some("is not valid base64".clone())
+            },
+        }
+    }
+    if lines.is_empty() {
+        let reason = bad ?? "is empty".clone()
+        return .Err(err_msg("signature $sig_what $reason"))
+    }
+    .Ok(lines)
+}
+
+// ------------------------------------------------------------------ revocation
+
+struct RevokedEntry {
+    name: str,
+    key: str,
+    reason: str,
+}
+
+struct RevocationFile {
+    kind: str,
+    schema: u32,
+    serial: u64,
+    date: str,
+    revoked: Vec<RevokedEntry>,
+}
+
+fn parse_revocation_file(bytes: [u8], what: str) -> Result<RevocationFile, UpdErr> {
+    let .Some(doc) = jval_parse_bytes(bytes) else {
+        return .Err(err_msg("$what is not a list of withdrawn keys"))
+    }
+    let .Some(kind) = jval_get_str(doc.clone(), "kind") else {
+        return .Err(err_msg("$what is not a list of withdrawn keys"))
+    }
+    let .Some(schema) = jval_get_u32(doc.clone(), "schema") else {
+        return .Err(err_msg("$what is not a list of withdrawn keys"))
+    }
+    let .Some(serial) = jval_get_u64(doc.clone(), "serial") else {
+        return .Err(err_msg("$what is not a list of withdrawn keys"))
+    }
+    let .Ok(date) = jval_req_or_default_str(doc.clone(), "date") else {
+        return .Err(err_msg("$what is not a list of withdrawn keys"))
+    }
+    let revoked: Vec<RevokedEntry> = []
+    if jval_get(doc, "revoked") is .Some(rv) {
+        let .Some(arr) = jval_as_arr(rv) else {
+            return .Err(err_msg("$what is not a list of withdrawn keys"))
+        }
+        for item in arr {
+            let .Some(nm) = jval_get_str(item.clone(), "name") else {
+                return .Err(err_msg("$what is not a list of withdrawn keys"))
+            }
+            let .Some(ky) = jval_get_str(item.clone(), "key") else {
+                return .Err(err_msg("$what is not a list of withdrawn keys"))
+            }
+            let .Ok(rsn) = jval_req_or_default_str(item, "reason") else {
+                return .Err(err_msg("$what is not a list of withdrawn keys"))
+            }
+            revoked.push(RevokedEntry { name: nm, key: ky, reason: rsn })
+        }
+    }
+    .Ok(RevocationFile { kind, schema, serial, date, revoked })
+}
+
+pub struct Withdrawn {
+    name: str,
+    raw: [u8; 32],
+    reason: str,
+    date: str,
+}
+
+@derive(Copy, Eq)
+pub enum Need {
+    Required,
+    BestEffort,
+    Offline,
+}
+
+pub struct Trust {
+    keys: Vec<TrustedKey>,
+    withdrawn: Vec<Withdrawn>,
+    checked: bool,
+    unchecked_reason: Option<str>,
+    list_date: str,
+    notes: Vec<str>,
+}
+
+fn has_root_key(ks: Vec<TrustedKey>) -> bool {
+    for k in ks {
+        if k.root { return true }
+    }
+    false
+}
+
+fn raw32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn trust_revocations(t: Trust) -> str {
+    if !t.checked {
+        "unchecked".clone()
+    } else if has_root_key(t.keys.clone()) {
+        "checked".clone()
+    } else {
+        "no-root-key".clone()
+    }
+}
+
+fn trust_find_withdrawn(t: Trust, key: TrustedKey) -> Option<Withdrawn> {
+    for w in t.withdrawn {
+        if raw32_eq(w.raw, key.raw) { return .Some(w.clone()) }
+    }
+    .None
+}
+
+pub fn trust_is_withdrawn(t: Trust, name: str) -> bool {
+    for w in t.withdrawn {
+        if w.name == name { return true }
+    }
+    for k in t.keys {
+        if k.name == name {
+            if trust_find_withdrawn(t.clone(), k) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+pub fn trust_list_line(t: Trust) -> str {
+    if trust_revocations(t.clone()) == "no-root-key" {
+        return NO_ROOT_KEY.clone()
+    }
+    "checked against the list of withdrawn release keys dated ${t.list_date}"
+}
+
+pub fn trust_verify(t: Trust, bytes: [u8], sig_text: [u8], what: str, sig_what: str) -> Result<str, UpdErr> needs { UpdSys, std.sys.Stdio } {
+    let lines = signature_lines(sig_text, sig_what)?
+    let trusted_override = trust_revoked_key_override()
+    let revoked_hit: Option<Withdrawn> = .None
+    for sig in lines {
+        for key in t.keys {
+            if !key_verifies(key.clone(), bytes, sig.view_of()) {
+                continue
+            }
+            match trust_find_withdrawn(t.clone(), key.clone()) {
+                .None => return .Ok(key.name.clone()),
+                .Some(w) => {
+                    if trusted_override is .Some(ov) {
+                        if ov == key.name {
+                            eprintln_err("update: warning: $what is signed by the withdrawn release key ${key.name} (withdrawn on ${w.date}: ${w.reason}); accepted because of --trust-revoked-key ${key.name}")
+                            return .Ok(key.name.clone())
+                        }
+                    }
+                    revoked_hit = .Some(w)
+                },
+            }
+        }
+    }
+    if revoked_hit is .Some(w) {
+        let reason_txt = if w.reason.is_empty() { "no reason given".clone() } else { w.reason.clone() }
+        return .Err(err_msg("$what is signed by the release key ${w.name}, which was withdrawn on ${w.date} ($reason_txt). Download a current ISO, or run `update fetch` again to get the re-signed release. If you are sure this file is genuine, pass --trust-revoked-key ${w.name} (or set RECUPDATE_TRUST_REVOKED_KEY=${w.name})."))
+    }
+    .Err(err_no_key_fits(what))
+}
+
+pub fn revocation_url() -> str needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    env_source("RECUPDATE_REVOCATION_URL") ?? DEFAULT_REVOCATION_URL.clone()
+}
+
+fn verify_list(ks: Vec<TrustedKey>, bytes: [u8], sig: [u8], what: str) -> Result<RevocationFile, UpdErr> {
+    let lines = signature_lines(sig, "$what.sig")?
+    let by_root = false
+    for s in lines {
+        for k in ks {
+            if k.root && key_verifies(k.clone(), bytes, s.view_of()) {
+                by_root = true
+                break
+            }
+        }
+        if by_root { break }
+    }
+    if !by_root {
+        let by_release = false
+        for s in lines {
+            for k in ks {
+                if !k.root && key_verifies(k.clone(), bytes, s.view_of()) {
+                    by_release = true
+                    break
+                }
+            }
+            if by_release { break }
+        }
+        if by_release {
+            return .Err(err_msg("$what is signed by a release key, and only a root key may sign the list of withdrawn keys"))
+        }
+        return .Err(err_msg("the signature of $what matches no root key"))
+    }
+    let list = parse_revocation_file(bytes, what)?
+    if list.schema != 1u32 {
+        return .Err(err_msg("$what has schema ${list.schema}, this update understands schema 1"))
+    }
+    if list.kind != "revoked" {
+        return .Err(err_msg("$what is not a list of withdrawn keys (its kind is ${jval_escape_str(list.kind)}, not \"revoked\"); a release manifest is not a revocation list"))
+    }
+    .Ok(list)
+}
+
+fn read_pair(dir: str) -> Result<Option<(Vec<u8>, Vec<u8>)>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let path = path_join(dir, REVOCATION_FILE)
+    let bytes = match read_file_bytes(path) {
+        .Ok(b) => b.clone(),
+        .Err(e) if e == ENOENT => return .Ok(.None),
+        .Err(e) => return .Err(err_io("reading $path", e)),
+    }
+    let sig_path = path_join(dir, "$REVOCATION_FILE.sig")
+    let sig = match read_file_bytes(sig_path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_io("reading $sig_path", e)),
+    }
+    .Ok(.Some((move bytes, move sig)))
+}
+
+fn read_remembered(path: str) -> Result<Option<(Vec<u8>, Vec<u8>)>, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let bytes = match read_file_bytes(path) {
+        .Ok(b) => b.clone(),
+        .Err(e) if e == ENOENT => return .Ok(.None),
+        .Err(e) => return .Err(err_io("reading $path", e)),
+    }
+    let v = bytes.view_of()
+    let found = false
+    let split_at = 0u64
+    if v.len() >= 2u64 {
+        for i in 0..(v.len() - 1u64) {
+            if v[i] == 10u8 && v[i + 1u64] == 10u8 {
+                split_at = i
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        return .Err(err_msg("$path holds no signature and list"))
+    }
+    let sig_b = std.bytes.Bytes.with_capacity(split_at + 2u64)
+    sig_b.push_bytes(v[0..(split_at + 2u64)])
+    let list_b = std.bytes.Bytes.with_capacity(v.len() - (split_at + 2u64))
+    list_b.push_bytes(v[(split_at + 2u64)..v.len()])
+    .Ok(.Some((std.bytes.Bytes.into_vec(move list_b), std.bytes.Bytes.into_vec(move sig_b))))
+}
+
+fn remember(path: str, list: [u8], sig: [u8]) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let both = std.bytes.Bytes.new()
+    let start = 0u64
+    for i in 0..sig.len() {
+        if sig[i] == 10u8 {
+            let line = utf8_lossy(sig[start..i])
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                both.push_bytes(std.bytes.of_str(trimmed).view_of())
+                both.push_byte(10u8)
+            }
+            start = i + 1u64
+        }
+    }
+    if start < sig.len() {
+        let line = utf8_lossy(sig[start..sig.len()])
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            both.push_bytes(std.bytes.of_str(trimmed).view_of())
+            both.push_byte(10u8)
+        }
+    }
+    both.push_byte(10u8)
+    both.push_bytes(list)
+    write_atomic(path, both.view_of(), 0o644u32)
+}
+
+fn download_revocation_pair(url: str) -> Result<(Vec<u8>, Vec<u8>), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let bytes = get_bounded(url, CHANNEL_FILE_LIMIT)?
+    let sig = get_bounded("$url.sig", CHANNEL_FILE_LIMIT)?
+    .Ok((move bytes, move sig))
+}
+
+pub fn load_trust(need: Need) -> Result<Trust, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let ks = keys()?
+    let notes: Vec<str> = []
+    let lists: Vec<RevocationFile> = []
+
+    let dir = keys_dir()
+    let floor: Option<RevocationFile> = match read_pair(dir) {
+        .Ok(.Some((bytes, sig))) => {
+            let list_path = path_join(dir, REVOCATION_FILE)
+            match verify_list(ks.clone(), bytes.view_of(), sig.view_of(), list_path) {
+                .Ok(lf) => .Some(lf),
+                .Err(e) => return .Err(err_mark_key_fault(e)),
+            }
+        },
+        .Ok(.None) => .None,
+        .Err(e) => return .Err(err_mark_key_fault(e)),
+    }
+
+    let remembered_path = path_join(state_dir(), REMEMBERED)
+    let remembered: Option<RevocationFile> = match read_remembered(remembered_path) {
+        .Ok(.Some((bytes, sig))) => match verify_list(ks.clone(), bytes.view_of(), sig.view_of(), remembered_path) {
+            .Ok(lf) => .Some(lf),
+            .Err(e) => {
+                notes.push("ignored the remembered list: ${e.msg}")
+                .None
+            },
+        },
+        .Ok(.None) => .None,
+        .Err(e) => {
+            notes.push("ignored the remembered list: ${e.msg}")
+            .None
+        },
+    }
+
+    let checked = false
+    let unchecked_reason: Option<str> = .None
+    if need == .Offline {
+        unchecked_reason = .Some("not checked online on this path".clone())
+    } else if !has_root_key(ks.clone()) {
+        checked = true
+        notes.push(NO_ROOT_KEY.clone())
+    } else {
+        let url = revocation_url()
+        let fetched = download_revocation_pair(url)
+        // Retry once if the pair didn't verify (stale CDN edge during publish).
+        if fetched is .Ok((fb, fs)) {
+            if verify_list(ks.clone(), fb.view_of(), fs.view_of(), url) is .Err(_) {
+                fetched = download_revocation_pair(url)
+            }
+        }
+        match fetched {
+            .Ok((bytes, sig)) => match verify_list(ks.clone(), bytes.view_of(), sig.view_of(), url) {
+                .Ok(list) => {
+                    let known = match remembered {
+                        .Some(r) => r.serial,
+                        .None => 0u64,
+                    }
+                    if remembered is .Some(_) && list.serial < known {
+                        let reason = "$url has serial ${list.serial}, lower than the list this computer accepted before (serial $known); it was ignored"
+                        notes.push(reason.clone())
+                        unchecked_reason = .Some(reason)
+                    } else {
+                        if (remembered is .None) || list.serial > known {
+                            if remember(remembered_path, bytes.view_of(), sig.view_of()) is .Err(se) {
+                                notes.push("the fetched list was not remembered: ${se.msg}")
+                            }
+                        }
+                        checked = true
+                        lists.push(move list)
+                    }
+                },
+                .Err(e) => {
+                    let reason = "${e.msg} (a list published in the last few minutes can cause this, so try again shortly)"
+                    notes.push("ignored the published list: $reason")
+                    unchecked_reason = .Some(reason)
+                },
+            },
+            .Err(e) => {
+                let not_found = match net_error(e.clone()) {
+                    .Some(ne) => ne.is_status && ne.code == 404u16,
+                    .None => false,
+                }
+                if not_found {
+                    unchecked_reason = .Some("$url is missing (HTTP 404), but this base carries a root key, so the published list must exist")
+                } else {
+                    unchecked_reason = .Some(e.msg.clone())
+                }
+            },
+        }
+    }
+    if floor is .Some(fl) { lists.push(move fl) }
+    if remembered is .Some(rl) { lists.push(move rl) }
+
+    // Union of withdrawn entries; root keys are never withdrawn by a list.
+    let withdrawn: Vec<Withdrawn> = []
+    for list in lists {
+        for entry in list.revoked {
+            let decoded = match decode_b64_text(std.bytes.of_str(entry.key).view_of()) {
+                .Ok(d) => d,
+                .Err(_) => {
+                    notes.push("ignored the entry ${entry.name} of a list: its key is not a 32-byte key")
+                    continue
+                },
+            }
+            if decoded.len() != 32u64 {
+                notes.push("ignored the entry ${entry.name} of a list: its key is not a 32-byte key")
+                continue
+            }
+            let raw: [u8; 32] = [0u8; 32]
+            for j in 0..32u64 { raw[j] = decoded[j] }
+            let is_root = entry.name.ends_with(".root")
+            if !is_root {
+                for k in ks {
+                    if k.root && raw32_eq(k.raw, raw) {
+                        is_root = true
+                        break
+                    }
+                }
+            }
+            if is_root {
+                notes.push("ignored the entry ${entry.name}: a root key is changed only through a release")
+                continue
+            }
+            let dup = false
+            for w in withdrawn {
+                if raw32_eq(w.raw, raw) { dup = true; break }
+            }
+            if !dup {
+                let dtxt = if list.date.is_empty() { "an undated list".clone() } else { list.date.clone() }
+                withdrawn.push(Withdrawn {
+                    name: entry.name.clone(),
+                    raw,
+                    reason: entry.reason.clone(),
+                    date: dtxt,
+                })
+            }
+        }
+    }
+
+    let list_date = "none (no list known)".clone()
+    let has_max = false
+    let max_serial = 0u64
+    for list in lists {
+        if !has_max || list.serial >= max_serial {
+            has_max = true
+            max_serial = list.serial
+            list_date = if list.date.is_empty() { "serial ${list.serial}" } else { list.date.clone() }
+        }
+    }
+
+    let trust = Trust {
+        keys: ks,
+        withdrawn,
+        checked,
+        unchecked_reason,
+        list_date,
+        notes,
+    }
+    if need == .Required && !trust.checked {
+        let reason = trust.unchecked_reason ?? "".clone()
+        if skips_revocation_check() {
+            eprintln_err("update: warning: could not check the list of withdrawn release keys ($reason); going on with the list this computer last saw (${trust.list_date}) because of the override")
+        } else {
+            return .Err(err_msg("could not check the list of withdrawn release keys ($reason); connect to the network and run this again, or pass --skip-revocation-check (or set RECUPDATE_SKIP_REVOCATION_CHECK=1) to go on with the list this computer last saw (${trust.list_date})"))
+        }
+    }
+    .Ok(trust)
+}
+
+// ------------------------------------------------------------------ freshness
+
+pub struct ChannelInfo {
+    name: Option<str>,
+    issued: str,
+    expires: str,
+}
+
+pub struct Stale {
+    reason: str,
+    since: Option<str>,
+    message: str,
+}
+
+pub struct Freshness {
+    issued: Option<str>,
+    expires: Option<str>,
+    signer: str,
+    stale: Option<Stale>,
+}
+
+pub fn freshness_to_json(f: Freshness) -> JVal {
+    let stale_j: JVal = match f.stale {
+        .Some(s) => .Obj([
+            ("reason", .Str(s.reason.clone())),
+            ("since", jval_opt_str(s.since)),
+            ("message", .Str(s.message.clone())),
+        ]),
+        .None => .Null,
+    }
+    .Obj([
+        ("issued", jval_opt_str(f.issued)),
+        ("expires", jval_opt_str(f.expires)),
+        ("signer", .Str(f.signer.clone())),
+        ("stale", stale_j),
+    ])
+}
+
+fn stale_message(reason: str, issued: Option<i64>, expires: Option<i64>, expired: bool) -> str needs { UpdSys, std.mem.Arena } {
+    let help = channel_help_url()
+    let tail = "Newer releases may be hidden from this computer. If this computer's clock is wrong, fix it first. Otherwise see $help for the current release and how to check it."
+    if expired {
+        if issued is .Some(i_s) && expires is .Some(e_s) {
+            return "The update channel was last signed on ${human_date(i_s)} and expired on ${human_date(e_s)}. $tail"
+        }
+    }
+    "The update channel may be out of date: $reason. $tail"
+}
+
+/// Mark the `channel` of a kept report as out of date once its expiry date has passed.
+pub fn mark_expired(channel_in: JVal) -> JVal needs { UpdSys, std.mem.Arena } {
+    if !(channel_in is .Obj(_)) { return channel_in.clone() }
+    match jval_get(channel_in.clone(), "stale") {
+        .Some(.Null) | .None => (),
+        _ => return channel_in.clone(),
+    }
+    let issued_opt: Option<i64> = match jval_get_str(channel_in.clone(), "issued") {
+        .Some(s) => parse_rfc3339(s),
+        .None => Option.None,
+    }
+    let expires_str_opt = jval_get_str(channel_in.clone(), "expires")
+    let expires_opt: Option<i64> = match expires_str_opt {
+        .Some(s) => parse_rfc3339(s),
+        .None => Option.None,
+    }
+    let .Some(issued) = issued_opt else { return channel_in.clone() }
+    let .Some(expires) = expires_opt else { return channel_in.clone() }
+    if now_secs() <= expires { return channel_in.clone() }
+    let es = expires_str_opt ?? "".clone()
+    let reason = "the channel expired on $es"
+    let stale_obj: JVal = .Obj([
+        ("message", .Str(stale_message(reason, .Some(issued), .Some(expires), true))),
+        ("reason", .Str(reason)),
+        ("since", .Str(es)),
+    ])
+    jval_set(channel_in, "stale", stale_obj)
+}
+
+fn seen_path() -> str needs { UpdSys, std.mem.Arena } {
+    path_join(state_dir(), CHANNEL_SEEN)
+}
+
+pub fn freshness(os: str, channel: Option<ChannelInfo>, signer: str, trust: Trust) -> Freshness needs { UpdSys, std.mem.Arena } {
+    let now = now_secs()
+    let issued_out: Option<str> = match channel {
+        .Some(c) if !c.issued.is_empty() => .Some(c.issued.clone()),
+        _ => .None,
+    }
+    let expires_out: Option<str> = match channel {
+        .Some(c) if !c.expires.is_empty() => .Some(c.expires.clone()),
+        _ => .None,
+    }
+    let .Some(ch) = channel else {
+        let reason = "the channel carries no expiry date".clone()
+        return Freshness {
+            issued: issued_out,
+            expires: expires_out,
+            signer: signer.clone(),
+            stale: .Some(Stale {
+                message: stale_message(reason, .None, .None, false),
+                reason,
+                since: .None,
+            }),
+        }
+    }
+    let issued_opt = parse_rfc3339(ch.issued)
+    let expires_opt = parse_rfc3339(ch.expires)
+    if issued_opt is .None || expires_opt is .None {
+        let reason = "the channel's dates cannot be read (issued ${jval_escape_str(ch.issued)}, expires ${jval_escape_str(ch.expires)})"
+        return Freshness {
+            issued: issued_out,
+            expires: expires_out,
+            signer: signer.clone(),
+            stale: .Some(Stale {
+                message: stale_message(reason, .None, .None, false),
+                reason,
+                since: .None,
+            }),
+        }
+    }
+    let issued = issued_opt ?? 0i64
+    let expires = expires_opt ?? 0i64
+
+    let sp = seen_path()
+    let seen: JVal = match read_file_bytes(sp) {
+        .Ok(b) => match jval_parse_bytes(b.view_of()) {
+            .Some(v) if jval_is_obj(v.clone()) => v,
+            _ => .Obj([]),
+        },
+        .Err(_) => .Obj([]),
+    }
+    // Drop remembered value if its signer is withdrawn now.
+    if jval_get(seen.clone(), os) is .Some(entry) {
+        if jval_get_str(entry, "signer") is .Some(old_signer) {
+            if trust_is_withdrawn(trust, old_signer) {
+                seen = jval_remove(seen, os)
+            }
+        }
+    }
+    let seen_issued: Option<str> = match jval_get(seen.clone(), os) {
+        .Some(entry) => jval_get_str(entry, "issued"),
+        .None => .None,
+    }
+    let seen_secs: Option<i64> = match seen_issued {
+        .Some(si) => parse_rfc3339(si),
+        .None => .None,
+    }
+
+    if issued > now + CLOCK_SLACK_SECS {
+        let reason = "the channel claims to be issued on ${ch.issued}, after this computer's clock"
+        return Freshness {
+            issued: issued_out,
+            expires: expires_out,
+            signer: signer.clone(),
+            stale: .Some(Stale {
+                message: stale_message(reason, .Some(issued), .Some(expires), false),
+                reason,
+                since: .Some(ch.issued.clone()),
+            }),
+        }
+    }
+    let stale_out: Option<Stale> = .None
+    let is_older = match seen_secs {
+        .Some(s) => issued < s,
+        .None => false,
+    }
+    if is_older {
+        let si = seen_issued ?? "".clone()
+        let reason = "this computer saw a newer channel, issued $si"
+        stale_out = .Some(Stale {
+            message: stale_message(reason, .Some(issued), .Some(expires), false),
+            reason,
+            since: .Some(si),
+        })
+    } else {
+        let should_save = match seen_secs {
+            .Some(s) => issued > s,
+            .None => true,
+        }
+        if should_save {
+            let entry: JVal = .Obj([
+                ("issued", .Str(ch.issued.clone())),
+                ("signer", .Str(signer.clone())),
+            ])
+            seen = jval_set(seen, os, entry)
+            let text = "${jval_to_string(seen)}\n"
+            let tb = std.bytes.of_str(text)
+            let _ = write_atomic(sp, tb.view_of(), 0o644u32)
+        }
+        if now > expires {
+            let reason = "the channel expired on ${ch.expires}"
+            stale_out = .Some(Stale {
+                message: stale_message(reason, .Some(issued), .Some(expires), true),
+                reason,
+                since: .Some(ch.expires.clone()),
+            })
+        }
+    }
+    Freshness {
+        issued: issued_out,
+        expires: expires_out,
+        signer: signer.clone(),
+        stale: stale_out,
+    }
+}

@@ -41,11 +41,13 @@ RUST_BIN = {
     "setup": "recsetup",
     "ab": "recab",
     "mcp": "recmcp",
+    "install-split": "install-split",
+    "update": "recupdate",
 }
 AGENT_BINS = ["agent", "agent-launcher", "agent-start", "agent-check"]
 BOOT_BINS = ["boot", "init-boot"]
 STRAP_BINS = ["strap", "chroot", "setup"]
-ALL_TOOLS = [*TOOLS, "agent", "firewall", "init", "part", "boot", "strap", "ab", "mcp"]
+ALL_TOOLS = [*TOOLS, "agent", "firewall", "init", "part", "boot", "strap", "ab", "mcp", "install-split", "update"]
 
 EFI_BOOT = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 EFI_STUB = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
@@ -1014,6 +1016,278 @@ def run_wave2_benchmarks(work, results, stripped_dir, selected):
         print(f"  {'mcp_init_and_list_tools':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
 
 
+def run_install_split_parity(work, record, eq_cli):
+    is_r, is_b = os.path.join(RUST_DIR, "install-split"), os.path.join(BLOOD_DIR, "install-split")
+    looks = [
+        "--look", "surface=#14221A",
+        "--look", "text=#F2EEE4",
+        "--look", "text_muted=#9AA89D",
+        "--look", "rule=#3A4B40",
+        "--look", "warn=#F0B866",
+    ]
+    eq_cli("install-split --version", [is_r, "--version"], [is_b, "--version"])
+    eq_cli("install-split --help", [is_r, "--help"], [is_b, "--help"])
+    eq_cli("install-split no args", [is_r], [is_b])
+    eq_cli("install-split unknown opt", [is_r, "--bogus"], [is_b, "--bogus"])
+    eq_cli(
+        "install-split missing --look role",
+        [is_r, *looks[:-2], "--left", "sh", "--right", "sh"],
+        [is_b, *looks[:-2], "--left", "sh", "--right", "sh"],
+    )
+    eq_cli(
+        "install-split bad --look hex",
+        [is_r, *looks[:-2], "--look", "warn=nope", "--left", "sh", "--right", "sh"],
+        [is_b, *looks[:-2], "--look", "warn=nope", "--left", "sh", "--right", "sh"],
+    )
+    eq_cli(
+        "install-split unknown --look role",
+        [is_r, *looks, "--look", "bogus=#112233", "--left", "sh", "--right", "sh"],
+        [is_b, *looks, "--look", "bogus=#112233", "--left", "sh", "--right", "sh"],
+    )
+    smoke_args = [*looks, "--smoke", "--left", "sh", "-c", "echo left-ok; sleep 10", "--right", "sh", "-c", "echo right-ok; sleep 10"]
+    # Note: Rust/Blood --left / --right take one command or tokens; check exact CLI with simple 'sh'.
+    smoke_simple = [*looks, "--smoke", "--left", "sh", "--right", "sh"]
+    r_sm = subprocess.run([is_r, *smoke_simple], capture_output=True, text=True, timeout=25)
+    b_sm = subprocess.run([is_b, *smoke_simple], capture_output=True, text=True, timeout=25)
+    record(
+        r_sm.returncode == b_sm.returncode == 0 and r_sm.stdout == b_sm.stdout,
+        "install-split --smoke (non-tty 80x24)",
+        f"rust=({r_sm.returncode},{r_sm.stdout!r},{r_sm.stderr!r}) blood=({b_sm.returncode},{b_sm.stdout!r},{b_sm.stderr!r})",
+    )
+
+
+def run_update_parity(work, record, eq_cli):
+    import http.server
+    import threading
+
+    ru_r, ru_b = os.path.join(RUST_DIR, "recupdate"), os.path.join(BLOOD_DIR, "update")
+    rk_r = os.path.join(RUST_DIR, "levitate-release-key")
+    norm = lambda s: s.replace("recupdate", "update")
+    import re as _re
+
+    for label, args in [
+        ("update --version", ["--version"]),
+        ("update --help", ["--help"]),
+        ("update check --help", ["check", "--help"]),
+        ("update fetch --help", ["fetch", "--help"]),
+        ("update fetch-parts --help", ["fetch-parts", "--help"]),
+        ("update app-updates --help", ["app-updates", "--help"]),
+        ("update notice --help", ["notice", "--help"]),
+        ("update apply --help", ["apply", "--help"]),
+        ("update bogus", ["bogus"]),
+    ]:
+        r = subprocess.run([ru_r, *args], capture_output=True, text=True)
+        b = subprocess.run([ru_b, *args], capture_output=True, text=True)
+        if args == ["--version"]:
+            ok = r.returncode == b.returncode == 0 and norm(r.stdout) == b.stdout
+            record(ok, label, f"rust={r.stdout!r} blood={b.stdout!r}")
+        elif args == ["bogus"]:
+            record(r.returncode == b.returncode and bool(b.stderr), label, f"rust={r.returncode} blood={b.returncode}")
+        else:
+            r_flags = set(_re.findall(r'^\s+(?:-[a-zA-Z],\s*)?(--[a-z][a-z0-9-]*)', r.stdout, _re.M))
+            b_flags = set(_re.findall(r'^\s+(?:-[a-zA-Z],\s*)?(--[a-z][a-z0-9-]*)', b.stdout, _re.M))
+            ok = r.returncode == b.returncode == 0 and r_flags <= b_flags
+            record(ok, label, f"rc=({r.returncode},{b.returncode}) missing_flags={sorted(r_flags - b_flags)}")
+
+    # Offline local HTTP + real Ed25519 trust checks (signed via Rust levitate-release-key).
+    ud = f"{work}/update-fixture"
+    srv_dir = f"{ud}/srv"
+    keys_ok = f"{ud}/keys-ok"
+    keys_empty = f"{ud}/keys-empty"
+    os.makedirs(srv_dir, exist_ok=True)
+    os.makedirs(keys_ok, exist_ok=True)
+    os.makedirs(keys_empty, exist_ok=True)
+
+    root_seed = bytes(range(32))
+    rel_seed = bytes(range(32, 64))
+    root_key = f"{ud}/root.key"
+    rel_key = f"{ud}/rel.key"
+    open(root_key, "w").write(base64.b64encode(root_seed).decode() + "\n")
+    open(rel_key, "w").write(base64.b64encode(rel_seed).decode() + "\n")
+    root_pub = subprocess.check_output([rk_r, "public", "--allow-plain-key", root_key], text=True).strip().splitlines()[-1].strip()
+    rel_pub = subprocess.check_output([rk_r, "public", "--allow-plain-key", rel_key], text=True).strip().splitlines()[-1].strip()
+    open(f"{keys_ok}/2026-12.root.pub", "w").write(root_pub + "\n")
+    open(f"{keys_ok}/2026-12.pub", "w").write(rel_pub + "\n")
+
+    host_os = "rocky"
+    try:
+        for line in open("/etc/os-release"):
+            if line.startswith("ID="):
+                host_os = line.split("=", 1)[1].strip().strip('"')
+                break
+    except OSError:
+        pass
+    rel_file = f"{ud}/release.json"
+    open(rel_file, "w").write(json.dumps({
+        "os": host_os,
+        "version": "1.3",
+        "serial": 5,
+        "date": "2026-12-01",
+    }))
+
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    exp_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 7 * 86400))
+    dummy_arch = {"url": "https://example.invalid/a.tar.zst", "sha256": "0" * 64, "size": 123}
+    channel_doc = {
+        "schema": 1,
+        "os": host_os,
+        "version": "9.9",
+        "serial": 99,
+        "date": time.strftime("%Y-%m-%d", time.gmtime()),
+        "notes": "https://levitateos.org/releases/levitateos/9.9",
+        "base": dummy_arch,
+        "boot": dummy_arch,
+        "recipes": dummy_arch,
+        "parts": [],
+        "channel": {"issued": now_iso, "expires": exp_iso},
+    }
+    revoked_doc = {"kind": "revoked", "schema": 1, "serial": 1, "revoked": []}
+    revoked_bad_doc = {"kind": "revoked", "schema": 1, "serial": 2, "revoked": [{"name": "2026-12", "key": rel_pub, "reason": "test"}]}
+    open(f"{srv_dir}/channel.json", "w").write(json.dumps(channel_doc))
+    subprocess.run([rk_r, "sign", "--allow-plain-key", rel_key, f"{srv_dir}/channel.json"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    open(f"{srv_dir}/revoked.json", "w").write(json.dumps(revoked_doc))
+    subprocess.run([rk_r, "sign", "--allow-plain-key", root_key, f"{srv_dir}/revoked.json"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    open(f"{srv_dir}/revoked-withdrawn.json", "w").write(json.dumps(revoked_bad_doc))
+    subprocess.run([rk_r, "sign", "--allow-plain-key", root_key, f"{srv_dir}/revoked-withdrawn.json"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    open(f"{srv_dir}/bad.sig", "w").write(base64.b64encode(b"\x00" * 64).decode() + "\n")
+    # Bad-sig channel copy
+    open(f"{srv_dir}/channel-badsig.json", "w").write(json.dumps(channel_doc))
+    open(f"{srv_dir}/channel-badsig.json.sig", "w").write(base64.b64encode(b"\x00" * 64).decode() + "\n")
+
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=srv_dir, **kw)
+        def log_message(self, fmt, *a):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        def run_check(bin_path, tag, keys_dir, ch_url, rev_url):
+            st_dir = f"{ud}/state-{tag}"
+            os.makedirs(st_dir, exist_ok=True)
+            env = {
+                **os.environ,
+                "RECUPDATE_KEYS_DIR": keys_dir,
+                "RECUPDATE_STATE_DIR": st_dir,
+                "RECUPDATE_CHANNEL_URL": ch_url,
+                "RECUPDATE_REVOCATION_URL": rev_url,
+                "RECUPDATE_RELEASE_FILE": rel_file,
+            }
+            return subprocess.run([bin_path, "check", "--json"], capture_output=True, text=True, env=env, timeout=15)
+
+        # 1. Valid signed channel + valid signed revoked.json
+        rr = run_check(ru_r, "r-ok", keys_ok, f"{base_url}/channel.json", f"{base_url}/revoked.json")
+        bb = run_check(ru_b, "b-ok", keys_ok, f"{base_url}/channel.json", f"{base_url}/revoked.json")
+        if rr.returncode == bb.returncode == 0:
+            jr, jb = json.loads(rr.stdout), json.loads(bb.stdout)
+            ok = (
+                jr.get("available") == jb.get("available")
+                and jr.get("revocations") == jb.get("revocations")
+                and jr.get("latest") == jb.get("latest")
+                and jr.get("installed", {}).get("serial") == jb.get("installed", {}).get("serial")
+            )
+            record(ok, "update check --json (valid Ed25519 + revoked.json)", f"rust={jr} blood={jb}")
+        else:
+            record(False, "update check --json (valid Ed25519 + revoked.json)",
+                   f"rust=({rr.returncode},{rr.stdout!r},{rr.stderr!r}) blood=({bb.returncode},{bb.stdout!r},{bb.stderr!r})")
+
+        # 2. Empty keys dir must refuse
+        rr = run_check(ru_r, "r-empty", keys_empty, f"{base_url}/channel.json", f"{base_url}/revoked.json")
+        bb = run_check(ru_b, "b-empty", keys_empty, f"{base_url}/channel.json", f"{base_url}/revoked.json")
+        record(rr.returncode != 0 and bb.returncode != 0, "update refuses empty keys dir",
+               f"rust=({rr.returncode},{rr.stderr!r}) blood=({bb.returncode},{bb.stderr!r})")
+
+        # 3. Bad signature must refuse
+        rr = run_check(ru_r, "r-badsig", keys_ok, f"{base_url}/channel-badsig.json", f"{base_url}/revoked.json")
+        bb = run_check(ru_b, "b-badsig", keys_ok, f"{base_url}/channel-badsig.json", f"{base_url}/revoked.json")
+        record(rr.returncode != 0 and bb.returncode != 0, "update refuses bad Ed25519 signature",
+               f"rust=({rr.returncode},{rr.stderr!r}) blood=({bb.returncode},{bb.stderr!r})")
+
+        # 4. Revoked release key must refuse
+        rr = run_check(ru_r, "r-rev", keys_ok, f"{base_url}/channel.json", f"{base_url}/revoked-withdrawn.json")
+        bb = run_check(ru_b, "b-rev", keys_ok, f"{base_url}/channel.json", f"{base_url}/revoked-withdrawn.json")
+        record(rr.returncode != 0 and bb.returncode != 0, "update refuses revoked release key",
+               f"rust=({rr.returncode},{rr.stderr!r}) blood=({bb.returncode},{bb.stderr!r})")
+
+        # 5. Missing revocation list (404) with root key present: check is BestEffort, so both report unchecked identically
+        rr = run_check(ru_r, "r-404", keys_ok, f"{base_url}/channel.json", f"{base_url}/missing-revoked.json")
+        bb = run_check(ru_b, "b-404", keys_ok, f"{base_url}/channel.json", f"{base_url}/missing-revoked.json")
+        if rr.returncode == bb.returncode == 0:
+            jr, jb = json.loads(rr.stdout), json.loads(bb.stdout)
+            ok = jr.get("revocations") == jb.get("revocations") == "unchecked" and jr.get("latest") == jb.get("latest")
+            record(ok, "update check --json reports unchecked on HTTP 404 revoked.json", f"rust={jr} blood={jb}")
+        else:
+            record(False, "update check --json reports unchecked on HTTP 404 revoked.json",
+                   f"rust=({rr.returncode},{rr.stdout!r},{rr.stderr!r}) blood=({bb.returncode},{bb.stdout!r},{bb.stderr!r})")
+    finally:
+        httpd.shutdown()
+
+
+def run_wave3_benchmarks(work, results, stripped_dir, selected):
+    bins = [b for b in ["install-split", "update"] if b in selected]
+    if not bins:
+        return
+    print("\n=== WAVE 3 BINARY SIZES ===")
+    for name in bins:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
+        b_bin = os.path.join(BLOOD_DIR, name)
+        b_strip = os.path.join(stripped_dir, name)
+        shutil.copy2(b_bin, b_strip)
+        subprocess.run(["strip", b_strip], check=True)
+        r_sz, b_sz, bs_sz = os.path.getsize(r_bin), os.path.getsize(b_bin), os.path.getsize(b_strip)
+        results["binaries"][name] = {"rust_bytes": r_sz, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
+        print(f"  {name:22s} rust={r_sz/1024:7.1f} KiB | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
+
+    print("\n=== WAVE 3 COLD STARTUP (--version, 100 runs) ===")
+    for name in bins:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
+        b_bin = os.path.join(BLOOD_DIR, name)
+        rm, rp95 = time_cmd_runs([r_bin, "--version"], warmup=5, runs=100)
+        bm, bp95 = time_cmd_runs([b_bin, "--version"], warmup=5, runs=100)
+        results["startup"][name] = {
+            "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3),
+            "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3),
+        }
+        print(f"  {name:22s} rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+
+    print("\n=== WAVE 3 WORKLOAD BENCHMARKS ===")
+    if "install-split" in selected:
+        args = [
+            "--look", "surface=#14221A",
+            "--look", "text=#F2EEE4",
+            "--look", "text_muted=#9AA89D",
+            "--look", "rule=#3A4B40",
+            "--look", "warn=#F0B866",
+            "--smoke", "--left", "sh", "--right", "sh",
+        ]
+        rm, rp95 = time_cmd_runs([os.path.join(RUST_DIR, "install-split"), *args], warmup=1, runs=10)
+        bm, bp95 = time_cmd_runs([os.path.join(BLOOD_DIR, "install-split"), *args], warmup=1, runs=10)
+        results["workloads"]["install_split_smoke"] = {"rust_median_ms": round(rm, 1), "blood_median_ms": round(bm, 1)}
+        print(f"  {'install_split_smoke':32s} ( 10x): rust={rm:.1f}ms (p95 {rp95:.1f}ms) | blood={bm:.1f}ms (p95 {bp95:.1f}ms)")
+    if "update" in selected:
+        empty_keys = f"{work}/bench-empty-keys"
+        os.makedirs(empty_keys, exist_ok=True)
+        env = {**os.environ, "RECUPDATE_KEYS_DIR": empty_keys, "RECUPDATE_STATE_DIR": f"{work}/bench-state"}
+        os.makedirs(env["RECUPDATE_STATE_DIR"], exist_ok=True)
+        def bench_upd(bp):
+            for _ in range(5):
+                subprocess.run([bp, "check", "--json"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ts = []
+            for _ in range(50):
+                t0 = time.perf_counter_ns()
+                subprocess.run([bp, "check", "--json"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                ts.append((time.perf_counter_ns() - t0) / 1e6)
+            return statistics.median(ts), pct(ts, 95)
+        rm, rp95 = bench_upd(os.path.join(RUST_DIR, "recupdate"))
+        bm, bp95 = bench_upd(os.path.join(BLOOD_DIR, "update"))
+        results["workloads"]["update_check_empty_keys"] = {"rust_median_ms": round(rm, 3), "blood_median_ms": round(bm, 3)}
+        print(f"  {'update_check_empty_keys':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+
+
 def run_parity(work, selected):
     passed = 0
     failed = 0
@@ -1289,6 +1563,12 @@ def run_parity(work, selected):
     if "mcp" in selected:
         run_mcp_parity(work, record, eq_cli)
 
+    if "install-split" in selected:
+        run_install_split_parity(work, record, eq_cli)
+
+    if "update" in selected:
+        run_update_parity(work, record, eq_cli)
+
     print(f"Parity total: {passed} passed, {failed} failed\n")
     return passed, failed
 
@@ -1519,6 +1799,8 @@ def run_benchmarks(work, selected):
     run_wave1_benchmarks(work, results, stripped_dir, selected)
 
     run_wave2_benchmarks(work, results, stripped_dir, selected)
+
+    run_wave3_benchmarks(work, results, stripped_dir, selected)
 
     return results
 

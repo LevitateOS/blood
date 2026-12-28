@@ -122,13 +122,63 @@ pub fn events_list(ctx: OpContext) -> JVal needs { McpSys } {
     .Obj([("events", .Arr(move items))])
 }
 
-pub fn ev_fell_back(_ctx: OpContext) -> Option<JVal> needs { McpSys } {
-    if read_file_text("/var/lib/recab/fell-back.json", 65536u64) is .Some(raw) {
-        if jval_parse(raw) is .Some(jv) {
-            if jval_is_obj(jv) { return .Some(jv) }
+const EV_A_DAY_SECS: u64 = 86400u64
+
+fn ev_boot_before() -> Option<str> needs { McpSys } {
+    let jctl = ops_tool("journalctl")
+    if !path_exists(jctl) { return .None }
+    let dl = McpSys.rm_now_boottime_ms() + 10000u64
+    let .Ok(o) = ops_exec([jctl, "--quiet", "--no-pager", "--output=json", "--output-fields=MESSAGE_ID", "--boot=-1", "--lines=1", "_PID=1"], dl) else { return .None }
+    if !exec_out_ok(o) { return .None }
+    for line in split_by(o.stdout, 10u8) {
+        if jval_parse(line) is .Some(jv) {
+            if jval_get_str(jv, "_BOOT_ID") is .Some(bid) { return .Some(bid.replace("-", "")) }
         }
     }
     .None
+}
+
+fn ev_recorded_holds(boot: str, at: u64) -> bool needs { McpSys } {
+    let cur = ev_this_boot().replace("-", "")
+    if !cur.is_empty() && boot == cur { return true }
+    if ev_boot_before() is .Some(before) {
+        return before == boot
+    }
+    match syslog_started_at() {
+        .Some(started) => started >= at && (started - at) < EV_A_DAY_SECS,
+        .None => false,
+    }
+}
+
+fn ev_fell_back_record() -> Option<(str, u64, JVal)> needs { McpSys } {
+    let .Ok(bs) = ops_read_regular("/var/lib/recab/fell-back.json") else { return .None }
+    let .Some(jv) = jval_parse_bytes(bs.view_of()) else { return .None }
+    if jval_get_u64(jv, "schema_version") != .Some(1u64) { return .None }
+    let .Some(root_s) = jval_get_str(jv, "root") else { return .None }
+    if root_s != "A" && root_s != "B" { return .None }
+    let .Some(how_s) = jval_get_str(jv, "how") else { return .None }
+    if how_s != "next_start" && how_s != "restarted" { return .None }
+    let .Some(found_s) = jval_get_str(jv, "found_at") else { return .None }
+    let .Some(at) = tools_rfc3339(found_s) else { return .None }
+    let .Some(boot_raw) = jval_get_str(jv, "boot_id") else { return .None }
+    let boot = boot_raw.replace("-", "")
+    if !ev_recorded_holds(boot, at) { return .None }
+    let fs: Vec<(str, JVal)> = [
+        ("root", jval_str(root_s)),
+        ("how", jval_str(how_s)),
+        ("found_at", jval_str(run_utc(at))),
+    ]
+    if jval_get_str(jv, "back_to") is .Some(bt) {
+        if bt == "A" || bt == "B" { fs.push(("back_to", jval_str(bt))) }
+    }
+    .Some((ev_short_hash("$EV_FELL_BACK $boot"), at, .Obj(move fs)))
+}
+
+pub fn ev_fell_back(_ctx: OpContext) -> Option<JVal> needs { McpSys } {
+    match ev_fell_back_record() {
+        .Some((_, _, data)) => .Some(data),
+        .None => .None,
+    }
 }
 
 /// Checks whether the spare root was previously tried and rolled back.
@@ -192,6 +242,14 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
         last_rel = rid
         ev_print_line(EV_RELEASE, at, data, true)
     }
+    let last_fb = ""
+    let has_two_roots = grant_roots() == .Ok(.Two)
+    if has_two_roots {
+        if ev_fell_back_record() is .Some((fid, fat, fdata)) {
+            last_fb = fid
+            ev_print_line(EV_FELL_BACK, fat, fdata, true)
+        }
+    }
     let told_svcs: std.Set<str> = std.Set.new()
     let is_orc = detect_init() == .Openrc
     let dl = McpSys.rm_now_boottime_ms() + 10000u64
@@ -248,6 +306,14 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
             if rid != last_rel {
                 last_rel = rid
                 ev_print_line(EV_RELEASE, at, data, false)
+            }
+        }
+        if has_two_roots {
+            if ev_fell_back_record() is .Some((fid, fat, fdata)) {
+                if fid != last_fb {
+                    last_fb = fid
+                    ev_print_line(EV_FELL_BACK, fat, fdata, false)
+                }
             }
         }
         let check_dl = McpSys.rm_now_boottime_ms() + 10000u64
