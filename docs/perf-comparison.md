@@ -1,4 +1,4 @@
-# Blood OS: Tool Rewrites & Rust vs Blood Performance Comparison
+# Bloodloss: Tool Rewrites & Rust vs Blood Performance Comparison
 
 Rewrite of 15 standalone tool packages (21 binaries total) from `tools/` and `distro/builder/` in **Blood `v0.0.25`** (this repository) with full CLI, protocol, cryptographic, and exit-code parity against the existing Rust release builds (`target/release/`), followed by end-to-end parity verification and performance benchmarking.
 

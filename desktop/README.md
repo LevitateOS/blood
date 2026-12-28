@@ -1,7 +1,7 @@
-# The look of Blood OS
+# The look of Bloodloss
 
 Black, bone, and one red line that beats. These are packages for KDE Plasma 6.
-They were made and tried on Plasma 6.8. Blood OS itself cannot be installed
+They were made and tried on Plasma 6.8. Bloodloss itself cannot be installed
 today; this folder is only its look, and any Plasma 6 desktop can wear it.
 
 ## What is here
