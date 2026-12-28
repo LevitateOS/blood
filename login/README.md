@@ -65,3 +65,44 @@ Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed
 
 - Live VT7 boot, real PAM login, real systemd-logind/elogind D-Bus switching, real guest mount/cleanup, and multi-monitor hotplug have **not** been tested (no VM/OS build run in this port).
 - All non-root CLI, validation, preview PNG rendering, storage/publish/versioning/remove, and MCP checks were run against `tools/reclogin/assets/`.
+
+## The BloodLoss login screen
+
+`assets/bloodloss/` is the login screen of BloodLoss: a black ground, bone text,
+a large clock, the account and password at the bottom left, and a closed eye
+drawn in dots whose one red thread leaves the screen.
+
+| In the folder | What it is |
+|---|---|
+| `brand.json` | The name, the colours, the drop mark and the fonts |
+| `page/` | The shipped Agent Page: `page.html` and `page.css` |
+| `backgrounds/` | The eye, for screens up to 1600 wide and above |
+| `fonts/` | JetBrains Mono, Inter and two faces made from Playfair, with their licences (all OFL) |
+
+It is installed as `/usr/share/reclogin`. Your agent can change the page through
+the Agent Page tools, and the shipped one is always there to go back to.
+
+To preview it, after building as above, from `blood/login`:
+
+```sh
+B=assets/bloodloss
+../../.artifacts/blood/login-page check --brand-dir $B --html $B/page/page.html --css $B/page/page.css
+../../.artifacts/blood/login-page preview --brand-dir $B --html $B/page/page.html --css $B/page/page.css \
+  --preset wrong-password --size 1920x1080
+```
+
+The preview names the picture it drew. `--preset` also takes `login`, `other`,
+`guest`, `shutdown`, `keyboard`, `second-screen` and the other states of the Agent
+Page guide (`login-page guide`).
+
+A page sets these besides the colours, and the host draws to match:
+
+| Property | What it does |
+|---|---|
+| `--reclogin-clock-size`, `--reclogin-clock-font` | A large clock, left aligned, with the date under it |
+| `--reclogin-title-size` | The size of the greeting above the password |
+| `--reclogin-row-height` | The account list as plain names, the chosen row filled |
+| `--reclogin-image-rendering: pixelated` | The background is scaled by whole numbers only and kept at the right edge |
+| `--reclogin-second-screen: bare` | Other screens show the page alone |
+
+A brand may name a `reading` font for running text, beside `sans`.

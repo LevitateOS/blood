@@ -2316,6 +2316,8 @@ typedef struct {
     void (*cairo_scale)(void *, double, double);
     void (*cairo_set_source_rgba)(void *, double, double, double, double);
     void (*cairo_set_source_surface)(void *, void *, double, double);
+    void *(*cairo_get_source)(void *);
+    void (*cairo_set_filter)(void *, int);
     void (*cairo_set_source)(void *, void *);
     void (*cairo_set_line_width)(void *, double);
     void (*cairo_set_line_cap)(void *, int);
@@ -2404,6 +2406,8 @@ static int rl_gfx_load(void) {
     g_gfx.cairo_scale = dlsym(c, "cairo_scale");
     g_gfx.cairo_set_source_rgba = dlsym(c, "cairo_set_source_rgba");
     g_gfx.cairo_set_source_surface = dlsym(c, "cairo_set_source_surface");
+    g_gfx.cairo_get_source = dlsym(c, "cairo_get_source");
+    g_gfx.cairo_set_filter = dlsym(c, "cairo_pattern_set_filter");
     g_gfx.cairo_set_source = dlsym(c, "cairo_set_source");
     g_gfx.cairo_set_line_width = dlsym(c, "cairo_set_line_width");
     g_gfx.cairo_set_line_cap = dlsym(c, "cairo_set_line_cap");
@@ -2665,15 +2669,20 @@ int32_t rl_gfx_draw_png_file(uint64_t h, const char *path, double x, double y, d
     double sw = (double)g_gfx.cairo_surface_get_width(img);
     double sh = (double)g_gfx.cairo_surface_get_height(img);
     if (sw <= 0 || sh <= 0) { g_gfx.cairo_surface_destroy(img); return -1; }
+    /* cover 2 is pixel art: whole-number scale, nearest pixel, against the right edge. */
     double scale = cover ? fmax(w / sw, hh / sh) : fmin(w / sw, hh / sh);
+    if (cover == 2) scale = fmax(1.0, floor(scale));
     double dw = sw * scale, dh = sh * scale;
     double dx = x + (w - dw) * 0.5, dy = y + (hh - dh) * 0.5;
+    if (cover == 2) { dx = x + w - dw; dy = floor(dy); }
     g_gfx.cairo_save(ctx->cr);
     g_gfx.cairo_rectangle(ctx->cr, x, y, w, hh);
     g_gfx.cairo_clip(ctx->cr);
     g_gfx.cairo_translate(ctx->cr, dx, dy);
     g_gfx.cairo_scale(ctx->cr, scale, scale);
     g_gfx.cairo_set_source_surface(ctx->cr, img, 0.0, 0.0);
+    if (cover == 2 && g_gfx.cairo_set_filter && g_gfx.cairo_get_source)
+        g_gfx.cairo_set_filter(g_gfx.cairo_get_source(ctx->cr), 3 /* CAIRO_FILTER_NEAREST */);
     if (opacity < 0.999) g_gfx.cairo_paint_with_alpha(ctx->cr, opacity);
     else g_gfx.cairo_paint(ctx->cr);
     g_gfx.cairo_restore(ctx->cr);
