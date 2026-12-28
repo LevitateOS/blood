@@ -1,0 +1,1024 @@
+/// Plan execution: wipefs, resize, sfdisk, parallel format/LUKS2, mount, swap, rollback.
+/// Ported from tools/recpart/src/exec.rs.
+namespace part
+
+enum Phase {
+    Partition,
+    Resize,
+    Format,
+    Mount,
+    Swap,
+}
+
+fn phase_str(p: Phase) -> str {
+    match p {
+        .Partition => "partition".clone(),
+        .Resize => "resize".clone(),
+        .Format => "format".clone(),
+        .Mount => "mount".clone(),
+        .Swap => "swap".clone(),
+    }
+}
+
+fn phase_error_code(p: Phase) -> ErrorCode {
+    match p {
+        .Partition => .PartitionApplyFailed,
+        .Resize => .ResizeFailed,
+        .Format => .FormatFailed,
+        .Mount => .MountFailed,
+        .Swap => .SwapFailed,
+    }
+}
+
+enum ExecutionAction {
+    Run {
+        phase: Phase,
+        program: str,
+        args: Vec<str>,
+        stdin: Option<str>,
+        ok: Vec<i32>,
+    },
+    VerifyPartitions,
+    Mount {
+        device: str,
+        target: str,
+        options: Option<str>,
+    },
+    Swapon {
+        target: str,
+    },
+    LuksOpen {
+        partition: str,
+        mapper: str,
+        key_file: str,
+        key_slot: Option<u8>,
+    },
+}
+
+fn action_run(phase: Phase, program: str, args: Vec<str>) -> ExecutionAction {
+    .Run { phase: phase.clone(), program: program.clone(), args: args.clone(), stdin: .None, ok: [0i32] }
+}
+
+fn action_phase(a: ExecutionAction) -> Phase {
+    match a {
+        .Run { phase, .. } => phase,
+        .VerifyPartitions => .Partition,
+        .Mount { .. } => .Mount,
+        .Swapon { .. } => .Swap,
+        .LuksOpen { .. } => .Format,
+    }
+}
+
+fn action_program_and_args(a: ExecutionAction) -> (str, Vec<str>) {
+    match a {
+        .Run { program, args, .. } => (program.clone(), args.clone()),
+        .VerifyPartitions => ("verify-partitions".clone(), []),
+        .LuksOpen { partition, mapper, key_file, key_slot } => {
+            let args: Vec<str> = ["open".clone(), "--allow-discards".clone(), "--persistent".clone()]
+            if key_slot is .Some(slot) {
+                args.push("--key-slot".clone())
+                args.push("$slot")
+            }
+            args.push("--key-file".clone())
+            args.push(key_file.clone())
+            args.push(partition.clone())
+            args.push(mapper.clone())
+            ("cryptsetup".clone(), args)
+        },
+        .Mount { device, target, options } => {
+            let args: Vec<str> = []
+            if options is .Some(opts) {
+                args.push("-o".clone())
+                args.push(opts.clone())
+            }
+            args.push(device.clone())
+            args.push(target.clone())
+            ("mount".clone(), args)
+        },
+        .Swapon { target } => ("swapon".clone(), [target.clone()]),
+    }
+}
+
+fn action_record(a: ExecutionAction, dry_run: bool) -> CommandRecord {
+    let (program, args) = action_program_and_args(a.clone())
+    let command = if args.is_empty() {
+        program.clone()
+    } else {
+        "$program ${std.text.join(args, " ")}"
+    }
+    CommandRecord {
+        phase: phase_str(action_phase(a)),
+        command,
+        program,
+        args,
+        status: .None,
+        stdout: .None,
+        stderr: .None,
+        dry_run,
+    }
+}
+
+struct StructuredActions {
+    pre: Vec<ExecutionAction>,
+    format_groups: Vec<Vec<ExecutionAction>>,
+    post: Vec<ExecutionAction>,
+}
+
+fn structured_all(g: StructuredActions) -> Vec<ExecutionAction> {
+    let out: Vec<ExecutionAction> = []
+    for a in g.pre { out.push(a.clone()) }
+    for grp in g.format_groups {
+        for a in grp { out.push(a.clone()) }
+    }
+    for a in g.post { out.push(a.clone()) }
+    out
+}
+
+enum Activated {
+    Mount(str),
+    Swap(str),
+    Mapper(str),
+}
+
+fn record_activated(action: ExecutionAction, mut activated: Vec<Activated>) {
+    match action {
+        .Mount { target, .. } => activated.push(.Mount(target.clone())),
+        .Swapon { target } => activated.push(.Swap(target.clone())),
+        .LuksOpen { mapper, .. } => activated.push(.Mapper(mapper.clone())),
+        _ => (),
+    }
+}
+
+pub fn execute_plan(
+    plan: PartitionPlan,
+    opts: ApplyOptions,
+    encrypt: EncryptArgs,
+) -> Result<ApplyResult, PartError> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, PartSys, std.mem.Arena } {
+    ensure_mount_root_safe(opts.mount_root)?
+    let grouped = build_apply_actions_grouped(plan.clone(), opts.mount_root)
+    let actions = structured_all(grouped.clone())
+    let programs = required_programs(actions.clone())
+
+    let warnings: Vec<str> = []
+    if opts.dry_run && opts.skip_disk_checks {
+        // Recorded inventory: no live disk to check.
+    } else if opts.dry_run {
+        if ensure_root_for_apply() is .Err(e) { warnings.push(err_display(e)) }
+        if ensure_required_tools(programs.clone()) is .Err(e) { warnings.push(err_display(e)) }
+        if ensure_disk_writable(plan.disk.path) is .Err(e) { warnings.push(err_display(e)) }
+        if ensure_disk_not_mounted(plan.disk.path) is .Err(e) { warnings.push(err_display(e)) }
+        if ensure_disk_not_in_use(plan.disk.path) is .Err(e) { warnings.push(err_display(e)) }
+        if plan.encryption is .Some(_) {
+            let _ = passphrase_for_dry_run(encrypt.clone())?
+        }
+    } else {
+        ensure_confirmation(opts.confirm_token.clone())?
+        ensure_root_for_apply()?
+        ensure_required_tools(programs)?
+        ensure_disk_writable(plan.disk.path)?
+        ensure_disk_not_mounted(plan.disk.path)?
+        ensure_disk_not_in_use(plan.disk.path)?
+    }
+
+    let recovery_opt: Option<Vec<u8>> = if opts.dry_run {
+        .None
+    } else {
+        secrets_for_apply(plan.clone(), encrypt.clone())?
+    }
+    let advice: Vec<str> = match plan.encryption {
+        .Some(_) if !opts.skip_disk_checks => passphrase_file_advice(encrypt),
+        _ => [],
+    }
+    if !opts.json {
+        for line in advice {
+            eprintln_err("part: $line")
+        }
+    }
+    if !opts.dry_run {
+        note_ending_signals()
+    }
+
+    let mounted: Vec<MountMapping> = []
+    let swaps: Vec<str> = []
+    for a in actions {
+        match a {
+            .Mount { device, target, .. } => mounted.push(MountMapping { path: target.clone(), device: device.clone() }),
+            .Swapon { target } => swaps.push(target.clone()),
+            _ => (),
+        }
+    }
+    let handoff = match build_handoff(plan.clone(), mounted, swaps) {
+        .Ok(h) => h,
+        .Err(e) => {
+            remove_secrets(plan.disk.path)
+            remove_disk_key(plan.disk.path)
+            return .Err(e)
+        },
+    }
+
+    let steps: Vec<CommandRecord> = []
+    if opts.dry_run {
+        for a in actions {
+            steps.push(action_record(a, true))
+        }
+    } else {
+        let activated: Vec<Activated> = []
+
+        // 1. Pre-format steps
+        for action in grouped.pre {
+            match run_action(action.clone(), plan.clone(), opts.mount_root) {
+                .Ok(rec) => {
+                    record_activated(action, mut activated)
+                    steps.push(rec)
+                },
+                .Err(err) => {
+                    let rolled = rollback(err, activated)
+                    remove_secrets(plan.disk.path)
+                    remove_disk_key(plan.disk.path)
+                    return .Err(rolled)
+                },
+            }
+        }
+
+        // 2. Per-partition format & LUKS steps (parallel when > 1 group)
+        if grouped.format_groups.len() <= 1u64 {
+            for group in grouped.format_groups {
+                for action in group {
+                    match run_action(action.clone(), plan.clone(), opts.mount_root) {
+                        .Ok(rec) => {
+                            record_activated(action, mut activated)
+                            steps.push(rec)
+                        },
+                        .Err(err) => {
+                            let rolled = rollback(err, activated)
+                            remove_secrets(plan.disk.path)
+                            remove_disk_key(plan.disk.path)
+                            return .Err(rolled)
+                        },
+                    }
+                }
+            }
+        } else {
+            match run_format_groups_parallel(grouped.format_groups, plan.clone(), opts.mount_root, mut activated) {
+                .Ok(recs) => {
+                    for r in recs { steps.push(r.clone()) }
+                },
+                .Err(err) => {
+                    let rolled = rollback(err, activated)
+                    remove_secrets(plan.disk.path)
+                    remove_disk_key(plan.disk.path)
+                    return .Err(rolled)
+                },
+            }
+        }
+
+        // 3. Post-format steps (mounts, swap)
+        for action in grouped.post {
+            match run_action(action.clone(), plan.clone(), opts.mount_root) {
+                .Ok(rec) => {
+                    record_activated(action, mut activated)
+                    steps.push(rec)
+                },
+                .Err(err) => {
+                    let rolled = rollback(err, activated)
+                    remove_secrets(plan.disk.path)
+                    remove_disk_key(plan.disk.path)
+                    return .Err(rolled)
+                },
+            }
+        }
+    }
+
+    remove_secrets(plan.disk.path)
+    let handoff = handoff_with_encryption(plan.clone(), handoff)
+    let encryption: Option<ApplyEncryption> = match (recovery_opt, plan.encryption) {
+        (.Some(rec), .Some(_)) if !opts.dry_run => {
+            let rec_str = std.text.from_utf8(rec) catch { _ => "" }
+            let kf: Option<str> = if plan.mode is .Ab { .Some(disk_key_path(plan.disk.path)) } else { .None }
+            .Some(ApplyEncryption {
+                recovery_key: rec_str,
+                key_file: kf,
+                devices: encrypted_devices(plan.clone()),
+            })
+        },
+        _ => .None,
+    }
+
+    .Ok(ApplyResult {
+        schema_version: APPLY_SCHEMA_VERSION,
+        mode: plan.mode.clone(),
+        layout_request: plan.layout_request.clone(),
+        resolved_layout: plan.resolved_layout.clone(),
+        disk: plan.disk.clone(),
+        dry_run: opts.dry_run,
+        steps,
+        partition_map: plan.partitions.clone(),
+        formatted_devices: formatted_devices(plan.clone()),
+        handoff,
+        warnings,
+        advice,
+        summary: plan.summary.clone(),
+        disk_checks_skipped: opts.dry_run && opts.skip_disk_checks,
+        encryption,
+    })
+}
+
+fn secrets_for_apply(plan: PartitionPlan, encrypt: EncryptArgs) -> Result<Option<Vec<u8>>, PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    if plan.encryption is .None { return .Ok(.None) }
+    let passphrase = match encrypt.passphrase_file {
+        .Some(path) => {
+            let pp = pp_read_from_file(path)?
+            pp_validate(pp.clone(), encrypt.short_passphrase)?
+            pp
+        },
+        .None => {
+            let pp = pp_prompt()?
+            pp_validate(pp.clone(), encrypt.short_passphrase)?
+            pp
+        },
+    }
+    let recovery = new_recovery_key()?
+    let disk_key: Option<Vec<u8>> = if plan.mode is .Ab {
+        .Some(random_bytes(DISK_KEY_LEN)?)
+    } else {
+        .None
+    }
+    write_run_files(plan.disk.path, passphrase, recovery.clone(), disk_key)?
+    .Ok(.Some(recovery))
+}
+
+fn passphrase_file_advice(encrypt: EncryptArgs) -> Vec<str> needs { PartSys, std.mem.Arena } {
+    match encrypt.passphrase_file {
+        .Some(path) => pp_file_warnings(path),
+        .None => [],
+    }
+}
+
+fn passphrase_for_dry_run(encrypt: EncryptArgs) -> Result<(), PartError> needs { std.sys.Fs } {
+    if encrypt.passphrase_file is .Some(path) {
+        let pp = pp_read_from_file(path)?
+        pp_validate(pp, encrypt.short_passphrase)?
+    }
+    .Ok(())
+}
+
+fn encrypted_devices(plan: PartitionPlan) -> Vec<EncryptedDevice> {
+    let out: Vec<EncryptedDevice> = []
+    for c in plan.summary {
+        if !c.encrypted { continue }
+        let .Some(role) = c.role else { continue }
+        let .Some(uuid) = c.part_uuid else { continue }
+        out.push(EncryptedDevice { role, partition: c.device.clone(), mapper: mapper_device(uuid) })
+    }
+    out
+}
+
+fn handoff_with_encryption(plan: PartitionPlan, handoff: HandoffPayload) -> HandoffPayload {
+    if plan.encryption is .Some(_) {
+        let kf: Option<str> = if plan.mode is .Ab { .Some(disk_key_path(plan.disk.path)) } else { .None }
+        HandoffPayload { devices: encrypted_devices(plan), key_file: kf, ..handoff.clone() }
+    } else {
+        handoff.clone()
+    }
+}
+
+fn rollback(err: PartError, activated: Vec<Activated>) -> PartError needs { PartSys, std.mem.Arena } {
+    if activated.is_empty() { return err.clone() }
+    let failed: Vec<str> = []
+    let undone: Vec<str> = []
+    loop (i: u64 = activated.len()) {
+        if i == 0u64 { break }
+        let item = activated[i - 1u64].clone()
+        match item {
+            .Mapper(mapper) => {
+                undone.push(mapper.clone())
+                let _ = run_cmd("cryptsetup", ["close".clone(), mapper], "", false)
+            },
+            .Mount(target) => {
+                undone.push(target.clone())
+                let out = run_cmd("umount", [target.clone()], "", false)
+                if out.spawn_err is .Some(e) {
+                    failed.push("$target ($e)")
+                } else if !out.ok {
+                    failed.push("$target (${out.stderr.trim()})")
+                }
+            },
+            .Swap(target) => {
+                undone.push(target.clone())
+                let out = run_cmd("swapoff", [target.clone()], "", false)
+                if out.spawn_err is .Some(e) {
+                    failed.push("$target ($e)")
+                } else if !out.ok {
+                    failed.push("$target (${out.stderr.trim()})")
+                }
+            },
+        }
+        continue(i - 1u64)
+    }
+    let next_obs = if failed.is_empty() {
+        "${err.observed}; rolled back mounts: ${std.text.join(undone, ", ")}"
+    } else {
+        "${err.observed}; rollback could not unmount: ${std.text.join(failed, ", ")}"
+    }
+    PartError { observed: next_obs, ..err.clone() }
+}
+
+fn ensure_confirmation(token: Option<str>) -> Result<(), PartError> {
+    if token is .Some(t) {
+        if t == CONFIRM_TOKEN { return .Ok(()) }
+    }
+    let shown = match token {
+        .Some(t) => "Some(${json_quote_str(t)})",
+        .None => "None".clone(),
+    }
+    .Err(err_new(
+        .MissingConfirmation,
+        "apply",
+        "--confirm $CONFIRM_TOKEN is provided for destructive apply",
+        "received token: $shown",
+        "Re-run with --confirm $CONFIRM_TOKEN to acknowledge destructive disk changes.",
+    ))
+}
+
+fn format_command(change: PartitionChange) -> Option<ExecutionAction> {
+    if change.encrypted { return .None }
+    let .Some(after) = change.after else { return .None }
+    let .Some(fs_s) = after.filesystem else { return .None }
+    let .Some(fs) = fs_from_blkid(fs_s) else { return .None }
+    let lbl: Option<str> = match after.fs_label {
+        .Some(l) if !l.is_empty() => .Some(l.clone()),
+        _ => .None,
+    }
+    let (program, args) = fs_mkfs(fs, lbl)
+    args.push(change.device.clone())
+    .Some(action_run(.Format, program, args))
+}
+
+fn luks_actions(change: PartitionChange, mode: InstallMode, disk: str) -> Vec<ExecutionAction> {
+    let .Some(uuid) = change.part_uuid else { return [] }
+    let mapper = mapper_name(uuid)
+    let device = change.device.clone()
+    let label = match change.role {
+        .Some(r) => role_luks_label(r) ?? "LUKS".clone(),
+        .None => "LUKS".clone(),
+    }
+    let key_file = passphrase_path(disk)
+    let recovery = recovery_path(disk)
+    let actions: Vec<ExecutionAction> = [
+        action_run(.Format, "cryptsetup", [
+            "luksFormat".clone(), "--type".clone(), "luks2".clone(), "--batch-mode".clone(),
+            "--cipher".clone(), "aes-xts-plain64".clone(), "--key-size".clone(), "512".clone(),
+            "--pbkdf".clone(), "argon2id".clone(),
+            "--pbkdf-memory".clone(), "1048576".clone(),
+            "--pbkdf-parallel".clone(), "4".clone(),
+            "--iter-time".clone(), "2000".clone(),
+            "--label".clone(), label,
+            "--key-file".clone(), key_file.clone(),
+            device.clone(),
+        ]),
+    ]
+    let open_key = key_file.clone()
+    let open_slot: Option<u8> = .None
+    if mode is .Ab {
+        let dk = disk_key_path(disk)
+        actions.push(action_run(.Format, "cryptsetup", [
+            "luksAddKey".clone(), "--key-file".clone(), key_file, "--key-slot".clone(), "2".clone(),
+            "--pbkdf".clone(), "pbkdf2".clone(), "--pbkdf-force-iterations".clone(), "1000".clone(),
+            device.clone(), dk.clone(),
+        ]))
+        actions.push(action_run(.Format, "cryptsetup", [
+            "luksAddKey".clone(), "--key-file".clone(), dk.clone(), "--key-slot".clone(), "1".clone(),
+            "--pbkdf-memory".clone(), "1048576".clone(), "--pbkdf-parallel".clone(), "4".clone(),
+            "--iter-time".clone(), "2000".clone(), device.clone(), recovery,
+        ]))
+        open_key = dk
+        open_slot = .Some(2u8)
+    } else {
+        actions.push(action_run(.Format, "cryptsetup", [
+            "luksAddKey".clone(), "--key-file".clone(), key_file,
+            "--pbkdf-memory".clone(), "1048576".clone(), "--pbkdf-parallel".clone(), "4".clone(),
+            "--iter-time".clone(), "2000".clone(), device.clone(), recovery,
+        ]))
+    }
+    actions.push(.LuksOpen { partition: device, mapper: mapper.clone(), key_file: open_key, key_slot: open_slot })
+    let fs_label: Option<str> = match change.after {
+        .Some(after) => match after.fs_label {
+            .Some(l) if !l.is_empty() => .Some(l.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let (program, args) = fs_mkfs(.Ext4, fs_label)
+    args.push("/dev/mapper/$mapper")
+    actions.push(action_run(.Format, program, args))
+    actions
+}
+
+fn resize_actions(change: PartitionChange) -> Vec<ExecutionAction> {
+    let .Some(before) = change.before else { return [] }
+    let .Some(after) = change.after else { return [] }
+    let .Some(tool) = resize_support(before.filesystem) else { return [] }
+    let device = change.device.clone()
+    let shrink = after.size_bytes < before.size_bytes
+    match tool {
+        .Ext => {
+            let size_m = "${after.size_bytes / MIB}M"
+            let fsck: ExecutionAction = .Run {
+                phase: .Resize,
+                program: "e2fsck".clone(),
+                args: ["-f".clone(), "-p".clone(), device.clone()],
+                stdin: .None,
+                ok: [0i32, 1i32],
+            }
+            let rs_args: Vec<str> = if shrink { [device, size_m] } else { [device] }
+            [fsck, action_run(.Resize, "resize2fs", rs_args)]
+        },
+        .Ntfs => {
+            let bytes = "${after.size_bytes}"
+            let test_args: Vec<str> = ["--no-action".clone(), "--no-progress-bar".clone()]
+            let real_args: Vec<str> = ["--no-progress-bar".clone()]
+            if shrink {
+                test_args.push("--size".clone())
+                test_args.push(bytes.clone())
+                real_args.push("--size".clone())
+                real_args.push(bytes)
+            }
+            test_args.push(device.clone())
+            real_args.push(device)
+            let real: ExecutionAction = .Run {
+                phase: .Resize,
+                program: "ntfsresize".clone(),
+                args: real_args,
+                stdin: .Some("y\n".clone()),
+                ok: [0i32],
+            }
+            [action_run(.Resize, "ntfsresize", test_args), real]
+        },
+    }
+}
+
+fn is_heavy_argon2_action(action: ExecutionAction) -> bool {
+    match action {
+        .Run { program, args, .. } if program == "cryptsetup" => {
+            for a in args {
+                if a == "luksFormat" || a == "luksAddKey" || a == "1048576" { return true }
+            }
+            false
+        },
+        .LuksOpen { key_slot: .None, .. } => true,
+        _ => false,
+    }
+}
+
+fn max_heavy_argon2_permits() -> u64 needs { std.sys.Fs } {
+    let meminfo = match read_file_text("/proc/meminfo") {
+        .Ok(s) => s,
+        .Err(_) => return 1u64,
+    }
+    let avail_kib = 0u64
+    for line in meminfo.lines() {
+        if strip_prefix(line, "MemAvailable:") is .Some(rest) {
+            let ws = split_ws(rest)
+            if !ws.is_empty() {
+                avail_kib = std.num.parse_u64(ws[0]) catch { _ => 0u64 }
+            }
+            break
+        }
+    }
+    let p = (avail_kib / 1024u64) / 2048u64
+    if p < 1u64 { 1u64 } else { p }
+}
+
+/// Multiplex disjoint format/LUKS groups concurrently using non-blocking pipes + poll(),
+/// gating 1 GiB Argon2id KDF calls with max_heavy_argon2_permits().
+fn run_format_groups_parallel(
+    groups: Vec<Vec<ExecutionAction>>,
+    plan: PartitionPlan,
+    mount_root: str,
+    mut activated: Vec<Activated>,
+) -> Result<Vec<CommandRecord>, PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let n = groups.len()
+    let max_heavy = max_heavy_argon2_permits()
+    let heavy_in_use = 0u64
+    let failed = false
+    let first_err: Option<PartError> = .None
+
+    let next_idx: Vec<u64> = []
+    let active_handle: Vec<i32> = []
+    let active_heavy: Vec<bool> = []
+    let active_action: Vec<Option<ExecutionAction>> = []
+    let group_records: Vec<Vec<CommandRecord>> = []
+    for _ in 0..n {
+        next_idx.push(0u64)
+        active_handle.push(-1i32)
+        active_heavy.push(false)
+        active_action.push(.None)
+        group_records.push([])
+    }
+
+    loop {
+        // 1. Poll any running subprocesses.
+        let any_running = false
+        for g in 0..n {
+            let h = active_handle[g]
+            if h < 0i32 { continue }
+            if PartSys.rp_cmd_poll(h) == 1i32 {
+                let out = cmd_collect_handle(h)
+                let was_heavy = active_heavy[g]
+                let .Some(act) = active_action[g].clone() else { active_handle[g] = -1i32; continue }
+                active_handle[g] = -1i32
+                active_heavy[g] = false
+                active_action[g] = .None
+                if was_heavy && heavy_in_use > 0u64 { heavy_in_use -= 1u64 }
+
+                match finish_action_output(act.clone(), out, plan.clone(), mount_root) {
+                    .Ok(rec) => {
+                        if act is .LuksOpen { mapper, .. } {
+                            activated.push(.Mapper(mapper))
+                        }
+                        let recs = group_records[g].clone()
+                        recs.push(rec)
+                        group_records[g] = recs
+                        next_idx[g] = next_idx[g] + 1u64
+                    },
+                    .Err(err) => {
+                        failed = true
+                        if first_err is .None { first_err = .Some(err) }
+                    },
+                }
+            } else {
+                any_running = true
+            }
+        }
+
+        // 2. Start next step in each idle group (unless failed).
+        let started_any = false
+        if !failed {
+            for g in 0..n {
+                if active_handle[g] >= 0i32 { continue }
+                let idx = next_idx[g]
+                if idx >= groups[g].len() { continue }
+                let act = groups[g][idx].clone()
+                let heavy = is_heavy_argon2_action(act.clone())
+                if heavy && heavy_in_use >= max_heavy { continue }
+                if interrupted() is .Some(sig) {
+                    failed = true
+                    if first_err is .None {
+                        first_err = .Some(err_new(
+                            phase_error_code(action_phase(act)),
+                            "exec",
+                            "apply runs to its end",
+                            "signal $sig arrived; apply stopped before its next step",
+                            "Run apply again.",
+                        ))
+                    }
+                    break
+                }
+                let (prog, args, stdin_text) = action_exec_spec(act.clone())
+                match cmd_start(prog, args, stdin_text) {
+                    .Ok(h) => {
+                        active_handle[g] = h
+                        active_heavy[g] = heavy
+                        active_action[g] = .Some(act)
+                        if heavy { heavy_in_use += 1u64 }
+                        started_any = true
+                        any_running = true
+                    },
+                    .Err(e) => {
+                        failed = true
+                        if first_err is .None {
+                            first_err = .Some(exec_fail(action_phase(act), "$prog starts successfully", e, plan.clone(), mount_root))
+                        }
+                        break
+                    },
+                }
+            }
+        }
+
+        if !any_running && !started_any { break }
+        if !started_any {
+            let _ = PartSys.rp_cmd_wait_step(20i32)
+        }
+    }
+
+    if first_err is .Some(err) {
+        return .Err(err)
+    }
+    let out: Vec<CommandRecord> = []
+    for recs in group_records {
+        for r in recs { out.push(r.clone()) }
+    }
+    .Ok(out)
+}
+
+fn action_exec_spec(action: ExecutionAction) -> (str, Vec<str>, str) {
+    let (prog, args) = action_program_and_args(action.clone())
+    let stdin_text = match action {
+        .Run { stdin: .Some(s), .. } => s.clone(),
+        _ => "".clone(),
+    }
+    (prog, args, stdin_text)
+}
+
+fn exec_fail(phase: Phase, expected: str, observed: str, plan: PartitionPlan, mount_root: str) -> PartError {
+    err_new(
+        phase_error_code(phase),
+        "exec",
+        expected,
+        observed,
+        "Fix the reported ${phase_str(phase)} failure and retry. Disk: ${plan.disk.path}. If partial mounts were created under $mount_root, unmount them before retry.",
+    )
+}
+
+fn finish_action_output(action: ExecutionAction, out: CmdOutput, plan: PartitionPlan, mount_root: str) -> Result<CommandRecord, PartError> {
+    let rec = action_record(action.clone(), false)
+    let phase = action_phase(action.clone())
+    let (prog, _) = action_program_and_args(action.clone())
+    if out.spawn_err is .Some(e) {
+        return .Err(exec_fail(phase, "$prog starts successfully", e, plan, mount_root))
+    }
+    let status = out.code ?? -1i32
+    let ok_list: Vec<i32> = match action {
+        .Run { ok, .. } => ok,
+        _ => [0i32],
+    }
+    let ok = false
+    for code in ok_list {
+        if code == status { ok = true; break }
+    }
+    let stderr_t = out.stderr.trim().clone()
+    if !ok {
+        let obs = match action {
+            .LuksOpen { .. } => stderr_t.clone(),
+            _ => "exit $status; stderr: $stderr_t",
+        }
+        return .Err(exec_fail(phase, "$prog exits with status 0", obs, plan, mount_root))
+    }
+    let stdout_t = out.stdout.trim().clone()
+    .Ok(CommandRecord {
+        status: .Some(status),
+        stdout: if stdout_t.is_empty() { .None } else { .Some(stdout_t) },
+        stderr: if stderr_t.is_empty() { .None } else { .Some(stderr_t) },
+        ..rec
+    })
+}
+
+fn build_apply_actions_grouped(plan: PartitionPlan, mount_root: str) -> StructuredActions {
+    let disk = plan.disk.path.clone()
+    let pre: Vec<ExecutionAction> = []
+    if plan.wipes_disk {
+        pre.push(action_run(.Partition, "wipefs", ["-a".clone(), disk.clone()]))
+    }
+    for c in plan.summary {
+        if !(c.change is .Resized) { continue }
+        match (c.before.clone(), c.after.clone()) {
+            (.Some(b), .Some(a)) if a.size_bytes < b.size_bytes => {
+                for act in resize_actions(c.clone()) { pre.push(act.clone()) }
+            },
+            _ => (),
+        }
+    }
+    let sf_args: Vec<str> = if plan.wipes_disk {
+        ["--lock=yes".clone(), disk.clone()]
+    } else {
+        ["--lock=yes".clone(), "--wipe".clone(), "never".clone(), "--wipe-partitions".clone(), "never".clone(), disk.clone()]
+    }
+    pre.push(.Run {
+        phase: .Partition,
+        program: "sfdisk".clone(),
+        args: sf_args,
+        stdin: .Some(plan.sfdisk_script.clone()),
+        ok: [0i32],
+    })
+    pre.push(.Run {
+        phase: .Partition,
+        program: "udevadm".clone(),
+        args: ["settle".clone(), "--timeout=10".clone()],
+        stdin: .None,
+        ok: [0i32, 1i32],
+    })
+    pre.push(.VerifyPartitions)
+    for c in plan.summary {
+        if !(c.change is .Resized) { continue }
+        match (c.before.clone(), c.after.clone()) {
+            (.Some(b), .Some(a)) if a.size_bytes > b.size_bytes => {
+                for act in resize_actions(c.clone()) { pre.push(act.clone()) }
+            },
+            _ => (),
+        }
+    }
+
+    let format_groups: Vec<Vec<ExecutionAction>> = []
+    for c in plan.summary {
+        let is_fmt = (c.change is .Created) || (c.change is .Formatted)
+        if is_fmt && !c.encrypted {
+            if format_command(c.clone()) is .Some(act) {
+                format_groups.push([act])
+            }
+        }
+    }
+    for c in plan.summary {
+        let is_fmt = (c.change is .Created) || (c.change is .Formatted)
+        if is_fmt && c.encrypted {
+            let grp = luks_actions(c.clone(), plan.mode, disk)
+            if !grp.is_empty() {
+                format_groups.push(grp)
+            }
+        }
+    }
+
+    let post: Vec<ExecutionAction> = []
+    let mounted: Vec<PartitionTemplate> = []
+    for pt in plan.partitions {
+        if pt.mountpoint != NOT_MOUNTED {
+            mounted.push(pt.clone())
+        }
+    }
+    sort_mounted_by_depth(mut mounted)
+
+    for pt in mounted {
+        let rel = trim_start_char(pt.mountpoint, 47u8)
+        let target = if rel.is_empty() { mount_root.clone() } else { path_join(mount_root, rel) }
+        let esp = (pt.filesystem is .Vfat) && (pt.mountpoint == "/boot" || pt.mountpoint == "/efi" || pt.mountpoint == "/boot/efi")
+        let pdev = partition_device(disk, pt.index.to_u32())
+        let dev = pdev.clone()
+        for c in plan.summary {
+            if c.device == pdev && c.encrypted {
+                if c.part_uuid is .Some(u) { dev = mapper_device(u) }
+                break
+            }
+        }
+        let opts: Option<str> = if esp { .Some("umask=0077".clone()) } else { .None }
+        post.push(.Mount { device: dev, target, options: opts })
+    }
+
+    for pt in plan.partitions {
+        if pt.name == role_as_str(.Swap) {
+            post.push(.Swapon { target: partition_device(disk, pt.index.to_u32()) })
+        }
+    }
+    if plan.swap_file is .Some(file) {
+        let rel = trim_start_char(file.path, 47u8)
+        let path = if rel.is_empty() { mount_root.clone() } else { path_join(mount_root, rel) }
+        let size = "${file.size_mb}MiB"
+        post.push(action_run(.Swap, "fallocate", ["-l".clone(), size, path.clone()]))
+        post.push(action_run(.Swap, "chmod", ["600".clone(), path.clone()]))
+        post.push(action_run(.Swap, "mkswap", [path.clone()]))
+        post.push(.Swapon { target: path })
+    }
+
+    StructuredActions { pre, format_groups, post }
+}
+
+fn sort_mounted_by_depth(mut xs: Vec<PartitionTemplate>) {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let da = count_char(trim_end_char(xs[i].mountpoint, 47u8), 47u8)
+            let db = count_char(trim_end_char(xs[j].mountpoint, 47u8), 47u8)
+            if db < da {
+                let tmp = xs[i].clone()
+                xs[i] = xs[j].clone()
+                xs[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn required_programs(actions: Vec<ExecutionAction>) -> Vec<str> {
+    let progs: Vec<str> = ["umount".clone()]
+    let has_swap = false
+    for a in actions {
+        match a {
+            .Run { program, .. } => progs.push(program.clone()),
+            .Mount { .. } => progs.push("mount".clone()),
+            .Swapon { .. } => { progs.push("swapon".clone()); has_swap = true },
+            .LuksOpen { .. } => progs.push("cryptsetup".clone()),
+            .VerifyPartitions => (),
+        }
+    }
+    if has_swap { progs.push("swapoff".clone()) }
+    str_vec_dedup_sorted(mut progs)
+}
+
+fn formatted_devices(plan: PartitionPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in plan.summary {
+        if (c.change is .Created) || (c.change is .Formatted) {
+            out.push(format_device(c.clone()))
+        }
+    }
+    out
+}
+
+fn final_devices(plan: PartitionPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in plan.summary {
+        if c.after is .Some(_) {
+            out.push(c.device.clone())
+        }
+    }
+    out
+}
+
+fn run_action(action: ExecutionAction, plan: PartitionPlan, mount_root: str) -> Result<CommandRecord, PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    if interrupted() is .Some(sig) {
+        return .Err(err_new(
+            phase_error_code(action_phase(action)),
+            "exec",
+            "apply runs to its end",
+            "signal $sig arrived; apply stopped before its next step",
+            "Run apply again.",
+        ))
+    }
+    match action {
+        .VerifyPartitions => {
+            let rec = action_record(.VerifyPartitions, false)
+            let found = wait_for_partition_devices(plan, 10000u64)?
+            .Ok(CommandRecord { status: .Some(0i32), stdout: .Some(std.text.join(found, " ")), ..rec })
+        },
+        .Mount { device, target, options } => {
+            std.sys.Fs.make_dir_all(target) catch {
+                std.sys.IoError { kind, .. } => {
+                    return .Err(exec_fail(.Mount, "'$target' can be created", io_err_text(kind), plan, mount_root))
+                },
+            }
+            let args: Vec<str> = []
+            if options is .Some(o) {
+                args.push("-o".clone())
+                args.push(o.clone())
+            }
+            args.push(device.clone())
+            args.push(target.clone())
+            let out = run_cmd("mount", args, "", false)
+            finish_action_output(action, out, plan, mount_root)
+        },
+        .Swapon { target } => {
+            let out = run_cmd("swapon", [target.clone()], "", false)
+            finish_action_output(action, out, plan, mount_root)
+        },
+        .LuksOpen { partition, mapper, key_file, key_slot } => {
+            let args: Vec<str> = ["open".clone(), "--allow-discards".clone(), "--persistent".clone()]
+            if key_slot is .Some(s) {
+                args.push("--key-slot".clone())
+                args.push("$s")
+            }
+            args.push("--key-file".clone())
+            args.push(key_file.clone())
+            args.push(partition.clone())
+            args.push(mapper.clone())
+            let out = run_cmd("cryptsetup", args, "", false)
+            finish_action_output(action, out, plan, mount_root)
+        },
+        .Run { program, args, stdin, .. } => {
+            let out = run_cmd(program, args, stdin ?? "", false)
+            finish_action_output(action, out, plan, mount_root)
+        },
+    }
+}
+
+fn wait_for_partition_devices(plan: PartitionPlan, timeout_ms: u64) -> Result<Vec<str>, PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let devices = final_devices(plan.clone())
+    let expected: Vec<str> = []
+    for d in devices {
+        if path_file_name(d) is .Some(n) { expected.push(n) }
+    }
+    expected.sort()
+
+    let start_ms = PartSys.rp_now_ms()
+    let delay_ms = 20u32
+    loop {
+        let kernel = kernel_partition_names(plan.disk.path)?
+        kernel.sort()
+        let missing: Vec<str> = []
+        for d in devices {
+            if !path_exists(d) { missing.push(d.clone()) }
+        }
+        let same_len = kernel.len() == expected.len()
+        let all_match = same_len
+        if same_len {
+            for i in 0..kernel.len() {
+                if kernel[i] != expected[i] { all_match = false; break }
+            }
+        }
+        if all_match && missing.is_empty() {
+            return .Ok(kernel)
+        }
+        if PartSys.rp_now_ms() - start_ms >= timeout_ms {
+            return .Err(err_new(
+                .PartitionApplyFailed,
+                "exec",
+                "kernel exposes exactly the planned partitions of ${plan.disk.path}: ${std.text.join(expected, ", ")}",
+                "after ${timeout_ms / 1000u64}s: kernel partitions [${std.text.join(kernel, ", ")}], missing device nodes [${std.text.join(missing, ", ")}]",
+                "Check dmesg for partition table errors, run 'udevadm settle', then retry.",
+            ))
+        }
+        PartSys.rp_sleep_ms(delay_ms)
+        delay_ms = delay_ms * 2u32
+        if delay_ms > 250u32 { delay_ms = 250u32 }
+    }
+}

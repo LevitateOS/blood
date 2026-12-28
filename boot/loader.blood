@@ -1,0 +1,537 @@
+/// systemd-boot on the ESP: layout, ownership, install, refresh, proven-boot gate.
+/// Ported from tools/recboot/src/loader.rs and tools/recboot/shipped-loaders.
+namespace boot
+
+pub const SOURCE_DIR: str = "usr/lib/systemd/boot/efi"
+
+const SHIPPED_LOADERS: str = "f76c37a5a2e587a29a352be16aabf04b78f5b94b47c49da5c29feadaed22473a levitateos 1.0 systemd-bootx64.efi 262.1-1.fc45
+981b183d659e2a8456017a552ab88f2063506b62e2c0d11ae82d29b96aae3302 acornos 1.0 systemd-bootx64.efi 260.2-0
+41d3d21ee9dd646e731b23bc3fa51a04c89b6d57b99f9eb58b56dea069f1c672 levitateos 1.0 systemd-bootx64.efi 262.2-1.fc45
+bd5b835b3460db8f09b40cf061906d5e098d0fb5e2107c2c8eec45b28d9e0059 acornos 1.0 systemd-bootx64.efi 262.2-0
+df0d281ce1053e7cd36b1873c5fd5181107a6a07ae5bf1b4206508d0685f7fa2 emberos 1.0 systemd-bootx64.efi 257-33.el10.rocky.0.1-g814fec9
+ae7ab6fa60aa69769312dcc1666fc8880f8306626d58a0c81057068b3d83e146 emberos 1.3 systemd-bootx64.efi 257-33.el10_3.4.rocky.0.1-gc4b89e4"
+
+pub fn shipped_sums(id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in split_lines(SHIPPED_LOADERS) {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let words = split_ws(trimmed)
+        if words.len() >= 2u64 && words[1] == id {
+            out.push(ascii_lower(words[0]))
+        }
+    }
+    out
+}
+
+fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let out = ""
+    std.enc.push_hex_in(mut out, digest, digest.len(), .Lower)
+    out
+}
+
+pub enum Owner {
+    Absent,
+    Ours,
+    Foreign,
+}
+
+pub fn owner_word(o: Owner) -> str {
+    match o {
+        .Absent => "absent".clone(),
+        .Ours => "ours".clone(),
+        .Foreign => "foreign".clone(),
+    }
+}
+
+pub struct Layout {
+    esp: str,
+    os: Os,
+    arch: str,
+    fallback_name: str,
+}
+
+pub struct Installed {
+    fallback_before: Owner,
+    fallback_written: bool,
+    notes: Vec<str>,
+}
+
+pub enum LoaderResult {
+    Current,
+    Updated,
+    Migrated,
+}
+
+pub fn loader_result_word(r: LoaderResult) -> str {
+    match r {
+        .Current => "current".clone(),
+        .Updated => "updated".clone(),
+        .Migrated => "migrated".clone(),
+    }
+}
+
+pub struct Refreshed {
+    loader: LoaderResult,
+    firmware: EntryState,
+    notes: Vec<str>,
+}
+
+pub fn layout_new(esp: str, root: str) -> Result<Layout, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let os = os_of(root)?
+    let dir = path_join(root, SOURCE_DIR)
+    let arches: Vec<str> = ["x64", "aa64"]
+    let fallbacks: Vec<str> = ["BOOTX64.EFI", "BOOTAA64.EFI"]
+    let found_idx: Vec<u64> = []
+    for i in 0..arches.len() {
+        let p = path_join(dir, "systemd-boot${arches[i]}.efi")
+        if path_is_file(p) {
+            found_idx.push(i)
+        }
+    }
+    if found_idx.len() != 1u64 {
+        return .Err(err_refused("'$dir' must hold systemd-boot for exactly one architecture"))
+    }
+    let idx = found_idx[0]
+    .Ok(Layout {
+        esp: esp.clone(),
+        os,
+        arch: arches[idx].clone(),
+        fallback_name: fallbacks[idx].clone(),
+    })
+}
+
+fn layout_loader_file(l: Layout) -> str {
+    "systemd-boot${l.arch}.efi"
+}
+
+pub fn layout_loader_rel(l: Layout) -> str {
+    "EFI/${l.os.id}/${layout_loader_file(l)}"
+}
+
+pub fn layout_previous_rel(l: Layout) -> str {
+    "${layout_loader_rel(l)}.previous"
+}
+
+pub fn layout_fallback_rel(l: Layout) -> str {
+    "EFI/BOOT/${l.fallback_name}"
+}
+
+pub fn layout_legacy_rel(l: Layout) -> str {
+    "EFI/systemd/${layout_loader_file(l)}"
+}
+
+pub fn layout_source(l: Layout, root: str) -> str {
+    path_join(path_join(root, SOURCE_DIR), layout_loader_file(l))
+}
+
+fn layout_path(l: Layout, rel: str) -> str {
+    path_join(l.esp, rel)
+}
+
+fn layout_read(l: Layout, rel: str) -> Result<Option<Vec<u8>>, BootErr> needs { std.sys.Fs } {
+    read_optional_bytes(layout_path(l, rel))
+}
+
+pub fn layout_is_ours_bytes(l: Layout, bytes: Vec<u8>) -> Result<bool, BootErr> needs { std.sys.Fs } {
+    let sum = sha256_hex(bytes.view_of())
+    if str_vec_contains(shipped_sums(l.os.id), sum) {
+        return .Ok(true)
+    }
+    let rels: Vec<str> = [layout_loader_rel(l), layout_previous_rel(l)]
+    for rel in rels {
+        if layout_read(l, rel)? is .Some(cur) {
+            if bytes_eq(cur, bytes) { return .Ok(true) }
+        }
+    }
+    .Ok(false)
+}
+
+pub fn layout_owner(l: Layout, rel: str) -> Result<Owner, BootErr> needs { std.sys.Fs } {
+    match layout_read(l, rel)? {
+        .None => .Ok(.Absent),
+        .Some(bytes) => {
+            if layout_is_ours_bytes(l, bytes)? {
+                .Ok(.Ours)
+            } else {
+                .Ok(.Foreign)
+            }
+        },
+    }
+}
+
+pub fn layout_is_ours_entry_file(l: Layout, file: str) -> bool {
+    is_ours_entry_file(layout_loader_rel(l), layout_previous_rel(l), file)
+}
+
+fn layout_legacy_is_ours(l: Layout) -> Result<bool, BootErr> needs { std.sys.Fs } {
+    let owner = layout_owner(l, layout_legacy_rel(l))?
+    if !(owner is .Ours) { return .Ok(false) }
+    let dir = path_join(l.esp, "loader/entries")
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Ok(false) }
+    let want = "${ascii_lower(l.os.id)}-"
+    for e in entries {
+        if ascii_lower(e.name).starts_with(want) {
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+pub fn layout_legacy_claimed_by_other(l: Layout, efi: Efi, esp: Partition) -> Result<bool, BootErr> needs { std.sys.Fs } {
+    let want = ascii_lower(replace_all(layout_legacy_rel(l), "/", "\\"))
+    let same_disk: Option<str> = match esp.partuuid {
+        .Some(p) => .Some(ascii_lower(p)),
+        .None => .None,
+    }
+    for entry in fw_entries(efi)? {
+        let file = ascii_lower(entry.option.file ?? "")
+        let same_file = trim_start_char(file, 92u8) == want
+        let same_esp = match (entry.option.partuuid, same_disk) {
+            (.Some(a), .Some(b)) => ascii_lower(a) == b,
+            _ => false,
+        }
+        if same_file && same_esp {
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+fn layout_write(l: Layout, rel: str, bytes: [u8]) -> Result<(), BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let path = layout_path(l, rel)
+    let parent = path_parent(path)
+    std.sys.Fs.make_dir_all(parent) catch { e => {
+        if e.kind is .Denied { return .Err(err_denied("creating '$parent': permission denied")) }
+        return .Err(err_other("creating '$parent' failed"))
+    } }
+    match write_durable(path, bytes, 420i32) { // 0o644
+        .Ok(()) => (),
+        .Err(e) => return .Err(err_with_context(e, "writing '$path'")),
+    }
+    sync_dir(parent)?
+    let back = match read_bytes_err(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(err_with_context(e, "reading '$path' back")),
+    }
+    if !slice_eq(back.view_of(), bytes) {
+        return .Err(err_other("'$path' reads back different from what was written; check the ESP"))
+    }
+    .Ok(())
+}
+
+fn layout_fallback(l: Layout, bytes: [u8], take: bool) -> Result<(Owner, bool, Option<str>), BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let rel = layout_fallback_rel(l)
+    let before = layout_owner(l, rel)?
+    match before {
+        .Absent | .Ours => {
+            let need_write = match layout_read(l, rel)? {
+                .Some(cur) => !slice_eq(cur.view_of(), bytes),
+                .None => true,
+            }
+            if need_write {
+                layout_write(l, rel, bytes)?
+            }
+            .Ok((before, true, .None))
+        },
+        .Foreign => {
+            if take {
+                let saved = "$rel.${l.os.id}-saved"
+                if l_exists(layout_path(l, saved)) {
+                    return .Err(err_other("'${layout_path(l, saved)}' exists already, so the foreign '${layout_path(l, rel)}' cannot be moved there; move one of them away first"))
+                }
+                match rename_durable(layout_path(l, rel), layout_path(l, saved)) {
+                    .Ok(()) => (),
+                    .Err(e) => return .Err(err_with_context(e, "moving '${layout_path(l, rel)}' aside")),
+                }
+                layout_write(l, rel, bytes)?
+                .Ok((before, true, .Some("$rel belonged to another system; it was moved to $saved and ${l.os.name}'s loader put there")))
+            } else {
+                .Ok((before, false, .Some("$rel belongs to another system and was left as it is; ${l.os.name} starts from its firmware entry")))
+            }
+        },
+    }
+}
+
+fn layout_remove_legacy(l: Layout) -> Result<Option<str>, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let rel = layout_legacy_rel(l)
+    let path = layout_path(l, rel)
+    let .Some(c_path) = cstr_of(path) else { return .Err(err_other("invalid path '$path'")) }
+    let rc = BootSys.rb_unlink(c_path)
+    if rc < 0i32 {
+        return .Err(err_from_errno("removing '$path'", -rc))
+    }
+    let dir = path_parent(path)
+    let empty = {
+        let dir_ok = true
+        let entries = std.sys.Fs.list(dir) catch { _ => { dir_ok = false; [] } }
+        if !dir_ok {
+            false
+        } else {
+            let any = false
+            for e in entries {
+                if e.name != "." && e.name != ".." { any = true; break }
+            }
+            !any
+        }
+    }
+    if empty {
+        if cstr_of(dir) is .Some(c_dir) {
+            let _ = BootSys.rb_rmdir(c_dir)
+        }
+    }
+    let _ = sync_dir(path_join(l.esp, "EFI"))
+    .Ok(.Some("removed the old loader copy $rel"))
+}
+
+pub fn layout_version(l: Layout, rel: str) -> Result<Option<str>, BootErr> needs { std.sys.Fs } {
+    match layout_read(l, rel)? {
+        .Some(bytes) => .Ok(loader_version(bytes.view_of())),
+        .None => .Ok(.None),
+    }
+}
+
+pub fn layout_firmware(l: Layout, efi: Efi, esp: Partition, first: bool) -> Result<EntryState, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let main_w = Wanted { file: layout_loader_rel(l), description: l.os.name.clone() }
+    let prev_w: Option<Wanted> = match layout_version(l, layout_previous_rel(l))? {
+        .Some(_) => .Some(Wanted {
+            file: layout_previous_rel(l),
+            description: "${l.os.name} (previous boot loader)",
+        }),
+        .None => .None,
+    }
+    match fw_ensure_entries(efi, esp, main_w, prev_w, first, layout_loader_rel(l), layout_previous_rel(l)) {
+        .Err(err) if is_unavailable(err) => .Ok(.CannotWrite(err_msg(err))),
+        other => other,
+    }
+}
+
+pub fn layout_install(l: Layout, root: str, efi: Efi, esp: Partition, take_fallback: bool) -> Result<Installed, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let source = layout_source(l, root)
+    let bytes = match read_bytes_err(source) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(err_with_context(e, "reading '$source'")),
+    }
+    if !is_systemd_boot(bytes.view_of()) {
+        return .Err(err_refused("'$source' is not a systemd-boot (no .sdmagic section)"))
+    }
+    let notes: Vec<str> = []
+    let claimed = layout_legacy_claimed_by_other(l, efi, esp)?
+    let legacy_ours = !claimed && layout_legacy_is_ours(l)?
+    layout_write(l, layout_loader_rel(l), bytes.view_of())?
+    let fb = layout_fallback(l, bytes.view_of(), take_fallback)?
+    if fb.2 is .Some(n) { notes.push(n) }
+    if legacy_ours {
+        if layout_remove_legacy(l)? is .Some(n) { notes.push(n) }
+    } else if layout_read(l, layout_legacy_rel(l))? is .Some(_) {
+        notes.push("${layout_legacy_rel(l)} was left as it is: it is not this OS's copy, or another system's firmware entry boots through it")
+    }
+    .Ok(Installed { fallback_before: fb.0, fallback_written: fb.1, notes })
+}
+
+pub fn layout_refresh(l: Layout, root: str, efi: Efi, esp: Partition) -> Result<Refreshed, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let source = layout_source(l, root)
+    let new_bytes = match read_bytes_err(source) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(err_with_context(e, "reading '$source'")),
+    }
+    let .Some(new_version) = loader_version(new_bytes.view_of()) else {
+        return .Err(err_refused("'$source' is not a systemd-boot (no .sdmagic section)"))
+    }
+    let current = layout_read(l, layout_loader_rel(l))?
+    let old_version: Option<str> = match current {
+        .Some(c) => loader_version(c.view_of()),
+        .None => .None,
+    }
+    let newer = match old_version {
+        .Some(v) => compare_versions(new_version, v) > 0i32,
+        .None => true,
+    }
+    let fallback = layout_fallback_rel(l)
+    let fallback_owner = layout_owner(l, fallback)?
+    let fb_differs_from_current = match (layout_read(l, fallback)?, current) {
+        (.Some(a), .Some(b)) => !bytes_eq(a, b),
+        (.None, .None) => false,
+        _ => true,
+    }
+    if newer || (!(fallback_owner is .Foreign) && fb_differs_from_current) {
+        let free = esp_free_bytes(l.esp)?
+        let needed = 6u64 * new_bytes.len()
+        if free < needed {
+            return .Err(err_refused("the ESP at '${l.esp}' has $free bytes free, and refreshing the loader needs $needed; nothing was changed. Remove old files from the ESP"))
+        }
+    }
+    let notes: Vec<str> = []
+    let legacy = layout_read(l, layout_legacy_rel(l))?
+    let legacy_claimed = if legacy is .Some(_) {
+        layout_legacy_claimed_by_other(l, efi, esp)?
+    } else {
+        false
+    }
+    if legacy_claimed && legacy is .Some(_) {
+        notes.push("${layout_legacy_rel(l)} was left as it is: another system's firmware entry boots through it")
+    }
+    let legacy_ours = !legacy_claimed && layout_legacy_is_ours(l)?
+    let loader_res: LoaderResult = match current {
+        .None => {
+            if legacy_ours {
+                if legacy is .Some(lb) {
+                    layout_write(l, layout_previous_rel(l), lb.view_of())?
+                }
+            }
+            layout_write(l, layout_loader_rel(l), new_bytes.view_of())?
+            notes.push("installed systemd-boot $new_version as ${layout_loader_rel(l)}")
+            .Migrated
+        },
+        .Some(old) => {
+            if newer {
+                if old_version is .Some(ov) {
+                    layout_write(l, layout_previous_rel(l), old.view_of())?
+                    layout_write(l, layout_loader_rel(l), new_bytes.view_of())?
+                    notes.push("updated systemd-boot $ov to $new_version; the old one is ${layout_previous_rel(l)}")
+                } else {
+                    layout_write(l, layout_loader_rel(l), new_bytes.view_of())?
+                    notes.push("${layout_loader_rel(l)} was damaged (not a systemd-boot); systemd-boot $new_version was written there")
+                }
+                .Updated
+            } else {
+                .Current
+            }
+        },
+    }
+    let fb_differs_from_new = match layout_read(l, fallback)? {
+        .Some(fb) => !bytes_eq(fb, new_bytes),
+        .None => true,
+    }
+    if !(loader_res is .Current) || fb_differs_from_new {
+        if fallback_owner is .Ours || fallback_owner is .Absent {
+            let .Some(installed) = layout_read(l, layout_loader_rel(l))? else {
+                return .Err(err_other("the loader vanished"))
+            }
+            let fb_differs_from_inst = match layout_read(l, fallback)? {
+                .Some(fb) => !bytes_eq(fb, installed),
+                .None => true,
+            }
+            if fb_differs_from_inst {
+                layout_write(l, fallback, installed.view_of())?
+                notes.push("$fallback now holds the same loader")
+            }
+        }
+    }
+    let previous = layout_previous_rel(l)
+    if layout_read(l, previous)? is .Some(_) && layout_version(l, previous)? is .None {
+        notes.push("$previous is damaged (not a systemd-boot), so it gets no firmware entry")
+    }
+    let firmware = layout_firmware(l, efi, esp, true)?
+    if firmware is .CannotWrite(why) {
+        notes.push(menu_text(l.os.name, fallback, why))
+    }
+    if legacy_ours && l_exists(layout_path(l, layout_legacy_rel(l))) {
+        if layout_remove_legacy(l)? is .Some(n) { notes.push(n) }
+    }
+    .Ok(Refreshed { loader: loader_res, firmware, notes })
+}
+
+pub fn menu_text(name: str, fallback: str, why: str) -> str {
+    "the firmware entry could not be written: $why. The system boots through $fallback on this ESP; if the machine starts another system, choose '$name' in the firmware's boot menu ($FIRMWARE_MENU_KEYS)"
+}
+
+pub fn private_esp_fstab(root: str) -> Result<Option<str>, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    if path_exists(path_join(root, IMMUTABLE_CONFIG)) {
+        return .Ok(.None)
+    }
+    let path = path_join(root, "etc/fstab")
+    let .Some(text) = read_optional(path)? else { return .Ok(.None) }
+    let changed: Option<str> = .None
+    let out_lines: Vec<str> = []
+    for line in split_lines(text) {
+        let fields = split_ws(line)
+        if line.trim().starts_with("#") || fields.len() < 4u64 {
+            out_lines.push(line.clone())
+            continue
+        }
+        let point = fields[1]
+        let fstype = fields[2]
+        let opts = split_by(fields[3], 44u8)
+        let is_esp_pt = point == "/boot" || point == "/efi" || point == "/boot/efi"
+        if fstype == "vfat" && is_esp_pt && str_vec_contains(opts, "fmask=0022") && str_vec_contains(opts, "dmask=0022") {
+            let new_opts: Vec<str> = []
+            for o in opts {
+                if !o.starts_with("fmask=") && !o.starts_with("dmask=") {
+                    new_opts.push(o.clone())
+                }
+            }
+            new_opts.push("umask=0077")
+            changed = .Some(point.clone())
+            let out_fields: Vec<str> = []
+            for fi in 0..fields.len() {
+                if fi == 3u64 {
+                    out_fields.push(join_strs(new_opts, ","))
+                } else {
+                    out_fields.push(fields[fi].clone())
+                }
+            }
+            out_lines.push(join_strs(out_fields, "\t"))
+        } else {
+            out_lines.push(line.clone())
+        }
+    }
+    let .Some(pt) = changed else { return .Ok(.None) }
+    let new_text = "${join_strs(out_lines, "\n")}\n"
+    let bytes = std.bytes.of_str(new_text)
+    match write_durable(path, bytes.view_of(), -1i32) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(err_with_context(e, "writing '$path'")),
+    }
+    .Ok(.Some("/etc/fstab now mounts the ESP at $pt with umask=0077 (readable by root only); this applies from the next boot"))
+}
+
+pub enum Proof {
+    Proven,
+    NotYet(str),
+    Never(str),
+}
+
+fn entry_stem(s: str) -> str {
+    let lower = ascii_lower(s.trim())
+    strip_suffix(lower, ".conf") ?? lower
+}
+
+pub fn proven_boot(efi: Efi, esp: str, id: str) -> Result<Proof, BootErr> needs { std.sys.Fs } {
+    let .Some(selected) = loader_get(efi, .Selected)? else {
+        return .Ok(.Never("systemd-boot did not say which entry it started (LoaderEntrySelected is unset)".clone()))
+    }
+    let conf: Option<str> = match read_optional(path_join(esp, "loader/loader.conf"))? {
+        .Some(text) => {
+            let last: Option<str> = .None
+            for line in split_lines(text) {
+                let w = split_ws(line)
+                if w.len() >= 2u64 && w[0] == "default" {
+                    last = .Some(w[1].clone())
+                }
+            }
+            last
+        },
+        .None => .None,
+    }
+    let default_entry: Option<str> = match loader_get(efi, .Default)? {
+        .Some(d) => .Some(d),
+        .None => conf,
+    }
+    let s = entry_stem(selected)
+    let ours = s == id || s.starts_with("$id-")
+    if !ours {
+        return .Ok(.Never("this boot started '$selected', which is not $id's"))
+    }
+    match default_entry {
+        .Some(d) => {
+            if entry_stem(d) == s {
+                .Ok(.Proven)
+            } else {
+                .Ok(.NotYet("this boot started '$selected', but the boot default is '$d'"))
+            }
+        },
+        .None => .Ok(.NotYet("no boot default is set".clone())),
+    }
+}

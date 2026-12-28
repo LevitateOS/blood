@@ -1,0 +1,405 @@
+/// Early-microcode newc cpio prefix parsing, assembly, and host tailoring.
+/// Ported from tools/recinit/src/microcode.rs.
+namespace init
+
+pub const MAX_MICROCODE_BYTES: u64 = 67108864u64 // 64 MiB
+
+pub fn microcode_vendors() -> Vec<str> {
+    ["AuthenticAMD", "GenuineIntel"]
+}
+
+fn microcode_member(vendor: str) -> str {
+    "kernel/x86/microcode/$vendor.bin"
+}
+
+fn is_microcode_dir(name: str) -> bool {
+    name == "kernel" || name == "kernel/x86" || name == "kernel/x86/microcode"
+}
+
+/// Read the one uncompressed newc archive at the start of `c` (up to and through
+/// its `TRAILER!!!` padding) and return the sorted vendor names it carries.
+pub fn parse_prefix(mut c: ByteCursor) -> Vec<str> fails { InitErr } {
+    let vendors: Vec<str> = []
+    let all_vendors = microcode_vendors()
+    let total = 0u64
+
+    loop {
+        let header = cursor_read_exact(mut c, 110u64) catch { _ => fail err("reading the microcode archive") }
+        if !bytes_eq_str(header[0..6], "070701") {
+            fail err("the microcode archive is not a newc cpio archive")
+        }
+        let .Some(size) = parse_hex_u64_bytes(header[54..62]) else {
+            fail err("the microcode archive has a malformed header")
+        }
+        let .Some(namesize) = parse_hex_u64_bytes(header[94..102]) else {
+            fail err("the microcode archive has a malformed header")
+        }
+        if namesize == 0u64 || namesize > 4096u64 {
+            fail err("the microcode archive has a malformed member name")
+        }
+        let name_bytes = cursor_read_exact(mut c, namesize) catch { _ => fail err("reading the microcode archive") }
+        if name_bytes[namesize - 1u64] != 0u8 {
+            fail err("the microcode archive has a member name without its NUL")
+        }
+        let pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+        let data_pad = (4u64 - (size % 4u64)) % 4u64
+        let raw = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch {
+            _ => fail err("the microcode archive has a member name the archive cannot hold")
+        }
+        let name = trim_start_dot_slash(raw)
+        if name == "TRAILER!!!" {
+            if size != 0u64 {
+                fail err("the microcode archive has a TRAILER!!! with data")
+            }
+            cursor_skip(mut c, pad) catch { _ => fail err("reading the microcode archive") }
+            break
+        }
+        let matched_vendor: Option<str> = .None
+        for v in all_vendors {
+            if microcode_member(v) == name {
+                matched_vendor = .Some(v.clone())
+                break
+            }
+        }
+        match matched_vendor {
+            .Some(vendor) => {
+                if size > U64_MAX - total {
+                    fail err("the microcode archive is too large")
+                }
+                total += size
+                if total > MAX_MICROCODE_BYTES {
+                    fail err("the microcode archive is larger than 64 MiB")
+                }
+                cursor_skip(mut c, size) catch { _ => fail err("reading the microcode archive") }
+                cursor_skip(mut c, data_pad) catch { _ => fail err("reading the microcode archive") }
+                cursor_skip(mut c, pad) catch { _ => fail err("reading the microcode archive") }
+                let _ = vec_insert_sorted_unique_str(mut vendors, vendor)
+            },
+            .None => {
+                if is_microcode_dir(name) {
+                    if size != 0u64 {
+                        fail err("the microcode archive has data in $name")
+                    }
+                    cursor_skip(mut c, pad) catch { _ => fail err("reading the microcode archive") }
+                } else {
+                    fail err("the microcode archive holds $name, which the kernel's early loader does not read")
+                }
+            },
+        }
+    }
+    vendors
+}
+
+/// Fail unless `vendors` holds every vendor the kernel's early loader reads.
+pub fn require_vendors(vendors: Vec<str>, what: str) fails { InitErr } {
+    for vendor in microcode_vendors() {
+        if !vec_contains_str(vendors, vendor) {
+            fail err("$what has no microcode for $vendor; an installed initramfs carries both vendors")
+        }
+    }
+}
+
+/// Read an early-microcode archive file and verify it holds both vendors.
+pub fn read_archive(path: str) -> Vec<u8> needs { std.sys.Fs } fails { InitErr } {
+    let bytes = read_file_bytes(path)?
+    let c = cursor_new(bytes.clone())
+    let vendors = parse_prefix(mut c) catch { e => fail err("checking $path: ${e.msg}") }
+    if !cursor_is_empty(c) {
+        fail err("$path has data after its cpio trailer")
+    }
+    require_vendors(vendors, path)?
+    bytes
+}
+
+fn is_blob_shaped(text: str) -> bool {
+    if text.is_empty() { return false }
+    if !is_ascii_hex_digit(text.byte(0u64)) { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_ascii_hex_digit(b) && b != 45u8 { return false }
+    }
+    true
+}
+
+/// Concatenate every regular blob-shaped file in `dir` in name order.
+pub fn concat_dir(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { InitErr } {
+    let names = list_names_sorted(dir)?
+    let kept: Vec<str> = []
+    for name in names {
+        let stem_opt: Option<str> = match strip_suffix(name, ".xz") {
+            .Some(s) => .Some(s),
+            .None => strip_suffix(name, ".zst"),
+        }
+        match stem_opt {
+            .Some(stem) => {
+                if is_blob_shaped(stem) {
+                    fail err("$name is compressed; the early archive carries raw microcode blobs")
+                }
+            },
+            .None => (),
+        }
+        if is_blob_shaped(name) {
+            kept.push(name.clone())
+        }
+    }
+    if kept.is_empty() {
+        fail err("$dir holds no microcode blobs")
+    }
+    let blobs: Vec<u8> = []
+    for name in kept {
+        let p = path_join(dir, name)
+        if !path_lstat_is_file(p) {
+            fail err("$p is not a regular microcode blob")
+        }
+        let data = read_file_bytes(p)?
+        push_bytes_vec(mut blobs, data.view_of())
+    }
+    blobs
+}
+
+/// Concatenate every file in `dir` whose name starts with `prefix` in name order.
+pub fn concat_prefix(dir: str, prefix: str) -> Vec<u8> needs { std.sys.Fs } fails { InitErr } {
+    let names = list_names_sorted(dir)?
+    let kept: Vec<str> = []
+    for name in names {
+        if name.starts_with(prefix) {
+            kept.push(name.clone())
+        }
+    }
+    if kept.is_empty() {
+        fail err("$dir holds no microcode blobs starting with $prefix")
+    }
+    let blobs: Vec<u8> = []
+    for name in kept {
+        let p = path_join(dir, name)
+        let data = read_file_bytes(p)?
+        push_bytes_vec(mut blobs, data.view_of())
+    }
+    blobs
+}
+
+/// Assemble one uncompressed newc archive from `(vendor, blobs)` pairs.
+pub fn early_archive(vendors: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { InitErr } {
+    let names: Vec<str> = []
+    for item in vendors {
+        names.push(item.0.clone())
+    }
+    names.sort()
+    let w = cpio_writer_new()
+    let empty: [u8; 0] = []
+    cpio_add_bytes(mut w, "kernel", 0o040000u32 | 0o755u32, empty[0..0])?
+    cpio_add_bytes(mut w, "kernel/x86", 0o040000u32 | 0o755u32, empty[0..0])?
+    cpio_add_bytes(mut w, "kernel/x86/microcode", 0o040000u32 | 0o755u32, empty[0..0])?
+    for vname in names {
+        for item in vendors {
+            if item.0 == vname {
+                cpio_add_bytes(mut w, microcode_member(vname), 0o100000u32 | 0o644u32, item.1.view_of())?
+                break
+            }
+        }
+    }
+    cpio_finish(move w)
+}
+
+/// Detect the running machine's x86 CPU vendor from `/proc/cpuinfo`.
+pub fn host_cpu_vendor() -> Option<str> needs { std.sys.Fs } {
+    let text = read_file_text("/proc/cpuinfo") catch { _ => return .None }
+    let vendors = microcode_vendors()
+    for line in split_lines(text) {
+        match strip_prefix(line, "vendor_id") {
+            .Some(rest) => {
+                match split_once(rest, 58u8) {
+                    .Some((_, rhs)) => {
+                        let val = trim_ascii(rhs)
+                        for v in vendors {
+                            if v == val { return .Some(v.clone()) }
+                        }
+                        return .None
+                    },
+                    .None => return .None,
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn read_keymap_kv(root: str, rel: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let text = read_file_text(path_join(root, rel)) catch { _ => return .None }
+    for raw_line in split_lines(text) {
+        let line = trim_ascii(raw_line)
+        if line.starts_with("#") { continue }
+        let .Some(rest) = strip_prefix(line, key) else { continue }
+        let after_ws = trim_start_spaces_tabs(rest)
+        let .Some(val) = strip_prefix(after_ws, "=") else { continue }
+        let cleaned = trim_char(trim_char(trim_ascii(val), 34u8), 39u8)
+        if !cleaned.is_empty() { return .Some(cleaned) }
+    }
+    .None
+}
+
+/// Read the system's configured console keymap, falling back to `"us"`.
+pub fn configured_keymap(root: str) -> str needs { std.sys.Fs } {
+    match read_keymap_kv(root, "etc/vconsole.conf", "KEYMAP") {
+        .Some(km) => km,
+        .None => match read_keymap_kv(root, "etc/conf.d/loadkeys", "keymap") {
+            .Some(km) => km,
+            .None => "us".clone(),
+        },
+    }
+}
+
+/// Tailor an installed `initramfs.img` for this machine:
+/// 1. Strip the non-matching CPU vendor's early microcode blob.
+/// 2. Filter `usr/share/recinit/kmaps/*.bmap` to keep only `us.bmap` and `<keymap>.bmap`.
+/// 3. Re-compress the trailing stream with ZSTD.
+/// Returns `true` if tailored output was written to `dst`, or `false` if layout was unexpected.
+pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> bool needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    let raw = read_file_bytes(src)?
+    let host_vendor = host_cpu_vendor()
+    let has_prefix = raw.len() >= 6u64 && bytes_eq_str(raw[0..6], "070701")
+    let out_buf = std.bytes.Bytes.with_capacity(raw.len())
+    let c = cursor_new(move raw)
+
+    if has_prefix {
+        let scan_start = c.pos
+        let found_host = false
+        let parse_ok = true
+        let saw_trailer = false
+        let prefix_end = scan_start
+        let sc = cursor_new(c.data.clone())
+        loop {
+            let hdr = cursor_read_exact(mut sc, 110u64) catch { _ => { parse_ok = false; break } }
+            if !bytes_eq_str(hdr[0..6], "070701") { parse_ok = false; break }
+            let .Some(size) = parse_hex_u64_bytes(hdr[54..62]) else { parse_ok = false; break }
+            let .Some(namesize) = parse_hex_u64_bytes(hdr[94..102]) else { parse_ok = false; break }
+            if namesize == 0u64 || namesize > 4096u64 { parse_ok = false; break }
+            let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+            let data_pad = (4u64 - (size % 4u64)) % 4u64
+            let name_bytes = cursor_read_exact(mut sc, namesize) catch { _ => { parse_ok = false; break } }
+            if name_bytes[namesize - 1u64] != 0u8 { parse_ok = false; break }
+            let name_str = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch { _ => "" }
+            let trimmed = trim_start_dot_slash(name_str)
+            cursor_skip(mut sc, name_pad + size + data_pad) catch { _ => { parse_ok = false; break } }
+            prefix_end = sc.pos
+            if trimmed == "TRAILER!!!" { saw_trailer = true; break }
+            match host_vendor {
+                .Some(v) => {
+                    if trimmed == microcode_member(v) { found_host = true }
+                },
+                .None => (),
+            }
+        }
+        if !(parse_ok && saw_trailer) {
+            remove_quiet(dst)
+            return false
+        }
+        if host_vendor is .Some(vendor) && found_host {
+            let want_member = microcode_member(vendor)
+            let all_vendors = microcode_vendors()
+            loop {
+                let hdr = cursor_read_exact(mut c, 110u64)?
+                let .Some(size) = parse_hex_u64_bytes(hdr[54..62]) else { fail err("bad microcode header") }
+                let .Some(namesize) = parse_hex_u64_bytes(hdr[94..102]) else { fail err("bad microcode header") }
+                let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+                let data_pad = (4u64 - (size % 4u64)) % 4u64
+                let name_bytes = cursor_read_exact(mut c, namesize)?
+                cursor_skip(mut c, name_pad)?
+                let name_str = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch { _ => "" }
+                let trimmed = trim_start_dot_slash(name_str)
+                let is_other_vendor = false
+                for v in all_vendors {
+                    let m = microcode_member(v)
+                    if m == trimmed && trimmed != want_member {
+                        is_other_vendor = true
+                        break
+                    }
+                }
+                if is_other_vendor {
+                    cursor_skip(mut c, size + data_pad)?
+                } else {
+                    let mdata = cursor_read_exact(mut c, size)?
+                    cursor_skip(mut c, data_pad)?
+                    write_raw_cpio_entry(mut out_buf, hdr.view_of(), name_bytes.view_of(), mdata.view_of())
+                }
+                if trimmed == "TRAILER!!!" { break }
+            }
+        } else {
+            let pref = cursor_slice_from(c, scan_start, prefix_end)
+            push_bytes_slice(mut out_buf, pref.view_of())
+            c.pos = prefix_end
+        }
+    }
+
+    let rest = cursor_rest(c)
+    let is_gzip = rest.len() >= 2u64 && rest[0] == 0x1fu8 && rest[1] == 0x8bu8
+    let is_zstd = rest.len() >= 4u64 && rest[0] == 0x28u8 && rest[1] == 0xb5u8 && rest[2] == 0x2fu8 && rest[3] == 0xfdu8
+    if is_gzip || is_zstd {
+        let dec_res = open_compressed_bytes(rest.view_of()) catch { _ => {
+            remove_quiet(dst)
+            return false
+        } }
+        let is_cpio = dec_res.len() >= 6u64 && bytes_eq_str(dec_res[0..6], "070701")
+        if !is_cpio {
+            push_bytes_slice(mut out_buf, rest.view_of())
+        } else {
+            let want_bmap: Option<str> = match keymap {
+                .Some(km) => .Some("$km.bmap"),
+                .None => .None,
+            }
+            let filtered = std.bytes.Bytes.with_capacity(dec_res.len())
+            let dc = cursor_new(move dec_res)
+            let ok = true
+            let saw_trailer = false
+            loop {
+                let hdr_opt = cursor_read_exact_or_eof(mut dc, 110u64) catch { _ => { ok = false; break } }
+                let .Some(hdr) = hdr_opt else { ok = false; break }
+                if !bytes_eq_str(hdr[0..6], "070701") { ok = false; break }
+                let .Some(size) = parse_hex_u64_bytes(hdr[54..62]) else { ok = false; break }
+                let .Some(namesize) = parse_hex_u64_bytes(hdr[94..102]) else { ok = false; break }
+                if namesize == 0u64 || namesize > 4096u64 { ok = false; break }
+                let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+                let data_pad = (4u64 - (size % 4u64)) % 4u64
+                let name_bytes = cursor_read_exact(mut dc, namesize) catch { _ => { ok = false; break } }
+                if name_bytes[namesize - 1u64] != 0u8 { ok = false; break }
+                cursor_skip(mut dc, name_pad) catch { _ => { ok = false; break } }
+                let name_str = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch { _ => "" }
+                let trimmed = trim_start_dot_slash(name_str)
+
+                let skip_bmap = false
+                match strip_prefix(trimmed, "usr/share/recinit/kmaps/") {
+                    .Some(f) => {
+                        if f.ends_with(".bmap") {
+                            match want_bmap {
+                                .Some(want) => {
+                                    if f != "us.bmap" && f != want { skip_bmap = true }
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                if !skip_bmap {
+                    let mdata = cursor_read_exact(mut dc, size) catch { _ => { ok = false; break } }
+                    write_raw_cpio_entry(mut filtered, hdr.view_of(), name_bytes.view_of(), mdata.view_of())
+                } else {
+                    cursor_skip(mut dc, size) catch { _ => { ok = false; break } }
+                }
+                cursor_skip(mut dc, data_pad) catch { _ => { ok = false; break } }
+                if trimmed == "TRAILER!!!" { saw_trailer = true; break }
+            }
+            if !(ok && saw_trailer) {
+                remove_quiet(dst)
+                return false
+            }
+            let compressed = std.compress.zstd.compress(filtered.view_of())
+            push_bytes_slice(mut out_buf, compressed.view_of())
+        }
+    } else {
+        push_bytes_slice(mut out_buf, rest.view_of())
+    }
+    write_file_mode(dst, out_buf.view_of(), 0o644u32)?
+    true
+}

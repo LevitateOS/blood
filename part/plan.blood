@@ -1,0 +1,210 @@
+/// Template plan generation, sfdisk script emission, and device/mapper naming.
+/// Ported from tools/recpart/src/plan.rs.
+namespace part
+
+pub fn guid_lookup(guids: Vec<(u32, str)>, number: u32) -> Option<str> {
+    for g in guids {
+        if g.0 == number { return .Some(g.1.clone()) }
+    }
+    .None
+}
+
+pub fn build_plan(
+    inventory: InspectResult,
+    mode: InstallMode,
+    layout_request: LayoutRequest,
+    encrypt: EncryptArgs,
+) -> Result<PartitionPlan, PartError> needs { PartSys } {
+    build_confirmed_plan(inventory, mode, layout_request, encrypt, [])
+}
+
+pub fn build_confirmed_plan(
+    inventory: InspectResult,
+    mode: InstallMode,
+    layout_request: LayoutRequest,
+    encrypt: EncryptArgs,
+    confirmed_guids: Vec<(u32, str)>,
+) -> Result<PartitionPlan, PartError> needs { PartSys } {
+    let disk = inventory.disk.target.clone()
+    let disk_mb = disk.size_bytes / MIB
+    let resolved_layout = resolve_layout_request(mode, layout_request.clone(), disk_mb)?
+    let partitions = build_templates(resolved_layout.clone())
+    let min_required = 0u64
+    for p in partitions {
+        min_required += (p.size_mb ?? remaining_min_mb(mode)).to_u64()
+    }
+    if disk_mb < min_required + TABLE_ROOM_MB {
+        return .Err(too_small(mode, resolved_layout, disk_mb, min_required))
+    }
+    let encryption = encrypted_plan(mode, encrypt)
+    let summary = template_summary(inventory.clone(), partitions.clone(), encryption.clone(), confirmed_guids)?
+    let sfdisk_script = sfdisk_script_for(partitions.clone(), summary.clone())
+
+    .Ok(PartitionPlan {
+        schema_version: PLAN_SCHEMA_VERSION,
+        mode: mode.clone(),
+        layout_request: layout_request.clone(),
+        resolved_layout,
+        disk,
+        partitions,
+        sfdisk_script,
+        manual_layout: .None,
+        wipes_disk: true,
+        summary,
+        swap_file: .None,
+        disk_serial: inventory.disk.serial.clone(),
+        table_id: inventory.table_id.clone(),
+        erased_signatures: inventory.signatures.clone(),
+        encryption,
+    })
+}
+
+fn too_small(mode: InstallMode, layout: ResolvedLayout, disk_mb: u64, min_required: u64) -> PartError {
+    let need = min_required + TABLE_ROOM_MB
+    let found = "disk has ${disk_mb}MB"
+    if mode is .Ab {
+        if layout.root_a_size_mb is .Some(root) {
+            let state = layout.state_size_mb ?? DEFAULT_AB_MIN_STATE_MB
+            let fits = ab_max_root_mb(disk_mb, layout.efi_size_mb, state)
+            let advice = if fits >= MIN_AB_ROOT_MB.to_u64() {
+                "Give each root at most ${fits}MB (--root-a-size-mb $fits): this disk leaves that after the ${layout.efi_size_mb}MB ESP and ${state}MB for state."
+            } else {
+                let least = min_disk_mb(mode)
+                "Choose a disk of at least ${least}MB: two roots of at least ${MIN_AB_ROOT_MB}MB, ${DEFAULT_AB_MIN_STATE_MB}MB for state and the ESP."
+            }
+            return err_new(
+                .PlanGeneration,
+                "plan",
+                "disk must have at least ${need}MB for the layout (ESP ${layout.efi_size_mb}MB, two roots of ${root}MB, state at least ${state}MB)",
+                found,
+                advice,
+            )
+        }
+    }
+    err_new(
+        .PlanGeneration,
+        "plan",
+        "disk must have at least ${need}MB for mode ${install_mode_str(mode)}",
+        found,
+        "Choose a larger disk or adjust partition policy defaults.",
+    )
+}
+
+fn encrypted_plan(mode: InstallMode, encrypt: EncryptArgs) -> Option<EncryptionPlan> {
+    if encrypt.encrypt {
+        .Some(EncryptionPlan { format: ENCRYPTION_FORMAT.clone(), roles: encrypted_roles(mode) })
+    } else {
+        .None
+    }
+}
+
+fn is_encrypted(encryption: Option<EncryptionPlan>, role: Option<Role>) -> bool {
+    match (encryption, role) {
+        (.Some(plan), .Some(r)) => role_vec_contains(plan.roles, r),
+        _ => false,
+    }
+}
+
+fn template_summary(
+    inventory: InspectResult,
+    partitions: Vec<PartitionTemplate>,
+    encryption: Option<EncryptionPlan>,
+    confirmed_guids: Vec<(u32, str)>,
+) -> Result<Vec<PartitionChange>, PartError> needs { PartSys } {
+    let sector = inventory.disk.target.logical_sector_bytes.to_u64()
+    let (start, end) = new_gpt_usable(inventory.disk.target.size_bytes, sector)
+    let out: Vec<PartitionChange> = []
+    for part in inventory.partitions {
+        out.push(PartitionChange {
+            number: part.number,
+            device: part.device.clone(),
+            change: .Erased,
+            before: .Some(state_of(part.clone())),
+            after: .None,
+            role: .None,
+            mountpoint: .None,
+            encrypted: false,
+            part_uuid: .None,
+        })
+    }
+    for part in partitions {
+        let size: u64 = match part.size_mb {
+            .Some(mb) => mb.to_u64() * MIB,
+            .None => sat_sub_u64(align_down(end, MIB), start),
+        }
+        let role = role_from_str(part.name)
+        let encrypted = is_encrypted(encryption.clone(), role)
+        let part_uuid: Option<str> = if encrypted {
+            match guid_lookup(confirmed_guids.clone(), part.index.to_u32()) {
+                .Some(g) => .Some(g),
+                .None => .Some(new_guid()?),
+            }
+        } else {
+            .None
+        }
+        let mp: Option<str> = if part.mountpoint != NOT_MOUNTED { .Some(part.mountpoint.clone()) } else { .None }
+        out.push(PartitionChange {
+            number: part.index.to_u32(),
+            device: partition_device(inventory.disk.target.path, part.index.to_u32()),
+            change: .Created,
+            before: .None,
+            after: .Some(PartitionState {
+                start_bytes: start,
+                size_bytes: size,
+                filesystem: .Some(fs_as_str(part.filesystem)),
+                fs_label: .Some(part.label.clone()),
+            }),
+            role,
+            mountpoint: mp,
+            encrypted,
+            part_uuid,
+        })
+        start += size
+    }
+    .Ok(out)
+}
+
+pub fn sfdisk_script_for(partitions: Vec<PartitionTemplate>, summary: Vec<PartitionChange>) -> str {
+    let lines: Vec<str> = ["label: gpt".clone()]
+    for part in partitions {
+        let uuid: Option<str> = .None
+        for c in summary {
+            if (c.change is .Created) && c.number == part.index.to_u32() && c.encrypted {
+                uuid = c.part_uuid.clone()
+                break
+            }
+        }
+        let line = match (part.size_mb, uuid) {
+            (.Some(size_mb), .None) => ",${size_mb}M,${part.gpt_type}",
+            (.None, .None) => ",,${part.gpt_type}",
+            (.Some(size_mb), .Some(u)) => "size=${size_mb}M,type=${part.gpt_type},uuid=$u",
+            (.None, .Some(u)) => "type=${part.gpt_type},uuid=$u",
+        }
+        lines.push(line)
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn partition_device(disk: str, index: u32) -> str {
+    let needs_p = !disk.is_empty() && is_ascii_digit(disk.byte(disk.len() - 1u64))
+    if needs_p { "${disk}p$index" } else { "$disk$index" }
+}
+
+pub fn mapper_name(part_uuid: str) -> str {
+    "luks-${ascii_lower(part_uuid)}"
+}
+
+pub fn mapper_device(part_uuid: str) -> str {
+    "/dev/mapper/${mapper_name(part_uuid)}"
+}
+
+pub fn format_device(change: PartitionChange) -> str {
+    if change.encrypted {
+        match change.part_uuid {
+            .Some(u) => mapper_device(u),
+            .None => change.device.clone(),
+        }
+    } else {
+        change.device.clone()
+    }
+}

@@ -32,9 +32,18 @@ RUST_BIN = {
     "agent-start": "recagent-start",
     "agent-check": "recagent-check",
     "firewall": "recfirewall",
+    "init": "recinit",
+    "part": "recpart",
+    "boot": "recboot",
+    "init-boot": "recinit-boot",
+    "strap": "recstrap",
+    "chroot": "recchroot",
+    "setup": "recsetup",
 }
 AGENT_BINS = ["agent", "agent-launcher", "agent-start", "agent-check"]
-ALL_TOOLS = [*TOOLS, "agent", "firewall"]
+BOOT_BINS = ["boot", "init-boot"]
+STRAP_BINS = ["strap", "chroot", "setup"]
+ALL_TOOLS = [*TOOLS, "agent", "firewall", "init", "part", "boot", "strap"]
 
 EFI_BOOT = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 EFI_STUB = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
@@ -569,6 +578,253 @@ def run_firewall_benchmarks(work, results, stripped_dir):
         print(f"  {label:32s} ({runs:3d}x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
 
 
+def run_init_parity(work, record, eq_cli):
+    import gzip, struct
+    ri_r, ri_b = os.path.join(RUST_DIR, "recinit"), os.path.join(BLOOD_DIR, "init")
+    norm = lambda s: s.replace("recinit", "init")
+    for label, args in [
+        ("init --version", ["--version"]),
+        ("init --help", ["--help"]),
+        ("init build-tiny --help", ["build-tiny", "--help"]),
+        ("init build-install --help", ["build-install", "--help"]),
+        ("init bogus", ["bogus"]),
+    ]:
+        r = subprocess.run([ri_r, *args], capture_output=True, text=True)
+        b = subprocess.run([ri_b, *args], capture_output=True, text=True)
+        if args == ["bogus"]:
+            ok = r.returncode == b.returncode and bool(b.stderr)
+        else:
+            ok = r.returncode == b.returncode and norm(r.stdout) == b.stdout and norm(r.stderr) == b.stderr
+        record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
+
+    # Real static busybox + minimal modules tree for rootless build-tiny parity
+    bb = os.path.join(ROOT, ".artifacts", "tools", "busybox-static")
+    if not os.path.exists(bb):
+        bb = os.path.join(work, "busybox-stub")
+        with open(bb, "wb") as f:
+            f.write(b"\x7fELF" + b"\x00" * 60)
+        os.chmod(bb, 0o755)
+    mods = os.path.join(work, "mods", "6.12.0")
+    os.makedirs(mods, exist_ok=True)
+    for meta in ["modules.order", "modules.builtin.modinfo", "modules.dep"]:
+        open(os.path.join(mods, meta), "w").close()
+    builtin_mods = [
+        "virtio", "virtio_ring", "virtio_pci", "scsi_mod", "cdrom", "sr_mod",
+        "sd_mod", "virtio_scsi", "isofs", "libata", "libahci", "ahci",
+        "virtio_blk", "loop", "overlay",
+    ]
+    with open(os.path.join(mods, "modules.builtin"), "w") as f:
+        for m in builtin_mods:
+            f.write(f"kernel/drivers/{m}.ko\n")
+
+    def cpio_names(img_path):
+        head = open(img_path, "rb").read(4)
+        if head == b"\x28\xb5\x2f\xfd":
+            raw = subprocess.check_output(["zstd", "-dc", img_path])
+        else:
+            raw = gzip.open(img_path, "rb").read()
+        pos = 0
+        names = []
+        while pos + 110 <= len(raw) and raw[pos:pos + 6] == b"070701":
+            namesize = int(raw[pos + 94:pos + 102], 16)
+            filesize = int(raw[pos + 54:pos + 62], 16)
+            name = raw[pos + 110:pos + 110 + namesize].rstrip(b"\x00").decode("utf-8", errors="replace")
+            if name == "TRAILER!!!":
+                break
+            names.append(name)
+            pos += 110 + namesize
+            pos = (pos + 3) & ~3
+            pos += filesize
+            pos = (pos + 3) & ~3
+        return sorted(names)
+
+    out_r = os.path.join(work, "tiny-r.img")
+    out_b = os.path.join(work, "tiny-b.img")
+    args_r = ["build-tiny", "-q", "--modules-dir", mods, "--busybox", bb, "--iso-label", "TESTISO", "-o", out_r]
+    args_b = ["build-tiny", "-q", "--modules-dir", mods, "--busybox", bb, "--iso-label", "TESTISO", "-o", out_b]
+    rr = subprocess.run([ri_r, *args_r], capture_output=True, text=True)
+    rb = subprocess.run([ri_b, *args_b], capture_output=True, text=True)
+    if rr.returncode == 0 and rb.returncode == 0:
+        nr, nb = cpio_names(out_r), cpio_names(out_b)
+        record(nr == nb, f"init build-tiny CPIO entry parity ({len(nb)} entries)",
+               "" if nr == nb else f"\n    only_rust={sorted(set(nr)-set(nb))}\n    only_blood={sorted(set(nb)-set(nr))}")
+    else:
+        record(False, "init build-tiny execution", f"rust=({rr.returncode},{rr.stderr!r}) blood=({rb.returncode},{rb.stderr!r})")
+
+
+def run_part_parity(work, record, eq_cli):
+    rp_r, rp_b = os.path.join(RUST_DIR, "recpart"), os.path.join(BLOOD_DIR, "part")
+    norm = lambda s: s.replace("recpart", "part")
+    for label, args in [
+        ("part --version", ["--version"]),
+        ("part --help", ["--help"]),
+        ("part list-disks --json", ["list-disks", "--json"]),
+        ("part inspect missing --json", ["inspect", "--disk", "/dev/definitely-no-such-disk-xyz", "--json"]),
+        ("part plan missing --json", ["plan", "--disk", "/dev/definitely-no-such-disk-xyz", "--mode", "ab", "--json"]),
+        ("part apply missing --json", ["apply", "--disk", "/dev/definitely-no-such-disk-xyz", "--mode", "ab", "--json"]),
+        ("part bogus", ["bogus"]),
+    ]:
+        r = subprocess.run([rp_r, *args], capture_output=True, text=True)
+        b = subprocess.run([rp_b, *args], capture_output=True, text=True)
+        if "--json" in args:
+            try:
+                sr = norm(r.stdout if r.returncode == 0 else r.stderr)
+                sb = b.stdout if b.returncode == 0 else b.stderr
+                jr, jb = json.loads(sr), json.loads(sb)
+                if r.returncode != 0:
+                    ok = r.returncode == b.returncode and jr.get("code") == jb.get("code") and jr.get("schema_version") == jb.get("schema_version")
+                else:
+                    ok = r.returncode == b.returncode and jr == jb
+            except Exception as ex:
+                ok = False
+                record(ok, label, f"\n    json err={ex}\n    rust=({r.returncode},{r.stdout!r},{r.stderr!r})\n    blood=({b.returncode},{b.stdout!r},{b.stderr!r})")
+                continue
+            record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} json={jr}\n    blood rc={b.returncode} json={jb}")
+        elif args == ["bogus"]:
+            record(r.returncode == b.returncode and bool(b.stderr), label, f"rust={r.returncode} blood={b.returncode}")
+        else:
+            ok = r.returncode == b.returncode and norm(r.stdout) == b.stdout and norm(r.stderr) == b.stderr
+            record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
+
+
+def run_boot_parity(work, record, eq_cli):
+    rb_r, rb_b = os.path.join(RUST_DIR, "recboot"), os.path.join(BLOOD_DIR, "boot")
+    ib_r, ib_b = os.path.join(RUST_DIR, "recinit-boot"), os.path.join(BLOOD_DIR, "init-boot")
+    norm_b = lambda s: s.replace("recboot", "boot")
+    norm_ib = lambda s: s.replace("recinit-boot", "init-boot")
+    for label, args in [
+        ("boot --version", ["--version"]),
+        ("boot --help", ["--help"]),
+        ("boot status", ["status"]),
+        ("boot status --json", ["status", "--json"]),
+        ("boot refresh --json", ["refresh", "--json"]),
+        ("boot bogus", ["bogus"]),
+    ]:
+        r = subprocess.run([rb_r, *args], capture_output=True, text=True)
+        b = subprocess.run([rb_b, *args], capture_output=True, text=True)
+        if args == ["bogus"]:
+            record(r.returncode == b.returncode and bool(b.stderr), label, f"rust={r.returncode} blood={b.returncode}")
+        else:
+            ok = r.returncode == b.returncode and norm_b(r.stdout) == b.stdout and norm_b(r.stderr) == b.stderr
+            record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
+    for label, args in [
+        ("init-boot --version", ["--version"]),
+        ("init-boot --help", ["--help"]),
+        ("init-boot (non-PID-1)", []),
+    ]:
+        r = subprocess.run([ib_r, *args], capture_output=True, text=True)
+        b = subprocess.run([ib_b, *args], capture_output=True, text=True)
+        ok = r.returncode == b.returncode and norm_ib(r.stdout) == b.stdout and norm_ib(r.stderr) == b.stderr
+        record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
+
+
+def run_strap_parity(work, record, eq_cli):
+    st_r, st_b = os.path.join(RUST_DIR, "recstrap"), os.path.join(BLOOD_DIR, "strap")
+    ch_r, ch_b = os.path.join(RUST_DIR, "recchroot"), os.path.join(BLOOD_DIR, "chroot")
+    se_r, se_b = os.path.join(RUST_DIR, "recsetup"), os.path.join(BLOOD_DIR, "setup")
+    norm_s = lambda s: s.replace("recstrap", "strap").replace("recfstab", "fstab").replace("recsetup", "setup")
+    norm_c = lambda s: s.replace("recchroot", "chroot")
+    norm_e = lambda s: s.replace("recsetup", "setup")
+
+    missing = "/tmp/definitely-no-such-dir-xyz"
+    for label, r_bin, b_bin, args, norm_fn, is_json in [
+        ("strap --version", st_r, st_b, ["--version"], norm_s, False),
+        ("strap --help", st_r, st_b, ["--help"], norm_s, False),
+        ("strap missing --check", st_r, st_b, [missing, "--check"], norm_s, False),
+        ("strap missing --check --json", st_r, st_b, [missing, "--check", "--json"], norm_s, True),
+        ("strap /etc/passwd --check --json", st_r, st_b, ["/etc/passwd", "--check", "--json"], norm_s, True),
+        ("chroot --version", ch_r, ch_b, ["--version"], norm_c, False),
+        ("chroot --help", ch_r, ch_b, ["--help"], norm_c, False),
+        ("chroot (no arg)", ch_r, ch_b, [], norm_c, False),
+        ("setup --version", se_r, se_b, ["--version"], norm_e, False),
+        ("setup --help", se_r, se_b, ["--help"], norm_e, False),
+        ("setup inspect missing --json", se_r, se_b, ["inspect", "--root", missing, "--json"], norm_e, True),
+        ("setup inspect /etc/passwd --json", se_r, se_b, ["inspect", "--root", "/etc/passwd", "--json"], norm_e, True),
+        ("setup plan missing --json", se_r, se_b, ["plan", "--root", missing, "--json"], norm_e, True),
+        ("setup apply missing --json", se_r, se_b, ["apply", "--root", missing, "--json"], norm_e, True),
+    ]:
+        r = subprocess.run([r_bin, *args], capture_output=True, text=True)
+        b = subprocess.run([b_bin, *args], capture_output=True, text=True)
+        if is_json:
+            try:
+                sr = norm_fn(r.stdout if r.returncode == 0 else r.stderr)
+                sb = b.stdout if b.returncode == 0 else b.stderr
+                jr, jb = json.loads(sr), json.loads(sb)
+                ok = r.returncode == b.returncode and jr.get("code") == jb.get("code") and jr.get("schema_version") == jb.get("schema_version")
+            except Exception as ex:
+                record(False, label, f"\n    json err={ex}\n    rust=({r.returncode},{r.stdout!r},{r.stderr!r})\n    blood=({b.returncode},{b.stdout!r},{b.stderr!r})")
+                continue
+            record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} json={jr}\n    blood rc={b.returncode} json={jb}")
+        elif args == []:
+            record(r.returncode == b.returncode and bool(b.stderr), label, f"rust={r.returncode} blood={b.returncode}")
+        else:
+            ok = r.returncode == b.returncode and norm_fn(r.stdout) == b.stdout and norm_fn(r.stderr) == b.stderr
+            record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
+
+
+def run_wave1_benchmarks(work, results, stripped_dir, selected):
+    bins = []
+    if "init" in selected:
+        bins.append("init")
+    if "part" in selected:
+        bins.append("part")
+    if "boot" in selected:
+        bins.extend(BOOT_BINS)
+    if "strap" in selected:
+        bins.extend(STRAP_BINS)
+    if not bins:
+        return
+    print("\n=== WAVE 1 BINARY SIZES ===")
+    for name in bins:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
+        b_bin = os.path.join(BLOOD_DIR, name)
+        b_strip = os.path.join(stripped_dir, name)
+        shutil.copy2(b_bin, b_strip)
+        subprocess.run(["strip", b_strip], check=True)
+        r_sz, b_sz, bs_sz = os.path.getsize(r_bin), os.path.getsize(b_bin), os.path.getsize(b_strip)
+        results["binaries"][name] = {"rust_bytes": r_sz, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
+        print(f"  {name:22s} rust={r_sz/1024:7.1f} KiB | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
+
+    print("\n=== WAVE 1 COLD STARTUP (--version, 100 runs) ===")
+    for name in bins:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
+        b_bin = os.path.join(BLOOD_DIR, name)
+        rm, rp95 = time_cmd_runs([r_bin, "--version"], warmup=5, runs=100)
+        bm, bp95 = time_cmd_runs([b_bin, "--version"], warmup=5, runs=100)
+        results["startup"][name] = {
+            "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3),
+            "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3),
+        }
+        print(f"  {name:22s} rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+
+    print("\n=== WAVE 1 WORKLOAD BENCHMARKS ===")
+    if "init" in selected:
+        bb = os.path.join(ROOT, ".artifacts", "tools", "busybox-static")
+        if not os.path.exists(bb):
+            bb = os.path.join(work, "busybox-stub")
+        mods = os.path.join(work, "mods", "6.12.0")
+        out_r, out_b = os.path.join(work, "b-tiny-r.img"), os.path.join(work, "b-tiny-b.img")
+        rm, rp95 = time_cmd_runs([os.path.join(RUST_DIR, "recinit"), "build-tiny", "-q", "--modules-dir", mods, "--busybox", bb, "--iso-label", "TESTISO", "-o", out_r], warmup=3, runs=30)
+        bm, bp95 = time_cmd_runs([os.path.join(BLOOD_DIR, "init"), "build-tiny", "-q", "--modules-dir", mods, "--busybox", bb, "--iso-label", "TESTISO", "-o", out_b], warmup=3, runs=30)
+        results["workloads"]["init_build_tiny"] = {"rust_median_ms": round(rm, 3), "blood_median_ms": round(bm, 3)}
+        print(f"  {'init_build_tiny':32s} ( 30x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+    if "part" in selected:
+        rm, rp95 = time_cmd_runs([os.path.join(RUST_DIR, "recpart"), "list-disks", "--json"], warmup=5, runs=50)
+        bm, bp95 = time_cmd_runs([os.path.join(BLOOD_DIR, "part"), "list-disks", "--json"], warmup=5, runs=50)
+        results["workloads"]["part_list_disks_json"] = {"rust_median_ms": round(rm, 3), "blood_median_ms": round(bm, 3)}
+        print(f"  {'part_list_disks_json':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+    if "boot" in selected:
+        rm, rp95 = time_cmd_runs([os.path.join(RUST_DIR, "recboot"), "status"], warmup=5, runs=50)
+        bm, bp95 = time_cmd_runs([os.path.join(BLOOD_DIR, "boot"), "status"], warmup=5, runs=50)
+        results["workloads"]["boot_status"] = {"rust_median_ms": round(rm, 3), "blood_median_ms": round(bm, 3)}
+        print(f"  {'boot_status':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+    if "strap" in selected:
+        rm, rp95 = time_cmd_runs([os.path.join(RUST_DIR, "recsetup"), "inspect", "--root", "/tmp/definitely-no-such-dir-xyz", "--json"], warmup=5, runs=50)
+        bm, bp95 = time_cmd_runs([os.path.join(BLOOD_DIR, "setup"), "inspect", "--root", "/tmp/definitely-no-such-dir-xyz", "--json"], warmup=5, runs=50)
+        results["workloads"]["setup_inspect_missing_json"] = {"rust_median_ms": round(rm, 3), "blood_median_ms": round(bm, 3)}
+        print(f"  {'setup_inspect_missing_json':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+
+
 def run_parity(work, selected):
     passed = 0
     failed = 0
@@ -821,6 +1077,18 @@ def run_parity(work, selected):
     if "firewall" in selected:
         run_firewall_parity(work, record, eq_cli)
 
+    if "init" in selected:
+        run_init_parity(work, record, eq_cli)
+
+    if "part" in selected:
+        run_part_parity(work, record, eq_cli)
+
+    if "boot" in selected:
+        run_boot_parity(work, record, eq_cli)
+
+    if "strap" in selected:
+        run_strap_parity(work, record, eq_cli)
+
     print(f"Parity total: {passed} passed, {failed} failed\n")
     return passed, failed
 
@@ -1047,6 +1315,8 @@ def run_benchmarks(work, selected):
 
     if "firewall" in selected:
         run_firewall_benchmarks(work, results, stripped_dir)
+
+    run_wave1_benchmarks(work, results, stripped_dir, selected)
 
     return results
 

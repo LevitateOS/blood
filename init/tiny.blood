@@ -1,0 +1,212 @@
+/// The busybox-based live initramfs builder.
+/// Ported from tools/recinit/src/tiny.rs.
+namespace init
+
+pub struct TinyConfig {
+    modules_dir: str,
+    busybox_path: str,
+    output: str,
+    iso_label: str,
+    boot_banner: str,
+    microcode: Option<Vec<u8>>,
+    test_hooks: Option<str>,
+}
+
+pub fn live_init_applets() -> Vec<str> {
+    [
+        "sh", "mount", "umount", "insmod", "findfs", "blkid", "mkdir", "touch", "ln", "cat", "chmod",
+        "echo", "sed", "tr", "sleep", "chroot", "switch_root",
+    ]
+}
+
+pub fn test_hooks_applets() -> Vec<str> {
+    ["cp", "find"]
+}
+
+pub fn build_tiny_initramfs(config: TinyConfig, verbose: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, InitSys, std.mem.Arena } fails { InitErr } {
+    if verbose {
+        println_out("=== Building Tiny Initramfs ===\n")
+    }
+    match config.test_hooks {
+        .Some(tree) => {
+            if !path_is_dir(tree) {
+                fail err("the test tree $tree is not a directory")
+            }
+        },
+        .None => (),
+    }
+
+    let dir = path_parent_or_dot(config.output)
+    let scratch = make_temp_dir(dir, ".initramfs-root-")?
+
+    let build_res: () = try {
+        let has_hooks = config.test_hooks is .Some(_)
+        create_directory_structure(scratch, has_hooks, verbose)?
+        if verbose {
+            println_out("Setting up busybox...")
+        }
+        let applets = setup_busybox(config.busybox_path, scratch)?
+        let needed = live_init_applets()
+        if has_hooks {
+            for a in test_hooks_applets() {
+                needed.push(a.clone())
+            }
+        }
+        let missing: Vec<str> = []
+        for a in needed {
+            if !vec_contains_str(applets, a) {
+                missing.push(a.clone())
+            }
+        }
+        if !missing.is_empty() {
+            fail err("${config.busybox_path} lacks applets the live init runs: ${str_join(missing, ", ")}")
+        }
+        match config.test_hooks {
+            .Some(tree) => {
+                if verbose {
+                    println_out("Adding the test tree $tree...")
+                }
+                let rel_hooks = match strip_prefix(TEST_HOOKS_DIR, "/") {
+                    .Some(s) => s,
+                    .None => TEST_HOOKS_DIR.clone(),
+                }
+                copy_tree(tree, path_join(scratch, rel_hooks))?
+            },
+            .None => (),
+        }
+        let module_vars = install_boot_modules(config.modules_dir, live_modules(), scratch, "lib/modules", verbose)?
+        create_init_script(config, module_vars, scratch, verbose)?
+    } catch { e => {
+        remove_quiet(scratch)
+        fail e
+    } }
+    let _ = build_res
+
+    let empty_prefix: [u8; 0] = []
+    match config.microcode {
+        .Some(mc) => finalize_archive(config.output, scratch, .Zstd(3i32), mc.view_of())?,
+        .None => finalize_archive(config.output, scratch, .Zstd(3i32), empty_prefix[0..0])?,
+    }
+
+    if verbose {
+        let meta = std.sys.Fs.stat(config.output) catch { e => fail err("reading ${config.output}: ${io_err_msg(e)}") }
+        println_out("\n=== Tiny Initramfs Complete ===")
+        println_out("  Output: ${config.output}")
+        println_out("  Size: ${meta.len / 1024u64} KB")
+    }
+}
+
+fn create_directory_structure(root: str, test_hooks: bool, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { InitErr } {
+    if verbose {
+        println_out("Creating directory structure...")
+    }
+    let dirs = init_dirs()
+    if test_hooks {
+        for d in test_hooks_init_dirs() {
+            dirs.push(d.clone())
+        }
+    }
+    for d in dirs {
+        create_dir_all(path_join(root, d))?
+    }
+}
+
+fn copy_tree(src: str, dst: str) needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    let paths = walk_sorted(src)?
+    for path in paths {
+        let rel = path_strip_prefix(path, src)
+        let target = if rel.is_empty() { dst.clone() } else { path_join(dst, rel) }
+        let meta = std.sys.Fs.stat(path) catch { e => fail err("reading the test tree $src: ${io_err_msg(e)}") }
+        let mode: u32 = meta.mode.to_u32() & 0o7777u32
+        match meta.kind {
+            .Dir => {
+                create_dir_all(target)?
+                chmod_path(target, mode)?
+            },
+            .Symlink => {
+                let link_val = read_link_path(path)?
+                make_symlink(link_val, target)?
+            },
+            .File => {
+                copy_file_mode(path, target, mode)?
+            },
+            .Other => {
+                fail err("the test tree has $path, which is not a file, directory or symlink")
+            },
+        }
+    }
+}
+
+fn create_init_script(config: TinyConfig, module_vars: Vec<(str, str)>, initramfs_root: str, verbose: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, InitSys, std.mem.Arena } fails { InitErr } {
+    if verbose {
+        println_out("Creating init script from template...")
+    }
+    let vars: Vec<(str, str)> = [
+        ("ISO_LABEL", config.iso_label.clone()),
+        ("BOOT_BANNER", config.boot_banner.clone()),
+    ]
+    for mv in module_vars {
+        vars.push((mv.0.clone(), mv.1.clone()))
+    }
+    let is_test = config.test_hooks is .Some(_)
+    let hooks_text = if is_test { test_hooks_fragment() } else { "".clone() }
+    let template = replace_all(default_tiny_template(), "{{TEST_HOOKS}}", hooks_text)
+    write_init(template, vars, initramfs_root)?
+    check_init(path_join(initramfs_root, "init"), is_test)?
+}
+
+fn check_init(init_path: str, is_test: bool) needs { std.sys.Fs, std.sys.Process } fails { InitErr } {
+    let text = read_file_text(init_path)?
+    let label = BOOT_INJECTION_ISO_LABEL
+    let hooks = TEST_HOOKS_DIR
+    if is_test {
+        if !str_contains(text, label) || !str_contains(text, hooks) {
+            fail err("the rendered test /init lacks the test hooks ($label reader, $hooks copy)")
+        }
+    } else if str_contains(text, "BOOT_INJECT") || str_contains(text, hooks) {
+        fail err("the rendered release /init contains test hook code (BOOT_INJECT or $hooks); templates/init_tiny.template must keep the hooks in templates/test_hooks.fragment")
+    }
+    let output = run_cmd_status("sh", ["-n", init_path.clone()], .None) catch { e => fail err("running `sh -n` on the rendered /init: ${e.msg}") }
+    if !exit_is_success(output.status) {
+        fail err("the rendered /init does not parse (`sh -n`): ${trim_ascii(output.stderr)}")
+    }
+}
+
+/// Fill a template from the live protocol's values plus `extra`, and write it as executable `/init`.
+pub fn write_init(template: str, extra: Vec<(str, str)>, initramfs_root: str) needs { InitSys, std.mem.Arena } fails { InitErr } {
+    let vars = init_template_vars()
+    for kv in extra {
+        vars.push((kv.0.clone(), kv.1.clone()))
+    }
+    let content = template.clone()
+    for kv in vars {
+        let needle = "{{${kv.0}}}"
+        content = replace_all(content, needle, kv.1)
+    }
+    let unfilled: Vec<str> = []
+    let pos = 0u64
+    while pos < content.len() {
+        let slice = content[pos..content.len()].clone()
+        match find_substr(slice, "{{") {
+            .Some(start_rel) => {
+                let after = pos + start_rel + 2u64
+                if after < content.len() {
+                    let rest = content[after..content.len()].clone()
+                    match find_substr(rest, "}}") {
+                        .Some(end_rel) => {
+                            unfilled.push(rest[0..end_rel].clone())
+                        },
+                        .None => (),
+                    }
+                }
+                pos = after
+            },
+            .None => break,
+        }
+    }
+    if !unfilled.is_empty() {
+        fail err("init template has unfilled placeholders: ${str_join(unfilled, ", ")}")
+    }
+    let init_dst = path_join(initramfs_root, "init")
+    write_text_mode(init_dst, content, 0o755u32)?
+}

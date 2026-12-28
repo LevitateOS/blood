@@ -1,0 +1,309 @@
+/// EFI variables through efivarfs (4 bytes of attributes, then the data).
+/// Ported from tools/recboot/src/vars.rs.
+namespace boot
+
+/// systemd-boot's vendor GUID.
+pub const LOADER_GUID: str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+/// The UEFI global variable GUID (`Boot####`, `BootOrder`, `SecureBoot`).
+pub const GLOBAL_GUID: str = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+/// Non-volatile, boot-service and runtime access.
+pub const EFI_ATTRIBUTES: u32 = 0x7u32
+const EFIVARFS_MAGIC: u64 = 0xde5e81e4u64
+
+pub enum LoaderVar {
+    Default,
+    OneShot,
+    Selected,
+}
+
+pub fn loader_var_name(v: LoaderVar) -> str {
+    match v {
+        .Default => "LoaderEntryDefault".clone(),
+        .OneShot => "LoaderEntryOneShot".clone(),
+        .Selected => "LoaderEntrySelected".clone(),
+    }
+}
+
+pub struct Efi {
+    has_fw: bool,
+    efi_dir: str,
+    efivars: str,
+}
+
+pub fn efi_system() -> Efi {
+    Efi {
+        has_fw: true,
+        efi_dir: "/sys/firmware/efi".clone(),
+        efivars: "/sys/firmware/efi/efivars".clone(),
+    }
+}
+
+pub fn efi_at(efi_dir: str, efivars: str) -> Efi {
+    Efi { has_fw: true, efi_dir: efi_dir.clone(), efivars: efivars.clone() }
+}
+
+pub fn efi_none() -> Efi {
+    Efi { has_fw: false, efi_dir: "".clone(), efivars: "".clone() }
+}
+
+fn efi_path(efi: Efi, name: str, guid: str) -> Option<str> {
+    if !efi.has_fw { return .None }
+    .Some(path_join(efi.efivars, "$name-$guid"))
+}
+
+pub fn efi_names(efi: Efi, guid: str) -> Result<Vec<str>, BootErr> needs { std.sys.Fs } {
+    if !efi.has_fw { return .Ok([]) }
+    let suffix = "-$guid"
+    let entries = std.sys.Fs.list(efi.efivars) catch { e => {
+        if e.kind is .NotFound { return .Ok([]) }
+        if e.kind is .Denied { return .Err(err_denied("listing '${efi.efivars}': permission denied")) }
+        return .Err(err_other("listing '${efi.efivars}' failed"))
+    } }
+    let names: Vec<str> = []
+    for entry in entries {
+        if strip_suffix(entry.name, suffix) is .Some(stem) {
+            names.push(stem)
+        }
+    }
+    names.sort()
+    .Ok(names)
+}
+
+pub fn efi_read(efi: Efi, name: str, guid: str) -> Result<Option<Vec<u8>>, BootErr> needs { std.sys.Fs } {
+    let .Some(path) = efi_path(efi, name, guid) else { return .Ok(.None) }
+    let res = read_optional_bytes(path)
+    match res {
+        .Err(e) => .Err(err_with_context(e, "reading the EFI variable '$path'")),
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(bytes)) => {
+            let data: Vec<u8> = []
+            if bytes.len() > 4u64 {
+                for i in 4..bytes.len() {
+                    data.push(bytes[i])
+                }
+            }
+            .Ok(.Some(data))
+        },
+    }
+}
+
+pub fn efi_can_write(efi: Efi) -> Result<(), str> needs { BootSys, std.mem.Arena } {
+    if !efi.has_fw {
+        return .Err("the firmware of a system installed under a root is not this machine's".clone())
+    }
+    if !path_is_dir(efi.efi_dir) {
+        return .Err("'${efi.efi_dir}' is missing: this machine did not start through UEFI")
+    }
+    if !path_is_dir(efi.efivars) {
+        return .Err("efivarfs is not mounted at '${efi.efivars}'")
+    }
+    let .Some(cs) = cstr_of(efi.efivars) else {
+        return .Err("'${efi.efivars}' cannot be read: invalid path")
+    }
+    let ro = BootSys.rb_statvfs_rdonly(cs)
+    if ro < 0i32 {
+        return .Err("'${efi.efivars}' cannot be read: ${errno_text(-ro)}")
+    }
+    if ro == 1i32 {
+        return .Err("efivarfs is mounted read-only at '${efi.efivars}'")
+    }
+    .Ok(())
+}
+
+fn is_unavailable_errno(code: i32) -> bool {
+    code == EROFS || code == EPERM || code == EACCES || code == ENOSPC || code == EIO || code == EINVAL
+}
+
+fn efi_write_err(ctx: str, code: i32) -> BootErr {
+    let msg = "$ctx: ${errno_text(code)}"
+    if is_unavailable_errno(code) {
+        err_unavailable(msg)
+    } else {
+        err_other(msg)
+    }
+}
+
+pub fn efi_write(efi: Efi, name: str, guid: str, data: Option<Vec<u8>>) -> Result<(), BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    match efi_can_write(efi) {
+        .Ok(()) => (),
+        .Err(why) => return .Err(err_unavailable(why)),
+    }
+    let path = efi_path(efi, name, guid) ?? ""
+    let existing = efi_read(efi, name, guid)?
+    let same = match (existing, data) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => bytes_eq(a, b),
+        _ => false,
+    }
+    if same { return .Ok(()) }
+    let ctx = "writing the EFI variable '$path'"
+    let .Some(c_vars) = cstr_of(efi.efivars) else { return .Err(err_other("$ctx: invalid path")) }
+    let fstype: [u64; 1] = [0u64]
+    let st_rc = BootSys.rb_statfs_type(c_vars, mut fstype)
+    if st_rc < 0i32 {
+        return .Err(err_from_errno(ctx, -st_rc))
+    }
+    let is_efivarfs = fstype[0] == EFIVARFS_MAGIC
+    let .Some(c_path) = cstr_of(path) else { return .Err(err_other("$ctx: invalid path")) }
+    if is_efivarfs && path_exists(path) {
+        let clr = BootSys.rb_clear_immutable(c_path)
+        if clr < 0i32 {
+            return .Err(efi_write_err(ctx, -clr))
+        }
+    }
+    let .Some(payload) = data else {
+        let u = BootSys.rb_unlink(c_path)
+        if u < 0i32 && (-u) != ENOENT {
+            return .Err(efi_write_err(ctx, -u))
+        }
+        return .Ok(())
+    }
+    let bytes: Vec<u8> = []
+    push_u32_le(mut bytes, EFI_ATTRIBUTES)
+    push_vec_bytes(mut bytes, payload)
+    if !is_efivarfs {
+        std.sys.Fs.write(path, bytes) catch { std.sys.IoError { kind, .. } => {
+            if kind is .Denied { return .Err(err_unavailable("$ctx: permission denied")) }
+            return .Err(err_other("$ctx: write failed"))
+        } }
+        return .Ok(())
+    }
+    let w = BootSys.rb_write_efivar(c_path, bytes.view_of(), bytes.len())
+    if w < 0i32 {
+        return .Err(efi_write_err(ctx, -w))
+    }
+    .Ok(())
+}
+
+/// Decodes a NUL-terminated UTF-16LE byte slice up to its NUL.
+pub fn utf16_decode(data: [u8]) -> Result<str, BootErr> {
+    let units: Vec<u16> = []
+    let i = 0u64
+    while i + 2u64 <= data.len() {
+        let u = data[i].to_u16() | (data[i + 1u64].to_u16() << 8u16)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 2u64
+    }
+    utf16_units_to_str(units, false)
+}
+
+pub fn utf16_units_to_str(units: Vec<u16>, lossy: bool) -> Result<str, BootErr> {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i = 0u64
+    while i < units.len() {
+        let u = units[i].to_u32()
+        let cp = if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i + 1u64 < units.len() {
+                let u2 = units[i + 1u64].to_u32()
+                if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                    i += 2u64
+                    0x10000u32 + (((u - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                } else if lossy {
+                    i += 1u64
+                    0xFFFDu32
+                } else {
+                    return .Err(err_other("not a UTF-16 string"))
+                }
+            } else if lossy {
+                i += 1u64
+                0xFFFDu32
+            } else {
+                return .Err(err_other("not a UTF-16 string"))
+            }
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            if lossy {
+                i += 1u64
+                0xFFFDu32
+            } else {
+                return .Err(err_other("not a UTF-16 string"))
+            }
+        } else {
+            i += 1u64
+            u
+        }
+        push_utf8_char(mut out, cp)
+    }
+    let s = out.to_str() catch { _ => return .Err(err_other("not a UTF-16 string")) }
+    .Ok(s)
+}
+
+fn push_utf8_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80u32 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800u32 {
+        out.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        out.push_byte((0xE0u32 | (c >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (c >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Encodes UTF-8 `text` as NUL-terminated UTF-16LE.
+pub fn utf16_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b0 = text.byte(i).to_u32()
+        let cp = if b0 < 0x80u32 {
+            i += 1u64
+            b0
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1 = text.byte(i + 1u64).to_u32()
+            i += 2u64
+            ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1 = text.byte(i + 1u64).to_u32()
+            let b2 = text.byte(i + 2u64).to_u32()
+            i += 3u64
+            ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let b1 = text.byte(i + 1u64).to_u32()
+            let b2 = text.byte(i + 2u64).to_u32()
+            let b3 = text.byte(i + 3u64).to_u32()
+            i += 4u64
+            ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32)
+        } else {
+            i += 1u64
+            0xFFFDu32
+        }
+        if cp <= 0xFFFFu32 {
+            push_u16_le(mut out, cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            push_u16_le(mut out, hi)
+            push_u16_le(mut out, lo)
+        }
+    }
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+pub fn loader_get(efi: Efi, v: LoaderVar) -> Result<Option<str>, BootErr> needs { std.sys.Fs } {
+    let name = loader_var_name(v)
+    let .Some(data) = efi_read(efi, name, LOADER_GUID)? else { return .Ok(.None) }
+    let val = match utf16_decode(data.view_of()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_with_context(e, "$name is not UTF-16")),
+    }
+    if val.is_empty() { .Ok(.None) } else { .Ok(.Some(val)) }
+}
+
+pub fn loader_set(efi: Efi, v: LoaderVar, value: Option<str>) -> Result<(), BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let name = loader_var_name(v)
+    let data: Option<Vec<u8>> = match value {
+        .Some(s) => .Some(utf16_bytes(s)),
+        .None => .None,
+    }
+    efi_write(efi, name, LOADER_GUID, data)
+}

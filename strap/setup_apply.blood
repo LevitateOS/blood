@@ -1,0 +1,477 @@
+/// Apply: run a plan's steps in order and stop at the first failure.
+/// Ported from tools/recstrap/src/bin/recsetup/apply.rs.
+namespace strap
+
+pub const APPLY_SCHEMA_VERSION: u64 = 1u64
+const SHORT_PASSWORD: u64 = 8u64
+pub const STEP_WARNING: str = "setup: warning: "
+
+@derive(Copy, Eq)
+pub enum StepStatus {
+    Planned,
+    Done,
+    Failed,
+    NotRun,
+}
+
+pub fn StepStatus.as_str(s: StepStatus) -> str {
+    match s {
+        .Planned => "planned",
+        .Done => "done",
+        .Failed => "failed",
+        .NotRun => "not_run",
+    }
+}
+
+pub struct StepRecord {
+    step: Step,
+    status: StepStatus,
+    exit_status: Option<i32>,
+    stdout: Option<str>,
+    stderr: Option<str>,
+}
+
+pub struct ApplyResult {
+    dry_run: bool,
+    target: TargetInfo,
+    steps: Vec<StepRecord>,
+    warnings: Vec<str>,
+    notes: Vec<str>,
+    error: Option<StrapErr>,
+}
+
+pub struct ApplyOptions {
+    dry_run: bool,
+    passwords_stdin: bool,
+}
+
+pub fn ApplyResult.to_json(r: ApplyResult) -> str {
+    let steps_arr: Vec<JVal> = []
+    for rec in r.steps {
+        let fields = rec.step.to_json_fields()
+        fields.push(("status", .Str(rec.status.as_str())))
+        if rec.exit_status is .Some(code) { fields.push(("exit_status", .Num("$code"))) }
+        if rec.stdout is .Some(o) { fields.push(("stdout", .Str(o.clone()))) }
+        if rec.stderr is .Some(e) { fields.push(("stderr", .Str(e.clone()))) }
+        steps_arr.push(.Obj(move fields))
+    }
+    let warns_arr: Vec<JVal> = []
+    for w in r.warnings { warns_arr.push(.Str(w.clone())) }
+    let notes_arr: Vec<JVal> = []
+    for n in r.notes { notes_arr.push(.Str(n.clone())) }
+    let err_v: JVal = match r.error {
+        .Some(e) => format_error_payload_json_obj(e),
+        .None => .Null,
+    }
+    json_pretty(jval_to_compact(.Obj([
+        ("schema_version", .Num("$APPLY_SCHEMA_VERSION")),
+        ("dry_run", .Bool(r.dry_run)),
+        ("target", r.target.to_json_val()),
+        ("steps", .Arr(move steps_arr)),
+        ("warnings", .Arr(move warns_arr)),
+        ("notes", .Arr(move notes_arr)),
+        ("error", err_v),
+    ])))
+}
+
+fn make_record(step: Step, status: StepStatus, out: Option<(i32, str, str)>) -> StepRecord {
+    match out {
+        .Some((code, so, se)) => StepRecord {
+            step: step.clone(), status, exit_status: .Some(code), stdout: .Some(so.clone()), stderr: .Some(se.clone()),
+        },
+        .None => StepRecord {
+            step: step.clone(), status, exit_status: .None, stdout: .None, stderr: .None,
+        },
+    }
+}
+
+fn make_plan_records(plan: Plan, status: StepStatus) -> Vec<StepRecord> {
+    let out: Vec<StepRecord> = []
+    for s in plan.steps {
+        out.push(make_record(s.clone(), status, .None))
+    }
+    out
+}
+
+fn make_result(plan: Plan, opts: ApplyOptions, warnings: Vec<str>, steps: Vec<StepRecord>, err: Option<StrapErr>) -> ApplyResult {
+    ApplyResult {
+        dry_run: opts.dry_run,
+        target: plan.target.clone(),
+        steps: steps.clone(),
+        warnings: warnings.clone(),
+        notes: plan.notes.clone(),
+        error: err.clone(),
+    }
+}
+
+fn read_passwords(users: Vec<str>) -> str needs { StrapSys } fails { StrapErr } {
+    let hint = "pipe exactly one name:password line for each of: ${std.text.join(users, ", ")}"
+    let cap: u64 = 65536u64
+    let buf = [0u8; 65536]
+    let got = StrapSys.rs_read_stdin_all(mut buf, cap)
+    if got < 0i64 {
+        fail err_new(CODE_PASSWORD_INPUT, "cannot read the passwords from stdin: ${errno_text((-got).to_i32())}").fix(hint)
+    }
+    let input = std.text.from_utf8_slice(buf[0..got.to_u64()]) catch { _ => {
+        fail err_new(CODE_PASSWORD_INPUT, "cannot read the passwords from stdin: invalid UTF-8").fix(hint)
+    } }
+    let given: Vec<(str, str)> = []
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let .Some((name, password)) = split_once(line, 58u8) else {
+            fail err_new(CODE_PASSWORD_INPUT, "a stdin line has no ':' between the name and the password").fix(hint)
+        }
+        if password.is_empty() {
+            fail err_new(CODE_PASSWORD_INPUT, "the password for '$name' is empty").fix(hint)
+        }
+        if !str_vec_contains(users, name) {
+            fail err_new(CODE_PASSWORD_INPUT, "stdin has a password for '$name', which the plan does not set").fix(hint)
+        }
+        for g in given {
+            if g.0 == name {
+                fail err_new(CODE_PASSWORD_INPUT, "stdin has two passwords for '$name'").fix(hint)
+            }
+        }
+        given.push((name, password))
+    }
+    let out = ""
+    for u in users {
+        let found: Option<str> = .None
+        for g in given {
+            if g.0 == u { found = .Some(g.1.clone()); break }
+        }
+        let .Some(pw) = found else {
+            fail err_new(CODE_PASSWORD_INPUT, "stdin has no password for '$u'").fix(hint)
+        }
+        out = "$out$u:$pw\n"
+    }
+    out
+}
+
+fn utf8_char_count(s: str) -> u64 {
+    let count = 0u64
+    for i in 0..s.len() {
+        // Count bytes that are not UTF-8 continuation bytes (10xxxxxx).
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn exec_step_cmd(
+    argv: Vec<str>,
+    env: Vec<(str, str)>,
+    stdin_opt: Option<str>,
+    reset_sigs: bool,
+    name: str,
+) -> (Option<StrapErr>, Option<(i32, str, str)>) needs { StrapSys, std.mem.Arena } {
+    let o = run_capture(argv, env, stdin_opt, reset_sigs, true)
+    if o.spawn_errno != 0i32 {
+        return (.Some(err_command_failed(name, errno_text(o.spawn_errno))), .None)
+    }
+    let out_tuple: Option<(i32, str, str)> = .Some((o.exit_code, o.stdout.clone(), o.stderr.clone()))
+    if !o.success() {
+        let e = err_tool_failed(name, "${o.stderr.trim()} (${o.status_text()})")
+            .fix("fix the cause shown in the step's output, then run the plan again; completed steps are reused from installation progress")
+        return (.Some(e), out_tuple)
+    }
+    if o.stdin_err {
+        let e = err_tool_failed(name, "it did not read its input")
+            .fix("fix the cause shown in the step's output, then run the plan again; completed steps are reused from installation progress")
+        return (.Some(e), out_tuple)
+    }
+    (.None, out_tuple)
+}
+
+fn last_nonempty_line(s: str) -> Option<str> {
+    let lines = s.lines()
+    loop (i: u64 = lines.len()) {
+        if i == 0u64 { break .None }
+        let lt = lines[i - 1u64].trim()
+        if !lt.is_empty() { break .Some(lt.clone()) }
+        continue(i - 1u64)
+    }
+}
+
+fn reason_of_recupdate(stderr: str) -> Option<str> {
+    match last_nonempty_line(stderr) {
+        .Some(l) => match strip_prefix(l, "recupdate: ") {
+            .Some(rest) => .Some(rest),
+            .None => .Some(l),
+        },
+        .None => .None,
+    }
+}
+
+fn missing_parts_text(listing: str) -> (bool, str) {
+    let .Some(jv) = jval_parse(listing) else { return (false, "its list is not JSON") }
+    let .Some(pv) = jval_get(jv, "parts") else { return (false, "its list has no parts array") }
+    let .Some(arr) = jval_as_arr(pv) else { return (false, "its list has no parts array") }
+    let items: Vec<str> = []
+    for p in arr {
+        let present = match jval_get(p, "present") {
+            .Some(b) => jval_as_bool(b) ?? false,
+            .None => false,
+        }
+        if !present {
+            let nm = match jval_get(p, "name") {
+                .Some(nv) => jval_as_str(nv) ?? "?",
+                .None => "?".clone(),
+            }
+            let sz = match jval_get(p, "size") {
+                .Some(sv) => jval_as_u64(sv) ?? 0u64,
+                .None => 0u64,
+            }
+            items.push("$nm (${human_size_mib(sz)})")
+        }
+    }
+    if items.is_empty() {
+        (true, "Every part is fetched already.".clone())
+    } else {
+        (true, "Parts still to fetch: ${std.text.join(items, ", ")}.")
+    }
+}
+
+fn run_fetch_parts(argv: Vec<str>, env: Vec<(str, str)>, wifi: bool) -> (Option<StrapErr>, Option<(i32, str, str)>) needs { StrapSys, std.mem.Arena } {
+    let (err_opt, out_opt) = exec_step_cmd(argv, env, .None, false, argv[0])
+    if err_opt is .None {
+        return (.None, out_opt)
+    }
+    let first_err = match err_opt {
+        .Some(e) => e,
+        .None => return (.None, out_opt),
+    }
+    let reason = match out_opt {
+        .Some((_, _, se)) => match reason_of_recupdate(se) {
+            .Some(r) => r,
+            .None => first_err.message.clone(),
+        },
+        .None => first_err.message.clone(),
+    }
+    let list_argv: Vec<str> = []
+    if argv.len() >= 2u64 {
+        list_argv.push(argv[0].clone())
+        list_argv.push(argv[1].clone())
+        list_argv.push("--list")
+        for i in 2..argv.len() { list_argv.push(argv[i].clone()) }
+    }
+    let lo = run_capture(list_argv, env, .None, false, false)
+    let text = if lo.spawn_errno != 0i32 {
+        "The list of parts could not be read either: ${errno_text(lo.spawn_errno)}."
+    } else if lo.success() {
+        let (_, msg) = missing_parts_text(lo.stdout)
+        msg
+    } else {
+        let why = reason_of_recupdate(lo.stderr) ?? "it failed"
+        "The list of parts could not be read either: $why."
+    }
+    let wifi_hint = if wifi {
+        ", or for WiFi run 'nmcli device wifi list' and then 'nmcli --ask device wifi connect NETWORK'"
+    } else {
+        ""
+    }
+    text = "$text Way forward: connect this live session to the network (NetworkManager is running: plug in a network cable$wifi_hint), or give the folder that holds the release's parts (release.json, release.json.sig and the parts-*.tar.zst files) with --parts-from DIR, then run the same command again. Parts already fetched are kept."
+    let e = err_tool_failed(argv[0], reason).fix(text.clone())
+    let (code, so) = match out_opt {
+        .Some((c, s, _)) => (c, s),
+        .None => (-1i32, "".clone()),
+    }
+    (.Some(e), .Some((code, so, "$reason\n$text\n")))
+}
+
+pub fn apply_chroot(root: Root, argv: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let session = session_begin("setup")?
+    session_prepare_chroot(mut session, root.path) catch { e => {
+        session_drop_warn(mut session)
+        fail e
+    } }
+    let prog = argv[0].clone()
+    let ch_argv: Vec<str> = ["chroot", root.path.clone()]
+    for a in argv { ch_argv.push(a.clone()) }
+    let (err_opt, _) = exec_step_cmd(ch_argv, [("PATH", CHROOT_PATH)], .None, true, prog)
+    session_close(mut session)?
+    if err_opt is .Some(e) {
+        fail e
+    }
+}
+
+fn run_step(root: Root, step: Step, passwords: Option<str>, wifi: bool) -> (Option<StrapErr>, Option<(i32, str, str)>) needs { std.sys.Fs, std.sys.Stdio, StrapSys, std.mem.Arena } {
+    match step.action {
+        .Chroot { argv, passwords: wants } => {
+            let session = session_begin("setup") catch { e => return (.Some(e), .None) }
+            session_prepare_chroot(mut session, root.path) catch { e => {
+                session_drop_warn(mut session)
+                return (.Some(e), .None)
+            } }
+            let ch_argv: Vec<str> = ["chroot", root.path.clone()]
+            for a in argv { ch_argv.push(a.clone()) }
+            let stdin_opt: Option<str> = if wants { passwords } else { .None }
+            let (err_opt, out_opt) = exec_step_cmd(ch_argv, [("PATH", CHROOT_PATH)], stdin_opt, true, argv[0])
+            let close_err: Option<StrapErr> = .None
+            session_close(mut session) catch { e => { close_err = .Some(e) } }
+            match (close_err, err_opt) {
+                (.Some(ce), .None) => (.Some(ce), out_opt),
+                (.Some(ce), .Some(re)) => {
+                    eprintln_err("setup: ${ce.format_text()}")
+                    (.Some(re), out_opt)
+                },
+                (.None, re) => (re, out_opt),
+            }
+        },
+        .Host { argv } => exec_step_cmd(argv, [], .None, false, argv[0]),
+        .FetchParts { argv, env } => run_fetch_parts(argv, env, wifi),
+        .HostScratch { argv, env, scratch } => {
+            let parent = path_parent(scratch)
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch { e => {
+                    return (.Some(err_path_unresolvable(scratch, "${e.kind}")), .None)
+                } }
+            }
+            let .Some(c_sc) = cstr_of(scratch) else {
+                return (.Some(err_path_unresolvable(scratch, "invalid path")), .None)
+            }
+            let mk_rc = StrapSys.rs_mkdir_mode(c_sc, 448u32)
+            if mk_rc == -EEXIST {
+                let ch_rc = StrapSys.rs_chmod(c_sc, 448u32)
+                if ch_rc < 0i32 {
+                    return (.Some(err_path_unresolvable(scratch, errno_text(-ch_rc))), .None)
+                }
+            } else if mk_rc < 0i32 {
+                return (.Some(err_path_unresolvable(scratch, errno_text(-mk_rc))), .None)
+            }
+            let (err_opt, out_opt) = exec_step_cmd(argv, env, .None, false, argv[0])
+            let rm_rc = StrapSys.rs_remove_dir_all(c_sc)
+            if rm_rc < 0i32 && -rm_rc != ENOENT {
+                eprintln_err("setup: could not delete $scratch: ${errno_text(-rm_rc)}; the folder can be deleted")
+            }
+            (err_opt, out_opt)
+        },
+    }
+}
+
+pub fn apply_plan(plan: Plan, opts: ApplyOptions) -> (ApplyResult, Option<StrapErr>) needs { std.sys.Fs, std.sys.Stdio, StrapSys, std.mem.Arena } {
+    let warnings = plan.warnings.clone()
+    if opts.dry_run {
+        if !is_root() {
+            warnings.push(err_not_root().fix("run setup apply as root on the live system").format_text())
+        } else if !plan.password_users.is_empty() && !opts.passwords_stdin {
+            warnings.push(err_new(CODE_PASSWORD_INPUT, "apply will need --passwords-stdin for this plan").format_text())
+        }
+        let more = progress_preview(plan) catch { e => {
+            warnings.push(e.format_text())
+            []
+        } }
+        for w in more { warnings.push(w.clone()) }
+        let res = make_result(plan, opts, warnings, make_plan_records(plan, .Planned), .None)
+        return (res, .None)
+    }
+
+    if !is_root() {
+        let e = err_not_root()
+        let res = make_result(plan, opts, warnings, make_plan_records(plan, .NotRun), .Some(e.clone()))
+        return (res, .Some(e))
+    }
+
+    let (progress, more_warns) = progress_open(plan) catch { e => {
+        let res = make_result(plan, opts, warnings, make_plan_records(plan, .NotRun), .Some(e.clone()))
+        return (res, .Some(e))
+    } }
+    for w in more_warns { warnings.push(w.clone()) }
+
+    let needs_pw = false
+    for st in plan.steps {
+        if !progress_step_done(progress, st) && is_passwords_step(st) {
+            needs_pw = true
+            break
+        }
+    }
+    let passwords: Option<str> = .None
+    if needs_pw {
+        if !opts.passwords_stdin {
+            let e = err_new(
+                CODE_PASSWORD_INPUT,
+                "the plan sets the password of ${std.text.join(plan.password_users, ", ")}, but --passwords-stdin was not given",
+            ).fix("pipe one name:password line per account into setup apply --passwords-stdin")
+            progress_close(progress)
+            let res = make_result(plan, opts, warnings, make_plan_records(plan, .NotRun), .Some(e.clone()))
+            return (res, .Some(e))
+        }
+        let pw_text = read_passwords(plan.password_users) catch { e => {
+            progress_close(progress)
+            let res = make_result(plan, opts, warnings, make_plan_records(plan, .NotRun), .Some(e.clone()))
+            return (res, .Some(e))
+        } }
+        for line in pw_text.lines() {
+            if split_once(line, 58u8) is .Some((u, p)) {
+                if utf8_char_count(p) < SHORT_PASSWORD {
+                    warnings.push("the password of $u is weak: it has fewer than $SHORT_PASSWORD characters")
+                }
+            }
+        }
+        passwords = .Some(pw_text)
+    }
+
+    let records: Vec<StepRecord> = []
+    let failure: Option<StrapErr> = .None
+    let slot_b_checked = false
+    let total = plan.steps.len()
+
+    for step in plan.steps {
+        if failure is .Some(_) {
+            records.push(make_record(step.clone(), .NotRun, .None))
+            continue
+        }
+        if step.section is .Boot && !slot_b_checked {
+            slot_b_checked = true
+            if plan.request.boot is .Some(boot) {
+                if boot.mode is .Ab {
+                    match (boot.slot_a, boot.slot_b) {
+                        (.Some(a), .Some(b)) => {
+                            check_slot_b(a, b, boot.slot_b_erase) catch { e => {
+                                records.push(make_record(step.clone(), .Failed, .None))
+                                failure = .Some(e)
+                                continue
+                            } }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        }
+        if progress_step_done(progress, step) {
+            records.push(make_record(step.clone(), .Done, .Some((0i32, "Completed by this installation's earlier attempt", ""))))
+            continue
+        }
+        eprintln_err("setup: step ${step.index}/$total: ${step.description} ...")
+        let (err_opt, out_opt) = run_step(plan.root, step, passwords, plan.target.profile.has_desktop())
+        match err_opt {
+            .None => {
+                if out_opt is .Some((_, so, _)) {
+                    for line in so.lines() {
+                        if strip_prefix(line, STEP_WARNING) is .Some(w) {
+                            warnings.push(w)
+                        }
+                    }
+                }
+                progress_mark_done(mut progress, step) catch { e => {
+                    records.push(make_record(step.clone(), .Failed, out_opt))
+                    failure = .Some(e)
+                    continue
+                } }
+                records.push(make_record(step.clone(), .Done, out_opt))
+            },
+            .Some(e) => {
+                records.push(make_record(step.clone(), .Failed, out_opt))
+                failure = .Some(e)
+            },
+        }
+    }
+
+    if failure is .None {
+        progress_finish(mut progress) catch { e => { failure = .Some(e) } }
+    }
+    progress_close(progress)
+    let err_copy = failure.clone()
+    (make_result(plan, opts, warnings, records, failure), err_copy)
+}

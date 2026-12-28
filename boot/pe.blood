@@ -1,0 +1,153 @@
+/// Reading one section of a PE image (an EFI program), and systemd-boot version comparison.
+/// Ported from tools/recboot/src/pe.rs.
+namespace boot
+
+/// The raw data of section `name` (e.g. `.sdmagic`), or `None` when `bytes` is
+/// not a PE image or has no such section.
+pub fn pe_section(bytes: [u8], name: str) -> Option<Vec<u8>> {
+    if bytes.len() < 0x40u64 { return .None }
+    if bytes[0] != 77u8 || bytes[1] != 90u8 { return .None } // "MZ"
+    let .Some(pe_u32) = u32_le_at(bytes, 0x3cu64) else { return .None }
+    let pe = pe_u32.to_u64()
+    if pe + 4u64 > bytes.len() { return .None }
+    if bytes[pe] != 80u8 || bytes[pe + 1u64] != 69u8 || bytes[pe + 2u64] != 0u8 || bytes[pe + 3u64] != 0u8 {
+        return .None // "PE\0\0"
+    }
+    let coff = pe + 4u64
+    let .Some(count_u16) = u16_le_at(bytes, coff + 2u64) else { return .None }
+    let .Some(opt_u16) = u16_le_at(bytes, coff + 16u64) else { return .None }
+    let count = count_u16.to_u64()
+    let table = coff + 20u64 + opt_u16.to_u64()
+    let nbytes = std.bytes.of_str(name)
+    for index in 0..count {
+        let header = table + index * 40u64
+        if header + 40u64 > bytes.len() { return .None }
+        let end = loop (k: u64 = 0u64) {
+            if k >= 8u64 { break 8u64 }
+            if bytes[header + k] == 0u8 { break k }
+            continue(k + 1u64)
+        }
+        if end != nbytes.len() { continue }
+        let matched = true
+        for k in 0..end {
+            if bytes[header + k] != nbytes[k] { matched = false; break }
+        }
+        if !matched { continue }
+        let .Some(vsize_u32) = u32_le_at(bytes, header + 8u64) else { return .None }
+        let .Some(rsize_u32) = u32_le_at(bytes, header + 16u64) else { return .None }
+        let .Some(off_u32) = u32_le_at(bytes, header + 20u64) else { return .None }
+        let vsize = vsize_u32.to_u64()
+        let rsize = rsize_u32.to_u64()
+        let offset = off_u32.to_u64()
+        let size = if vsize == 0u64 { rsize } else if vsize < rsize { vsize } else { rsize }
+        if offset + size > bytes.len() { return .None }
+        let out: Vec<u8> = []
+        for i in offset..(offset + size) {
+            out.push(bytes[i])
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// The image is a systemd-boot (a PE image with a `.sdmagic` section).
+pub fn is_systemd_boot(bytes: [u8]) -> bool {
+    loader_version(bytes) is .Some(_)
+}
+
+/// systemd-boot's version from `.sdmagic` (e.g. `262.1-1.fc45`).
+pub fn loader_version(bytes: [u8]) -> Option<str> {
+    let .Some(sec) = pe_section(bytes, ".sdmagic") else { return .None }
+    let text = vec_to_str_lossy(sec)
+    let marker = "LoaderInfo: systemd-boot "
+    let .Some(pos) = find_substr(text, marker) else { return .None }
+    let rest = text[pos + marker.len()..text.len()].clone()
+    let raw_ver = match find_substr(rest, " ####") {
+        .Some(end) => rest[0..end].clone(),
+        .None => rest,
+    }
+    let version = trim_end_char(raw_ver.trim(), 0u8)
+    if version.is_empty() { .None } else { .Some(version) }
+}
+
+fn skip_ver_sep(s: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= s.len() { break i }
+        let c = s.byte(i)
+        if is_ascii_alnum(c) || c == 126u8 { break i } // '~'
+        continue(i + 1u64)
+    }
+}
+
+fn trim_leading_zeros(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && s.byte(i) == 48u8 { i += 1u64 }
+    s[i..s.len()].clone()
+}
+
+/// Compare two versions close to systemd's `strverscmp_improved`.
+/// Returns -1 (a < b), 0 (a == b), or 1 (a > b).
+pub fn compare_versions(a: str, b: str) -> i32 {
+    let ia = 0u64
+    let ib = 0u64
+    let na = a.len()
+    let nb = b.len()
+    loop {
+        ia = skip_ver_sep(a, ia)
+        ib = skip_ver_sep(b, ib)
+        let ea = ia >= na
+        let eb = ib >= nb
+        if ea && eb { return 0i32 }
+        let ca: u8 = if ea { 0u8 } else { a.byte(ia) }
+        let cb: u8 = if eb { 0u8 } else { b.byte(ib) }
+        if !ea && !eb && ca == 126u8 && cb == 126u8 {
+            ia += 1u64
+            ib += 1u64
+            continue
+        }
+        if !ea && ca == 126u8 { return -1i32 }
+        if !eb && cb == 126u8 { return 1i32 }
+        if ea { return -1i32 }
+        if eb { return 1i32 }
+        let da = is_ascii_digit(ca)
+        let db = is_ascii_digit(cb)
+        if da != db {
+            return if da { 1i32 } else { -1i32 }
+        }
+        let end_a = loop (j: u64 = ia) {
+            if j >= na { break j }
+            let c = a.byte(j)
+            if da {
+                if !is_ascii_digit(c) { break j }
+            } else {
+                if !is_ascii_alpha(c) { break j }
+            }
+            continue(j + 1u64)
+        }
+        let end_b = loop (j: u64 = ib) {
+            if j >= nb { break j }
+            let c = b.byte(j)
+            if db {
+                if !is_ascii_digit(c) { break j }
+            } else {
+                if !is_ascii_alpha(c) { break j }
+            }
+            continue(j + 1u64)
+        }
+        let ra = a[ia..end_a].clone()
+        let rb = b[ib..end_b].clone()
+        if da {
+            let ta = trim_leading_zeros(ra)
+            let tb = trim_leading_zeros(rb)
+            if ta.len() < tb.len() { return -1i32 }
+            if ta.len() > tb.len() { return 1i32 }
+            if ta < tb { return -1i32 }
+            if ta > tb { return 1i32 }
+        } else {
+            if ra < rb { return -1i32 }
+            if ra > rb { return 1i32 }
+        }
+        ia = end_a
+        ib = end_b
+    }
+}

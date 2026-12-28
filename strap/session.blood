@@ -1,0 +1,258 @@
+/// Mount, run a child, and always clean up in a private mount namespace.
+/// Ported from tools/recstrap/src/session.rs.
+namespace strap
+
+const PRIVATE_DIR_BASE: str = "/run"
+pub const CHROOT_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+const CHROOT_BIND_DIRS: [str; 4] = ["/proc", "/sys", "/dev", "/run"]
+
+pub struct Session {
+    tool: str,
+    mounts: Vec<str>,
+    created_files: Vec<str>,
+    created_dirs: Vec<str>,
+    closed: bool,
+}
+
+fn enter_private_mount_namespace(tool: str) needs { std.sys.Stdio, StrapSys } fails { StrapErr } {
+    let rc = StrapSys.rs_unshare_mount_ns()
+    if rc < 0i32 {
+        let e = -rc
+        if e == EPERM && !is_root() {
+            eprintln_err("$tool: warning: not root, so no private mount namespace (${errno_text(e)})")
+            return
+        }
+        fail err_private_namespace_failed(errno_text(e))
+    }
+    let mrc = StrapSys.rs_mount_private_root()
+    if mrc < 0i32 {
+        fail err_private_namespace_failed(errno_text(-mrc))
+    }
+}
+
+pub fn session_begin(tool: str) -> Session needs { std.sys.Stdio, StrapSys } fails { StrapErr } {
+    enter_private_mount_namespace(tool)?
+    StrapSys.rs_signal_ignore_handled()
+    Session {
+        tool: tool.clone(),
+        mounts: [],
+        created_files: [],
+        created_dirs: [],
+        closed: false,
+    }
+}
+
+pub fn refuse_symlink(target: str) needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let (st_opt, rc) = sys_lstat(target)
+    if rc == ENOENT { return }
+    if rc != 0i32 {
+        fail err_path_unresolvable(target, errno_text(rc))
+    }
+    if st_opt is .Some(st) {
+        if st.is_symlink() {
+            fail err_unsafe_mount_target(target, "it is a symlink and could resolve outside the target")
+        }
+    }
+}
+
+pub fn session_private_dir(mut s: Session, prefix: str) -> str needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let full_prefix = "$PRIVATE_DIR_BASE/$prefix"
+    let .Some(c_pre) = cstr_of(full_prefix) else { fail err_create_failed(PRIVATE_DIR_BASE, "invalid prefix") }
+    let buf = [0u8; 512]
+    let n = StrapSys.rs_mkdtemp(c_pre, mut buf, 512u64)
+    if n < 0i32 {
+        fail err_create_failed(PRIVATE_DIR_BASE, errno_text(-n))
+    }
+    let dir = slice_to_str_lossy(buf[0..n.to_u64()])
+    s.created_dirs.push(dir.clone())
+    dir
+}
+
+pub fn session_bind_dir(mut s: Session, source: str, target: str) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    refuse_symlink(target)?
+    if !path_exists(target) {
+        std.sys.Fs.make_dir_all(target) catch { e => fail err_create_failed(target, "${e.kind}") }
+    }
+    let .Some(c_src) = cstr_of(source) else { fail err_mount_failed(source, target, "invalid path") }
+    let .Some(c_tgt) = cstr_of(target) else { fail err_mount_failed(source, target, "invalid path") }
+    let rc1 = StrapSys.rs_mount_bind_rec(c_src, c_tgt)
+    if rc1 < 0i32 {
+        fail err_mount_failed(source, target, errno_text(-rc1))
+    }
+    s.mounts.push(target.clone())
+    let rc2 = StrapSys.rs_mount_make_slave_rec(c_tgt)
+    if rc2 < 0i32 {
+        fail err_mount_failed(source, target, errno_text(-rc2))
+    }
+}
+
+pub fn session_bind_file(mut s: Session, source: str, target: str) needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let parent = path_parent(target)
+    if !parent.is_empty() {
+        refuse_symlink(parent)?
+    }
+    let (st_opt, rc) = sys_lstat(target)
+    if rc == ENOENT {
+        let .Some(c_tgt) = cstr_of(target) else { fail err_create_failed(target, "invalid path") }
+        let fd = StrapSys.rs_open_write_create_new(c_tgt, 420u32)
+        if fd < 0i32 {
+            fail err_create_failed(target, errno_text(-fd))
+        }
+        let _ = StrapSys.rs_close(fd)
+        s.created_files.push(target.clone())
+    } else if rc != 0i32 {
+        fail err_path_unresolvable(target, errno_text(rc))
+    } else if st_opt is .Some(st) {
+        if !st.is_file() {
+            fail err_unsafe_mount_target(target, "it is not a regular file")
+        }
+    }
+    let .Some(c_src) = cstr_of(source) else { fail err_mount_failed(source, target, "invalid path") }
+    let .Some(c_tgt) = cstr_of(target) else { fail err_mount_failed(source, target, "invalid path") }
+    let mrc = StrapSys.rs_mount_bind_file(c_src, c_tgt)
+    if mrc < 0i32 {
+        fail err_mount_failed(source, target, errno_text(-mrc))
+    }
+    s.mounts.push(target.clone())
+}
+
+pub fn session_mount_image(mut s: Session, image: str, fstype: str, target: str) needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let (st_opt, rc) = sys_stat(image)
+    if rc != 0i32 {
+        fail err_path_unresolvable(image, errno_text(rc))
+    }
+    let .Some(st) = st_opt else { fail err_path_unresolvable(image, "not found") }
+    let opts = if st.is_block_device() { "ro" } else { "ro,loop" }
+    let (code, spawn_err) = run_status(["mount", "-t", fstype.clone(), "-o", opts, image.clone(), target.clone()], [], true)
+    if spawn_err != 0i32 {
+        fail err_command_failed("mount", errno_text(spawn_err))
+    }
+    if code != 0i32 {
+        fail err_mount_failed(image, target, "mount exited with $code")
+    }
+    s.mounts.push(target.clone())
+}
+
+pub fn session_prepare_chroot(mut s: Session, root: str) needs { std.sys.Fs, std.sys.Stdio, StrapSys, std.mem.Arena } fails { StrapErr } {
+    for dir in CHROOT_BIND_DIRS {
+        let rel = trim_start_char(dir, 47u8)
+        session_bind_dir(mut s, dir, path_join(root, rel))?
+    }
+    let host_resolv = std.sys.Fs.resolve("/etc/resolv.conf") catch { e => {
+        if e.kind is .NotFound {
+            eprintln_err("${s.tool}: warning: the host has no /etc/resolv.conf, so the chroot gets no DNS")
+            return
+        }
+        fail err_path_unresolvable("/etc/resolv.conf", "${e.kind}")
+    } }
+    let etc = path_join(root, "etc")
+    let target = path_join(etc, "resolv.conf")
+    let (l_opt, l_rc) = sys_lstat(target)
+    let is_sym = if l_rc == ENOENT {
+        false
+    } else if l_rc != 0i32 {
+        fail err_path_unresolvable(target, errno_text(l_rc))
+    } else {
+        match l_opt {
+            .Some(st) => st.is_symlink(),
+            .None => false,
+        }
+    }
+    if path_is_dir(etc) && !is_sym {
+        session_bind_file(mut s, host_resolv, target)?
+    }
+}
+
+pub fn session_undo(mut s: Session) -> Vec<StrapErr> needs { StrapSys, std.mem.Arena } {
+    if s.closed { return [] }
+    s.closed = true
+    let failures: Vec<StrapErr> = []
+    let still_mounted: Vec<str> = []
+
+    loop (i: u64 = s.mounts.len()) {
+        if i == 0u64 { break }
+        let target = s.mounts[i - 1u64].clone()
+        match cstr_of(target) {
+            .Some(c_tgt) => {
+                let rc = StrapSys.rs_umount_detach(c_tgt)
+                if rc < 0i32 {
+                    let e = -rc
+                    if e != EINVAL && e != ENOENT {
+                        failures.push(err_unmount_failed(target, errno_text(e)))
+                        still_mounted.push(target)
+                    }
+                }
+            },
+            .None => (),
+        }
+        continue(i - 1u64)
+    }
+
+    for file in s.created_files {
+        if str_vec_contains(still_mounted, file) { continue }
+        match cstr_of(file) {
+            .Some(c_f) => {
+                let rc = StrapSys.rs_remove_file(c_f)
+                if rc < 0i32 && -rc != ENOENT {
+                    failures.push(err_remove_failed(file, errno_text(-rc)))
+                }
+            },
+            .None => (),
+        }
+    }
+
+    loop (j: u64 = s.created_dirs.len()) {
+        if j == 0u64 { break }
+        let dir = s.created_dirs[j - 1u64].clone()
+        if !str_vec_contains(still_mounted, dir) {
+            match cstr_of(dir) {
+                .Some(c_d) => {
+                    let rc = StrapSys.rs_remove_dir(c_d)
+                    if rc < 0i32 {
+                        failures.push(err_remove_failed(dir, errno_text(-rc)))
+                    }
+                },
+                .None => (),
+            }
+        }
+        continue(j - 1u64)
+    }
+
+    StrapSys.rs_signal_restore_handled()
+    failures
+}
+
+pub fn session_close(mut s: Session) needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let failures = session_undo(mut s)
+    if !failures.is_empty() {
+        fail failures[0].clone()
+    }
+}
+
+pub fn session_drop_warn(mut s: Session) needs { std.sys.Stdio, StrapSys, std.mem.Arena } {
+    if !s.closed {
+        let failures = session_undo(mut s)
+        for f in failures {
+            eprintln_err("${s.tool}: warning: ${f.format_text()}")
+        }
+    }
+}
+
+pub fn resolve_target(arg: str) -> str needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let trimmed = arg.trim()
+    if trimmed.is_empty() {
+        fail err_target_not_found("<empty>")
+    }
+    let (st_opt, rc) = sys_stat(trimmed)
+    if rc == ENOENT {
+        fail err_target_not_found(trimmed)
+    }
+    if rc != 0i32 {
+        fail err_path_unresolvable(trimmed, errno_text(rc))
+    }
+    let .Some(st) = st_opt else { fail err_target_not_found(trimmed) }
+    if !st.is_dir() {
+        fail err_not_a_directory(trimmed)
+    }
+    std.sys.Fs.resolve(trimmed) catch { e => fail err_path_unresolvable(trimmed, "${e.kind}") }
+}

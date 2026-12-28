@@ -1,0 +1,457 @@
+/// Shared constants and helpers from recstrap/src/{lib,guard}.rs,
+/// recinit/src/live.rs, recpart/src/{types,policy,slot,passphrase}.rs,
+/// and recboot/src/{lib,esp}.rs.
+namespace strap
+
+// Own paths (renamed from recsetup -> setup).
+pub const AB_ONLY_TREE: str = "/usr/lib/setup/ab-only"
+pub const MUTABLE_ONLY_TREE: str = "/usr/lib/setup/mutable-only"
+pub const DEFAULT_SET_DIR: str = "/usr/lib/setup/default-set"
+pub const RECIPE_CACHE_DIR: str = "/usr/share/recipe/cache"
+pub const FETCHED_PARTS_DIR: str = "/var/tmp/recipe-parts"
+
+// Live-boot protocol paths (from recinit/src/live.rs).
+pub const LIVE_MEDIA_DIR: str = "/run/live-media"
+pub const KERNEL_ISO_PATH: str = "boot/vmlinuz"
+pub const INITRAMFS_LIVE_ISO_PATH: str = "boot/initramfs.img"
+pub const INITRAMFS_INSTALLED_ISO_PATH: str = "boot/initramfs-installed.img"
+pub const ROOTFS_HANDLE: str = "/run/live-rootfs.erofs"
+pub const ROOTFS_ISO_PATH: str = "live/filesystem.erofs"
+pub const ROOTFS_SEARCH_PATHS: [str; 2] = [
+    "/run/live-rootfs.erofs",
+    "/run/live-media/live/filesystem.erofs",
+]
+
+// External tool constants (not yet rewritten).
+pub const RECPART_RUN_DIR: str = "/run/recpart"
+pub const ERASE_FLAG: str = "--slot-b-erase"
+pub const ESP_TYPE_ANY_FLAG: str = "--esp-type-any"
+pub const TAKE_FALLBACK_FLAG: str = "--take-fallback"
+
+// GPT partition type GUIDs.
+pub const EFI_TYPE: str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+pub const LINUX_TYPE: str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+pub const SWAP_TYPE: str = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"
+pub const BASIC_DATA_TYPE: str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+pub const ESP_GPT_TYPE: str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+pub const ESP_MBR_TYPE: str = "0xef"
+
+pub const SYS_BLOCK: str = "/sys/class/block"
+
+@derive(Copy, Eq)
+pub enum InstallMode {
+    Ab,
+    Mutable,
+}
+
+pub fn InstallMode.as_str(m: InstallMode) -> str {
+    match m {
+        .Ab => "ab",
+        .Mutable => "mutable",
+    }
+}
+
+pub fn disk_key_path(disk: str) -> str {
+    "$RECPART_RUN_DIR/disk-${path_file_name(disk)}.key"
+}
+
+pub fn whole_disk_name(device: str) -> Option<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let canon = std.sys.Fs.resolve(device) catch { _ => return .None }
+    let name = path_file_name(canon)
+    if name.is_empty() { return .None }
+    let entry = "$SYS_BLOCK/$name"
+    if path_is_file("$entry/partition") {
+        let parent = std.sys.Fs.resolve(entry) catch { _ => return .None }
+        let pdir = path_parent(parent)
+        let pname = path_file_name(pdir)
+        if pname.is_empty() { .None } else { .Some(pname) }
+    } else {
+        .Some(name)
+    }
+}
+
+// ---- Host-filesystem guard (from tools/recstrap/src/guard.rs) ----
+
+pub fn host_system_filesystem_holding(path: str) -> Option<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let table = mount_table()?
+    let .Some(target) = mount_holding(table, path)? else {
+        fail err_path_unresolvable(path, "no mount in /proc/self/mountinfo holds it")
+    }
+    for dir in PROTECTED_PATHS {
+        let canon = std.sys.Fs.resolve(dir) catch { e => {
+            if e.kind is .NotFound { continue }
+            fail err_path_unresolvable(dir, "${e.kind}")
+        } }
+        if mount_holding(table, canon)? is .Some(sys_m) {
+            if sys_m.dev_major == target.dev_major && sys_m.dev_minor == target.dev_minor {
+                return .Some(dir.clone())
+            }
+        }
+    }
+    .None
+}
+
+// ---- Slot B structural checks (from tools/recpart/src/slot.rs) ----
+
+pub struct PartitionFacts {
+    device: str,
+    partuuid: Option<str>,
+    disk: Option<str>,
+    size_bytes: Option<u64>,
+    gpt_type: Option<str>,
+    filesystem: Option<str>,
+    label: Option<str>,
+    probed: bool,
+}
+
+pub fn PartitionFacts.to_json_val(f: PartitionFacts) -> JVal {
+    let pu: JVal = match f.partuuid { .Some(v) => .Str(v.clone()), .None => .Null }
+    let dk: JVal = match f.disk { .Some(v) => .Str(v.clone()), .None => .Null }
+    let sz: JVal = match f.size_bytes { .Some(v) => .Num("$v"), .None => .Null }
+    let gt: JVal = match f.gpt_type { .Some(v) => .Str(v.clone()), .None => .Null }
+    let fs: JVal = match f.filesystem { .Some(v) => .Str(v.clone()), .None => .Null }
+    let lb: JVal = match f.label { .Some(v) => .Str(v.clone()), .None => .Null }
+    .Obj([
+        ("device", .Str(f.device.clone())),
+        ("partuuid", pu),
+        ("disk", dk),
+        ("size_bytes", sz),
+        ("gpt_type", gt),
+        ("filesystem", fs),
+        ("label", lb),
+        ("probed", .Bool(f.probed)),
+    ])
+}
+
+pub struct SlotCheck {
+    slot_a: PartitionFacts,
+    slot_b: PartitionFacts,
+    problems: Vec<str>,
+    candidates: Vec<PartitionFacts>,
+    passed: bool,
+}
+
+fn kv_find(tags: Vec<(str, str)>, key: str) -> Option<str> {
+    for t in tags {
+        if t.0 == key && !t.1.is_empty() {
+            return .Some(t.1.clone())
+        }
+    }
+    .None
+}
+
+fn blkid_probe_export(device: str) -> (bool, Vec<(str, str)>) needs { StrapSys, std.mem.Arena } {
+    let out = run_capture(["blkid", "-p", "-o", "export", device.clone()], [], .None, false, false)
+    if out.spawn_errno != 0i32 || out.signal != 0i32 {
+        return (false, [])
+    }
+    if out.exit_code != 0i32 && out.exit_code != 2i32 {
+        return (false, [])
+    }
+    let tags: Vec<(str, str)> = []
+    for line in out.stdout.lines() {
+        if split_once(line, 61u8) is .Some((k, v)) {
+            tags.push((k.trim().clone(), v.trim().clone()))
+        }
+    }
+    (true, move tags)
+}
+
+fn lsblk_value(device: str, column: str) -> Option<str> needs { StrapSys, std.mem.Arena } {
+    let out = run_capture(["lsblk", "-dno", column.clone(), device.clone()], [], .None, false, false)
+    if !out.success() { return .None }
+    let v = out.stdout.trim()
+    if v.is_empty() { .None } else { .Some(v.clone()) }
+}
+
+pub fn partition_facts(device: str) -> PartitionFacts needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let canon = std.sys.Fs.resolve(device) catch { _ => device.clone() }
+    let name = path_file_name(canon)
+    let entry = "$SYS_BLOCK/$name"
+    let is_part = path_is_file("$entry/partition")
+    let disk: Option<str> = if is_part {
+        match whole_disk_name(canon) {
+            .Some(d) => .Some("/dev/$d"),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let size_bytes: Option<u64> = match std.sys.Fs.read_text("$entry/size") catch { _ => "" } {
+        "" => .None,
+        txt => {
+            let sectors = std.num.parse_u64(txt.trim()) catch { _ => 0u64 }
+            if sectors == 0u64 && txt.trim() != "0" { .None } else { .Some(sectors * 512u64) }
+        },
+    }
+    let (probed, tags) = blkid_probe_export(canon)
+    let gpt_type: Option<str> = match kv_find(tags, "PART_ENTRY_TYPE") {
+        .Some(v) => .Some(v),
+        .None => lsblk_value(canon, "PARTTYPE"),
+    }
+    let partuuid_raw: Option<str> = match kv_find(tags, "PART_ENTRY_UUID") {
+        .Some(v) => .Some(v),
+        .None => match lsblk_value(canon, "PARTUUID") {
+            .Some(v) => .Some(v),
+            .None => tr_partuuid(canon) catch { _ => .None },
+        },
+    }
+    let partuuid: Option<str> = match partuuid_raw {
+        .Some(v) => .Some(ascii_lower(v)),
+        .None => .None,
+    }
+    PartitionFacts {
+        device: device.clone(),
+        partuuid,
+        disk,
+        size_bytes,
+        gpt_type,
+        filesystem: kv_find(tags, "TYPE"),
+        label: kv_find(tags, "LABEL"),
+        probed,
+    }
+}
+
+fn disk_partitions(disk: str) -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let entries = std.sys.Fs.list("$SYS_BLOCK/$disk") catch { _ => return [] }
+    let out: Vec<str> = []
+    for ent in entries {
+        if path_is_file("$SYS_BLOCK/$disk/${ent.name}/partition") {
+            out.push("/dev/${ent.name}")
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn slot_type_name(gpt_type: str) -> str {
+    if eq_ignore_ascii_case(gpt_type, LINUX_TYPE) { "Linux filesystem".clone() }
+    else if eq_ignore_ascii_case(gpt_type, EFI_TYPE) { "EFI system partition".clone() }
+    else if eq_ignore_ascii_case(gpt_type, SWAP_TYPE) { "Linux swap".clone() }
+    else if eq_ignore_ascii_case(gpt_type, BASIC_DATA_TYPE) { "Microsoft basic data".clone() }
+    else if eq_ignore_ascii_case(gpt_type, "E3C9E316-0B5C-4DB8-817D-F92DF00215AE") { "Microsoft reserved".clone() }
+    else if eq_ignore_ascii_case(gpt_type, "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC") { "Windows recovery".clone() }
+    else if eq_ignore_ascii_case(gpt_type, "CA7D7CCB-63ED-4C53-861C-1742536059CC") { "Linux LUKS".clone() }
+    else if eq_ignore_ascii_case(gpt_type, "E6D6D379-F507-44C2-A23C-238F2A3DF928") { "Linux LVM".clone() }
+    else if eq_ignore_ascii_case(gpt_type, "A19D880F-05FC-4D3B-A006-743F0F84911E") { "Linux RAID".clone() }
+    else if eq_ignore_ascii_case(gpt_type, "21686148-6449-6E6F-744E-656564454649") { "BIOS boot".clone() }
+    else { gpt_type.clone() }
+}
+
+fn structural_problems(a: PartitionFacts, b: PartitionFacts) -> Vec<str> {
+    let problems: Vec<str> = []
+    match (b.disk, a.disk) {
+        (.None, _) => problems.push("it is not a partition"),
+        (.Some(bd), .Some(ad)) => {
+            if bd != ad {
+                problems.push("it is on $bd, root A is on $ad")
+            }
+        },
+        _ => (),
+    }
+    match b.gpt_type {
+        .Some(t) => {
+            if !eq_ignore_ascii_case(t, LINUX_TYPE) {
+                problems.push("its partition type is ${slot_type_name(t)}, not Linux filesystem")
+            }
+        },
+        .None => {
+            if b.probed {
+                problems.push("it has no GPT partition type (not a GPT partition)")
+            }
+        },
+    }
+    match (a.size_bytes, b.size_bytes) {
+        (.Some(a_sz), .Some(b_sz)) => {
+            if a_sz != b_sz {
+                problems.push("it is ${human_size_binary(b_sz)}, root A is ${human_size_binary(a_sz)}; the two roots are the same size")
+            }
+        },
+        _ => (),
+    }
+    if b.partuuid is .None && b.probed {
+        problems.push("it has no PARTUUID, which root B's boot entry needs")
+    }
+    problems
+}
+
+pub fn slot_b_structure(a: str, b: str) -> SlotCheck needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let slot_a = partition_facts(a)
+    let slot_b = partition_facts(b)
+    let problems = structural_problems(slot_a, slot_b)
+    let a_dev = std.sys.Fs.resolve(a) catch { _ => "" }
+    let candidates: Vec<PartitionFacts> = []
+    if slot_a.disk is .Some(disk_path) {
+        let dname = path_file_name(disk_path)
+        for p in disk_partitions(dname) {
+            let p_canon = std.sys.Fs.resolve(p) catch { _ => "" }
+            if !a_dev.is_empty() && p_canon == a_dev { continue }
+            let facts = partition_facts(p)
+            if structural_problems(slot_a, facts).is_empty() {
+                candidates.push(move facts)
+            }
+        }
+    }
+    let passed = problems.is_empty()
+    SlotCheck { slot_a, slot_b, problems, candidates, passed }
+}
+
+fn fs_article(fs: str) -> str {
+    if fs == "crypto_LUKS" { return "a LUKS container".clone() }
+    if fs == "swap" { return "a swap area".clone() }
+    if fs == "BitLocker" { return "a BitLocker volume".clone() }
+    let thing = "$fs filesystem"
+    let c = thing.byte(0u64)
+    let vowel = c == 97u8 || c == 101u8 || c == 105u8 || c == 111u8 || c == 117u8
+        || c == 65u8 || c == 69u8 || c == 73u8 || c == 79u8 || c == 85u8
+    if vowel { "an $thing" } else { "a $thing" }
+}
+
+pub fn slot_content_words(facts: PartitionFacts) -> str {
+    if !facts.probed {
+        return "unknown contents (blkid could not read it; run as root)".clone()
+    }
+    match (facts.filesystem, facts.label) {
+        (.None, _) => "no filesystem".clone(),
+        (.Some(fs), .Some(label)) => "${fs_article(fs)} labelled '$label'",
+        (.Some(fs), .None) => fs_article(fs),
+    }
+}
+
+pub fn slot_short_line(facts: PartitionFacts) -> str {
+    let parts: Vec<str> = [facts.device.clone()]
+    if facts.label is .Some(label) {
+        parts.push("label $label")
+    }
+    if facts.size_bytes is .Some(sz) {
+        parts.push(human_size_binary(sz))
+    }
+    match (facts.filesystem, facts.probed) {
+        (.Some(fs), _) => parts.push(fs.clone()),
+        (.None, true) => parts.push("empty"),
+        (.None, false) => parts.push("contents unknown"),
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn slot_refusal_text(check: SlotCheck, reasons: Vec<str>) -> str {
+    let b = check.slot_b
+    let head = "'${b.device}'"
+    let ids: Vec<str> = []
+    if b.partuuid is .Some(uuid) {
+        ids.push("PARTUUID $uuid")
+    }
+    if b.size_bytes is .Some(sz) {
+        ids.push(human_size_binary(sz))
+    }
+    if !ids.is_empty() {
+        head = "$head (${std.text.join(ids, ", ")})"
+    }
+    let out = "$head is not root B of this install:\n"
+    for reason in reasons {
+        out = "$out  $reason\n"
+    }
+    out = "$out  it holds ${slot_content_words(b)}\n"
+    out = "${out}Root B is the empty partition recpart made next to root A; `recpart apply` and disk-plan report it"
+    match (check.slot_a.disk, check.candidates.len()) {
+        (.Some(disk), 0u64) => {
+            out = "$out (no partition on $disk has root A's type and size).\n"
+        },
+        (.Some(disk), _) => {
+            let lines: Vec<str> = []
+            for c in check.candidates {
+                lines.push(slot_short_line(c))
+            }
+            out = "$out (on $disk: ${std.text.join(lines, "; ")}).\n"
+        },
+        (.None, _) => {
+            out = "$out.\n"
+        },
+    }
+    match b.partuuid {
+        .Some(uuid) => {
+            out = "${out}To erase this partition anyway and use it as root B, pass\n  $ERASE_FLAG $uuid"
+        },
+        .None => {
+            out = "${out}It has no PARTUUID, so it cannot be used as root B: pick a partition of a GPT disk."
+        },
+    }
+    out
+}
+
+// ---- ESP install-level check (from tools/recboot/src/esp.rs) ----
+
+fn probe_esp_facts(device: str) -> (Option<str>, Option<str>) needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let out = run_capture(["blkid", "-c", "/dev/null", "-p", "-o", "export", device.clone()], [], .None, false, false)
+    if out.success() {
+        let pt: Option<str> = .None
+        let pu: Option<str> = .None
+        for line in out.stdout.lines() {
+            if strip_prefix(line, "PART_ENTRY_TYPE=") is .Some(v) {
+                let lv = ascii_lower(v.trim())
+                if !lv.is_empty() { pt = .Some(lv) }
+            } else if strip_prefix(line, "PART_ENTRY_UUID=") is .Some(v) {
+                let lv = ascii_lower(v.trim())
+                if !lv.is_empty() { pu = .Some(lv) }
+            }
+        }
+        if pu is .None {
+            pu = tr_partuuid(device) catch { _ => .None }
+        }
+        return (pt, pu)
+    }
+    let pt_raw = blkid_probe_tag(device, "PART_ENTRY_TYPE") catch { _ => .None }
+    let pt: Option<str> = match pt_raw {
+        .Some(v) => .Some(ascii_lower(v)),
+        .None => .None,
+    }
+    let pu = tr_partuuid(device) catch { _ => .None }
+    (pt, pu)
+}
+
+pub fn check_esp_install(mount: str, type_any: bool) -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let path = std.sys.Fs.resolve(mount) catch { e => {
+        fail err_new(CODE_NOT_ESP, "'$mount' does not exist (${e.kind}); mount the EFI system partition there")
+            .fix("mount the EFI system partition at the target's /boot; for firmware that boots a plain FAT partition, pass $ESP_TYPE_ANY_FLAG")
+    } }
+    let table = mount_table() catch { e => {
+        fail err_new(CODE_NOT_ESP, "cannot check the EFI system partition at '$mount': ${e.message}")
+            .fix("run setup as root on the live medium, with the target's /boot mounted, then plan again")
+    } }
+    let found_idx: Option<u64> = .None
+    for i in 0..table.len() {
+        if table[i].mount_point == path {
+            found_idx = .Some(i)
+        }
+    }
+    let .Some(midx) = found_idx else {
+        fail err_new(CODE_NOT_ESP, "'$mount' is not a mount point; mount the EFI system partition there")
+            .fix("mount the EFI system partition at the target's /boot; for firmware that boots a plain FAT partition, pass $ESP_TYPE_ANY_FLAG")
+    }
+    let m = table[midx].clone()
+    let device = std.sys.Fs.resolve(m.source) catch { _ => m.source.clone() }
+    let (part_type, _) = probe_esp_facts(device)
+    let type_words = match part_type { .Some(t) => t.clone(), .None => "unknown".clone() }
+    if m.fstype != "vfat" {
+        fail err_new(
+            CODE_NOT_ESP,
+            "'$mount' is ${m.fstype} on $device with partition type $type_words, not an EFI system partition. Mount the ESP at $mount, or set the type with `sfdisk --part-type <disk> <n> U`",
+        ).fix("mount the EFI system partition at the target's /boot; for firmware that boots a plain FAT partition, pass $ESP_TYPE_ANY_FLAG")
+    }
+    let has_esp = match part_type {
+        .Some(t) => eq_ignore_ascii_case(t, ESP_GPT_TYPE) || eq_ignore_ascii_case(t, ESP_MBR_TYPE),
+        .None => false,
+    }
+    let warnings: Vec<str> = []
+    if !has_esp {
+        let text = "'$mount' is vfat on $device with partition type $type_words, not an EFI system partition"
+        if !type_any {
+            fail err_new(
+                CODE_NOT_ESP,
+                "$text. Mount the ESP at $mount, or set the type with `sfdisk --part-type <disk> <n> U`. For firmware that boots a plain FAT partition, $ESP_TYPE_ANY_FLAG skips this check",
+            ).fix("mount the EFI system partition at the target's /boot; for firmware that boots a plain FAT partition, pass $ESP_TYPE_ANY_FLAG")
+        }
+        warnings.push("$text; $ESP_TYPE_ANY_FLAG was given")
+    }
+    warnings
+}

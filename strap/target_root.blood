@@ -1,0 +1,445 @@
+/// Target-side primitives shared by strap, chroot, and setup.
+/// Ported from tools/recstrap/target-root/src/lib.rs.
+namespace strap
+
+pub const PROTECTED_PATHS: [str; 22] = [
+    "/", "/bin", "/boot", "/boot/efi", "/dev", "/efi", "/etc", "/home", "/lib", "/lib32", "/lib64",
+    "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/usr/local", "/var",
+]
+
+pub const EROFS_EXTENSION: str = "erofs"
+pub const EROFS_SUPERBLOCK_OFFSET: u64 = 1024u64
+pub const EROFS_MAGIC: u32 = 0xE0F5E1E2u32
+
+pub fn is_root() -> bool needs { StrapSys } {
+    StrapSys.rs_geteuid() == 0u32
+}
+
+pub fn lexical_clean(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in split_by(path, 47u8) {
+        if part.is_empty() || part == "." {
+            continue
+        } else if part == ".." {
+            if !parts.is_empty() {
+                let _ = parts.pop() catch { _ => "" }
+            }
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    if parts.is_empty() {
+        "/".clone()
+    } else {
+        "/${std.text.join(parts, "/")}"
+    }
+}
+
+pub fn is_protected_path(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { _ => lexical_clean(path) }
+    for prot in PROTECTED_PATHS {
+        if resolved == prot { return true }
+    }
+    false
+}
+
+pub fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { StrapErr } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail err_path_unresolvable(path, "$kind")
+        },
+        _ => {
+            fail err_path_unresolvable(path, "invalid UTF-8")
+        },
+    }
+    .Some(text)
+}
+
+pub fn tr_canonical(path: str) -> Option<str> needs { std.sys.Fs } fails { StrapErr } {
+    let p = std.sys.Fs.resolve(path) catch { e => {
+        if e.kind is .NotFound { return .None }
+        fail err_path_unresolvable(path, "${e.kind}")
+    } }
+    .Some(p)
+}
+
+pub fn dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { StrapErr } {
+    let entries = std.sys.Fs.list(dir) catch { e => {
+        if e.kind is .NotFound { return [] }
+        fail err_path_unresolvable(dir, "${e.kind}")
+    } }
+    let names: Vec<str> = []
+    for ent in entries {
+        names.push(ent.name.clone())
+    }
+    names.sort()
+    names
+}
+
+pub fn tr_os_release(root: str) -> Option<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let rels: [str; 2] = ["etc/os-release", "usr/lib/os-release"]
+    for rel in rels {
+        let path = path_join(root, rel)
+        for _ in 0..8 {
+            let (link_opt, rc) = sys_readlink(path)
+            if rc != 0i32 { break }
+            let .Some(link) = link_opt else { break }
+            if link.starts_with("/") {
+                let rest = trim_start_char(link, 47u8)
+                path = path_join(root, rest)
+            } else {
+                path = path_join(path_parent(path), link)
+            }
+        }
+        if read_optional(path)? is .Some(text) {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+pub fn tr_account_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let name = match split_once(line, 58u8) {
+            .Some((n, _)) => n,
+            .None => line.clone(),
+        }
+        if !name.is_empty() && !name.starts_with("#") {
+            out.push(name)
+        }
+    }
+    out
+}
+
+pub fn tr_root_shell(passwd: str) -> str {
+    for line in passwd.lines() {
+        if line.starts_with("root:") {
+            let fields = split_by(line, 58u8)
+            if fields.len() > 6u64 && !fields[6].is_empty() {
+                return fields[6].clone()
+            }
+            break
+        }
+    }
+    "/bin/sh".clone()
+}
+
+pub fn unescape_octal(field: str) -> str {
+    let n = field.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b = field.byte(i)
+        if b == 92u8 && i + 3u64 < n {
+            let d1 = field.byte(i + 1u64)
+            let d2 = field.byte(i + 2u64)
+            let d3 = field.byte(i + 3u64)
+            if d1 >= 48u8 && d1 <= 55u8 && d2 >= 48u8 && d2 <= 55u8 && d3 >= 48u8 && d3 <= 55u8 {
+                out.push_byte((d1 - 48u8) * 64u8 + (d2 - 48u8) * 8u8 + (d3 - 48u8))
+                continue(i + 4u64)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+    out.to_str() catch { _ => field.clone() }
+}
+
+pub struct Mount {
+    id: u64,
+    dev_major: u32,
+    dev_minor: u32,
+    root: str,
+    mount_point: str,
+    fstype: str,
+    source: str,
+    options: str,
+}
+
+fn parse_mountinfo_line(line: str) -> Option<Mount> {
+    let fields = split_by(line, 32u8)
+    if fields.len() < 10u64 { return .None }
+    let id = std.num.parse_u64(fields[0]) catch { _ => return .None }
+    let .Some((maj_s, min_s)) = split_once(fields[2], 58u8) else { return .None }
+    let maj = std.num.parse_u32(maj_s) catch { _ => return .None }
+    let min = std.num.parse_u32(min_s) catch { _ => return .None }
+    let sep = loop (i: u64 = 6u64) {
+        if i >= fields.len() { break 0u64 }
+        if fields[i] == "-" { break i }
+        continue(i + 1u64)
+    }
+    if sep == 0u64 || sep + 2u64 >= fields.len() { return .None }
+    let opts: Vec<str> = []
+    for o in split_by(fields[5], 44u8) {
+        opts.push(o.clone())
+    }
+    if sep + 3u64 < fields.len() {
+        for o in split_by(fields[sep + 3u64], 44u8) {
+            if !o.is_empty() && o != "rw" && o != "ro" && !str_vec_contains(opts, o) {
+                opts.push(o.clone())
+            }
+        }
+    }
+    .Some(Mount {
+        id,
+        dev_major: maj,
+        dev_minor: min,
+        root: unescape_octal(fields[3]),
+        mount_point: unescape_octal(fields[4]),
+        fstype: unescape_octal(fields[sep + 1u64]),
+        source: unescape_octal(fields[sep + 2u64]),
+        options: unescape_octal(std.text.join(opts, ",")),
+    })
+}
+
+pub fn mount_table() -> Vec<Mount> needs { std.sys.Fs } fails { StrapErr } {
+    let path = "/proc/self/mountinfo"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail err_path_unresolvable(path, "$kind"),
+        _ => fail err_path_unresolvable(path, "invalid UTF-8"),
+    }
+    let out: Vec<Mount> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let .Some(m) = parse_mountinfo_line(line) else {
+            fail err_path_unresolvable(path, "unreadable line '$line'")
+        }
+        out.push(move m)
+    }
+    out
+}
+
+pub fn mount_holding(table: Vec<Mount>, path: str) -> Option<Mount> needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let .Some(c_path) = cstr_of(path) else {
+        fail err_path_unresolvable(path, "invalid path")
+    }
+    let out_id = [0u64; 1]
+    let rc = StrapSys.rs_statx_mnt_id(c_path, mut out_id)
+    if rc < 0i32 {
+        fail err_path_unresolvable(path, errno_text(-rc))
+    }
+    if rc == 1i32 {
+        let want = out_id[0]
+        for m in table {
+            if m.id == want { return .Some(m.clone()) }
+        }
+    }
+    let best_idx: Option<u64> = .None
+    let best_len = 0u64
+    for i in 0..table.len() {
+        if path_starts_with(path, table[i].mount_point) {
+            let cnt = path_component_count(table[i].mount_point)
+            if best_idx is .None || cnt > best_len {
+                best_idx = .Some(i)
+                best_len = cnt
+            }
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(table[idx].clone()),
+        .None => .None,
+    }
+}
+
+pub fn block_rdev(path: str) -> (u64, i32) needs { StrapSys, std.mem.Arena } {
+    let (st_opt, rc) = sys_stat(path)
+    if rc != 0i32 { return (0u64, rc) }
+    let .Some(st) = st_opt else { return (0u64, ENOENT) }
+    if !st.is_block_device() { return (0u64, EINVAL) }
+    (st.rdev, 0i32)
+}
+
+pub fn blkid_tag(device: str, tag: str) -> Option<str> needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let out = run_capture(["blkid", "-s", tag.clone(), "-o", "value", device.clone()], [], .None, false, false)
+    if out.spawn_errno != 0i32 {
+        fail err_path_unresolvable("blkid", errno_text(out.spawn_errno))
+    }
+    if out.signal == 0i32 && out.exit_code == 2i32 {
+        return .None
+    }
+    if !out.success() {
+        fail err_tool_failed("blkid -s $tag -o value $device", out.stderr)
+    }
+    let v = out.stdout.trim()
+    if v.is_empty() { .None } else { .Some(v.clone()) }
+}
+
+pub fn blkid_probe_tag(device: str, tag: str) -> Option<str> needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let out = run_capture(["blkid", "-p", "-s", tag.clone(), "-o", "value", device.clone()], [], .None, false, false)
+    if out.spawn_errno != 0i32 {
+        fail err_path_unresolvable("blkid", errno_text(out.spawn_errno))
+    }
+    if out.signal == 0i32 && out.exit_code == 2i32 {
+        return .None
+    }
+    if !out.success() {
+        fail err_tool_failed("blkid -p -s $tag -o value $device", out.stderr)
+    }
+    let v = out.stdout.trim()
+    if v.is_empty() { .None } else { .Some(v.clone()) }
+}
+
+pub fn backing_partition(device: str) -> str needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let canon = std.sys.Fs.resolve(device) catch { e => fail err_path_unresolvable(device, "${e.kind}") }
+    let name = path_file_name(canon)
+    if name.is_empty() { return canon }
+    let uuid_path = "/sys/class/block/$name/dm/uuid"
+    let .Some(uuid) = read_optional(uuid_path)? else { return canon }
+    if !uuid.trim().starts_with("CRYPT-") { return canon }
+    let slaves_dir = "/sys/class/block/$name/slaves"
+    let slaves = dir_names(slaves_dir)?
+    if slaves.len() != 1u64 {
+        fail err_path_unresolvable(
+            device,
+            "'$device' is a device-mapper device with ${slaves.len()} slaves, not one LUKS container on one partition",
+        )
+    }
+    "/dev/${slaves[0]}"
+}
+
+pub fn tr_partuuid(device: str) -> Option<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let backing = backing_partition(device)?
+    let tag_opt = blkid_tag(backing, "PARTUUID")?
+    match tag_opt {
+        .Some(v) => .Some(ascii_lower(v)),
+        .None => .None,
+    }
+}
+
+pub fn sync_dir(dir: str) needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let .Some(cs) = cstr_of(dir) else { return }
+    let fd = StrapSys.rs_open_ro(cs)
+    if fd < 0i32 { return }
+    let rc = StrapSys.rs_fsync(fd)
+    let _ = StrapSys.rs_close(fd)
+    if rc < 0i32 && -rc != EINVAL {
+        fail err_path_unresolvable(dir, errno_text(-rc))
+    }
+}
+
+pub fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let parent = path_parent(path)
+    if parent.is_empty() {
+        fail err_create_failed(path, "'$path' has no parent directory")
+    }
+    std.sys.Fs.make_dir_all(parent) catch { e => fail err_create_failed(parent, "${e.kind}") }
+    let name = path_file_name(path)
+    let pid = StrapSys.rs_getpid()
+    let tmp = path_with_file_name(path, ".$name.tmp-$pid")
+    let .Some(c_tmp) = cstr_of(tmp) else { fail err_create_failed(tmp, "invalid path") }
+    let .Some(c_dst) = cstr_of(path) else { fail err_create_failed(path, "invalid path") }
+
+    let rm_rc = StrapSys.rs_remove_file(c_tmp)
+    if rm_rc < 0i32 && -rm_rc != ENOENT {
+        fail err_create_failed(tmp, errno_text(-rm_rc))
+    }
+    let fd = StrapSys.rs_open_write_create_new(c_tmp, mode)
+    if fd < 0i32 {
+        fail err_create_failed(tmp, errno_text(-fd))
+    }
+    let bytes = std.bytes.of_str(content)
+    let wrc = StrapSys.rs_write_fd(fd, bytes.view_of(), bytes.len())
+    if wrc < 0i64 {
+        let _ = StrapSys.rs_close(fd)
+        let _ = StrapSys.rs_remove_file(c_tmp)
+        fail err_create_failed(tmp, errno_text((-wrc).to_i32()))
+    }
+    let crc = StrapSys.rs_fchmod(fd, mode)
+    if crc < 0i32 {
+        let _ = StrapSys.rs_close(fd)
+        let _ = StrapSys.rs_remove_file(c_tmp)
+        fail err_create_failed(tmp, errno_text(-crc))
+    }
+    let src = StrapSys.rs_fsync(fd)
+    let _ = StrapSys.rs_close(fd)
+    if src < 0i32 {
+        let _ = StrapSys.rs_remove_file(c_tmp)
+        fail err_create_failed(tmp, errno_text(-src))
+    }
+    let rrc = StrapSys.rs_rename(c_tmp, c_dst)
+    if rrc < 0i32 {
+        let _ = StrapSys.rs_remove_file(c_tmp)
+        fail err_create_failed(path, errno_text(-rrc))
+    }
+    let rfd = StrapSys.rs_open_ro(c_dst)
+    if rfd < 0i32 {
+        fail err_create_failed(path, errno_text(-rfd))
+    }
+    let fs2 = StrapSys.rs_fsync(rfd)
+    let _ = StrapSys.rs_close(rfd)
+    if fs2 < 0i32 {
+        fail err_create_failed(path, errno_text(-fs2))
+    }
+    sync_dir(parent)?
+}
+
+pub struct ErofsImage {
+    path: str,
+    bytes: u64,
+    is_block: bool,
+    rdev: u64,
+}
+
+pub fn erofs_image_check(path: str) -> (Option<ErofsImage>, Option<str>) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let canon = std.sys.Fs.resolve(path) catch { e => {
+        if e.kind is .Denied {
+            fail err_rootfs_not_readable(path)
+        }
+        fail err_path_unresolvable(path, "${e.kind}")
+    } }
+    let (st_opt, st_rc) = sys_stat(canon)
+    if st_rc != 0i32 {
+        if st_rc == EACCES || st_rc == EPERM {
+            fail err_rootfs_not_readable(canon)
+        }
+        fail err_path_unresolvable(canon, errno_text(st_rc))
+    }
+    let .Some(st) = st_opt else { fail err_path_unresolvable(canon, "not found") }
+    let blk = st.is_block_device()
+    let reg = st.is_file()
+    if !reg && !blk {
+        return (.None, .Some("not a file or block device"))
+    }
+    if reg {
+        let ext = path_extension(canon)
+        if !(ext is .Some(e) && e == EROFS_EXTENSION) {
+            return (.None, .Some("an image file must be named .$EROFS_EXTENSION"))
+        }
+    }
+    let .Some(c_canon) = cstr_of(canon) else { fail err_path_unresolvable(canon, "invalid path") }
+    let fd = StrapSys.rs_open_ro(c_canon)
+    if fd < 0i32 {
+        if -fd == EACCES || -fd == EPERM {
+            fail err_rootfs_not_readable(canon)
+        }
+        fail err_path_unresolvable(canon, errno_text(-fd))
+    }
+    let sb = [0u8; 40]
+    let got = StrapSys.rs_pread(fd, mut sb, 40u64, EROFS_SUPERBLOCK_OFFSET)
+    let _ = StrapSys.rs_close(fd)
+    if got < 0i64 {
+        if -got == EACCES.to_i64() || -got == EPERM.to_i64() {
+            fail err_rootfs_not_readable(canon)
+        }
+        fail err_path_unresolvable(canon, errno_text((-got).to_i32()))
+    }
+    if got < 40i64 {
+        return (.None, .Some("too short to hold an EROFS superblock"))
+    }
+    let magic = u32_le_at(sb[0..40], 0u64)
+    if magic != EROFS_MAGIC {
+        return (.None, .Some("no EROFS superblock (magic 0x${hex_u32_8(magic)} at byte $EROFS_SUPERBLOCK_OFFSET, expected 0x${hex_u32_8(EROFS_MAGIC)})"))
+    }
+    let block_bits = sb[12]
+    if block_bits < 9u8 || block_bits > 16u8 {
+        return (.None, .Some("the EROFS superblock declares an invalid block size (2^$block_bits)"))
+    }
+    let size_bytes = if blk {
+        u32_le_at(sb[0..40], 36u64).to_u64() << block_bits.to_u64()
+    } else {
+        st.size
+    }
+    (.Some(ErofsImage { path: canon, bytes: size_bytes, is_block: blk, rdev: st.rdev }), .None)
+}

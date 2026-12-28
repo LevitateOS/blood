@@ -1,0 +1,375 @@
+/// boot: CLI for managing systemd-boot on the ESP, fallback copy, and firmware boot entries.
+/// Blood rewrite with full CLI and JSON parity to tools/recboot/src/main.rs.
+namespace boot
+
+const POLL_MIN_MS: u32 = 200u32
+const POLL_MAX_MS: u32 = 2000u32
+const WAIT_MS: u64 = 1800000u64
+
+struct FirmwareEntryJson {
+    number: str,
+    description: str,
+    file: str,
+    file_exists: bool,
+}
+
+struct StatusJson {
+    schema_version: u32,
+    esp: str,
+    esp_warnings: Vec<str>,
+    loader: str,
+    loader_version: Option<str>,
+    previous_version: Option<str>,
+    root_version: Option<str>,
+    fallback: str,
+    firmware_writable: Option<str>,
+    firmware_entries: Vec<FirmwareEntryJson>,
+    secure_boot: str,
+    mok: str,
+    lockdown: Option<str>,
+}
+
+struct RefreshJson {
+    schema_version: u32,
+    loader: str,
+    firmware_entry: Option<str>,
+    notes: Vec<str>,
+}
+
+fn serialize_status_compact(s: StatusJson) -> str {
+    let entries_buf = std.bytes.Bytes.with_capacity(128u64)
+    entries_buf.push_byte(91u8)
+    for i in 0..s.firmware_entries.len() {
+        if i > 0u64 { entries_buf.push_byte(44u8) }
+        let e = s.firmware_entries[i]
+        let ex = if e.file_exists { "true" } else { "false" }
+        entries_buf.push_str("{\"number\":${json_quote_str(e.number)},\"description\":${json_quote_str(e.description)},\"file\":${json_quote_str(e.file)},\"file_exists\":$ex}")
+    }
+    entries_buf.push_byte(93u8)
+    let entries_str = entries_buf.to_str() catch { _ => "[]" }
+    "{\"schema_version\":${s.schema_version},\"esp\":${json_quote_str(s.esp)},\"esp_warnings\":${json_str_arr(s.esp_warnings)},\"loader\":${json_quote_str(s.loader)},\"loader_version\":${json_opt_str(s.loader_version)},\"previous_version\":${json_opt_str(s.previous_version)},\"root_version\":${json_opt_str(s.root_version)},\"fallback\":${json_quote_str(s.fallback)},\"firmware_writable\":${json_opt_str(s.firmware_writable)},\"firmware_entries\":$entries_str,\"secure_boot\":${json_quote_str(s.secure_boot)},\"mok\":${json_quote_str(s.mok)},\"lockdown\":${json_opt_str(s.lockdown)}}"
+}
+
+fn serialize_refresh_compact(r: RefreshJson) -> str {
+    "{\"schema_version\":${r.schema_version},\"loader\":${json_quote_str(r.loader)},\"firmware_entry\":${json_opt_str(r.firmware_entry)},\"notes\":${json_str_arr(r.notes)}}"
+}
+
+fn report_refresh(r: RefreshJson, json: bool) needs { std.sys.Stdio } {
+    if json {
+        println_out(serialize_refresh_compact(r))
+    } else {
+        for note in r.notes {
+            println_out("boot: $note")
+        }
+        let fw_part = match r.firmware_entry {
+            .Some(f) => "; firmware entry $f",
+            .None => "".clone(),
+        }
+        println_out("boot: loader ${r.loader}$fw_part")
+    }
+}
+
+fn print_status(s: StatusJson, layout: Layout) needs { std.sys.Stdio } {
+    println_out("ESP: ${s.esp}")
+    for w in s.esp_warnings {
+        println_out("  warning: $w")
+    }
+    let lv = s.loader_version ?? "missing"
+    println_out("Loader: ${s.loader} ($lv)")
+    if s.previous_version is .Some(v) {
+        println_out("Previous loader: ${layout_previous_rel(layout)} ($v)")
+    }
+    let rv = s.root_version ?? "missing"
+    println_out("This root's loader: $rv")
+    let fb = match s.fallback {
+        "ours" => "holds this OS's loader",
+        "absent" => "missing",
+        _ => "belongs to another system (left as it is)",
+    }
+    println_out("Fallback ${layout_fallback_rel(layout)}: $fb")
+    match s.firmware_writable {
+        .None => println_out("Firmware variables: writable"),
+        .Some(why) => println_out("Firmware variables: cannot be written ($why)"),
+    }
+    if s.firmware_entries.is_empty() {
+        println_out("Firmware entries: none of this OS")
+    }
+    for e in s.firmware_entries {
+        let missing = if e.file_exists { "" } else { " (the file is missing)" }
+        println_out("Firmware entry ${e.number}: ${e.description} -> ${e.file}$missing")
+    }
+    match s.secure_boot {
+        "on" => println_out("Secure Boot: on"),
+        "off" => println_out("Secure Boot: off"),
+        "setup-mode" => println_out("Secure Boot: setup mode (no keys enrolled yet)"),
+        _ => println_out("Secure Boot: unknown"),
+    }
+    let mok_txt = match mok_from_word(s.mok) {
+        .Some(m) => mok_text(m),
+        .None => "unknown".clone(),
+    }
+    println_out("Secure Boot key: $mok_txt")
+    match s.lockdown {
+        .Some(level) => println_out("Kernel lockdown: $level"),
+        .None => println_out("Kernel lockdown: unknown"),
+    }
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    println_out("The boot loader on the EFI system partition, its fallback copy and the firmware boot entry")
+    println_out("")
+    println_out("Usage: boot <COMMAND>")
+    println_out("")
+    println_out("Commands:")
+    println_out("  status   Show the loader on the ESP, the root's loader, the fallback and the firmware entries")
+    println_out("  refresh  Put the root's systemd-boot on the ESP when it is newer (the first run moves the loader into EFI/<ID>/), and write the firmware entries")
+    println_out("  help     Print this message or the help of the given subcommand(s)")
+    println_out("")
+    println_out("Options:")
+    println_out("  -h, --help     Print help")
+    println_out("  -V, --version  Print version")
+}
+
+fn print_status_help() needs { std.sys.Stdio } {
+    println_out("Show the loader on the ESP, the root's loader, the fallback and the firmware entries")
+    println_out("")
+    println_out("Usage: boot status [OPTIONS]")
+    println_out("")
+    println_out("Options:")
+    println_out("      --json  Emit machine-readable JSON")
+    println_out("  -h, --help  Print help")
+}
+
+fn print_refresh_help() needs { std.sys.Stdio } {
+    println_out("Put the root's systemd-boot on the ESP when it is newer (the first run moves the loader into EFI/<ID>/), and write the firmware entries")
+    println_out("")
+    println_out("Usage: boot refresh [OPTIONS]")
+    println_out("")
+    println_out("Options:")
+    println_out("      --after-boot  Wait (up to 30 minutes) until this boot's entry is the boot default, and change nothing if it never is: the proven-boot gate")
+    println_out("      --json        Emit machine-readable JSON")
+    println_out("  -h, --help        Print help")
+}
+
+fn run_status(json: bool) -> Result<u8, BootErr> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let root = "/"
+    let mount = ESP_MOUNT
+    let efi = efi_system()
+    let checked = esp_check(mount, .Running, false)?
+    let layout = layout_new(mount, root)?
+    let raw_entries = fw_ours(efi, checked.partition, layout_loader_rel(layout), layout_previous_rel(layout))?
+    let entries: Vec<FirmwareEntryJson> = []
+    for e in raw_entries {
+        let rel = fw_esp_relative(e.file)
+        entries.push(FirmwareEntryJson {
+            number: "Boot${hex_upper_4(e.number)}",
+            description: e.description.clone(),
+            file: e.file.clone(),
+            file_exists: fw_exists_on(mount, rel),
+        })
+    }
+    let root_ver: Option<str> = match read_optional_bytes(layout_source(layout, root)) {
+        .Ok(.Some(bytes)) => loader_version(bytes.view_of()),
+        _ => .None,
+    }
+    let fw_writable: Option<str> = match efi_can_write(efi) {
+        .Ok(()) => .None,
+        .Err(why) => .Some(why),
+    }
+    let status = StatusJson {
+        schema_version: 2u32,
+        esp: checked.partition.device.clone(),
+        esp_warnings: checked.warnings,
+        loader: layout_loader_rel(layout),
+        loader_version: layout_version(layout, layout_loader_rel(layout))?,
+        previous_version: layout_version(layout, layout_previous_rel(layout))?,
+        root_version: root_ver,
+        fallback: owner_word(layout_owner(layout, layout_fallback_rel(layout))?),
+        firmware_writable: fw_writable,
+        firmware_entries: entries,
+        secure_boot: sb_mode(efi),
+        mok: mok_word(sb_mok(efi, mount, layout.os)),
+        lockdown: sb_lockdown(),
+    }
+    if json {
+        println_out(json_pretty(serialize_status_compact(status)))
+    } else {
+        print_status(status, layout)
+    }
+    .Ok(0u8)
+}
+
+fn do_refresh_inner(root: str, mount: str, efi: Efi) -> Result<RefreshJson, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let checked = esp_check(mount, .Running, false)?
+    let layout = layout_new(mount, root)?
+    let refreshed = layout_refresh(layout, root, efi, checked.partition)?
+    let notes: Vec<str> = []
+    for w in checked.warnings { notes.push(w.clone()) }
+    for n in refreshed.notes { notes.push(n.clone()) }
+    if private_esp_fstab(root)? is .Some(n) {
+        notes.push(n)
+    }
+    .Ok(RefreshJson {
+        schema_version: 1u32,
+        loader: loader_result_word(refreshed.loader),
+        firmware_entry: .Some(entry_state_words(refreshed.firmware)),
+        notes,
+    })
+}
+
+fn run_refresh(after_boot: bool, json: bool) -> Result<u8, BootErr> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let root = "/"
+    let mount = ESP_MOUNT
+    let efi = efi_system()
+    let os = os_of(root)?
+    if after_boot {
+        let wake_ok = BootSys.rb_wake_init() == 0i32
+        let started = BootSys.rb_now_ms()
+        let delay = POLL_MIN_MS
+        loop {
+            match proven_boot(efi, mount, os.id) {
+                .Err(e) => {
+                    if wake_ok { BootSys.rb_wake_close() }
+                    return .Err(e)
+                },
+                .Ok(.Proven) => break,
+                .Ok(.NotYet(why)) => {
+                    let elapsed = BootSys.rb_now_ms() - started
+                    if elapsed < WAIT_MS {
+                        let signalled = if wake_ok {
+                            BootSys.rb_wake_wait(delay) == 1i32
+                        } else {
+                            BootSys.rb_sleep_ms(delay)
+                            false
+                        }
+                        if signalled {
+                            if wake_ok { BootSys.rb_wake_close() }
+                            report_refresh(RefreshJson {
+                                schema_version: 1u32,
+                                loader: "waited".clone(),
+                                firmware_entry: .None,
+                                notes: ["stopped for shutdown before the boot was proven"],
+                            }, json)
+                            return .Ok(0u8)
+                        }
+                        let doubled = delay * 2u32
+                        delay = if doubled > POLL_MAX_MS { POLL_MAX_MS } else { doubled }
+                    } else {
+                        if wake_ok { BootSys.rb_wake_close() }
+                        report_refresh(RefreshJson {
+                            schema_version: 1u32,
+                            loader: "waited".clone(),
+                            firmware_entry: .None,
+                            notes: ["this boot is not proven ($why), so the boot loader was not changed"],
+                        }, json)
+                        return .Ok(0u8)
+                    }
+                },
+                .Ok(.Never(why)) => {
+                    if wake_ok { BootSys.rb_wake_close() }
+                    report_refresh(RefreshJson {
+                        schema_version: 1u32,
+                        loader: "waited".clone(),
+                        firmware_entry: .None,
+                        notes: ["this boot is not proven ($why), so the boot loader was not changed"],
+                    }, json)
+                    return .Ok(0u8)
+                },
+            }
+        }
+        if wake_ok { BootSys.rb_wake_close() }
+    }
+    match do_refresh_inner(root, mount, efi) {
+        .Ok(r) => {
+            report_refresh(r, json)
+            .Ok(0u8)
+        },
+        .Err(err) => {
+            report_refresh(RefreshJson {
+                schema_version: 1u32,
+                loader: "failed: ${err_msg(err)}",
+                firmware_entry: .None,
+                notes: [],
+            }, json)
+            .Err(err)
+        },
+    }
+}
+
+fn exit_for_err(err: BootErr) -> u8 needs { std.sys.Stdio } {
+    eprintln_err("boot: ${err_msg(err)}")
+    if is_refused(err) {
+        21u8
+    } else if is_denied(err) {
+        13u8
+    } else {
+        1u8
+    }
+}
+
+fn run_boot_cli() -> u8 needs { BootSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.mem.Arena } {
+    let args = std.os.args()
+    if args.is_empty() {
+        print_help()
+        return 2u8
+    }
+    let first = args[0]
+    if first == "-h" || first == "--help" {
+        print_help()
+        return 0u8
+    }
+    if first == "-V" || first == "--version" {
+        println_out("boot $VERSION")
+        return 0u8
+    }
+    if first == "help" {
+        if args.len() >= 2u64 {
+            if args[1] == "status" { print_status_help(); return 0u8 }
+            if args[1] == "refresh" { print_refresh_help(); return 0u8 }
+        }
+        print_help()
+        return 0u8
+    }
+    if first == "status" {
+        let json = false
+        for i in 1..args.len() {
+            let a = args[i]
+            if a == "--json" { json = true }
+            else if a == "-h" || a == "--help" { print_status_help(); return 0u8 }
+            else {
+                eprintln_err("error: unexpected argument '$a' found")
+                return 2u8
+            }
+        }
+        return match run_status(json) {
+            .Ok(code) => code,
+            .Err(err) => exit_for_err(err),
+        }
+    }
+    if first == "refresh" {
+        let after_boot = false
+        let json = false
+        for i in 1..args.len() {
+            let a = args[i]
+            if a == "--after-boot" { after_boot = true }
+            else if a == "--json" { json = true }
+            else if a == "-h" || a == "--help" { print_refresh_help(); return 0u8 }
+            else {
+                eprintln_err("error: unexpected argument '$a' found")
+                return 2u8
+            }
+        }
+        return match run_refresh(after_boot, json) {
+            .Ok(code) => code,
+            .Err(err) => exit_for_err(err),
+        }
+    }
+    eprintln_err("error: unrecognized subcommand '$first'")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, BootSys, std.mem.Arena } {
+        run_boot_cli()
+    }
+}

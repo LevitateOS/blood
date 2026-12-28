@@ -1,0 +1,1771 @@
+/// init-boot: native replacement for the busybox shell /init in the installed initramfs.
+/// Ported from tools/recboot/src/bin/recinit_boot.rs.
+///
+/// Uses a single-threaded waitpid loop for multi-console LUKS passphrase prompts
+/// instead of OS threads, preserving the exact parallel-console behavior.
+namespace boot
+
+const EXT2_SUPER_MAGIC: u16 = 0xEF53u16
+const EXT2_VALID_FS: u16 = 0x0001u16
+const EXT2_ERROR_FS: u16 = 0x0002u16
+const EXT3_FEATURE_INCOMPAT_RECOVER: u32 = 0x0004u32
+const EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT: u32 = 0x10000u32
+const RAMFS_MAGIC: u64 = 0x858458f6u64
+const TMPFS_MAGIC: u64 = 0x01021994u64
+const FSCK_NOTE_AFTER_MS: u64 = 5000u64
+
+fn env_str(key: str, default: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(key) ?? ""
+    if v.is_empty() { default.clone() } else { v }
+}
+
+fn env_u64(key: str, default: u64) -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var(key) ?? ""
+    if v.trim().is_empty() { return default }
+    std.num.parse_u64(v.trim()) catch { _ => default }
+}
+
+fn env_words(key: str) -> Vec<str> needs { std.sys.Env } {
+    split_ws(std.sys.Env.var(key) ?? "")
+}
+
+struct InitConfig {
+    kernel_release: str,
+    boot_modules: Vec<str>,
+    luks_keyboards: Vec<str>,
+    modules_dir: str,
+    switch_root_init: str,
+    newroot: str,
+    media_deadline_secs: u64,
+    other_fsck_secs: u64,
+    repair_modes_secs: u64,
+    settings_dir: str,
+    settings_upper: str,
+    settings_work: str,
+    settings_set_aside_dir: str,
+    settings_moved_list: str,
+    settings_requests: str,
+    settings_saved_prefix: str,
+    settings_save_point_prefix: str,
+    booted_bind: str,
+    settings_file: str,
+    settings_shared: str,
+    settings_temporary: str,
+    settings_locked: str,
+    settings_temporary_dir: str,
+    settings_overlay_options: str,
+    settings_account_files: Vec<str>,
+    settings_account_files_with_root: Vec<str>,
+    settings_set_aside: Vec<str>,
+    settings_remove: Vec<str>,
+    settings_hash_links: str,
+    immutable_config: str,
+    immutable_option: str,
+    settings_temporary_option: str,
+    fail_reboot_option: str,
+    recipe: str,
+    recipe_receipt: str,
+    recipe_modes_checked: str,
+    boot_banner: str,
+}
+
+fn init_config_from_env() -> InitConfig needs { std.sys.Env } {
+    InitConfig {
+        kernel_release: env_str("INIT_BOOT_KERNEL_RELEASE", ""),
+        boot_modules: env_words("INIT_BOOT_BOOT_MODULES"),
+        luks_keyboards: env_words("INIT_BOOT_LUKS_KEYBOARDS"),
+        modules_dir: env_str("INIT_BOOT_MODULES_DIR", "/usr/lib/modules"),
+        switch_root_init: env_str("INIT_BOOT_SWITCH_ROOT_INIT", "/sbin/init"),
+        newroot: env_str("INIT_BOOT_NEWROOT", "/newroot"),
+        media_deadline_secs: env_u64("INIT_BOOT_MEDIA_DEADLINE_SECS", 30u64),
+        other_fsck_secs: env_u64("INIT_BOOT_OTHER_FSCK_SECS", 60u64),
+        repair_modes_secs: env_u64("INIT_BOOT_REPAIR_MODES_SECS", 30u64),
+        settings_dir: env_str("INIT_BOOT_SETTINGS_DIR", "var/lib/recab/etc"),
+        settings_upper: env_str("INIT_BOOT_SETTINGS_UPPER", "upper"),
+        settings_work: env_str("INIT_BOOT_SETTINGS_WORK", "work"),
+        settings_set_aside_dir: env_str("INIT_BOOT_SETTINGS_SET_ASIDE_DIR", "set-aside"),
+        settings_moved_list: env_str("INIT_BOOT_SETTINGS_MOVED_LIST", ".recab-moved"),
+        settings_requests: env_str("INIT_BOOT_SETTINGS_REQUESTS", "requests"),
+        settings_saved_prefix: env_str("INIT_BOOT_SETTINGS_SAVED_PREFIX", "before-"),
+        settings_save_point_prefix: env_str("INIT_BOOT_SETTINGS_SAVE_POINT_PREFIX", "saved-"),
+        booted_bind: env_str("INIT_BOOT_BOOTED_BIND", "/run/recab/booted"),
+        settings_file: env_str("INIT_BOOT_SETTINGS_FILE", "/run/recab/settings"),
+        settings_shared: env_str("INIT_BOOT_SETTINGS_SHARED", "shared"),
+        settings_temporary: env_str("INIT_BOOT_SETTINGS_TEMPORARY", "temporary"),
+        settings_locked: env_str("INIT_BOOT_SETTINGS_LOCKED", "locked"),
+        settings_temporary_dir: env_str("INIT_BOOT_SETTINGS_TEMPORARY_DIR", "/run/recab/etc-temporary"),
+        settings_overlay_options: env_str("INIT_BOOT_SETTINGS_OVERLAY_OPTIONS", "index=off,metacopy=off,redirect_dir=off,xino=off"),
+        settings_account_files: env_words("INIT_BOOT_SETTINGS_ACCOUNT_FILES"),
+        settings_account_files_with_root: env_words("INIT_BOOT_SETTINGS_ACCOUNT_FILES_WITH_ROOT"),
+        settings_set_aside: env_words("INIT_BOOT_SETTINGS_SET_ASIDE"),
+        settings_remove: env_words("INIT_BOOT_SETTINGS_REMOVE"),
+        settings_hash_links: env_str("INIT_BOOT_SETTINGS_HASH_LINKS", ""),
+        immutable_config: env_str("INIT_BOOT_IMMUTABLE_CONFIG", IMMUTABLE_CONFIG),
+        immutable_option: env_str("INIT_BOOT_IMMUTABLE_OPTION", "recab.immutable"),
+        settings_temporary_option: env_str("INIT_BOOT_SETTINGS_TEMPORARY_OPTION", "recab.settings=temporary"),
+        fail_reboot_option: env_str("INIT_BOOT_FAIL_REBOOT_OPTION", "rd.emergency=reboot"),
+        recipe: env_str("INIT_BOOT_RECIPE", "usr/bin/recipe"),
+        recipe_receipt: env_str("INIT_BOOT_RECIPE_RECEIPT", "usr/lib/recipe/system.json"),
+        recipe_modes_checked: env_str("INIT_BOOT_RECIPE_MODES_CHECKED", "usr/lib/recipe/modes-checked"),
+        boot_banner: env_str("INIT_BOOT_BOOT_BANNER", "installed system initramfs starting..."),
+    }
+}
+
+struct Cmdline {
+    root: str,
+    root_fstype: str,
+    root_flags: str,
+    fail_reboot: bool,
+    immutable: bool,
+    settings_temporary: bool,
+    keymap: Option<str>,
+    sig_enforce_off: bool,
+    kexec_left_on: bool,
+}
+
+fn valid_keymap_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != 46u8 && b != 45u8 && b != 95u8 { return false }
+    }
+    true
+}
+
+fn write_fd_all(fd: i32, data: [u8]) needs { BootSys } {
+    let off = 0u64
+    while off < data.len() {
+        let n = BootSys.rb_write(fd, data[off..data.len()], data.len() - off)
+        if n <= 0i64 { break }
+        off += n.to_u64()
+    }
+}
+
+fn kmsg_write(text: str) needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    let line = "initramfs: $text\n"
+    let bytes = std.bytes.of_str(line)
+    if cstr_of("/dev/kmsg") is .Some(c_kmsg) {
+        let fd = BootSys.rb_open(c_kmsg, O_WRONLY | O_CLOEXEC, 0u32)
+        if fd >= 0i32 {
+            write_fd_all(fd, bytes.view_of())
+            let _ = BootSys.rb_close(fd)
+            return
+        }
+    }
+    print_out(line)
+}
+
+fn say_con(text: str) needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    let line = "initramfs: $text\n"
+    let bytes = std.bytes.of_str(line)
+    if cstr_of("/dev/console") is .Some(c_con) {
+        let fd = BootSys.rb_open(c_con, O_WRONLY | O_CLOEXEC, 0u32)
+        if fd >= 0i32 {
+            write_fd_all(fd, bytes.view_of())
+            let _ = BootSys.rb_close(fd)
+        }
+    }
+    kmsg_write(text)
+}
+
+fn parse_cmdline(cfg: InitConfig) -> Cmdline needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let raw = std.sys.Fs.read_text("/proc/cmdline") catch { _ => "" }
+    let root = ""
+    let root_fstype = ""
+    let root_flags = ""
+    let fail_reboot = false
+    let immutable = false
+    let settings_temporary = false
+    let keymap: Option<str> = .None
+    let sig_enforce_off = false
+    let kexec_left_on = false
+    for param in split_ws(raw) {
+        if strip_prefix(param, "root=") is .Some(v) {
+            root = v
+        } else if strip_prefix(param, "rootfstype=") is .Some(v) {
+            root_fstype = v
+        } else if strip_prefix(param, "rootflags=") is .Some(v) {
+            root_flags = v
+        } else if param == cfg.fail_reboot_option {
+            fail_reboot = true
+        } else if param == cfg.immutable_option {
+            immutable = true
+        } else if param == cfg.settings_temporary_option {
+            settings_temporary = true
+        } else if param == "module.sig_enforce=0" {
+            sig_enforce_off = true
+        } else if param == "sysctl.kernel.kexec_load_disabled=0" {
+            kexec_left_on = true
+        } else if strip_prefix(param, "recinit.keymap=") is .Some(v) {
+            if valid_keymap_name(v) {
+                keymap = .Some(v)
+            } else {
+                say_con("WARNING: ignoring the console keymap '$v': names are letters, digits, ., - and _")
+            }
+        }
+    }
+    Cmdline { root, root_fstype, root_flags, fail_reboot, immutable, settings_temporary, keymap, sig_enforce_off, kexec_left_on }
+}
+
+fn stop_here(reboot_now: bool) -> u8 needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    if !reboot_now {
+        say_con("Dropping to an emergency shell. Leaving it stops the machine.")
+        let rc = BootSys.rb_execve_sh()
+        say_con("ERROR: the shell did not start (${errno_text(-rc)}); restarting in 10 seconds.")
+        BootSys.rb_sleep_ms(10000u32)
+    }
+    loop {
+        BootSys.rb_sync()
+        let _ = BootSys.rb_reboot(LINUX_REBOOT_CMD_RESTART)
+        BootSys.rb_sleep_ms(1000u32)
+        if false { break }
+    }
+    1u8
+}
+
+fn load_modules(cfg: InitConfig, paths: Vec<str>) needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    for rel in paths {
+        let full = "${cfg.modules_dir}/${cfg.kernel_release}/$rel"
+        let short_name = match rsplit_once(rel, 47u8) {
+            .Some((_, tail)) => tail,
+            .None => rel.clone(),
+        }
+        let .Some(cs) = cstr_of(full) else {
+            kmsg_write("WARNING: loading $short_name failed: invalid path")
+            continue
+        }
+        let rc = BootSys.rb_finit_module(cs)
+        if rc < 0i32 && (-rc) != EEXIST {
+            kmsg_write("WARNING: loading $short_name failed: ${errno_text(-rc)}")
+        }
+    }
+}
+
+fn init_fail(cfg: InitConfig, cmd: Cmdline, text: str) -> u8 needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    say_con("ERROR: $text")
+    if cmd.fail_reboot {
+        say_con("${cfg.fail_reboot_option} is set: rebooting.")
+        stop_here(true)
+    }
+    if cmd.immutable {
+        say_con("If this root was just updated or picked once, switch the computer off and on: the boot default starts.")
+        say_con("To start the other root, restart and pick it in the boot menu. To repair this root, start the other root and run 'recab copy'.")
+    }
+    load_modules(cfg, cfg.luks_keyboards)
+    stop_here(false)
+}
+
+fn uname_release() -> str needs { BootSys } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n = BootSys.rb_uname_release(mut buf, 256u64)
+    if n <= 0i32 { return "" }
+    bytes_to_str_lossy(buf[0..n.to_u64()])
+}
+
+fn run_status_cmd(exe: str, args: Vec<str>, stdin_path: str, null_out: bool, disable_udev: bool, timeout_ms: u64) -> i32 needs { BootSys, std.mem.Arena } {
+    let argv: Vec<str> = [exe.clone()]
+    for a in args { argv.push(a.clone()) }
+    let packed = pack_strings(argv)
+    let .Some(c_exe) = cstr_of(exe) else { return -1i32 }
+    let .Some(c_in) = cstr_of(stdin_path) else { return -1i32 }
+    BootSys.rb_run_status(
+        c_exe,
+        packed.0.view_of(), packed.0.len(), packed.1,
+        c_in,
+        if null_out { 1i32 } else { 0i32 },
+        if disable_udev { 1i32 } else { 0i32 },
+        timeout_ms,
+    )
+}
+
+fn load_keymap(layout: str) -> bool needs { BootSys, std.mem.Arena } {
+    let path = "/usr/share/recinit/kmaps/$layout.bmap"
+    if !path_is_file(path) { return false }
+    run_status_cmd("/bin/busybox", ["loadkmap"], path, true, false, 0u64) == 0i32
+}
+
+fn mount_fs(source: str, target: str, fstype: str, flags: u64, data: str) -> i32 needs { BootSys, std.mem.Arena } {
+    let .Some(c_src) = cstr_of(source) else { return -EINVAL }
+    let .Some(c_tgt) = cstr_of(target) else { return -EINVAL }
+    let .Some(c_fs) = cstr_of(fstype) else { return -EINVAL }
+    let .Some(c_data) = cstr_of(data) else { return -EINVAL }
+    BootSys.rb_mount(c_src, c_tgt, c_fs, flags, c_data)
+}
+
+fn parse_mount_flags(opts: str) -> (u64, str) {
+    let flags = 0u64
+    let extra: Vec<str> = []
+    for opt in split_by(opts, 44u8) {
+        if opt.is_empty() { continue }
+        match opt {
+            "ro" => flags = flags | MS_RDONLY,
+            "rw" => flags = flags & (U64_MAX ^ MS_RDONLY),
+            "nosuid" => flags = flags | MS_NOSUID,
+            "nodev" => flags = flags | MS_NODEV,
+            "noexec" => flags = flags | MS_NOEXEC,
+            "sync" => flags = flags | MS_SYNCHRONOUS,
+            "dirsync" => flags = flags | MS_DIRSYNC,
+            "noatime" => flags = flags | MS_NOATIME,
+            "nodiratime" => flags = flags | MS_NODIRATIME,
+            "relatime" => flags = flags | MS_RELATIME,
+            "strictatime" => flags = flags | MS_STRICTATIME,
+            "defaults" | "auto" | "suid" | "dev" | "exec" | "async" | "atime" | "diratime" => (),
+            other => extra.push(other.clone()),
+        }
+    }
+    (flags, join_strs(extra, ","))
+}
+
+fn set_blk_ro(dev: str, ro: bool) -> bool needs { BootSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(dev) else { return false }
+    BootSys.rb_blk_set_ro(cs, if ro { 1i32 } else { 0i32 }) == 0i32
+}
+
+struct DevInfo {
+    path: str,
+    partuuid: Option<str>,
+    uuid: Option<str>,
+    label: Option<str>,
+    fstype: Option<str>,
+    ext4_clean: bool,
+}
+
+struct FsProbe {
+    fstype: Option<str>,
+    uuid: Option<str>,
+    label: Option<str>,
+    ext4_clean: bool,
+}
+
+fn format_uuid_be(b: [u8]) -> str {
+    let p0 = "${hex_lower_byte(b[0])}${hex_lower_byte(b[1])}${hex_lower_byte(b[2])}${hex_lower_byte(b[3])}"
+    let p1 = "${hex_lower_byte(b[4])}${hex_lower_byte(b[5])}"
+    let p2 = "${hex_lower_byte(b[6])}${hex_lower_byte(b[7])}"
+    let p3 = "${hex_lower_byte(b[8])}${hex_lower_byte(b[9])}"
+    let p4 = "${hex_lower_byte(b[10])}${hex_lower_byte(b[11])}${hex_lower_byte(b[12])}${hex_lower_byte(b[13])}${hex_lower_byte(b[14])}${hex_lower_byte(b[15])}"
+    "$p0-$p1-$p2-$p3-$p4"
+}
+
+fn blkid_value_init(dev_path: str, tag: str) -> Option<str> needs { BootSys, std.mem.Arena } {
+    let out = run_cmd("/usr/sbin/blkid", ["-c", "/dev/null", "-o", "value", "-s", tag.clone(), dev_path.clone()], 15000u64)
+    match out {
+        .Ok(o) if o.code == 0i32 => {
+            let s = o.stdout.trim()
+            if s.is_empty() { .None } else { .Some(s) }
+        },
+        _ => .None,
+    }
+}
+
+fn blkid_export_init(dev_path: str) -> (Option<str>, Option<str>, Option<str>) needs { BootSys, std.mem.Arena } {
+    let out = run_cmd("/usr/sbin/blkid", ["-c", "/dev/null", "-o", "export", dev_path.clone()], 15000u64)
+    let .Ok(o) = out else { return (.None, .None, .None) }
+    if o.code != 0i32 { return (.None, .None, .None) }
+    let fstype: Option<str> = .None
+    let uuid: Option<str> = .None
+    let label: Option<str> = .None
+    for line in split_lines(o.stdout) {
+        if strip_prefix(line, "TYPE=") is .Some(v) {
+            if !v.is_empty() { fstype = .Some(v) }
+        } else if strip_prefix(line, "UUID=") is .Some(v) {
+            if !v.is_empty() { uuid = .Some(ascii_lower(v)) }
+        } else if strip_prefix(line, "LABEL=") is .Some(v) {
+            if !v.is_empty() { label = .Some(v) }
+        }
+    }
+    (fstype, uuid, label)
+}
+
+fn read_partuuid_sysfs(sys_dir: str, dev_path: str) -> Option<str> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let uevent = std.sys.Fs.read_text(path_join(sys_dir, "uevent")) catch { _ => "" }
+    let found: Option<str> = .None
+    for line in split_lines(uevent) {
+        if strip_prefix(line, "PARTUUID=") is .Some(v) {
+            found = .Some(v)
+            break
+        }
+    }
+    let val: Option<str> = match found {
+        .Some(v) => .Some(v),
+        .None => blkid_value_init(dev_path, "PARTUUID"),
+    }
+    match val {
+        .Some(s) => .Some(ascii_lower(s)),
+        .None => .None,
+    }
+}
+
+fn probe_fs(dev_path: str) -> FsProbe needs { BootSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(dev_path) else {
+        return FsProbe { fstype: .None, uuid: .None, label: .None, ext4_clean: false }
+    }
+    let buf: [u8; 2048] = [0u8; 2048]
+    if BootSys.rb_read_exact_head(cs, mut buf, 2048u64) != 0i32 {
+        return FsProbe { fstype: .None, uuid: .None, label: .None, ext4_clean: false }
+    }
+    // LUKS1/LUKS2 magic: "LUKS\xba\xbe"
+    if buf[0] == 76u8 && buf[1] == 85u8 && buf[2] == 75u8 && buf[3] == 83u8 && buf[4] == 0xbau8 && buf[5] == 0xbeu8 {
+        let raw_u = trim_end_char(bytes_to_str_lossy(buf[168..208]), 0u8).trim()
+        let uuid: Option<str> = if raw_u.is_empty() { .None } else { .Some(ascii_lower(raw_u)) }
+        return FsProbe { fstype: .Some("crypto_LUKS".clone()), uuid, label: .None, ext4_clean: false }
+    }
+    let sb = buf[1024..2048]
+    let magic = u16_le_at(sb, 0x38u64) ?? 0u16
+    if magic == EXT2_SUPER_MAGIC {
+        let mnt_count = u16_le_at(sb, 0x34u64) ?? 0u16
+        let max_mnt_u16 = u16_le_at(sb, 0x36u64) ?? 0u16
+        let state = u16_le_at(sb, 0x3Au64) ?? 0u16
+        let compat = u32_le_at(sb, 0x5Cu64) ?? 0u32
+        let incompat = u32_le_at(sb, 0x60u64) ?? 0u32
+        let uuid: Option<str> = .Some(format_uuid_be(sb[0x68..0x78]))
+        let lend = loop (i: u64 = 0u64) {
+            if i >= 16u64 { break 16u64 }
+            if sb[0x78u64 + i] == 0u8 { break i }
+            continue(i + 1u64)
+        }
+        let label: Option<str> = if lend == 0u64 {
+            .None
+        } else {
+            let lstr = bytes_to_str_lossy(sb[0x78u64..0x78u64 + lend])
+            if lstr.is_empty() { .None } else { .Some(lstr) }
+        }
+        let fstype = if (incompat & 0x0040u32) != 0u32 || (incompat & 0x0200u32) != 0u32 {
+            "ext4".clone()
+        } else if (compat & 0x0004u32) != 0u32 {
+            "ext3".clone()
+        } else {
+            "ext2".clone()
+        }
+        let check_interval = u32_le_at(sb, 0x44u64) ?? 0u32
+        let ro_compat = u32_le_at(sb, 0x64u64) ?? 0u32
+        let last_orphan = u32_le_at(sb, 0xE8u64) ?? 0u32
+        let max_mnt_ok = max_mnt_u16 == 0u16 || (max_mnt_u16 & 0x8000u16) != 0u16 || mnt_count < max_mnt_u16
+        let clean = check_interval == 0u32
+            && last_orphan == 0u32
+            && (ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT) == 0u32
+            && (state & EXT2_VALID_FS) != 0u16
+            && (state & EXT2_ERROR_FS) == 0u16
+            && (incompat & EXT3_FEATURE_INCOMPAT_RECOVER) == 0u32
+            && max_mnt_ok
+        return FsProbe { fstype: .Some(fstype), uuid, label, ext4_clean: clean }
+    }
+    let exp = blkid_export_init(dev_path)
+    FsProbe { fstype: exp.0, uuid: exp.1, label: exp.2, ext4_clean: false }
+}
+
+fn has_partitions(sys_dir: str) -> bool needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let entries = std.sys.Fs.list(sys_dir) catch { _ => return false }
+    for e in entries {
+        if path_exists(path_join(path_join(sys_dir, e.name), "partition")) {
+            return true
+        }
+    }
+    false
+}
+
+fn scan_block_devices(need_fs: bool) -> Vec<DevInfo> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let devs: Vec<DevInfo> = []
+    let names = dir_names("/sys/class/block") catch { _ => return devs }
+    for name in names {
+        if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") { continue }
+        let sys_dir = path_join("/sys/class/block", name)
+        let dm_path = path_join(sys_dir, "dm/name")
+        let dm_exists = path_exists(dm_path)
+        let dev_path = if dm_exists {
+            let trimmed = (std.sys.Fs.read_text(dm_path) catch { _ => "" }).trim()
+            let mapper = "/dev/mapper/$trimmed"
+            if path_exists(mapper) { mapper } else { "/dev/$name" }
+        } else {
+            "/dev/${replace_all(name, "!", "/")}"
+        }
+        if !is_block_device(dev_path) { continue }
+        let is_part = path_exists(path_join(sys_dir, "partition"))
+        if !is_part && !dm_exists && has_partitions(sys_dir) { continue }
+        let partuuid: Option<str> = if is_part { read_partuuid_sysfs(sys_dir, dev_path) } else { .None }
+        let probe = if need_fs {
+            probe_fs(dev_path)
+        } else {
+            FsProbe { fstype: .None, uuid: .None, label: .None, ext4_clean: false }
+        }
+        devs.push(DevInfo {
+            path: dev_path,
+            partuuid,
+            uuid: probe.uuid,
+            label: probe.label,
+            fstype: probe.fstype,
+            ext4_clean: probe.ext4_clean,
+        })
+    }
+    devs
+}
+
+fn find_device_native(cfg: InitConfig, cmd: Cmdline, spec: str, cached: Vec<DevInfo>, fatal_ambiguous: bool) -> Option<str> needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    let matches: Vec<str> = []
+    if strip_prefix(spec, "PARTUUID=") is .Some(want) {
+        let lw = ascii_lower(want)
+        for d in cached {
+            if d.partuuid is .Some(p) {
+                if eq_ignore_ascii_case(p, lw) { matches.push(d.path.clone()) }
+            }
+        }
+    } else if strip_prefix(spec, "UUID=") is .Some(want) {
+        let lw = ascii_lower(want)
+        for d in cached {
+            if d.uuid is .Some(u) {
+                if eq_ignore_ascii_case(u, lw) { matches.push(d.path.clone()) }
+            }
+        }
+    } else if strip_prefix(spec, "LABEL=") is .Some(want) {
+        for d in cached {
+            if d.label is .Some(l) {
+                if l == want { matches.push(d.path.clone()) }
+            }
+        }
+    }
+    if matches.len() == 1u64 { return .Some(matches[0].clone()) }
+    if matches.len() > 1u64 {
+        let list = join_strs(matches, " ")
+        if fatal_ambiguous {
+            let _ = init_fail(cfg, cmd, "Partition identity is ambiguous: $spec matches more than one device ($list ); detach the cloned disk")
+            return .None
+        } else {
+            kmsg_write("WARNING: more than one partition is $spec ($list ); not mounting the other root")
+            return .None
+        }
+    }
+    .None
+}
+
+fn wait_for_tag(cfg: InitConfig, cmd: Cmdline, spec: str, err_msg_txt: str) -> (str, Vec<DevInfo>) needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let need_fs = !spec.starts_with("PARTUUID=")
+    let deadline = BootSys.rb_now_ms() + cfg.media_deadline_secs * 1000u64
+    let backoff = 10u32
+    loop {
+        let devs = scan_block_devices(need_fs)
+        if find_device_native(cfg, cmd, spec, devs, true) is .Some(found) {
+            return (found, devs)
+        }
+        if BootSys.rb_now_ms() >= deadline {
+            let parts: Vec<str> = []
+            for d in devs {
+                let pu = d.partuuid ?? ""
+                parts.push("${d.path}:$pu")
+            }
+            kmsg_write("Block devices: ${join_strs(parts, ";")}")
+            let _ = init_fail(cfg, cmd, err_msg_txt)
+            return ("", devs)
+        }
+        BootSys.rb_sleep_ms(backoff)
+        let next = backoff * 2u32
+        backoff = if next > 50u32 { 50u32 } else { next }
+    }
+}
+
+fn is_ext_fs(fstype: str) -> bool {
+    fstype == "ext2" || fstype == "ext3" || fstype == "ext4"
+}
+
+fn run_e2fsck(dev_path: str, limit_secs: Option<u64>) -> i32 needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    match limit_secs {
+        .Some(secs) => {
+            let rc = run_status_cmd("/usr/sbin/e2fsck", ["-p", dev_path.clone()], "", false, false, secs * 1000u64)
+            if rc == -1i32 { kmsg_write("WARNING: e2fsck did not start") }
+            rc
+        },
+        .None => {
+            let .Some(c_dev) = cstr_of(dev_path) else { return -1i32 }
+            let pid = BootSys.rb_spawn_e2fsck(c_dev)
+            if pid < 0i32 {
+                kmsg_write("WARNING: e2fsck did not start")
+                return -1i32
+            }
+            let deadline = BootSys.rb_now_ms() + FSCK_NOTE_AFTER_MS
+            let st: [i32; 1] = [0i32]
+            let backoff = 5u32
+            loop {
+                let r = BootSys.rb_waitpid_nohang(pid, mut st)
+                if r == pid { return st[0] }
+                if r < 0i32 { return -1i32 }
+                if BootSys.rb_now_ms() >= deadline { break }
+                BootSys.rb_sleep_ms(backoff)
+                let next = backoff * 2u32
+                backoff = if next > 50u32 { 50u32 } else { next }
+            }
+            say_con("Checking the filesystem of $dev_path. This may take long: do not switch the computer off.")
+            BootSys.rb_waitpid_block(pid)
+        },
+    }
+}
+
+fn check_ext4(dev_path: str, clean: bool, limit_secs: Option<u64>) -> i32 needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    if clean { 0i32 } else { run_e2fsck(dev_path, limit_secs) }
+}
+
+// ---------------------------------------------------------------- LUKS2 unlock
+
+fn open_luks_key(dev: str, name: str, keyfile: str) -> bool needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    if !path_is_file(keyfile) { return false }
+    std.sys.Fs.make_dir_all("/run/cryptsetup") catch { _ => () }
+    run_status_cmd("/usr/sbin/cryptsetup", ["open", "--key-slot", "2", "--key-file", keyfile.clone(), dev.clone(), name.clone()], "", false, true, 0u64) == 0i32
+}
+
+struct ConsolePrompt {
+    con: str,
+    tty_fd: i32,
+    layout: str,
+    try_no: u32,
+    pid: i32,
+    done: bool,
+}
+
+fn tty_writeln(fd: i32, line: str) needs { BootSys } {
+    let b = std.bytes.of_str("$line\n")
+    write_fd_all(fd, b.view_of())
+}
+
+fn prompt_and_spawn(c: ConsolePrompt, dev: str, name: str, initial_layout: str) -> i32 needs { BootSys, std.mem.Arena } {
+    if c.con != "tty0" {
+        tty_writeln(c.tty_fd, "Try ${c.try_no} of 6.")
+    } else if c.try_no == 1u32 || initial_layout == "us" {
+        tty_writeln(c.tty_fd, "Try ${c.try_no} of 6. Keyboard layout: ${c.layout}")
+    } else {
+        tty_writeln(c.tty_fd, "Try ${c.try_no} of 6. Keyboard layout now: ${c.layout}. Type the same keys again: the passphrase may have been set with this layout.")
+    }
+    let .Some(c_dev) = cstr_of(dev) else { return -1i32 }
+    let .Some(c_name) = cstr_of(name) else { return -1i32 }
+    BootSys.rb_spawn_cryptsetup_tty(c_dev, c_name, c.tty_fd)
+}
+
+fn open_luks_prompt(cfg: InitConfig, dev: str, name: str, label: str, initial_layout: str) -> Result<(), bool> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    std.sys.Fs.make_dir_all("/run/cryptsetup") catch { _ => () }
+    let consoles: Vec<str> = ["tty0"]
+    let main_con = ""
+    let active = std.sys.Fs.read_text("/sys/class/tty/console/active") catch { _ => "" }
+    for con in split_ws(active) {
+        main_con = con.clone()
+        if con != "tty0" && !str_vec_contains(consoles, con) {
+            consoles.push(con.clone())
+        }
+    }
+    load_modules(cfg, cfg.luks_keyboards)
+    kmsg_write("$label is encrypted; asking for its passphrase on: ${join_strs(consoles, " ")}")
+    let saved_printk = std.sys.Fs.read_text("/proc/sys/kernel/printk") catch { _ => "" }
+    let _ = write_text_file("/proc/sys/kernel/printk", "1\n")
+
+    let prompts: Vec<ConsolePrompt> = []
+    let asking = 0u64
+    for con in consoles {
+        let .Some(c_tty) = cstr_of("/dev/$con") else { continue }
+        let fd = BootSys.rb_open_noctty(c_tty)
+        if fd < 0i32 { continue }
+        tty_writeln(fd, "\n$label is encrypted. Type its passphrase or the recovery key and press Enter.\nNothing shows while you type; opening it takes a few seconds.")
+        let p = ConsolePrompt { con: con.clone(), tty_fd: fd, layout: initial_layout.clone(), try_no: 1u32, pid: -1i32, done: false }
+        let pid = prompt_and_spawn(p, dev, name, initial_layout)
+        if pid < 0i32 {
+            tty_writeln(fd, "cryptsetup did not start")
+            p.done = true
+        } else {
+            p.pid = pid
+            asking += 1u64
+        }
+        prompts.push(p)
+    }
+
+    let opened_by: Option<str> = .None
+    let refused = false
+    let gave_up = false
+    let fault = false
+    let st: [i32; 1] = [0i32]
+
+    while asking > 0u64 && opened_by is .None && !refused {
+        let reaped = BootSys.rb_wait_any_nohang(mut st)
+        if reaped <= 0i32 {
+            BootSys.rb_sleep_ms(20u32)
+            continue
+        }
+        let rc = st[0]
+        let idx: Option<u64> = .None
+        for i in 0..prompts.len() {
+            if prompts[i].pid == reaped { idx = .Some(i); break }
+        }
+        let .Some(pi) = idx else { continue }
+        prompts[pi].pid = -1i32
+        if rc == 0i32 {
+            tty_writeln(prompts[pi].tty_fd, "$label is unlocked; the system starts.")
+            opened_by = .Some(prompts[pi].con.clone())
+            prompts[pi].done = true
+            asking -= 1u64
+            break
+        }
+        let is_tty0 = prompts[pi].con == "tty0"
+        let retry = rc == 2i32 || (rc == 1i32 && is_tty0)
+        if !retry {
+            if rc == 1i32 {
+                gave_up = true
+            } else {
+                fault = true
+                tty_writeln(prompts[pi].tty_fd, "cryptsetup could not open $dev (exit $rc).")
+            }
+            prompts[pi].done = true
+            asking -= 1u64
+            continue
+        }
+        if prompts[pi].try_no >= 6u32 {
+            tty_writeln(prompts[pi].tty_fd, "$label was not unlocked.")
+            gave_up = true
+            if is_tty0 || prompts[pi].con == main_con {
+                refused = true
+            }
+            prompts[pi].done = true
+            asking -= 1u64
+            continue
+        }
+        if is_tty0 && initial_layout != "us" {
+            let next_layout = if prompts[pi].layout == "us" { initial_layout.clone() } else { "us".clone() }
+            prompts[pi].layout = next_layout.clone()
+            if !load_keymap(next_layout) {
+                tty_writeln(prompts[pi].tty_fd, "WARNING: the keyboard layout $next_layout could not be loaded.")
+            }
+        }
+        prompts[pi].try_no += 1u32
+        let pid = prompt_and_spawn(prompts[pi], dev, name, initial_layout)
+        if pid < 0i32 {
+            tty_writeln(prompts[pi].tty_fd, "cryptsetup did not start")
+            fault = true
+            prompts[pi].done = true
+            asking -= 1u64
+        } else {
+            prompts[pi].pid = pid
+        }
+    }
+
+    // Stop remaining cryptsetup children so they restore terminal echo.
+    for p in prompts {
+        if p.pid > 0i32 {
+            let _ = BootSys.rb_kill(p.pid, SIGTERM)
+        }
+    }
+    let kill_deadline = BootSys.rb_now_ms() + 2000u64
+    while BootSys.rb_now_ms() < kill_deadline {
+        let any_alive = false
+        for i in 0..prompts.len() {
+            if prompts[i].pid > 0i32 {
+                let r = BootSys.rb_waitpid_nohang(prompts[i].pid, mut st)
+                if r == prompts[i].pid || r < 0i32 {
+                    prompts[i].pid = -1i32
+                } else {
+                    any_alive = true
+                }
+            }
+        }
+        if !any_alive { break }
+        BootSys.rb_sleep_ms(20u32)
+    }
+    if opened_by is .Some(winner) {
+        for p in prompts {
+            if p.con != winner {
+                tty_writeln(p.tty_fd, "$label was unlocked on another console.")
+            }
+        }
+    }
+    for p in prompts {
+        let _ = BootSys.rb_close(p.tty_fd)
+    }
+    if !saved_printk.is_empty() {
+        let _ = write_text_file("/proc/sys/kernel/printk", saved_printk)
+    }
+    if opened_by is .Some(_) {
+        return .Ok(())
+    }
+    let is_luks = run_status_cmd("/usr/sbin/cryptsetup", ["isLuks", dev.clone()], "", false, false, 0u64) == 0i32
+    .Err(gave_up && !fault && is_luks)
+}
+
+// ---------------------------------------------------------------- Repair modes / umount
+
+fn leave_root(cfg: InitConfig, dev: str, fstype: str, root_flags: str) needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    let .Some(c_nr) = cstr_of(cfg.newroot) else { return }
+    for tries in 0..4u32 {
+        if BootSys.rb_umount(c_nr) == 0i32 { return }
+        if tries == 3u32 {
+            kmsg_write("WARNING: $dev stays in use; detaching it read-only")
+            let pf = parse_mount_flags(root_flags)
+            if mount_fs(dev, cfg.newroot, fstype, pf.0 | MS_REMOUNT | MS_RDONLY, pf.1) != 0i32 {
+                kmsg_write("WARNING: making $dev read-only failed")
+            }
+            if BootSys.rb_umount2(c_nr, MNT_DETACH) != 0i32 {
+                kmsg_write("WARNING: detaching $dev failed")
+            }
+            return
+        }
+        if BootSys.rb_getpid() == 1i32 {
+            let _ = BootSys.rb_kill(-1i32, SIGKILL)
+        }
+        BootSys.rb_sleep_ms(50u32)
+    }
+}
+
+fn repair_modes(cfg: InitConfig, dev: str, fstype: str, root_flags: str) -> bool needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    let opts = if root_flags.is_empty() { "ro".clone() } else { "$root_flags,ro" }
+    let pf = parse_mount_flags(opts)
+    if mount_fs(dev, cfg.newroot, fstype, pf.0 | MS_RDONLY, pf.1) != 0i32 {
+        kmsg_write("WARNING: $dev could not be mounted to look for lost set-user-ID bits")
+        return false
+    }
+    let recipe = "${cfg.newroot}/${cfg.recipe}"
+    let receipt = "${cfg.newroot}/${cfg.recipe_receipt}"
+    let checked = "${cfg.newroot}/${cfg.recipe_modes_checked}"
+    if is_exec_file(recipe) && path_is_file(receipt) && !path_exists(checked) {
+        kmsg_write("Looking for set-user-ID and set-group-ID bits an older Recipe lost (once for this root)...")
+        let rw_flags = (pf.0 & (U64_MAX ^ MS_RDONLY)) | MS_REMOUNT
+        if mount_fs(dev, cfg.newroot, fstype, rw_flags, pf.1) == 0i32 {
+            let secs = "${cfg.repair_modes_secs}"
+            let rc = run_status_cmd(
+                "/bin/busybox",
+                ["timeout", "-k", "5", secs, "busybox", "chroot", cfg.newroot.clone(), "/${cfg.recipe}", "--system", "--root", "/", "repair-modes"],
+                "", false, false, 0u64,
+            )
+            if !path_exists(checked) {
+                kmsg_write("WARNING: this root was not looked through (recipe exit $rc); sudo and su may not work. The next boot tries again.")
+            }
+            BootSys.rb_sync()
+        } else {
+            kmsg_write("WARNING: $dev could not be made writable for the repair")
+        }
+        leave_root(cfg, dev, fstype, root_flags)
+        return false
+    }
+    true
+}
+
+fn copy_all(src: str, dst: str) -> Result<(), str> needs { BootSys, std.mem.Arena } {
+    let rc = run_status_cmd("/bin/busybox", ["cp", "-a", src.clone(), dst.clone()], "", false, false, 0u64)
+    if rc == 0i32 { .Ok(()) } else { .Err("cp -a exit $rc") }
+}
+
+fn sync_filesystem(folder: str) -> bool needs { BootSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(folder) else { return false }
+    BootSys.rb_syncfs_path(cs) == 0i32
+}
+
+// ---------------------------------------------------------------- Settings overlay
+
+struct SettingsCtx {
+    cfg: InitConfig,
+    settings_dir: str,
+    boot_id: str,
+    upper: str,
+    work: str,
+    note: str,
+    word: str,
+}
+
+fn inside_upper(upper: str, rel: str) -> bool needs { BootSys, std.mem.Arena } {
+    let rest = rel.clone()
+    while rsplit_once(rest, 47u8) is .Some((parent, _)) {
+        if is_symlink(path_join(upper, parent)) { return false }
+        rest = parent
+    }
+    true
+}
+
+fn settings_path_ok(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") { return false }
+    if find_substr(rel, "//") is .Some(_) { return false }
+    for part in split_by(rel, 47u8) {
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
+fn aside_way_clear(base: str, rel: str) -> bool needs { BootSys, std.mem.Arena } {
+    let rest = rel.clone()
+    while rsplit_once(rest, 47u8) is .Some((parent, _)) {
+        let p = path_join(base, parent)
+        if is_symlink(p) { return false }
+        if l_exists(p) && !path_is_dir(p) { return false }
+        rest = parent
+    }
+    true
+}
+
+fn aside_name(cfg: InitConfig, base: str, entry: str) -> Option<str> needs { BootSys, std.mem.Arena } {
+    let name = entry.clone()
+    let list_prefix = "${cfg.settings_moved_list}/"
+    if strip_prefix(entry, list_prefix) is .Some(rest) {
+        name = "${cfg.settings_moved_list}.1/$rest"
+    }
+    for n in 0..101u32 {
+        let try_name = if n == 0u32 { name.clone() } else { "$name.$n" }
+        if try_name != cfg.settings_moved_list && !l_exists(path_join(base, try_name)) && aside_way_clear(base, try_name) {
+            return .Some(try_name)
+        }
+    }
+    .None
+}
+
+fn strip_newroot(cfg: InitConfig, p: str) -> str {
+    strip_prefix(p, cfg.newroot) ?? p.clone()
+}
+
+fn list_moved(cfg: InitConfig, base: str, entry: str) needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    let list_path = path_join(base, cfg.settings_moved_list)
+    let .Some(cs) = cstr_of(list_path) else {
+        kmsg_write("WARNING: listing $entry in ${cfg.settings_moved_list} failed")
+        return
+    }
+    let fd = BootSys.rb_open(cs, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 420u32)
+    if fd < 0i32 {
+        kmsg_write("WARNING: listing $entry in ${cfg.settings_moved_list} failed")
+        return
+    }
+    let line = std.bytes.of_str("$entry\n")
+    write_fd_all(fd, line.view_of())
+    let _ = BootSys.rb_close(fd)
+}
+
+fn unlist_moved(cfg: InitConfig, base: str) needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let list_path = path_join(base, cfg.settings_moved_list)
+    let text = std.sys.Fs.read_text(list_path) catch { _ => {
+        kmsg_write("WARNING: removing a line from ${cfg.settings_moved_list} failed; it names a path that was not moved")
+        return
+    } }
+    let lines = split_lines(text)
+    if !lines.is_empty() {
+        let kept: Vec<str> = []
+        for i in 0..(lines.len() - 1u64) { kept.push(lines[i].clone()) }
+        lines = kept
+    }
+    let out = join_strs(lines, "\n")
+    if !out.is_empty() { out = "$out\n" }
+    if write_text_file(list_path, out) is .Err(_) {
+        kmsg_write("WARNING: removing a line from ${cfg.settings_moved_list} failed; it names a path that was not moved")
+    }
+}
+
+fn set_aside(ctx: SettingsCtx, rel: str) -> Result<(), str> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let from = path_join(ctx.upper, rel)
+    if !l_exists(from) { return .Ok(()) }
+    if !inside_upper(ctx.upper, rel) {
+        kmsg_write("WARNING: not touching /etc/$rel: a folder on the way to it in the stored settings is a link")
+        return .Ok(())
+    }
+    let base = path_join(path_join(ctx.settings_dir, ctx.cfg.settings_set_aside_dir), ctx.boot_id)
+    std.sys.Fs.make_dir_all(base) catch { _ => {
+        return .Err("there is no free place in ${strip_newroot(ctx.cfg, base)} to set /etc/$rel aside")
+    } }
+    let .Some(aside) = aside_name(ctx.cfg, base, rel) else {
+        return .Err("there is no free place in ${strip_newroot(ctx.cfg, base)} to set /etc/$rel aside")
+    }
+    let to = path_join(base, aside)
+    if aside != rel {
+        kmsg_write("WARNING: ${strip_newroot(ctx.cfg, base)}/$rel is taken; /etc/$rel is set aside as $aside")
+    }
+    list_moved(ctx.cfg, base, aside)
+    let parent = path_parent(to)
+    std.sys.Fs.make_dir_all(parent) catch { _ => {
+        unlist_moved(ctx.cfg, base)
+        return .Err("setting aside /etc/$rel from the stored settings failed")
+    } }
+    let .Some(c_from) = cstr_of(from) else {
+        unlist_moved(ctx.cfg, base)
+        return .Err("setting aside /etc/$rel from the stored settings failed")
+    }
+    let .Some(c_to) = cstr_of(to) else {
+        unlist_moved(ctx.cfg, base)
+        return .Err("setting aside /etc/$rel from the stored settings failed")
+    }
+    if BootSys.rb_rename(c_from, c_to) != 0i32 {
+        unlist_moved(ctx.cfg, base)
+        return .Err("setting aside /etc/$rel from the stored settings failed")
+    }
+    kmsg_write("Set aside /etc/$rel from the stored settings; the root's own shows now. Moved to ${strip_newroot(ctx.cfg, to)}")
+    .Ok(())
+}
+
+fn remove_generated(ctx: SettingsCtx, rel: str) -> Result<(), str> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let target = path_join(ctx.upper, rel)
+    if !l_exists(target) { return .Ok(()) }
+    if !inside_upper(ctx.upper, rel) {
+        kmsg_write("WARNING: not touching /etc/$rel: a folder on the way to it in the stored settings is a link")
+        return .Ok(())
+    }
+    let k = lstat_kind(target)
+    let res: Result<(), BootErr> = if k == KIND_DIR {
+        remove_dir_all(target)
+    } else {
+        match cstr_of(target) {
+            .Some(cs) => {
+                let rc = BootSys.rb_unlink(cs)
+                if rc == 0i32 { .Ok(()) } else { .Err(err_other("unlink failed")) }
+            },
+            .None => .Err(err_other("invalid path")),
+        }
+    }
+    if res is .Err(_) {
+        return .Err("removing /etc/$rel from the stored settings failed")
+    }
+    kmsg_write("Removed /etc/$rel from the stored settings; it is generated from the root.")
+    .Ok(())
+}
+
+fn is_hash_link_name(name: str) -> bool {
+    let .Some((hex, digits)) = split_once(name, 46u8) else { return false }
+    if hex.len() != 8u64 || digits.is_empty() { return false }
+    for i in 0..8u64 {
+        let b = hex.byte(i)
+        if !is_ascii_digit(b) && !(b >= 97u8 && b <= 102u8) { return false }
+    }
+    is_ascii_digits(digits)
+}
+
+fn remove_hash_links(ctx: SettingsCtx, rel: str) -> Result<(), str> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let ssl_certs = rel == SSL_CERTS
+    let dir = path_join(ctx.upper, rel)
+    let k = lstat_kind(dir)
+    if k == KIND_NONE { return .Ok(()) }
+    if k != KIND_DIR {
+        if ssl_certs { remove_generated(ctx, rel)? }
+        return .Ok(())
+    }
+    if !inside_upper(ctx.upper, "$rel/x") { return .Ok(()) }
+    if ssl_certs {
+        match (cstr_of(dir), cstr_of("trusted.overlay.opaque")) {
+            (.Some(cd), .Some(ca)) => {
+                let rc = BootSys.rb_lremovexattr(cd, ca)
+                if rc < 0i32 && (-rc) != ENODATA {
+                    return .Err("making the root's /etc/$rel show failed")
+                }
+            },
+            _ => (),
+        }
+    }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Ok(()) }
+    let count = 0u32
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let named_cert = ssl_certs && e.name.ends_with(".pem") && (e.name.starts_with("ca-cert-") || e.name.starts_with("ca-local-"))
+        if !is_hash_link_name(e.name) && !named_cert { continue }
+        let p = path_join(dir, e.name)
+        let pk = lstat_kind(p)
+        if pk == KIND_SYMLINK || pk == KIND_CHAR {
+            let .Some(cp) = cstr_of(p) else { return .Err("removing /etc/$rel/${e.name} from the stored settings failed") }
+            if BootSys.rb_unlink(cp) != 0i32 {
+                return .Err("removing /etc/$rel/${e.name} from the stored settings failed")
+            }
+            count += 1u32
+        }
+    }
+    if count > 0u32 {
+        kmsg_write("Removed $count trust store links from /etc/$rel in the stored settings; they come from the root.")
+    }
+    .Ok(())
+}
+
+fn mkdir_755(path: str) -> bool needs { BootSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else { return false }
+    if BootSys.rb_mkdir(cs, 493u32) != 0i32 { return false } // 0o755
+    let _ = BootSys.rb_chmod(cs, 493u32)
+    true
+}
+
+fn restore_saved(ctx: SettingsCtx, name: str) -> Result<Option<str>, str> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let num = match strip_prefix(name, ctx.cfg.settings_saved_prefix) {
+        .Some(s) => s,
+        .None => strip_prefix(name, ctx.cfg.settings_save_point_prefix) ?? "",
+    }
+    if !is_ascii_digits(num) {
+        kmsg_write("WARNING: ignoring the settings request 'restore $name': not ${ctx.cfg.settings_saved_prefix}<serial> or ${ctx.cfg.settings_save_point_prefix}<UTC time>")
+        return .Ok(.None)
+    }
+    let saved = path_join(ctx.settings_dir, name)
+    if is_symlink(saved) || !path_is_dir(saved) {
+        kmsg_write("WARNING: ignoring the settings request 'restore $name': ${strip_newroot(ctx.cfg, saved)} does not exist")
+        return .Ok(.None)
+    }
+    let base = path_join(path_join(ctx.settings_dir, ctx.cfg.settings_set_aside_dir), ctx.boot_id)
+    std.sys.Fs.make_dir_all(base) catch { _ => {
+        return .Ok(.Some("there is no free place in ${strip_newroot(ctx.cfg, base)} for the current settings, so $name cannot be restored"))
+    } }
+    let .Some(aside) = aside_name(ctx.cfg, base, ctx.cfg.settings_upper) else {
+        return .Ok(.Some("there is no free place in ${strip_newroot(ctx.cfg, base)} for the current settings, so $name cannot be restored"))
+    }
+    let away = path_join(base, aside)
+    list_moved(ctx.cfg, base, aside)
+    let .Some(c_up) = cstr_of(ctx.upper) else {
+        unlist_moved(ctx.cfg, base)
+        return .Ok(.Some("moving the current settings aside to restore $name failed"))
+    }
+    let .Some(c_aw) = cstr_of(away) else {
+        unlist_moved(ctx.cfg, base)
+        return .Ok(.Some("moving the current settings aside to restore $name failed"))
+    }
+    if BootSys.rb_rename(c_up, c_aw) != 0i32 {
+        unlist_moved(ctx.cfg, base)
+        return .Ok(.Some("moving the current settings aside to restore $name failed"))
+    }
+    let ok = mkdir_755(ctx.upper) && (copy_all(path_join(saved, "."), ctx.upper) is .Ok(()))
+    if ok {
+        match (cstr_of(saved), cstr_of(ctx.upper)) {
+            (.Some(c_sv), .Some(c_u2)) => {
+                if BootSys.rb_copy_xattrs(c_sv, c_u2) != 0i32 { ok = false }
+            },
+            _ => { ok = false },
+        }
+    }
+    if !ok {
+        let failed = "copying $name into place failed"
+        let _ = remove_dir_all(ctx.upper)
+        if BootSys.rb_rename(c_aw, c_up) == 0i32 {
+            unlist_moved(ctx.cfg, base)
+            return .Ok(.Some(failed))
+        }
+        kmsg_write("WARNING: moving the current settings back from ${strip_newroot(ctx.cfg, away)} failed")
+        return .Err(failed)
+    }
+    let _ = remove_dir_all(ctx.work)
+    if !mkdir_755(ctx.work) {
+        return .Err("making a fresh overlay work folder after restoring $name failed")
+    }
+    kmsg_write("Restored the settings saved as $name (the saved copy stays for another restore). The settings before it are in ${strip_newroot(ctx.cfg, away)}")
+    .Ok(.None)
+}
+
+fn apply_requests(ctx: SettingsCtx) -> Result<Option<str>, str> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let file = path_join(ctx.settings_dir, ctx.cfg.settings_requests)
+    if !l_exists(file) { return .Ok(.None) }
+    let k = lstat_kind(file)
+    if k == KIND_SYMLINK || k != KIND_FILE {
+        kmsg_write("WARNING: ${strip_newroot(ctx.cfg, file)} is not a regular file; ignoring and removing it")
+        let _ = remove_dir_all(file)
+        return .Ok(.None)
+    }
+    let raw = std.sys.Fs.read(file) catch { _ => {
+        return .Err("reading ${strip_newroot(ctx.cfg, file)} failed")
+    } }
+    let text = vec_to_str_lossy(raw)
+    let restore = ""
+    for line in split_lines(text) {
+        if strip_prefix(line, "restore ") is .Some(rest) {
+            if !restore.is_empty() {
+                kmsg_write("WARNING: more than one restore request; only the last one is applied")
+            }
+            restore = rest
+        } else if !line.starts_with("reset ") && !line.is_empty() {
+            kmsg_write("WARNING: ignoring the unknown settings request '$line'")
+        }
+    }
+    let given_up: Option<str> = .None
+    if !restore.is_empty() {
+        given_up = match restore_saved(ctx, restore) {
+            .Ok(g) => g,
+            .Err(e) => return .Err("$e (the requests stay for the next boot)"),
+        }
+    }
+    if given_up is .Some(reason) {
+        kmsg_write("WARNING: $reason; the current settings stay in use. Ask for the restore again when the cause is gone.")
+    }
+    for line in split_lines(text) {
+        if strip_prefix(line, "reset ") is .Some(rel) {
+            if settings_path_ok(rel) {
+                if set_aside(ctx, rel) is .Err(e) {
+                    return .Err("$e (the requests stay for the next boot)")
+                }
+            } else {
+                kmsg_write("WARNING: ignoring the settings request '$line': the path must be relative to /etc, without '..'")
+            }
+        }
+    }
+    if !sync_filesystem(ctx.settings_dir) {
+        kmsg_write("WARNING: writing /var to disk failed; the settings requests run again at the next boot")
+        return .Ok(given_up)
+    }
+    if cstr_of(file) is .Some(cf) {
+        if BootSys.rb_unlink(cf) != 0i32 {
+            kmsg_write("WARNING: removing ${strip_newroot(ctx.cfg, file)} failed; its requests run again at the next boot")
+        }
+    }
+    .Ok(given_up)
+}
+
+fn mount_settings_overlay(ctx: SettingsCtx) -> Result<(), str> needs { BootSys, std.mem.Arena } {
+    let etc = "${ctx.cfg.newroot}/etc"
+    let opts = "lowerdir=$etc,upperdir=${ctx.upper},workdir=${ctx.work},${ctx.cfg.settings_overlay_options}"
+    if mount_fs("overlay", etc, "overlay", 0u64, opts) != 0i32 {
+        .Err("mounting the settings overlay on /etc failed".clone())
+    } else {
+        .Ok(())
+    }
+}
+
+fn write_settings_state(cfg: InitConfig, word: str, note: str) needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let path = "${cfg.newroot}${cfg.settings_file}"
+    let parent = path_parent(path)
+    std.sys.Fs.make_dir_all(parent) catch { _ => () }
+    let body = if note.is_empty() { "$word\n" } else { "$word\n$note\n" }
+    if write_text_file(path, body) is .Err(_) {
+        kmsg_write("WARNING: writing ${cfg.settings_file} failed")
+    }
+}
+
+fn settings_mount(cfg: InitConfig, cmd: Cmdline) -> Result<(str, str), str> needs { BootSys, std.sys.Fs, std.sys.Stdio, std.mem.Arena } {
+    let booted_bind = "${cfg.newroot}${cfg.booted_bind}"
+    std.sys.Fs.make_dir_all(booted_bind) catch { _ => {
+        return .Err("binding the booted root at ${cfg.booted_bind} failed")
+    } }
+    if mount_fs(cfg.newroot, booted_bind, "", MS_BIND, "") != 0i32 {
+        return .Err("binding the booted root at ${cfg.booted_bind} failed")
+    }
+    if mount_fs("", booted_bind, "", MS_REMOUNT | MS_BIND | MS_RDONLY, "") != 0i32 {
+        if cstr_of(booted_bind) is .Some(cb) {
+            if BootSys.rb_umount(cb) != 0i32 {
+                kmsg_write("WARNING: unmounting ${cfg.booted_bind} failed")
+            }
+        }
+        return .Err("making ${cfg.booted_bind} read-only failed")
+    }
+    let filesystems = std.sys.Fs.read_text("/proc/filesystems") catch { _ => "" }
+    let has_overlay = false
+    for l in split_lines(filesystems) {
+        if l.ends_with("\toverlay") || l.ends_with(" overlay") { has_overlay = true; break }
+    }
+    if !has_overlay { return .Err("the kernel has no overlay filesystem".clone()) }
+    let boot_id = (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") catch { _ => "" }).trim()
+    let id_ok = !boot_id.is_empty()
+    for i in 0..boot_id.len() {
+        let b = boot_id.byte(i)
+        if !is_ascii_digit(b) && !(b >= 97u8 && b <= 102u8) && b != 45u8 { id_ok = false; break }
+    }
+    if !id_ok { return .Err("the boot id cannot be read".clone()) }
+    let settings_dir = path_join(cfg.newroot, cfg.settings_dir)
+    let ctx = SettingsCtx { cfg: cfg.clone(), settings_dir: settings_dir.clone(), boot_id, upper: "", work: "", note: "", word: "" }
+    if cmd.settings_temporary {
+        let stored = path_join(settings_dir, cfg.settings_upper)
+        let temp_base = "${cfg.newroot}${cfg.settings_temporary_dir}"
+        ctx.upper = path_join(temp_base, cfg.settings_upper)
+        ctx.work = path_join(temp_base, cfg.settings_work)
+        let dirs: Vec<str> = [ctx.upper.clone(), ctx.work.clone()]
+        for d in dirs {
+            std.sys.Fs.make_dir_all(d) catch { _ => {
+                return .Err("creating ${cfg.settings_temporary_dir} failed")
+            } }
+            if cstr_of(d) is .Some(cd) {
+                let _ = BootSys.rb_chmod(cd, 493u32)
+            }
+        }
+        let left: Vec<str> = []
+        for file in cfg.settings_account_files {
+            let src = path_join(stored, file)
+            if !l_exists(src) { continue }
+            let why: Option<str> = .None
+            let meta4: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+            let meta_ok = match cstr_of(src) {
+                .Some(cs) => BootSys.rb_stat_meta(cs, mut meta4) == 0i32,
+                .None => false,
+            }
+            if is_symlink(stored) || is_symlink(src) || !path_is_file(src) {
+                why = .Some("not a regular file".clone())
+            } else if !meta_ok || meta4[3] == 0u64 {
+                why = .Some("empty".clone())
+            } else if str_vec_contains(cfg.settings_account_files_with_root, file) {
+                let data = std.sys.Fs.read(src) catch { _ => [] }
+                let has_root_line = false
+                for l in split_lines(vec_to_str_lossy(data)) {
+                    if l.starts_with("root:") { has_root_line = true; break }
+                }
+                if !has_root_line { why = .Some("no root: line".clone()) }
+            }
+            if why is .None {
+                let dst = path_join(ctx.upper, file)
+                let src_bytes = std.sys.Fs.read(src) catch { _ => {
+                    why = .Some("copying it failed".clone())
+                    []
+                } }
+                if why is .None {
+                    let wr = std.sys.Fs.write(dst, src_bytes) catch { _ => {
+                        if cstr_of(dst) is .Some(cd) { let _ = BootSys.rb_unlink(cd) }
+                        why = .Some("copying it failed".clone())
+                    } }
+                    let _ = wr
+                    if why is .None && meta_ok {
+                        if cstr_of(dst) is .Some(cd) {
+                            let _ = BootSys.rb_chmod(cd, meta4[2].to_u32())
+                            let _ = BootSys.rb_chown(cd, meta4[0].to_u32(), meta4[1].to_u32())
+                        }
+                    }
+                }
+            }
+            if why is .Some(w) {
+                kmsg_write("WARNING: the stored /etc/$file is left out ($w); this boot uses the root's own /etc/$file")
+                left.push("$file ($w)")
+            }
+        }
+        mount_settings_overlay(ctx)?
+        if !left.is_empty() {
+            ctx.note = "stored account files left out, the root's own are used: ${join_strs(left, ", ")}"
+        }
+        ctx.word = cfg.settings_temporary.clone()
+        kmsg_write("This boot uses the settings the root ships (${cfg.settings_temporary_option}); changes to /etc are lost at restart. The stored settings stay in /${cfg.settings_dir}/${cfg.settings_upper}.")
+    } else {
+        ctx.upper = path_join(settings_dir, cfg.settings_upper)
+        ctx.work = path_join(settings_dir, cfg.settings_work)
+        let dirs: Vec<str> = [ctx.upper.clone(), ctx.work.clone()]
+        for d in dirs {
+            if is_symlink(d) {
+                return .Err("${strip_newroot(cfg, d)} is a link, not a folder")
+            }
+            if !path_is_dir(d) {
+                std.sys.Fs.make_dir_all(path_parent(d)) catch { _ => {
+                    return .Err("creating ${strip_newroot(cfg, d)} failed")
+                } }
+                if !mkdir_755(d) {
+                    return .Err("creating ${strip_newroot(cfg, d)} failed")
+                }
+            }
+        }
+        if apply_requests(ctx)? is .Some(reason) {
+            ctx.note = "$reason; the current settings are in use"
+        }
+        for rel in cfg.settings_set_aside {
+            set_aside(ctx, rel)?
+        }
+        for rel in cfg.settings_remove {
+            remove_generated(ctx, rel)?
+        }
+        if !cfg.settings_hash_links.is_empty() {
+            remove_hash_links(ctx, cfg.settings_hash_links)?
+        }
+        mount_settings_overlay(ctx)?
+        ctx.word = cfg.settings_shared.clone()
+        kmsg_write("Settings in /etc are shared by both roots (stored in /${cfg.settings_dir}/${cfg.settings_upper}).")
+    }
+    .Ok((ctx.word, ctx.note))
+}
+
+// ---------------------------------------------------------------- Handing over
+
+fn init_resolves(newroot: str, init_path: str) -> bool needs { BootSys, std.mem.Arena } {
+    run_status_cmd("/bin/busybox", ["chroot", newroot.clone(), "/bin/sh", "-c", "test -x $init_path"], "", false, false, 0u64) == 0i32
+}
+
+fn canonical_dev(path: str) -> str needs { BootSys, std.mem.Arena } {
+    match canonicalize(path) {
+        .Ok(p) => p,
+        .Err(_) => path.clone(),
+    }
+}
+
+fn mount_early_vfs() needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+    let p_rc = mount_fs("proc", "/proc", "proc", 0u64, "")
+    let s_rc = mount_fs("sysfs", "/sys", "sysfs", 0u64, "")
+    let d_rc = mount_fs("devtmpfs", "/dev", "devtmpfs", 0u64, "")
+    if is_char_device("/dev/console") {
+        if cstr_of("/dev/console") is .Some(cc) {
+            let fd = BootSys.rb_open(cc, O_RDWR, 0u32)
+            if fd >= 0i32 {
+                let _ = BootSys.rb_dup2(fd, 0i32)
+                let _ = BootSys.rb_dup2(fd, 1i32)
+                let _ = BootSys.rb_dup2(fd, 2i32)
+                if fd > 2i32 { let _ = BootSys.rb_close(fd) }
+            }
+        }
+    }
+    if p_rc < 0i32 && (-p_rc) != EBUSY { kmsg_write("ERROR: mounting /proc failed: ${errno_text(-p_rc)}") }
+    if s_rc < 0i32 && (-s_rc) != EBUSY { kmsg_write("ERROR: mounting /sys failed: ${errno_text(-s_rc)}") }
+    if d_rc < 0i32 && (-d_rc) != EBUSY { kmsg_write("ERROR: mounting /dev failed: ${errno_text(-d_rc)}") }
+}
+
+fn delete_old_rootfs(dir: str, root_dev: u64) needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    let dev_out: [u64; 1] = [0u64]
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let p = path_join(dir, e.name)
+        let .Some(cp) = cstr_of(p) else { continue }
+        if BootSys.rb_lstat_dev(cp, mut dev_out) != 0i32 { continue }
+        if dev_out[0] != root_dev { continue }
+        if BootSys.rb_lstat_kind(cp) == KIND_DIR {
+            delete_old_rootfs(p, root_dev)
+            let _ = BootSys.rb_rmdir(cp)
+        } else {
+            let _ = BootSys.rb_unlink(cp)
+        }
+    }
+}
+
+fn native_switch_root(newroot: str, init_path: str) -> i32 needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let rdev: [u64; 1] = [0u64]
+    let ndev: [u64; 1] = [0u64]
+    let ftype: [u64; 1] = [0u64]
+    let .Some(c_root) = cstr_of("/") else { return -EINVAL }
+    let .Some(c_nr) = cstr_of(newroot) else { return -EINVAL }
+    let .Some(c_dot) = cstr_of(".") else { return -EINVAL }
+    if BootSys.rb_stat_dev(c_root, mut rdev) != 0i32 { return -EINVAL }
+    if BootSys.rb_stat_dev(c_nr, mut ndev) != 0i32 { return -EINVAL }
+    let in_mem = BootSys.rb_statfs_type(c_root, mut ftype) == 0i32 && (ftype[0] == RAMFS_MAGIC || ftype[0] == TMPFS_MAGIC)
+    if ndev[0] == rdev[0] || !in_mem { return -EINVAL }
+    delete_old_rootfs("/", rdev[0])
+    let cr = BootSys.rb_chdir(c_nr)
+    if cr != 0i32 { return cr }
+    let mr = mount_fs(".", "/", "", MS_MOVE, "")
+    if mr != 0i32 { return mr }
+    let chr = BootSys.rb_chroot(c_dot)
+    if chr != 0i32 { return chr }
+    let cr2 = BootSys.rb_chdir(c_root)
+    if cr2 != 0i32 { return cr2 }
+    let .Some(c_init) = cstr_of(init_path) else { return -EINVAL }
+    let .Some(c_strip) = cstr_of("INIT_BOOT_") else { return -EINVAL }
+    BootSys.rb_execve_init(c_init, c_strip)
+}
+
+fn boot_pid1() -> u8 needs { BootSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.mem.Arena } {
+    mount_early_vfs()
+    let cfg = init_config_from_env()
+    kmsg_write(cfg.boot_banner)
+    let cmd = parse_cmdline(cfg)
+    if cmd.root.is_empty() {
+        return init_fail(cfg, cmd, "no root= on the kernel command line")
+    }
+    if cmd.immutable && find_substr(",${cmd.root_flags},", ",rw,") is .Some(_) {
+        return init_fail(cfg, cmd, "a locked A/B root cannot use rootflags=rw")
+    }
+    if uname_release() != cfg.kernel_release {
+        return init_fail(cfg, cmd, "Kernel and initramfs releases differ")
+    }
+    let layout = "us".clone()
+    if cmd.keymap is .Some(km) {
+        let bmap = "/usr/share/recinit/kmaps/$km.bmap"
+        if !path_is_file(bmap) {
+            say_con("WARNING: the console keymap $km is not in the initramfs; using the US layout.")
+        } else if load_keymap(km) {
+            layout = km.clone()
+        } else {
+            say_con("WARNING: the console keymap $km could not be loaded; using the US layout.")
+        }
+    }
+    if cmd.sig_enforce_off {
+        kmsg_write("Module signature checks are off (module.sig_enforce=0 on the command line).")
+    } else if write_text_file("/sys/module/module/parameters/sig_enforce", "1\n") is .Err(_) {
+        say_con("WARNING: could not turn on module signature checks: unsigned kernel modules will load.")
+    }
+    if !cmd.kexec_left_on && path_exists("/proc/sys/kernel/kexec_load_disabled") {
+        if write_text_file("/proc/sys/kernel/kexec_load_disabled", "1\n") is .Err(_) {
+            say_con("WARNING: could not turn off kexec: root can start another kernel without a reboot.")
+        }
+    }
+    load_modules(cfg, cfg.boot_modules)
+
+    let dev = ""
+    let devs: Vec<DevInfo> = []
+    if cmd.root.starts_with("PARTUUID=") || cmd.root.starts_with("UUID=") || cmd.root.starts_with("LABEL=") {
+        kmsg_write("Searching for the root device ${cmd.root}...")
+        let found = wait_for_tag(cfg, cmd, cmd.root, "No device matches root=${cmd.root} after ${cfg.media_deadline_secs}s")
+        dev = found.0
+        devs = found.1
+    } else if cmd.root.starts_with("/dev/") {
+        let deadline = BootSys.rb_now_ms() + cfg.media_deadline_secs * 1000u64
+        let backoff = 10u32
+        while !is_block_device(cmd.root) {
+            if BootSys.rb_now_ms() >= deadline {
+                return init_fail(cfg, cmd, "${cmd.root} does not appear after ${cfg.media_deadline_secs}s")
+            }
+            BootSys.rb_sleep_ms(backoff)
+            let next = backoff * 2u32
+            backoff = if next > 50u32 { 50u32 } else { next }
+        }
+        dev = cmd.root.clone()
+        devs = scan_block_devices(false)
+    } else {
+        return init_fail(cfg, cmd, "unsupported root=${cmd.root} (PARTUUID=, UUID=, LABEL= or /dev/...)")
+    }
+    kmsg_write("Root device: $dev")
+
+    let root_info: Option<FsProbe> = .None
+    for d in devs {
+        if d.path == dev && d.fstype is .Some(_) {
+            root_info = .Some(FsProbe { fstype: d.fstype.clone(), uuid: d.uuid.clone(), label: d.label.clone(), ext4_clean: d.ext4_clean })
+            break
+        }
+    }
+    let ri = root_info ?? probe_fs(dev)
+    if ri.fstype is .Some("crypto_LUKS") {
+        let pu: Option<str> = .None
+        for d in devs {
+            if d.path == dev { pu = d.partuuid.clone(); break }
+        }
+        let pu_str = ascii_lower((match pu { .Some(p) => p, .None => blkid_value_init(dev, "PARTUUID") ?? "" }))
+        let name = "luks-$pu_str"
+        if open_luks_prompt(cfg, dev, name, "The root partition", layout) is .Err(not_given) {
+            if not_given {
+                say_con("ERROR: The root partition was not unlocked: restarting. From the live medium, 'cryptsetup open $dev root' accepts the passphrase or the recovery key.")
+                return stop_here(true)
+            }
+            return init_fail(cfg, cmd, "The root partition could not be unlocked. Reboot to try again; from the live medium, 'cryptsetup open $dev root' accepts the passphrase or the recovery key.")
+        }
+        dev = "/dev/mapper/$name"
+        devs = scan_block_devices(false)
+        ri = probe_fs(dev)
+    }
+    if cmd.root_fstype.is_empty() {
+        cmd.root_fstype = ri.fstype ?? ""
+    }
+    let root_clean = ri.ext4_clean
+    if cmd.immutable && !set_blk_ro(dev, false) {
+        return init_fail(cfg, cmd, "Enabling unmounted root filesystem checks failed")
+    }
+    if is_ext_fs(cmd.root_fstype) {
+        let rc = check_ext4(dev, root_clean, .None)
+        if rc < 0i32 || rc > 3i32 {
+            return init_fail(cfg, cmd, "fsck of $dev failed (e2fsck exit $rc); the filesystem needs a manual repair")
+        }
+    } else if cmd.root_fstype.is_empty() {
+        return init_fail(cfg, cmd, "cannot tell the filesystem type of $dev")
+    } else {
+        kmsg_write("No fsck for ${cmd.root_fstype}; mounting $dev unchecked.")
+    }
+
+    let root_mounted = repair_modes(cfg, dev, cmd.root_fstype, cmd.root_flags)
+    if cmd.immutable && !set_blk_ro(dev, true) {
+        return init_fail(cfg, cmd, "Locking the booted root device failed")
+    }
+    if !root_mounted {
+        let opts = if cmd.root_flags.is_empty() { "ro".clone() } else { "ro,${cmd.root_flags}" }
+        let pf = parse_mount_flags(opts)
+        let mounted = mount_fs(dev, cfg.newroot, cmd.root_fstype, pf.0 | MS_RDONLY, pf.1) == 0i32
+        if !mounted && root_clean && is_ext_fs(cmd.root_fstype) {
+            if cmd.immutable && !set_blk_ro(dev, false) {
+                return init_fail(cfg, cmd, "Enabling unmounted root filesystem checks failed")
+            }
+            let rc = check_ext4(dev, false, .None)
+            if rc < 0i32 || rc > 3i32 {
+                return init_fail(cfg, cmd, "fsck of $dev failed (e2fsck exit $rc); the filesystem needs a manual repair")
+            }
+            if cmd.immutable && !set_blk_ro(dev, true) {
+                return init_fail(cfg, cmd, "Locking the booted root device failed")
+            }
+            mounted = mount_fs(dev, cfg.newroot, cmd.root_fstype, pf.0 | MS_RDONLY, pf.1) == 0i32
+        }
+        if !mounted {
+            return init_fail(cfg, cmd, "Mounting $dev (${cmd.root_fstype}) at ${cfg.newroot} failed")
+        }
+    }
+
+    if cmd.immutable {
+        let marker_path = "${cfg.newroot}/${cfg.immutable_config}"
+        let marker = std.sys.Fs.read_text(marker_path) catch { _ => {
+            return init_fail(cfg, cmd, "The A/B root has no slot marker")
+        } }
+        let lines = split_lines(marker)
+        let first_line = if lines.is_empty() { "" } else { lines[0] }
+        let parts = split_ws(first_line)
+        let slot = if parts.len() > 0u64 { parts[0] } else { "" }
+        let state = if parts.len() > 1u64 { parts[1] } else { "" }
+        let other = if parts.len() > 2u64 { parts[2] } else { "" }
+        if slot != "A" && slot != "B" {
+            return init_fail(cfg, cmd, "Invalid slot in the slot marker")
+        }
+        let state_uuid = strip_prefix(state, "PARTUUID=") ?? ""
+        let su_ok = !state_uuid.is_empty()
+        for i in 0..state_uuid.len() {
+            let b = state_uuid.byte(i)
+            if !is_ascii_hexdigit(b) && b != 45u8 { su_ok = false; break }
+        }
+        if !su_ok { return init_fail(cfg, cmd, "Invalid /var partition") }
+        if parts.len() > 3u64 { return init_fail(cfg, cmd, "Invalid slot marker") }
+
+        let state_dev = ""
+        if find_device_native(cfg, cmd, state, devs, true) is .Some(found) {
+            state_dev = found
+        } else {
+            let wf = wait_for_tag(cfg, cmd, state, "The /var partition $state did not appear")
+            state_dev = wf.0
+            devs = wf.1
+        }
+        if canonical_dev(state_dev) == canonical_dev(dev) {
+            return init_fail(cfg, cmd, "The locked root and the writable /var are the same partition")
+        }
+        let disk_key = "${cfg.newroot}/usr/lib/recab/disk.key"
+        let si = probe_fs(state_dev)
+        if si.fstype is .Some("crypto_LUKS") {
+            let pu: Option<str> = .None
+            for d in devs {
+                if d.path == state_dev { pu = d.partuuid.clone(); break }
+            }
+            let pu_str = ascii_lower((match pu { .Some(p) => p, .None => blkid_value_init(state_dev, "PARTUUID") ?? "" }))
+            let sname = "luks-$pu_str"
+            if !open_luks_key(state_dev, sname, disk_key) {
+                say_con("The /var partition does not accept this root's disk key; type the passphrase.")
+                if open_luks_prompt(cfg, state_dev, sname, "The /var partition", layout) is .Err(not_given) {
+                    if not_given {
+                        say_con("ERROR: The /var partition was not unlocked: restarting. From the live medium, 'cryptsetup open $state_dev var' accepts the passphrase or the recovery key.")
+                        return stop_here(true)
+                    }
+                    return init_fail(cfg, cmd, "The /var partition could not be unlocked. Reboot to try again; from the live medium, 'cryptsetup open $state_dev var' accepts the passphrase or the recovery key.")
+                }
+            }
+            state_dev = "/dev/mapper/$sname"
+            si = probe_fs(state_dev)
+        }
+        if !(si.fstype is .Some("ext4")) {
+            return init_fail(cfg, cmd, "The /var partition is not ext4")
+        }
+        let s_rc = check_ext4(state_dev, si.ext4_clean, .None)
+        if s_rc < 0i32 || s_rc > 3i32 {
+            return init_fail(cfg, cmd, "The /var partition needs a manual filesystem repair")
+        }
+        let var_dst = "${cfg.newroot}/var"
+        let var_mounted = mount_fs(state_dev, var_dst, "ext4", 0u64, "") == 0i32
+        if !var_mounted && si.ext4_clean {
+            let rc2 = run_e2fsck(state_dev, .None)
+            if rc2 >= 0i32 && rc2 <= 3i32 {
+                var_mounted = mount_fs(state_dev, var_dst, "ext4", 0u64, "") == 0i32
+            }
+        }
+        if !var_mounted { return init_fail(cfg, cmd, "Mounting the writable /var failed") }
+
+        let roothome = path_join(var_dst, "roothome")
+        if !path_is_dir(roothome) {
+            let staging = path_join(var_dst, ".recab-roothome")
+            if l_exists(staging) && remove_dir_all(staging) is .Err(_) {
+                return init_fail(cfg, cmd, "Clearing an interrupted root-home copy failed")
+            }
+            if copy_all(path_join(cfg.newroot, "root"), staging) is .Err(_) {
+                return init_fail(cfg, cmd, "Preserving root's home failed")
+            }
+            let _ = sync_filesystem(var_dst)
+            let .Some(cs) = cstr_of(staging) else { return init_fail(cfg, cmd, "Publishing root's home failed") }
+            let .Some(cr) = cstr_of(roothome) else { return init_fail(cfg, cmd, "Publishing root's home failed") }
+            if BootSys.rb_rename(cs, cr) != 0i32 {
+                return init_fail(cfg, cmd, "Publishing root's home failed")
+            }
+        }
+        let var_home = "$var_dst/home"
+        std.sys.Fs.make_dir_all(var_home) catch { _ => {
+            return init_fail(cfg, cmd, "Preparing shared homes failed")
+        } }
+        let new_home = "${cfg.newroot}/home"
+        if !is_symlink(new_home) && mount_fs(var_home, new_home, "", MS_BIND, "") != 0i32 {
+            return init_fail(cfg, cmd, "Mounting shared homes failed")
+        }
+        let new_root_home = "${cfg.newroot}/root"
+        if mount_fs(roothome, new_root_home, "", MS_BIND, "") != 0i32 {
+            return init_fail(cfg, cmd, "Mounting root's home failed")
+        }
+        if mount_fs("tmpfs", "${cfg.newroot}/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0i32 {
+            return init_fail(cfg, cmd, "Mounting /run failed")
+        }
+        if mount_fs("tmpfs", "${cfg.newroot}/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") != 0i32 {
+            return init_fail(cfg, cmd, "Mounting /tmp failed")
+        }
+        kmsg_write("Root $slot is locked (read-only); user data uses the writable /var.")
+
+        match settings_mount(cfg, cmd) {
+            .Ok((word, note)) => write_settings_state(cfg, word, note),
+            .Err(reason) => {
+                kmsg_write("WARNING: settings in /etc are locked: $reason. /etc is the root's own, read-only; the stored settings in /${cfg.settings_dir} are not used at this boot.")
+                write_settings_state(cfg, cfg.settings_locked, reason)
+            },
+        }
+
+        // Other root: unlocked read-write at /run/recab/other. Never fatal.
+        let other_uuid = strip_prefix(other, "PARTUUID=") ?? ""
+        let ou_ok = !other_uuid.is_empty()
+        for i in 0..other_uuid.len() {
+            let b = other_uuid.byte(i)
+            if !is_ascii_hexdigit(b) && b != 45u8 { ou_ok = false; break }
+        }
+        let other_dev: Option<str> = if !ou_ok {
+            kmsg_write("WARNING: the slot marker names no valid other root")
+            .None
+        } else {
+            match find_device_native(cfg, cmd, other, devs, false) {
+                .Some(od) => .Some(od),
+                .None => find_device_native(cfg, cmd, other, scan_block_devices(false), false),
+            }
+        }
+        if other_dev is .Some(od) {
+            if canonical_dev(od) == canonical_dev(dev) {
+                kmsg_write("WARNING: the other root is the booted root; not mounting it")
+                other_dev = .None
+            }
+        }
+        let other_clean = false
+        if other_dev is .Some(od) {
+            let info = probe_fs(od)
+            if info.fstype is .Some("crypto_LUKS") {
+                let pu: Option<str> = .None
+                for d in devs {
+                    if d.path == od { pu = d.partuuid.clone(); break }
+                }
+                let pu_str = ascii_lower((match pu { .Some(p) => p, .None => blkid_value_init(od, "PARTUUID") ?? "" }))
+                let oname = "luks-$pu_str"
+                if open_luks_key(od, oname, disk_key) {
+                    let mapped = "/dev/mapper/$oname"
+                    other_clean = probe_fs(mapped).ext4_clean
+                    other_dev = .Some(mapped)
+                } else {
+                    kmsg_write("WARNING: the other root $od does not accept this root's disk key; not mounting it")
+                    other_dev = .None
+                }
+            } else {
+                other_clean = info.ext4_clean
+            }
+        }
+        if other_dev is .Some(od) {
+            if !set_blk_ro(od, false) {
+                kmsg_write("WARNING: making the other root $od writable failed")
+            }
+            let rc = check_ext4(od, other_clean, .Some(cfg.other_fsck_secs))
+            if rc == 124i32 || rc == 137i32 {
+                kmsg_write("WARNING: checking the other root $od took over ${cfg.other_fsck_secs}s; not mounting it")
+            } else if rc < 0i32 || rc > 3i32 {
+                kmsg_write("WARNING: the other root $od needs a filesystem repair (e2fsck exit $rc); not mounting it")
+            } else {
+                let other_mnt = "${cfg.newroot}/run/recab/other"
+                let flags = MS_NOSUID | MS_NODEV
+                let dir_ok = true
+                std.sys.Fs.make_dir_all(other_mnt) catch { _ => { dir_ok = false } }
+                let m_ok = dir_ok && mount_fs(od, other_mnt, "ext4", flags, "") == 0i32
+                if dir_ok && !m_ok && other_clean {
+                    let rc2 = run_e2fsck(od, .Some(cfg.other_fsck_secs))
+                    if rc2 >= 0i32 && rc2 <= 3i32 {
+                        m_ok = mount_fs(od, other_mnt, "ext4", flags, "") == 0i32
+                    }
+                }
+                if m_ok {
+                    kmsg_write("The other root $od is unlocked at /run/recab/other.")
+                } else {
+                    kmsg_write("WARNING: mounting the other root $od failed")
+                }
+            }
+        } else if !other.is_empty() {
+            kmsg_write("WARNING: the other root $other was not found; not mounting it")
+        }
+    }
+
+    if !init_resolves(cfg.newroot, cfg.switch_root_init) {
+        return init_fail(cfg, cmd, "${cfg.switch_root_init} in the root filesystem does not resolve to an executable")
+    }
+    let subs: Vec<str> = ["dev", "proc", "sys"]
+    for sub in subs {
+        if mount_fs("/$sub", "${cfg.newroot}/$sub", "", MS_MOVE, "") != 0i32 {
+            return init_fail(cfg, cmd, "Moving /$sub into the root failed")
+        }
+    }
+    kmsg_write("Switching root...")
+    let sw_rc = native_switch_root(cfg.newroot, cfg.switch_root_init)
+    init_fail(cfg, cmd, "switch_root failed: ${errno_text(-sw_rc)}")
+}
+
+pub fn run_init_boot_main() -> u8 needs { BootSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.mem.Arena } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "--version" {
+        println_out("init-boot $VERSION")
+        return 0u8
+    }
+    if BootSys.rb_getpid() != 1i32 {
+        eprintln_err("init-boot: starts an installed system as process 1 of its initramfs; it does nothing on a running one")
+        return 2u8
+    }
+    boot_pid1()
+}

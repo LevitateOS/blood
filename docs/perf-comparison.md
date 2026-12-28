@@ -1,6 +1,6 @@
 # Blood OS: Tool Rewrites & Rust vs Blood Performance Comparison
 
-Rewrite of 7 standalone tool packages (10 binaries total) from `tools/` in **Blood `v0.0.25`** (this repository) with full CLI, protocol, cryptographic, and exit-code parity against the existing Rust release builds (`target/release/`), followed by end-to-end parity verification and performance benchmarking.
+Rewrite of 11 standalone tool packages (17 binaries total) from `tools/` in **Blood `v0.0.25`** (this repository) with full CLI, protocol, cryptographic, and exit-code parity against the existing Rust release builds (`target/release/`), followed by end-to-end parity verification and performance benchmarking.
 
 > **Important caveat (Blood v0.0.25 pre-alpha):** Blood's maintainers mark the compiler as early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These Blood binaries (compiled to `.artifacts/blood/`) are for evaluation and benchmarking only — they do not replace the Rust tools shipped in LevitateOS/EmberOS/AcornOS releases.
 >
@@ -17,8 +17,12 @@ Rewrite of 7 standalone tool packages (10 binaries total) from `tools/` in **Blo
 | `iso` ← `reciso` (+ `recuki`) | `tools/reciso/src/*` + `tools/recuki/src/lib.rs` | `iso/` | 1,166 → ~1,070 | Multi-UKI UEFI ISO builder (parallel `ukify` via `std.sys.spawn_io`, PE section reader, `systemd-sbsign`/`sbsign` signer, FAT16 `efiboot.img` via `mkfs.fat`/`mmd`/`mcopy`, `xorriso`, `.sha512`) |
 | `agent` ← `recagent` (4 binaries) | `tools/recagent/src/*.rs` (27 files) | `agent/` (`*.blood` + `sys_shim.c`) | 6,803 → 6,847 + 880 C shim | AI mark launcher, PAM check helper, mark starter, rule watcher (`poll` + `fork`), systemd/OpenRC/container service runner, PTY relay, Landlock v6 / seccomp BPF / cgroup BPF loopback walls (`sys_shim.c` mirrors Rust's `libc` crate) |
 | `firewall` ← `recfirewall` | `tools/recfirewall/src/*.rs` + `src/firewalld/*.rs` | `firewall/` (`*.blood` + `sys_shim.c`) | 7,383 → 7,530 + 752 C shim | nftables firewall manager (`state`, `change`, `check`, `load`, `hold`), line-aware TOML parser, netlink table lock & `v6only` dump, socket inspection, `unshare` nft validation, firewalld XML/zone/policy/service migration (264 known services, 12 stock zones) |
+| `init` ← `recinit` | `tools/recinit/src/**` | `init/` (`*.blood` + `sys_shim.c`) | 3,211 → 4,501* + 146 C shim | Rootless initramfs builder (`build-tiny`, `build-install`), newc CPIO, pure Blood `std.compress.{gzip,zstd}` + `std.crypto.Sha256`, ELF dep collector, microcode concatenation (*includes 1,280 LOC verbatim embedded init templates) |
+| `part` ← `recpart` | `tools/recpart/src/*.rs` | `part/` (`*.blood` + `sys_shim.c`) | 6,554 → 7,784 + 669 C shim | Disk inspection, layout planning (`--mode ab` / `--layout`), LUKS/argon2id + parallel `mkfs` via non-blocking `poll()` pool (`list-disks`, `inspect`, `plan`, `apply`) |
+| `boot` ← `recboot` (2 bins) | `tools/recboot/src/**` (excl. `rec_power.rs`) | `boot/` (`*.blood` + `sys_shim.c`) | 4,532 → 5,028 + 789 C shim | ESP/systemd-boot manager (`status`, `refresh`), PE `.sdmagic`, efivarfs/Secure Boot, plus PID 1 `init-boot` with multi-console LUKS prompt & native `switch_root` |
+| `strap` ← `recstrap` (3 bins) | `tools/recstrap/src/**` (excl. `recfstab.rs`) | `strap/` (`*.blood` + `sys_shim.c`) | 6,483 → 7,193 + 1,424 C shim | EROFS rootfs extractor (8-worker pthread pool), bind-mounted `chroot`, and system configurator (`setup`: `inspect`, `plan`, `apply`, `x11-keyboard`) with durable `apply.json` progress |
 
-Total: **~18,260 lines** of Blood + **1,632 lines** of thin Linux syscall C shims (`agent/sys_shim.c` 880 + `firewall/sys_shim.c` 752).
+Total: **~42,766 lines** of Blood + **4,660 lines** of thin Linux syscall C shims.
 
 > **Note on naming:** All `rec*` prefixes have been removed from the Blood rewrites (`power`, `guest`, `fstab`, `iso`, `agent`, `agent-launcher`, `agent-start`, `agent-check`, `firewall`, including runtime paths `/run/agent`, `/var/lib/agent`, `/etc/firewall.toml`, env vars `FIREWALL_*`/`AGENT_WINDOW`, unit names, nftables table `firewall`, and wire magic `agentv01`). External LevitateOS tools not yet rewritten (`recab`, `recmcp`, `recstrap`, `Recipe`) and firewalld's stock `"recweb"` catalog entry retain their existing names.
 
@@ -33,7 +37,7 @@ Total: **~18,260 lines** of Blood + **1,632 lines** of thin Linux syscall C shim
 
 ## 3. Parity Verification
 
-**142 / 142 automated parity checks passed, 0 failed:**
+**178 / 178 automated parity checks passed, 0 failed:**
 
 - `rec-power` (12/12): `--version`, `--help`, no action, `-fnp`, `-z`, `-d abc`, `-d5`, symlinked `poweroff --help`, `shutdown --help`, `shutdown -r +5 bye`, `shutdown 12:00`, `shutdown -c` — byte-for-byte identical stdout, stderr, and exit codes.
 - `recguest` (6/6): `--version`, `--help`, `--bogus`, `--port`, missing default port, plus 8-frame QMP Unix socket session (`0xFF` input flush, `guest-ping`, `guest-sync`, `guest-sync-delimited` leading `0xFF`, `guest-info`, `guest-shutdown --dry-run-shutdown`, unknown mode, `guest-exec` refusal, invalid JSON, missing `execute`).
@@ -42,6 +46,11 @@ Total: **~18,260 lines** of Blood + **1,632 lines** of thin Linux syscall C shim
 - `reciso` (5/5): `--version`, full end-to-end 2-UKI UEFI ISO build against `.artifacts/kernel/acorn/current-bundle/staging/boot/vmlinuz` and `/usr/lib/systemd/boot/efi/{systemd-bootx64.efi,linuxx64.efi.stub}` — identical `xorriso -find` tree (21 entries), byte-identical `loader.conf` and `entries/*.conf`, valid `.sha512` matching ISO digest, and `--no-checksum` removing stale `.sha512`.
 - `recagent` (36/36): `--version` on all 4 binaries, `--help` / `run --help` / `rules --help` / bogus command, `recagent-check` (`auth`, `session`, `opened`, `closed`, missing/bogus arg), `recagent-start` (`--find sh`, `--find missing`, invalid args, `--ended` for `exited 42` / `killed TERM` / `dumped SEGV`), `recagent list` / `--json` / `--all --json`, `recagent notice` / `--starts`, `recagent rules list` / `--json` / non-root `add` validation (plain & `--json`), `recagent stop --user root`, `recagent resume`, `recagent run` (no arg & no socket), `recagent open` (non-interactive fallback), `recagent-launcher` (invalid args, non-root `--yes`).
 - `recfirewall` (66/66): `--version`, `--help` (`state`, `change`, `check`, `load`), unknown flag / unknown subcommand (plain & `--json`), `state` & `state --json` on shipped, empty, missing, rich (`private`, `anywhere`, `multicast`, CIDR list, port range, `by`, `since`), and 5 invalid configs (syntax, bad port, bad CIDR, multicast-on-tcp, unknown field), `change --preview` & `--preview --json` (`open 8096 private`, `open 22 anywhere` unchanged, `open` range + CIDR list + `--by`, `close 22` SSH warning, `close 6005` `part_of_opening`, `close 9999` unchanged, 7 missing/wrong arg cases, non-root `needs_root`), `check` & `check --json` (`22/tcp`, lan, loopback, `1/tcp`, `6000-6010/tcp`, invalid IP), `load` / `load --json` (`needs_root`), `hold` (`needs_root`).
+- **Wave 1 installer/boot stack (36/36):**
+  - `init` (6/6): `--version`, `--help`, `build-tiny --help`, `build-install --help`, bogus subcommand, plus full rootless `build-tiny` against `.artifacts/tools/busybox-static` producing identical **418-entry** Zstd CPIO archives.
+  - `part` (7/7): `--version`, `--help`, `list-disks --json` (exact match across all 17 host block devices), `inspect`/`plan`/`apply` missing-disk `--json` error schemas, bogus subcommand.
+  - `boot` + `init-boot` (9/9): `boot` (`--version`, `--help`, `status`, `status --json`, `refresh --json`, bogus), `init-boot` (`--version`, `--help`, non-PID-1 refusal).
+  - `strap` + `chroot` + `setup` (14/14): `--version`, `--help`, `strap` missing/`/etc/passwd` `--check` (plain & `--json`), `chroot` missing arg, `setup` `inspect`/`plan`/`apply` missing & `/etc/passwd` `--json` error schemas.
 
 ## 4. Binary Sizes
 
@@ -56,9 +65,16 @@ Total: **~18,260 lines** of Blood + **1,632 lines** of thin Linux syscall C shim
 | `recagent-launcher` | 1,330.3 KiB | 1,203.2 KiB | 1,202.9 KiB | **-9.6%** |
 | `recagent-start` | 432.8 KiB | 403.2 KiB | 402.9 KiB | **-6.9%** |
 | `recagent-check` | 615.6 KiB | 703.2 KiB | 702.9 KiB | +14.2% |
-| `recfirewall` | 2,117.3 KiB | 1,295.2 KiB | 1,294.9 KiB | **-38.8%** |
+| `firewall` | 2,117.3 KiB | 1,295.2 KiB | 1,294.9 KiB | **-38.8%** |
+| `init` | 2,170.7 KiB | 1,291.2 KiB | 1,290.9 KiB | **-40.5%** |
+| `part` | 1,702.1 KiB | 1,027.2 KiB | 1,026.9 KiB | **-39.7%** |
+| `boot` | 986.3 KiB | 595.2 KiB | 594.9 KiB | **-39.7%** |
+| `init-boot` | 543.3 KiB | 539.2 KiB | 538.9 KiB | **-0.8%** |
+| `strap` | 927.2 KiB | 463.2 KiB | 462.9 KiB | **-50.1%** |
+| `chroot` | 768.5 KiB | 363.2 KiB | 362.9 KiB | **-52.8%** |
+| `setup` | 1,573.9 KiB | 927.2 KiB | 926.9 KiB | **-41.1%** |
 
-Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Dropping `std.tasks.PoolTasks` in `reciso` (switching to `std.sys.spawn_io`) shrank `reciso` by another 40 KiB (835.1 → 795.1 KiB). On `levitate-release-key`, `recfstab`, `reciso`, `recagent-launcher`, `recagent-start`, and `recfirewall`, Blood is **7%–39% smaller** than Rust LTO+stripped.
+Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Dropping `std.tasks.PoolTasks` in `reciso` (switching to `std.sys.spawn_io`) shrank `reciso` by another 40 KiB (835.1 → 795.1 KiB). Across **all 7 Wave 1 binaries**, Blood totals **5,204.3 KiB** vs Rust LTO+stripped **8,672.0 KiB** (**-40.0% smaller**, up to **-52.8%** on `chroot`).
 
 ## 5. Build Times & Cold CLI Startup
 
@@ -72,12 +88,14 @@ Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Droppin
 | `recfstab` | 13.09 s |
 | `reciso` (post-fix `spawn_io`) | 7.2 s |
 | `recagent` (all 4 binaries, `--release`) | ~127 s |
-| `recfirewall` (`--release`, full clean build) | 26 s |
+| `firewall` (`--release`, full clean build) | 26 s |
+| **Wave 1 (`init`, `part`, `boot`, `init-boot`, `strap`, `chroot`, `setup`)** | **24 s** (7+4+3+3+2+2+3 s) |
 | **First 5 Rust baselines (`cargo build --release`)** | **52.42 s** |
 | **Rust `recagent` (all 4 binaries, `--release`)** | **22.60 s** |
 | **Rust `recfirewall` (`cargo build --release -p recfirewall`)** | **44.01 s** |
+| **Rust Wave 1 (`cargo build --release -p recinit -p recpart -p recboot -p recstrap`)** | **38.61 s** |
 
-Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparable to Rust's single parallel workspace invocation). `recfirewall` built in **26 s** vs Rust's **44.01 s** (~1.7x faster clean compile). Full `blood check` across all 7 packages (including all 29 `recagent/` files and 22 `recfirewall/` files) passes cleanly (`ok: check`).
+Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparable to Rust's single parallel workspace invocation). `firewall` built in **26 s** vs Rust's **44.01 s** (~1.7x faster), and **all 7 Wave 1 binaries built sequentially in 24 s** vs Rust's **38.61 s** (~1.6x faster). Full `blood check` across all 11 packages passes cleanly (`ok: check`).
 
 ### Cold startup (`--version`, 100 runs after 5 warmups)
 
@@ -92,9 +110,16 @@ Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparab
 | `recagent-launcher` | 0.813 ms (0.966 ms) | **0.732 ms** (0.828 ms) |
 | `recagent-start` | 0.777 ms (0.962 ms) | **0.683 ms** (0.839 ms) |
 | `recagent-check` | 0.804 ms (1.034 ms) | **0.713 ms** (0.875 ms) |
-| `recfirewall` | 1.862 ms (2.926 ms) | **1.785 ms** (2.909 ms) |
+| `firewall` | 1.862 ms (2.926 ms) | **1.785 ms** (2.909 ms) |
+| `init` | 0.902 ms (1.122 ms) | **0.737 ms** (0.903 ms) |
+| `part` | 0.951 ms (1.145 ms) | **0.704 ms** (0.813 ms) |
+| `boot` | 0.816 ms (1.035 ms) | **0.665 ms** (0.818 ms) |
+| `init-boot` | **0.652 ms** (0.761 ms) | 0.670 ms (0.849 ms) |
+| `strap` | 0.857 ms (1.061 ms) | **0.682 ms** (0.831 ms) |
+| `chroot` | 0.795 ms (1.055 ms) | **0.683 ms** (0.850 ms) |
+| `setup` | 0.921 ms (1.179 ms) | **0.705 ms** (0.916 ms) |
 
-Startup latency is tied or slightly favors Blood (faster by ~0.07–0.13 ms across all 6 newly measured binaries).
+Startup latency favors Blood on 6 of 7 Wave 1 binaries (up to **1.35x faster** on `part`: `0.704 ms` vs `0.951 ms`).
 
 ## 6. Real Workload Benchmarks
 
@@ -119,6 +144,10 @@ Startup latency is tied or slightly favors Blood (faster by ~0.07–0.13 ms acro
 | `recfirewall state --json` shipped (50x, median) | 40.239 ms (p95 43.265 ms) | **38.053 ms** (p95 41.820 ms) | Blood **1.06x faster** |
 | `recfirewall change --preview --json` 100 openings (50x, median) | 40.810 ms (p95 43.339 ms) | **38.679 ms** (p95 43.766 ms) | Blood **1.06x faster** |
 | `recfirewall check 8096/tcp --from 192.168.1.20 --json` (50x, median) | 39.515 ms (p95 42.592 ms) | **37.941 ms** (p95 42.768 ms) | Blood **1.04x faster** |
+| `init build-tiny` (real `busybox-static`, Zstd CPIO, 30x) | **40.130 ms** (p95 48.401 ms) | 42.339 ms (p95 56.140 ms) | Rust **1.05x faster** |
+| `part list-disks --json` (17 disks, 50x) | **104.545 ms** (p95 111.203 ms) | 110.547 ms (p95 119.474 ms) | Rust **1.06x faster** |
+| `boot status` (50x) | **3.937 ms** (p95 4.636 ms) | 4.470 ms (p95 4.824 ms) | Rust **1.14x faster** |
+| `setup inspect --root <missing> --json` (50x) | 0.950 ms (p95 1.122 ms) | **0.772 ms** (p95 1.044 ms) | Blood **1.23x faster** |
 
 *\*`os.wait4()` `ru_maxrss` measured via Python `os.fork()` + `os.execvp()` (because `/usr/bin/time` is not installed). On Linux, `ru_maxrss` after `fork()` inherits the parent Python process's RSS (`~13–15 MiB`), so only larger workload RSS figures (`reciso` ~110 MiB, `release-key` 64 MiB ~68 MiB, `recfstab` ~16.8 MiB) and `recguest`'s `/proc/<pid>/status` `VmHWM` (`1,968` vs `1,876 KiB`) reflect the child binary's true peak RSS.*
 *†Measured while other heavy builds (`levitate-gate-r`, `ginux-runtime`, load average 11–18) were running on the host.*

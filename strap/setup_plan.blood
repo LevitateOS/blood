@@ -1,0 +1,884 @@
+/// Build the ordered setup plan from a validated request and target.
+/// Ported from tools/recstrap/src/bin/recsetup/plan.rs.
+namespace strap
+
+pub const PLAN_SCHEMA_VERSION: u64 = 2u64
+pub const SETUP_PROGRAM: str = "/usr/libexec/recipe-system-setup"
+const EFFECTS_DUE: str = "usr/lib/recipe/effects-due"
+const MIN_ROOT_SCRATCH_BYTES: u64 = 5u64 * 1024u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq)
+pub enum Section {
+    Software,
+    Timezone,
+    Locale,
+    Formats,
+    Keymap,
+    Hostname,
+    Users,
+    Passwords,
+    Autologin,
+    Guest,
+    Boot,
+    MachineId,
+    Services,
+}
+
+pub fn Section.as_str(s: Section) -> str {
+    match s {
+        .Software => "software",
+        .Timezone => "timezone",
+        .Locale => "locale",
+        .Formats => "formats",
+        .Keymap => "keymap",
+        .Hostname => "hostname",
+        .Users => "users",
+        .Passwords => "passwords",
+        .Autologin => "autologin",
+        .Guest => "guest",
+        .Boot => "boot",
+        .MachineId => "machine_id",
+        .Services => "services",
+    }
+}
+
+pub enum StepAction {
+    Chroot { argv: Vec<str>, passwords: bool },
+    Host { argv: Vec<str> },
+    HostScratch { argv: Vec<str>, env: Vec<(str, str)>, scratch: str },
+    FetchParts { argv: Vec<str>, env: Vec<(str, str)> },
+}
+
+pub struct Step {
+    index: u64,
+    section: Section,
+    description: str,
+    command: str,
+    action: StepAction,
+}
+
+pub fn Step.to_json_fields(s: Step) -> Vec<(str, JVal)> {
+    [
+        ("index", .Num("${s.index}")),
+        ("section", .Str(s.section.as_str())),
+        ("description", .Str(s.description.clone())),
+        ("command", .Str(s.command.clone())),
+    ]
+}
+
+pub struct BootCheck {
+    roots: Vec<PartitionFacts>,
+    problems: Vec<str>,
+    candidates: Vec<PartitionFacts>,
+    passed: bool,
+    erase: bool,
+}
+
+pub fn BootCheck.to_json_val(bc: BootCheck) -> JVal {
+    let rs: Vec<JVal> = []
+    for r in bc.roots { rs.push(r.to_json_val()) }
+    let ps: Vec<JVal> = []
+    for p in bc.problems { ps.push(.Str(p.clone())) }
+    let cs: Vec<JVal> = []
+    for c in bc.candidates { cs.push(c.to_json_val()) }
+    .Obj([
+        ("roots", .Arr(move rs)),
+        ("problems", .Arr(move ps)),
+        ("candidates", .Arr(move cs)),
+        ("passed", .Bool(bc.passed)),
+        ("erase", .Bool(bc.erase)),
+    ])
+}
+
+pub struct Plan {
+    target: TargetInfo,
+    request: SetupRequest,
+    steps: Vec<Step>,
+    warnings: Vec<str>,
+    notes: Vec<str>,
+    password_users: Vec<str>,
+    boot_check: Option<BootCheck>,
+    progress_err: Option<StrapErr>,
+    root: Root,
+}
+
+pub fn Plan.to_json(p: Plan) -> str {
+    let steps_arr: Vec<JVal> = []
+    for s in p.steps { steps_arr.push(.Obj(s.to_json_fields())) }
+    let warns_arr: Vec<JVal> = []
+    for w in p.warnings { warns_arr.push(.Str(w.clone())) }
+    let notes_arr: Vec<JVal> = []
+    for n in p.notes { notes_arr.push(.Str(n.clone())) }
+    let pw_arr: Vec<JVal> = []
+    for u in p.password_users { pw_arr.push(.Str(u.clone())) }
+    let fields: Vec<(str, JVal)> = [
+        ("schema_version", .Num("$PLAN_SCHEMA_VERSION")),
+        ("target", p.target.to_json_val()),
+        ("request", p.request.to_json_val()),
+        ("steps", .Arr(move steps_arr)),
+        ("warnings", .Arr(move warns_arr)),
+        ("notes", .Arr(move notes_arr)),
+        ("password_users", .Arr(move pw_arr)),
+    ]
+    if p.boot_check is .Some(bc) {
+        fields.push(("boot_check", bc.to_json_val()))
+    }
+    if p.progress_err is .Some(pe) {
+        fields.push(("progress", format_error_payload_json_obj(pe)))
+    }
+    json_pretty(jval_to_compact(.Obj(move fields)))
+}
+
+pub fn shell_quote(word: str) -> str {
+    let plain = !word.is_empty()
+    if plain {
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            let ok = is_ascii_alnum(b)
+                || b == 95u8 || b == 64u8 || b == 37u8 || b == 43u8
+                || b == 61u8 || b == 58u8 || b == 44u8 || b == 46u8
+                || b == 47u8 || b == 45u8
+            if !ok { plain = false; break }
+        }
+    }
+    if plain {
+        word.clone()
+    } else {
+        "'${replace_all(word, "'", "'\"'\"'")}'"
+    }
+}
+
+fn shell_line(argv: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for w in argv { parts.push(shell_quote(w)) }
+    std.text.join(parts, " ")
+}
+
+fn env_prefix(env: Vec<(str, str)>) -> str {
+    let out = ""
+    for pair in env {
+        out = "$out${pair.0}=${shell_quote(pair.1)} "
+    }
+    out
+}
+
+fn push_step(steps: Vec<Step>, root: Root, section: Section, description: str, action: StepAction) -> Vec<Step> {
+    let command = match action {
+        .Chroot { argv, .. } => "chroot ${shell_quote(root.path)} -- ${shell_line(argv)}",
+        .Host { argv } => shell_line(argv),
+        .HostScratch { argv, env, scratch } => "${env_prefix(env)}${shell_line(argv)}; rm -rf ${shell_quote(scratch)}",
+        .FetchParts { argv, env } => "${env_prefix(env)}${shell_line(argv)}",
+    }
+    let out = steps.clone()
+    let idx = out.len() + 1u64
+    out.push(Step { index: idx, section, description: description.clone(), command, action: action.clone() })
+    out
+}
+
+fn push_setup_step(steps: Vec<Step>, root: Root, section: Section, description: str, args: Vec<str>) -> Vec<Step> {
+    let argv: Vec<str> = [SETUP_PROGRAM]
+    for a in args { argv.push(a.clone()) }
+    push_step(steps, root, section, description, .Chroot { argv, passwords: false })
+}
+
+fn unavailable_err(message: str, fix: str) -> StrapErr {
+    err_new(CODE_CHOICE_UNAVAILABLE, message).fix(fix)
+}
+
+pub fn check_slot_b(a: str, b: str, erase: Option<str>) -> SlotCheck needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let check = slot_b_structure(a, b)
+    if erase is .Some(er) {
+        let er_t = er.trim()
+        match check.slot_b.partuuid {
+            .Some(uuid) => {
+                if eq_ignore_ascii_case(uuid, er_t) { return check }
+                fail err_new(
+                    CODE_BOOT_DEVICE_MISMATCH,
+                    "$ERASE_FLAG '$er_t' is not the PARTUUID of --slot-b '$b' (its PARTUUID is $uuid)",
+                ).fix("copy the PARTUUID from the root B refusal, or leave $ERASE_FLAG out to have root B checked")
+            },
+            .None => {
+                fail err_new(
+                    CODE_BOOT_DEVICE_MISMATCH,
+                    "the PARTUUID of --slot-b '$b' cannot be read, so $ERASE_FLAG cannot be checked against it",
+                ).fix("pass a partition of a GPT disk as --slot-b, and run as root")
+            },
+        }
+    }
+    if check.passed { return check }
+    fail err_new(CODE_BOOT_DEVICE_MISMATCH, "refused: ${slot_refusal_text(check, check.problems)}")
+        .fix("pass the empty root B partition recpart made (listed above) as --slot-b")
+}
+
+fn target_keymap(root: Root, init: InitSystem) -> Option<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let (file, key) = match init {
+        .Systemd => ("etc/vconsole.conf", "KEYMAP"),
+        .Openrc => ("etc/conf.d/loadkeys", "keymap"),
+    }
+    let text_opt = root.read(file) catch { _ => return .None }
+    let .Some(text) = text_opt else { return .None }
+    for line in text.lines() {
+        let lt = line.trim()
+        let .Some(after) = strip_prefix(lt, key) else { continue }
+        let s = 0u64
+        while s < after.len() && (after.byte(s) == 32u8 || after.byte(s) == 9u8 || after.byte(s) == 61u8) {
+            s += 1u64
+        }
+        let val = after[s..after.len()].trim()
+        if val.starts_with("\"") && val.ends_with("\"") && val.len() >= 2u64 {
+            val = val[1..val.len() - 1u64].trim()
+        }
+        if !val.is_empty() {
+            let ok = true
+            for i in 0..val.len() {
+                let b = val.byte(i)
+                if !is_ascii_alnum(b) && b != 45u8 && b != 95u8 && b != 46u8 { ok = false; break }
+            }
+            if ok { return .Some(val.clone()) }
+        }
+    }
+    .None
+}
+
+fn installed_names(root: str) -> Option<Vec<str>> needs { StrapSys, std.mem.Arena } {
+    let out = run_capture(["recipe", "--system", "--root", root.clone(), "installed", "--json"], [], .None, false, false)
+    if !out.success() { return .None }
+    let .Some(val) = jval_parse(out.stdout) else { return .None }
+    let .Some(pkgs_v) = jval_get(val, "packages") else { return .None }
+    let .Some(pkgs) = jval_as_arr(pkgs_v) else { return .None }
+    let names: Vec<str> = []
+    for p in pkgs {
+        if jval_get(p, "name") is .Some(nv) {
+            if jval_as_str(nv) is .Some(ns) {
+                names.push(ns)
+            }
+        }
+    }
+    .Some(names)
+}
+
+fn require_partuuid(device: str) -> str needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let pu_opt = tr_partuuid(device) catch { e => fail err_new(CODE_IDENTIFIER_UNAVAILABLE, e.message) }
+    let .Some(pu) = pu_opt else {
+        fail err_identifier_unavailable(device, "PARTUUID")
+            .fix("pass the root partition of a GPT disk (recpart apply reports it), and run as root")
+    }
+    pu
+}
+
+fn block_dev_num(flag: str, device: str) -> (u32, u32) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let canon = std.sys.Fs.resolve(device) catch { e => fail err_path_unresolvable(device, "${e.kind}") }
+    let (st_opt, rc) = sys_stat(canon)
+    if rc != 0i32 { fail err_path_unresolvable(device, errno_text(rc)) }
+    let .Some(st) = st_opt else { fail err_path_unresolvable(device, "not found") }
+    if !st.is_block_device() {
+        fail invalid_req(
+            "$flag '$device' is not a block device",
+            "pass the partition's device, such as /dev/vda2 (recpart apply reports it)",
+        )
+    }
+    (StrapSys.rs_major(st.rdev), StrapSys.rs_minor(st.rdev))
+}
+
+struct RootMount {
+    root: str,
+    dev_major: u32,
+    dev_minor: u32,
+    has_source_dev: bool,
+    src_major: u32,
+    src_minor: u32,
+    has_backing: bool,
+    back_major: u32,
+    back_minor: u32,
+    source: str,
+}
+
+fn root_mount_of(root: str) -> RootMount needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let table = mount_table()?
+    let found_idx: Option<u64> = .None
+    for i in 0..table.len() {
+        if table[i].mount_point == root { found_idx = .Some(i) }
+    }
+    let .Some(idx) = found_idx else {
+        fail err_new(
+            CODE_NOT_MOUNT_POINT,
+            "'$root' is not a mount point, so the boot devices cannot be checked against the installed system",
+        ).fix("mount the installed system's root partition at --root")
+    }
+    let m = table[idx].clone()
+    let has_sd = false
+    let smaj = 0u32
+    let smin = 0u32
+    if m.dev_major == 0u32 {
+        let (rdev, rrc) = block_rdev(m.source)
+        if rrc == 0i32 {
+            has_sd = true
+            smaj = StrapSys.rs_major(rdev)
+            smin = StrapSys.rs_minor(rdev)
+        } else if rrc != ENOENT && rrc != EINVAL {
+            fail err_new(CODE_PATH_UNRESOLVABLE, errno_text(rrc))
+        }
+    }
+    let has_bk = false
+    let bmaj = 0u32
+    let bmin = 0u32
+    let bp_res = backing_partition(m.source) catch { _ => "" }
+    if !bp_res.is_empty() {
+        let (rdev, rrc) = block_rdev(bp_res)
+        if rrc == 0i32 {
+            has_bk = true
+            bmaj = StrapSys.rs_major(rdev)
+            bmin = StrapSys.rs_minor(rdev)
+        }
+    }
+    RootMount {
+        root: root.clone(),
+        dev_major: m.dev_major, dev_minor: m.dev_minor,
+        has_source_dev: has_sd, src_major: smaj, src_minor: smin,
+        has_backing: has_bk, back_major: bmaj, back_minor: bmin,
+        source: m.source.clone(),
+    }
+}
+
+fn RootMount.holds(rm: RootMount, maj: u32, min: u32) -> bool {
+    if rm.dev_major == maj && rm.dev_minor == min { return true }
+    if rm.has_source_dev && rm.src_major == maj && rm.src_minor == min { return true }
+    if rm.has_backing && rm.back_major == maj && rm.back_minor == min { return true }
+    false
+}
+
+fn RootMount.require(rm: RootMount, flag: str, device: str) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let (maj, min) = block_dev_num(flag, device)?
+    if rm.holds(maj, min) { return }
+    fail err_new(
+        CODE_BOOT_DEVICE_MISMATCH,
+        "$flag '$device' is not the partition mounted at '${rm.root}' (${rm.source})",
+    ).fix("pass the partition mounted at --root as $flag, or mount the installed system's root partition at --root")
+}
+
+fn plan_free_bytes(path: str) -> u64 needs { StrapSys, std.mem.Arena } {
+    let (res, rc) = sys_statvfs(path)
+    if rc != 0i32 { return 0u64 }
+    match res {
+        .Some((avail, _)) => avail,
+        .None => 0u64,
+    }
+}
+
+pub fn build_plan(root: Root, target: TargetInfo, request: SetupRequest) -> Plan needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let steps: Vec<Step> = []
+    let warnings: Vec<str> = []
+    let notes: Vec<str> = []
+    let r = root.path.clone()
+
+    // Homes live in /var/home.
+    steps = push_step(steps, root, .Users, "Create /var/home, where /home points", .Host {
+        argv: ["install", "-d", "-m", "0755", "$r/var/home"],
+    })
+
+    // Software step (default set).
+    let missing_count = 0u64
+    match installed_names(r) {
+        .Some(held) => {
+            for name in target.default_set {
+                if !str_vec_contains(held, name) { missing_count += 1u64 }
+            }
+        },
+        .None => {
+            missing_count = target.default_set.len()
+        },
+    }
+    let effects_due = root.is_file(EFFECTS_DUE)
+    if !target.default_set.is_empty() && missing_count == 0u64 && !effects_due {
+        notes.push("The default software set (${target.default_set.len()} recipes) is already installed in the target; its step is not run again")
+        let leftovers: [str; 3] = [FETCHED_PARTS_DIR, "/.recipe-install", "/var/lib/recipe-install"]
+        for dir in leftovers {
+            if root.is_dir(trim_start_char(dir, 47u8)) {
+                steps = push_step(
+                    steps, root, .Software,
+                    "Remove what an earlier software step left in $r$dir",
+                    .Host { argv: ["rm", "-rf", "--one-file-system", "$r$dir"] },
+                )
+            }
+        }
+    } else if !target.default_set.is_empty() {
+        let recipes = "$DEFAULT_SET_DIR/recipes"
+        let scratch = if !target.desktop && plan_free_bytes(r) >= MIN_ROOT_SCRATCH_BYTES {
+            "$r/.recipe-install"
+        } else {
+            "$r/var/lib/recipe-install"
+        }
+        let parts = "$r$FETCHED_PARTS_DIR"
+        let fetch: Vec<str> = ["recupdate", "fetch-parts"]
+        if request.parts_from is .Some(dir) {
+            fetch.push("--from")
+            fetch.push(dir.clone())
+        }
+        steps = push_step(
+            steps, root, .Software,
+            "Fetch the default software set's package parts (from the network, or the folder given with --parts-from) into the target disk",
+            .FetchParts {
+                argv: fetch,
+                env: [
+                    ("RECUPDATE_CACHE_DIR", "$parts/download"),
+                    ("RECUPDATE_RECIPE_CACHE_DIR", "$parts/cache"),
+                ],
+            },
+        )
+        let r_argv: Vec<str> = [
+            "recipe", "--system", "--root", r.clone(), "--recipes-path", recipes,
+            "--state-dir", "$scratch/state", "--build-dir", "$scratch/build",
+            "--no-persist-state", "install",
+        ]
+        for name in target.default_set { r_argv.push(name.clone()) }
+        steps = push_step(
+            steps, root, .Software,
+            "Install the default software set through Recipe (${target.default_set.len()} recipes), from the fetched package parts, working in $scratch",
+            .HostScratch {
+                argv: r_argv,
+                env: [
+                    ("RECIPE_SCRATCH_DIR", scratch.clone()),
+                    ("RECIPE_CACHE_DIR", "$parts/cache"),
+                    ("RECIPE_GINUX_STATE_ROOT", "$scratch/ginx-state"),
+                    ("RECIPE_GINUX_RUN_ROOT", "$scratch/ginx-run"),
+                    ("GINUX_INSTANCE_HELPER", "/usr/libexec/ginux/ginux-helper"),
+                ],
+                scratch,
+            },
+        )
+        steps = push_step(
+            steps, root, .Software,
+            "Remove the fetched package parts from the target disk",
+            .Host { argv: ["rm", "-rf", "--one-file-system", parts] },
+        )
+    }
+
+    let is_ab = match request.boot {
+        .Some(b) => b.mode is .Ab,
+        .None => false,
+    }
+    let machine_id = request.machine_id || is_ab
+    let personalization = request.timezone is .Some(_)
+        || request.locale is .Some(_)
+        || request.formats is .Some(_)
+        || request.keymap is .Some(_)
+        || request.hostname is .Some(_)
+        || !request.users.is_empty()
+        || machine_id
+        || request.autologin is .Some(_)
+        || request.guest
+        || !request.services.is_empty()
+
+    if personalization && !root.is_file(SETUP_PROGRAM) {
+        fail unavailable_err(
+            "the target lacks Recipe's system setup program",
+            "deploy a complete system produced by its current system recipe",
+        )
+    }
+
+    if request.timezone is .Some(tz) {
+        if !has_timezone(root, tz) {
+            fail unavailable_err("time zone '$tz' is not in the target's zoneinfo", "choose one that `setup inspect --root $r` lists under timezones")
+        }
+        steps = push_setup_step(steps, root, .Timezone, "Set the time zone to $tz", ["timezone", tz.clone()])
+    }
+
+    if request.locale is .Some(_) || request.formats is .Some(_) {
+        let avail_locs = list_locales(root, target.profile.libc)?
+        let check_locs: Vec<str> = []
+        if request.locale is .Some(l) { check_locs.push(l.clone()) }
+        if request.formats is .Some(f) { check_locs.push(f.clone()) }
+        for loc in check_locs {
+            let found = false
+            for c in avail_locs {
+                if c.name == loc { found = true; break }
+            }
+            if found { continue }
+            if !(target.profile.libc is .Musl) || !is_language_locale(loc) {
+                fail unavailable_err("locale '$loc' is not available in the target", "choose one that `setup inspect --root $r` lists under locales")
+            }
+            let warn = "musl has no locale data for $loc: programs translate their own messages, dates and numbers use the C form"
+            if !str_vec_contains(warnings, warn) {
+                warnings.push(warn)
+            }
+        }
+    }
+    if request.locale is .Some(loc) {
+        steps = push_setup_step(steps, root, .Locale, "Set the system locale to $loc", ["locale", loc.clone()])
+    }
+    if request.formats is .Some(fmt) {
+        steps = push_setup_step(steps, root, .Formats, "Write dates, numbers and currency the way of $fmt", ["formats", fmt.clone()])
+    }
+    if request.keymap is .Some(km) {
+        let init = target.profile.init
+        if !has_keymap(root, init, km) {
+            fail unavailable_err("keymap '$km' is not in the target", "choose one that `setup inspect --root $r` lists under keymaps")
+        }
+        let loader = keymap_loader(init)
+        if !root.is_file(loader) {
+            warnings.push("the target has no /$loader, so nothing loads the keymap at boot")
+        }
+        steps = push_setup_step(steps, root, .Keymap, "Set the console keymap to $km", ["keymap", km.clone()])
+        if target.desktop {
+            steps = push_step(
+                steps, root, .Keymap,
+                "Set the desktop's keyboard layout to the one matching $km",
+                .Host { argv: ["setup", "x11-keyboard", "--root", r.clone(), km.clone()] },
+            )
+        }
+    }
+    if request.hostname is .Some(hn) {
+        check_hostname(hn)?
+        steps = push_setup_step(steps, root, .Hostname, "Set the hostname and hosts mapping to $hn", ["hostname", hn.clone()])
+    }
+
+    let password_users: Vec<str> = []
+    if request.root_password { password_users.push("root") }
+    if !request.users.is_empty() {
+        let groups = target_account_names(root, "etc/group")?
+        let existing_users = target_account_names(root, "etc/passwd")?
+        let seen: Vec<str> = []
+        for user in request.users {
+            check_username(user.name)?
+            if str_vec_contains(seen, user.name) {
+                fail invalid_req("user '${user.name}' is listed twice", "list each user once")
+            }
+            seen.push(user.name.clone())
+            let shell = match user.shell {
+                .Some(sh) => sh.clone(),
+                .None => target.default_shell.clone(),
+            }
+            if !shell.starts_with("/") || !root.is_file(shell) {
+                fail unavailable_err("shell '$shell' is not in the target", "choose one that `setup inspect --root $r` lists under shells")
+            }
+            let user_groups: Vec<str> = []
+            if user.admin {
+                user_groups.push(target.admin.group.clone())
+                if !root.has_program(target.admin.tool.as_str()) {
+                    warnings.push("the target's profile names ${target.admin.tool.as_str()}, which it does not ship; the admin group cannot become root")
+                } else if !target.admin.rule_present {
+                    fail unavailable_err(
+                        "the target lacks its recipe-owned administrator rule ('${target.admin.tool.admin_rule()}' in ${target.admin.rule_file})",
+                        "fix the system recipe; setup does not supply missing package policy",
+                    )
+                }
+            }
+            for g in user.groups {
+                if !str_vec_contains(user_groups, g) {
+                    user_groups.push(g.clone())
+                }
+            }
+            let session_groups: Vec<str> = []
+            if target.desktop {
+                for sg in DESKTOP_SESSION_GROUPS {
+                    if !str_vec_contains(user_groups, sg) {
+                        session_groups.push(sg.clone())
+                    }
+                }
+            }
+            for g in user_groups {
+                if !str_vec_contains(groups, g) {
+                    fail unavailable_err("group '$g' does not exist in the target", "choose one that `setup inspect --root $r` lists under groups")
+                }
+            }
+            if user.password { password_users.push(user.name.clone()) }
+            if str_vec_contains(existing_users, user.name) {
+                warnings.push("user '${user.name}' already exists in the target; it is left as it is")
+                continue
+            }
+            let joined_ug = std.text.join(user_groups, ",")
+            let joined_sg = std.text.join(session_groups, ",")
+            let uargs: Vec<str> = ["user", user.name.clone(), shell, joined_ug]
+            if !joined_sg.is_empty() { uargs.push(joined_sg) }
+            steps = push_setup_step(steps, root, .Users, "Create user ${user.name}", uargs)
+        }
+    }
+
+    if !password_users.is_empty() {
+        if !root.has_program("chpasswd") {
+            fail unavailable_err("the target has no chpasswd", "deploy a complete system first")
+        }
+        steps = push_step(
+            steps, root, .Passwords,
+            "Set the password of ${std.text.join(password_users, ", ")} (read from stdin)",
+            .Chroot { argv: ["chpasswd"], passwords: true },
+        )
+    }
+
+    if request.autologin is .Some(user) {
+        if !target.desktop {
+            fail unavailable_err(
+                "only a system with a desktop logs a user in by itself",
+                "leave --autologin out on the base system, or install from the release medium, which installs the default software set",
+            )
+        }
+        let created = false
+        for u in request.users {
+            if u.name == user { created = true; break }
+        }
+        let exists_user = str_vec_contains(target_account_names(root, "etc/passwd")?, user)
+        if user == "root" || (!created && !exists_user) {
+            fail invalid_req("'$user' is not a user of this system", "name a user the request creates (--user) or one the system has, not root")
+        }
+        if target.default_set.is_empty() && !root.has_program("reclogind") {
+            fail unavailable_err(
+                "the target has no login screen (reclogin), whose automatic login this sets",
+                "install the default software set (recipe --system --root <target> install ...) first",
+            )
+        }
+        let .Some(session_name) = target.profile.desktop.session() else {
+            fail unavailable_err("this system has no desktop session for automatic login", "leave --autologin out on a headless server system")
+        }
+        steps = push_setup_step(
+            steps, root, .Autologin,
+            "Log $user in to the desktop at every boot without asking",
+            ["autologin", user.clone(), session_name],
+        )
+    }
+
+    if request.guest {
+        if !target.desktop {
+            fail unavailable_err(
+                "only a system with a desktop has a login screen that offers a guest session",
+                "leave --guest out on the base system, or install from the release medium, which installs the default software set",
+            )
+        }
+        if target.default_set.is_empty() && !root.has_program("reclogind") {
+            fail unavailable_err(
+                "the target has no login screen (reclogin), whose guest session this turns on",
+                "install the default software set (recipe --system --root <target> install ...) first",
+            )
+        }
+        steps = push_setup_step(
+            steps, root, .Guest,
+            "Offer a guest session without a password on the login screen",
+            ["guest", "on"],
+        )
+    }
+
+    if machine_id {
+        steps = push_setup_step(steps, root, .MachineId, "Initialize this machine's identity", ["machine-id"])
+    }
+
+    if !request.services.is_empty() {
+        let avail_svcs = list_services(root, target.profile.init)?
+        for sname in request.services {
+            let found = false
+            for sv in avail_svcs {
+                if sv.name == sname { found = true; break }
+            }
+            if !found {
+                fail unavailable_err("service '$sname' is not in the target", "choose one that `setup inspect --root $r` lists under services")
+            }
+            steps = push_setup_step(steps, root, .Services, "Start $sname at boot", ["service", sname.clone()])
+        }
+    }
+
+    if is_ab {
+        steps = push_setup_step(steps, root, .MachineId, "Seed enabled SSH host keys before copying either system", ["host-keys"])
+    }
+
+    let boot_check: Option<BootCheck> = .None
+    if request.boot is .Some(boot) {
+        let kernel = match boot.kernel {
+            .Some(k) => k.clone(),
+            .None => "$LIVE_MEDIA_DIR/$KERNEL_ISO_PATH",
+        }
+        let live_initramfs = "$LIVE_MEDIA_DIR/$INITRAMFS_LIVE_ISO_PATH"
+        let initrd_opt: Option<str> = match boot.initrd {
+            .Some(p) => if p.is_empty() { .None } else { .Some(p.clone()) },
+            .None => .Some("$LIVE_MEDIA_DIR/$INITRAMFS_INSTALLED_ISO_PATH"),
+        }
+        if initrd_opt is .Some(initrd) {
+            let c1 = std.sys.Fs.resolve(initrd) catch { _ => initrd.clone() }
+            let c2 = std.sys.Fs.resolve(live_initramfs) catch { _ => live_initramfs.clone() }
+            if c1 == c2 {
+                fail invalid_req(
+                    "'$initrd' is the live medium's initramfs, which looks for the live medium and ignores root=: the installed system would not boot from its disk",
+                    "pass the installed system's initramfs ($LIVE_MEDIA_DIR/$INITRAMFS_INSTALLED_ISO_PATH), or leave --initrd out to use it",
+                )
+            }
+        }
+        if !path_is_file(kernel) {
+            fail err_new(CODE_BOOT_FILE_MISSING, "kernel '$kernel' does not exist")
+                .fix("pass the kernel's path with --kernel")
+        }
+        if initrd_opt is .Some(initrd) {
+            if !path_is_file(initrd) {
+                if boot.initrd is .None {
+                    fail err_new(CODE_BOOT_FILE_MISSING, "this live medium has no installed-system initramfs ('$initrd')")
+                        .fix("boot a live ISO that carries $INITRAMFS_INSTALLED_ISO_PATH, or pass the installed system's initramfs with --initrd")
+                } else {
+                    fail err_new(CODE_BOOT_FILE_MISSING, "initrd '$initrd' does not exist")
+                        .fix("pass the initrd's path with --initrd")
+                }
+            }
+        }
+        if !root.is_dir("boot") {
+            fail err_new(CODE_BOOT_FILE_MISSING, "'${root.display("/boot")}' does not exist")
+                .fix("mount the EFI system partition at the target's /boot")
+        }
+        if !target.boot_is_mountpoint {
+            fail err_new(CODE_NOT_MOUNT_POINT, "'${root.display("/boot")}' is not a mount point; mount the EFI system partition there")
+                .fix("mount the EFI system partition (vfat) at the target's /boot, then plan again")
+        }
+        let esp_warns = check_esp_install(root.resolve("boot")?, boot.esp_type_any)?
+        for w in esp_warns { warnings.push(w.clone()) }
+
+        let argv: Vec<str> = ["recab", "init", "--root", r.clone(), "--mode", boot.mode.as_str()]
+        match boot.mode {
+            .Ab => {
+                if boot.root_device is .Some(_) {
+                    fail invalid_req("root_device is for the mutable layout", "give slot_a and slot_b for --boot ab")
+                }
+                let .Some(a) = boot.slot_a else {
+                    fail invalid_req("the A/B layout needs both slot devices", "pass --slot-a and --slot-b (recpart apply reports them)")
+                }
+                let .Some(b_dev) = boot.slot_b else {
+                    fail invalid_req("the A/B layout needs both slot devices", "pass --slot-a and --slot-b (recpart apply reports them)")
+                }
+                if a == b_dev {
+                    fail invalid_req("root A and root B are the same device", "pass two different partitions")
+                }
+                let mounted = root_mount_of(r)?
+                mounted.require("--slot-a", a)?
+                let (b_maj, b_min) = block_dev_num("--slot-b", b_dev)?
+                if mounted.holds(b_maj, b_min) {
+                    fail err_new(CODE_BOOT_DEVICE_MISMATCH, "--slot-b '$b_dev' is the partition mounted at '$r'; that is root A")
+                        .fix("pass the other slot's partition as --slot-b (recpart apply reports both)")
+                }
+                let check = check_slot_b(a, b_dev, boot.slot_b_erase)?
+                if initrd_opt is .None {
+                    fail invalid_req("an A/B installation boots through its installed initramfs (--initrd)", "leave --no-initrd out")
+                }
+                if (check.slot_a.filesystem is .Some(fs) && fs == "crypto_LUKS") && boot.disk_key is .None {
+                    let fix = match check.slot_a.disk {
+                        .Some(d) => "pass `--disk-key ${disk_key_path(d)}`",
+                        .None => "pass the key_file `recpart apply` reported as --disk-key".clone(),
+                    }
+                    fail invalid_req("root A is encrypted, so recab needs the disk key recpart made", fix)
+                }
+                if boot.slot_b_erase is .Some(_) {
+                    let why = check.problems.clone()
+                    if why.is_empty() { why.push("it passes the root B check") }
+                    warnings.push("$ERASE_FLAG given: recab init erases '$b_dev' (${slot_content_words(check.slot_b)}) and makes it root B; ${std.text.join(why, "; ")}")
+                }
+                boot_check = .Some(BootCheck {
+                    roots: [check.slot_a.clone(), check.slot_b.clone()],
+                    problems: check.problems.clone(),
+                    candidates: check.candidates.clone(),
+                    passed: check.passed,
+                    erase: boot.slot_b_erase is .Some(_),
+                })
+                argv.push("--slot-a")
+                argv.push(a.clone())
+                argv.push("--slot-b")
+                argv.push(b_dev.clone())
+                if boot.slot_b_erase is .Some(uuid) {
+                    argv.push(ERASE_FLAG.clone())
+                    argv.push(ascii_lower(uuid.trim()))
+                }
+                if boot.disk_key is .Some(key) {
+                    argv.push("--disk-key")
+                    argv.push(key.clone())
+                }
+                if path_is_dir(AB_ONLY_TREE) {
+                    steps = push_step(
+                        steps, root, .Boot,
+                        "Copy what only an A/B system gets from the live medium (the recab app's launcher and icon)",
+                        .Host { argv: ["cp", "-a", "$AB_ONLY_TREE/.", "$r/"] },
+                    )
+                }
+                steps = push_step(
+                    steps, root, .Boot,
+                    "Install and enable recab's recab-started service in the A/B system",
+                    .Host { argv: ["recab", "install-unit", "--root", r.clone(), "--init", target.profile.init.as_str()] },
+                )
+            },
+            .Mutable => {
+                if boot.slot_a is .Some(_) || boot.slot_b is .Some(_) {
+                    fail invalid_req("slot devices are for the A/B layout", "give root_device for --boot mutable")
+                }
+                let .Some(device) = boot.root_device else {
+                    fail invalid_req("the mutable layout needs the root partition", "pass --root-device")
+                }
+                if boot.slot_b_erase is .Some(_) {
+                    fail invalid_req("$ERASE_FLAG is for the A/B layout", "leave $ERASE_FLAG out for --boot mutable")
+                }
+                root_mount_of(r)?.require("--root-device", device)?
+                let _ = require_partuuid(device)?
+                boot_check = .Some(BootCheck {
+                    roots: [partition_facts(device)],
+                    problems: [],
+                    candidates: [],
+                    passed: true,
+                    erase: false,
+                })
+                argv.push("--root-device")
+                argv.push(device.clone())
+                if path_is_dir(MUTABLE_ONLY_TREE) {
+                    steps = push_step(
+                        steps, root, .Boot,
+                        "Copy what only a mutable system gets from the live medium (the Updater app's launcher and icon)",
+                        .Host { argv: ["cp", "-a", "$MUTABLE_ONLY_TREE/.", "$r/"] },
+                    )
+                }
+            },
+        }
+        if boot.esp_type_any { argv.push(ESP_TYPE_ANY_FLAG.clone()) }
+        if boot.take_fallback {
+            argv.push(TAKE_FALLBACK_FLAG.clone())
+            warnings.push("$TAKE_FALLBACK_FLAG given: if EFI/BOOT/BOOTX64.EFI on the ESP belongs to another system, recab init moves it aside (renamed, not deleted) and puts this system's loader there")
+        }
+        argv.push("--kernel")
+        argv.push(kernel)
+        if initrd_opt is .Some(initrd) {
+            argv.push("--initrd")
+            argv.push(initrd)
+        }
+        let extra = (boot.options ?? "").trim().clone()
+        let has_audit = false
+        let has_lockdown = false
+        for w in split_ws(extra) {
+            if w == "audit=1" || w == "audit=0" { has_audit = true }
+            if w == "lockdown=integrity" || w == "lockdown=confidentiality" || w == "lockdown=none" {
+                has_lockdown = true
+            }
+        }
+        if !has_audit {
+            extra = if extra.is_empty() { "audit=1".clone() } else { "$extra audit=1" }
+        }
+        if target.profile.desktop is .None && !has_lockdown {
+            extra = if extra.is_empty() { "lockdown=integrity".clone() } else { "$extra lockdown=integrity" }
+        }
+        let km_opt: Option<str> = match request.keymap {
+            .Some(k) => .Some(k.clone()),
+            .None => target_keymap(root, target.profile.init),
+        }
+        if km_opt is .Some(km) {
+            extra = if extra.is_empty() { "recinit.keymap=$km" } else { "$extra recinit.keymap=$km" }
+        }
+        let extra_t = extra.trim()
+        if !extra_t.is_empty() {
+            argv.push("--options")
+            argv.push(extra_t.clone())
+        }
+        let what = match boot.mode {
+            .Ab => "Copy root A to root B, write both boot entries and make root A the boot default",
+            .Mutable => "Install systemd-boot, the kernel and the boot entry",
+        }
+        steps = push_step(steps, root, .Boot, what, .Host { argv })
+    }
+
+    Plan {
+        target: target.clone(),
+        request: request.clone(),
+        steps,
+        warnings,
+        notes,
+        password_users,
+        boot_check,
+        progress_err: .None,
+        root: root.clone(),
+    }
+}

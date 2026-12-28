@@ -1,0 +1,827 @@
+/// What is on a disk now: sfdisk/lsblk/wipefs inspection, free gaps, and resize bounds.
+/// Ported from tools/recpart/src/inspect.rs.
+namespace part
+
+pub const PART_COLUMNS: str = "PATH,TYPE,START,SIZE,PARTN,PARTTYPE,PARTLABEL,PARTUUID,PARTFLAGS,FSTYPE,LABEL,UUID,FSSIZE,FSUSED,MOUNTPOINTS,PTTYPE,PTUUID"
+const GPT_ENTRIES_BYTES: u64 = 16384u64
+
+fn is_table_signature(kind: str) -> bool {
+    kind == "gpt" || kind == "PMBR" || kind == "dos"
+}
+
+struct LsblkPart {
+    path: str,
+    dev_type: str,
+    start: Option<u64>,
+    size: Option<u64>,
+    partn: Option<u32>,
+    parttype: Option<str>,
+    partlabel: Option<str>,
+    partuuid: Option<str>,
+    partflags: Option<str>,
+    fstype: Option<str>,
+    label: Option<str>,
+    uuid: Option<str>,
+    fssize: Option<u64>,
+    fsused: Option<u64>,
+    mountpoints: Vec<str>,
+    pttype: Option<str>,
+    ptuuid: Option<str>,
+}
+
+struct SfdiskPart {
+    node: str,
+    start: u64,
+    size: u64,
+    part_type: str,
+    uuid: Option<str>,
+    name: Option<str>,
+    attrs: Option<str>,
+}
+
+struct SfdiskTable {
+    label: str,
+    id: Option<str>,
+    firstlba: Option<u64>,
+    lastlba: Option<u64>,
+    partitions: Vec<SfdiskPart>,
+}
+
+pub enum ResizeTool {
+    Ext,
+    Ntfs,
+}
+
+fn nonempty_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.clone()) },
+        .None => .None,
+    }
+}
+
+fn opt_u64_or_none(v: Option<JVal>) -> Option<u64> {
+    match v {
+        .Some(x) => jval_as_u64(x),
+        .None => .None,
+    }
+}
+
+fn opt_u32_or_none(v: Option<JVal>) -> Option<u32> {
+    match v {
+        .Some(x) => jval_as_u32(x),
+        .None => .None,
+    }
+}
+
+fn opt_str_val(v: Option<JVal>) -> Option<str> {
+    match v {
+        .Some(x) => jval_as_str(x),
+        .None => .None,
+    }
+}
+
+fn parse_lsblk_parts(stdout: str, device: str) -> Result<Vec<LsblkPart>, PartError> {
+    let root = match jval_parse(stdout) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_new(
+            .InvalidTargetDisk,
+            "inspect",
+            "lsblk JSON output is parseable",
+            "failed to parse lsblk JSON: $e",
+            "Inspect 'lsblk -J -b -l -o $PART_COLUMNS $device' output.",
+        )),
+    }
+    let out: Vec<LsblkPart> = []
+    if jval_get(root, "blockdevices") is .Some(bd) {
+        let .Some(arr) = jval_as_arr(bd) else {
+            return .Err(err_new(
+                .InvalidTargetDisk,
+                "inspect",
+                "lsblk JSON output is parseable",
+                "blockdevices is not an array",
+                "Inspect 'lsblk -J -b -l -o $PART_COLUMNS $device' output.",
+            ))
+        }
+        for item in arr {
+            let path = opt_str_val(jval_get(item.clone(), "path")) ?? ""
+            let dev_type = opt_str_val(jval_get(item.clone(), "type")) ?? ""
+            let mps: Vec<str> = []
+            if jval_get(item.clone(), "mountpoints") is .Some(mpv) {
+                if jval_as_arr(mpv) is .Some(marr) {
+                    for m in marr {
+                        if jval_as_str(m.clone()) is .Some(ms) { mps.push(ms) }
+                    }
+                }
+            }
+            out.push(LsblkPart {
+                path,
+                dev_type,
+                start: opt_u64_or_none(jval_get(item.clone(), "start")),
+                size: opt_u64_or_none(jval_get(item.clone(), "size")),
+                partn: opt_u32_or_none(jval_get(item.clone(), "partn")),
+                parttype: opt_str_val(jval_get(item.clone(), "parttype")),
+                partlabel: opt_str_val(jval_get(item.clone(), "partlabel")),
+                partuuid: opt_str_val(jval_get(item.clone(), "partuuid")),
+                partflags: opt_str_val(jval_get(item.clone(), "partflags")),
+                fstype: opt_str_val(jval_get(item.clone(), "fstype")),
+                label: opt_str_val(jval_get(item.clone(), "label")),
+                uuid: opt_str_val(jval_get(item.clone(), "uuid")),
+                fssize: opt_u64_or_none(jval_get(item.clone(), "fssize")),
+                fsused: opt_u64_or_none(jval_get(item.clone(), "fsused")),
+                mountpoints: mps,
+                pttype: opt_str_val(jval_get(item.clone(), "pttype")),
+                ptuuid: opt_str_val(jval_get(item, "ptuuid")),
+            })
+        }
+    }
+    .Ok(out)
+}
+
+pub fn inspect_disk(path: str) -> Result<InspectResult, PartError> needs { std.sys.Fs, std.sys.Env, PartSys, std.mem.Arena } {
+    let disk = query_disk(path)?
+    let device = disk.target.path.clone()
+    let stdout = lsblk_run(["-J".clone(), "-b".clone(), "-l".clone(), "-o".clone(), PART_COLUMNS.clone(), device.clone()], "describe the disk's partitions")?
+    let listed = parse_lsblk_parts(stdout, device)?
+
+    let whole: Option<LsblkPart> = .None
+    let parts: Vec<LsblkPart> = []
+    for d in listed {
+        if d.path == device { whole = .Some(d.clone()) }
+        if d.dev_type == "part" { parts.push(d.clone()) }
+    }
+
+    let sfdisk = read_sfdisk(device)?
+    let sector = disk.target.logical_sector_bytes.to_u64()
+
+    let table_name: Option<str> = match sfdisk {
+        .Some(t) => .Some(t.label.clone()),
+        .None => match whole {
+            .Some(w) => w.pttype.clone(),
+            .None => .None,
+        },
+    }
+    let table: TableType = match table_name {
+        .Some("gpt") => .Gpt,
+        .Some("dos") => .Mbr,
+        _ => .None,
+    }
+    let raw_id: Option<str> = match sfdisk {
+        .Some(t) => match t.id {
+            .Some(id) => .Some(id.clone()),
+            .None => match whole { .Some(w) => w.ptuuid.clone(), .None => .None },
+        },
+        .None => match whole { .Some(w) => w.ptuuid.clone(), .None => .None },
+    }
+    let table_id: Option<str> = match raw_id {
+        .Some(id) => .Some(ascii_upper(id)),
+        .None => .None,
+    }
+
+    let (default_start, default_end) = new_gpt_usable(disk.target.size_bytes, sector)
+    let usable_start_bytes: u64 = default_start
+    let usable_end_bytes: u64 = default_end
+    match sfdisk {
+        .Some(t) => {
+            usable_start_bytes = match t.firstlba {
+                .Some(lba) => lba * sector,
+                .None => default_start,
+            }
+            let noted_end: Option<u64> = match t.lastlba {
+                .Some(lba) => .Some((lba + 1u64) * sector),
+                .None => .None,
+            }
+            usable_end_bytes = table_end(noted_end, default_end, table)
+        },
+        .None => {
+            if table is .Mbr {
+                usable_start_bytes = MIB
+                usable_end_bytes = disk.target.size_bytes
+            }
+        },
+    }
+
+    let partitions: Vec<PartitionInfo> = []
+    match sfdisk {
+        .Some(t) => {
+            for p in t.partitions {
+                let .Some(number) = trailing_number(p.node) else { continue }
+                let fs_opt: Option<LsblkPart> = .None
+                for lp in parts {
+                    if lp.partn is .Some(n) {
+                        if n == number { fs_opt = .Some(lp.clone()); break }
+                    }
+                }
+                partitions.push(make_partition_info(
+                    disk.clone(),
+                    number,
+                    p.start * sector,
+                    p.size * sector,
+                    p.part_type.clone(),
+                    p.name.clone(),
+                    p.uuid.clone(),
+                    p.attrs.clone(),
+                    fs_opt,
+                ))
+            }
+        },
+        .None => {
+            for lp in parts {
+                let .Some(number) = lp.partn else { continue }
+                let .Some(start_sec) = lp.start else { continue }
+                let .Some(sz) = lp.size else { continue }
+                let attrs: Option<str> = match lp.partflags {
+                    .Some(fl) => gpt_attrs_from_flags(fl),
+                    .None => .None,
+                }
+                partitions.push(make_partition_info(
+                    disk.clone(),
+                    number,
+                    start_sec * 512u64,
+                    sz,
+                    lp.parttype ?? "",
+                    lp.partlabel.clone(),
+                    lp.partuuid.clone(),
+                    attrs,
+                    Option.Some(lp.clone()),
+                ))
+            }
+        },
+    }
+    sort_partitions_by_start(mut partitions)
+
+    let signatures = match read_wipefs(device)? {
+        .Some(sigs) => sigs,
+        .None => lsblk_signature(whole),
+    }
+
+    .Ok(finish_inventory(
+        disk, table, table_id, usable_start_bytes, usable_end_bytes, mut partitions, signatures,
+    ))
+}
+
+fn sort_partitions_by_start(mut ps: Vec<PartitionInfo>) {
+    let n = ps.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if ps[j].start_bytes < ps[i].start_bytes {
+                let tmp = ps[i].clone()
+                ps[i] = ps[j].clone()
+                ps[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn unreadable_tool(tool: str, disk: str, observed: str) -> PartError {
+    err_new(
+        .InvalidTargetDisk,
+        "inspect",
+        "$tool describes $disk",
+        observed,
+        "Run '$tool --json $disk' as root and check its output.",
+    )
+}
+
+fn read_wipefs(disk: str) -> Result<Option<Vec<DiskSignature>>, PartError> needs { PartSys, std.mem.Arena } {
+    let out = run_cmd("wipefs", ["--no-act".clone(), "--json".clone(), disk.clone()], "", true)
+    if out.not_found { return .Ok(.None) }
+    if out.spawn_err is .Some(e) { return .Err(unreadable_tool("wipefs", disk, e)) }
+    if !out.ok { return .Ok(.None) }
+    if is_all_ascii_ws(out.stdout) { return .Ok(.Some([])) }
+    let root = match jval_parse(out.stdout) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(unreadable_tool("wipefs", disk, "unparseable JSON: $e")),
+    }
+    let name = path_file_name(disk) ?? ""
+    let sigs: Vec<DiskSignature> = []
+    if jval_get(root, "signatures") is .Some(sv) {
+        if jval_as_arr(sv) is .Some(arr) {
+            for item in arr {
+                let dev = opt_str_val(jval_get(item.clone(), "device")) ?? ""
+                if dev != disk && dev != name { continue }
+                let kind = opt_str_val(jval_get(item.clone(), "type")) ?? ""
+                if is_table_signature(kind) { continue }
+                let offset_s = opt_str_val(jval_get(item.clone(), "offset")) ?? ""
+                let cleaned = offset_s.trim()
+                let hex_part = match strip_prefix(cleaned, "0x") {
+                    .Some(h) => h,
+                    .None => cleaned.clone(),
+                }
+                let .Some(offset_bytes) = parse_hex_u64(hex_part) else {
+                    return .Err(unreadable_tool("wipefs", disk, "offset '$offset_s': invalid hex"))
+                }
+                sigs.push(DiskSignature {
+                    kind,
+                    offset_bytes,
+                    uuid: nonempty_str(opt_str_val(jval_get(item.clone(), "uuid"))),
+                    label: nonempty_str(opt_str_val(jval_get(item, "label"))),
+                })
+            }
+        }
+    }
+    .Ok(.Some(sigs))
+}
+
+fn lsblk_signature(whole: Option<LsblkPart>) -> Vec<DiskSignature> {
+    let .Some(d) = whole else { return [] }
+    let .Some(kind) = nonempty_str(d.fstype) else { return [] }
+    if is_table_signature(kind) { return [] }
+    [DiskSignature {
+        kind,
+        offset_bytes: 0u64,
+        uuid: nonempty_str(d.uuid),
+        label: nonempty_str(d.label),
+    }]
+}
+
+pub fn finish_inventory(
+    disk: DiskInventory,
+    table: TableType,
+    table_id: Option<str>,
+    usable_start_bytes: u64,
+    usable_end_bytes: u64,
+    mut partitions: Vec<PartitionInfo>,
+    signatures: Vec<DiskSignature>,
+) -> InspectResult needs { std.sys.Env, PartSys, std.mem.Arena } {
+    let extents: Vec<(u64, u64)> = []
+    for p in partitions {
+        extents.push((p.start_bytes, p.start_bytes + p.size_bytes))
+    }
+    let free = free_gaps(usable_start_bytes, usable_end_bytes, extents.clone())
+    for i in 0..partitions.len() {
+        let p = partitions[i].clone()
+        let end = p.start_bytes + p.size_bytes
+        let next = usable_end_bytes
+        for e in extents {
+            if e.0 >= end && e.0 < next { next = e.0 }
+        }
+        if usable_end_bytes < next { next = usable_end_bytes }
+        let resizable = (resize_support(p.filesystem.clone()) is .Some(_)) && p.mountpoints.is_empty()
+        let max_size: Option<u64> = if resizable {
+            let ad = align_down(next, MIB)
+            let mx = if ad > end { ad } else { end }
+            .Some(mx - p.start_bytes)
+        } else {
+            .None
+        }
+        let min_size: Option<u64> = if resizable {
+            match p.used_bytes {
+                .Some(used) => {
+                    let ms = min_shrink_bytes(used)
+                    .Some(if ms < p.size_bytes { ms } else { p.size_bytes })
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let blocker = compute_resize_blocker(p.clone())
+        partitions[i] = PartitionInfo {
+            min_size_bytes: min_size,
+            max_size_bytes: max_size,
+            resize_blocker: blocker,
+            ..p
+        }
+    }
+    InspectResult {
+        schema_version: INSPECT_SCHEMA_VERSION,
+        disk: disk.clone(),
+        table: table.clone(),
+        table_id: table_id.clone(),
+        usable_start_bytes,
+        usable_end_bytes,
+        partitions: partitions.clone(),
+        free,
+        signatures: signatures.clone(),
+    }
+}
+
+pub fn load_inventory(path: str) -> Result<InspectResult, PartError> needs { std.sys.Fs, std.sys.Env, PartSys, std.mem.Arena } {
+    let text = match read_file_text(path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(err_new(
+            .InvalidInventory,
+            "inspect",
+            "'$path' is a part inspect document",
+            e,
+            "Record one with 'part inspect --disk <disk> --json > inventory.json'.",
+        )),
+    }
+    let inv = match parse_inspect_result_json(text) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(err_new(
+            .InvalidInventory,
+            "inspect",
+            "'$path' is a part inspect document",
+            e,
+            "Record one with 'part inspect --disk <disk> --json > inventory.json'.",
+        )),
+    }
+    if inv.schema_version != INSPECT_SCHEMA_VERSION {
+        return .Err(err_new(
+            .InvalidInventory,
+            "inspect",
+            "'$path' is a part inspect document",
+            "schema_version ${inv.schema_version}, expected $INSPECT_SCHEMA_VERSION",
+            "Record one with 'part inspect --disk <disk> --json > inventory.json'.",
+        ))
+    }
+    if !valid_sector_bytes(inv.disk.target.logical_sector_bytes) {
+        return .Err(err_new(
+            .InvalidInventory,
+            "inspect",
+            "'$path' is a part inspect document",
+            "logical_sector_bytes is ${inv.disk.target.logical_sector_bytes}, not a power of two of at least 512",
+            "Record one with 'part inspect --disk <disk> --json > inventory.json'.",
+        ))
+    }
+    let partitions = inv.partitions
+    sort_partitions_by_start(mut partitions)
+    .Ok(finish_inventory(
+        inv.disk, inv.table, inv.table_id, inv.usable_start_bytes, inv.usable_end_bytes,
+        mut partitions, inv.signatures,
+    ))
+}
+
+fn table_end(noted: Option<u64>, disk_end: u64, table: TableType) -> u64 {
+    match noted {
+        .Some(n) => {
+            if !(table is .Gpt) || disk_end < n + MIB { n } else { disk_end }
+        },
+        .None => disk_end,
+    }
+}
+
+pub fn new_gpt_usable(size_bytes: u64, sector: u64) -> (u64, u64) {
+    let table_sectors = div_ceil_u64(GPT_ENTRIES_BYTES, sector) + 1u64
+    let end = sat_sub_u64(size_bytes, table_sectors * sector)
+    (MIB, end)
+}
+
+fn sort_extents(mut xs: Vec<(u64, u64)>) {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let swap = xs[j].0 < xs[i].0 || (xs[j].0 == xs[i].0 && xs[j].1 < xs[i].1)
+            if swap {
+                let tmp = xs[i]
+                xs[i] = xs[j]
+                xs[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn free_gaps(usable_start: u64, usable_end: u64, extents: Vec<(u64, u64)>) -> Vec<FreeGap> {
+    let sorted = extents.clone()
+    sort_extents(mut sorted)
+    sorted.push((usable_end, usable_end))
+    let gaps: Vec<FreeGap> = []
+    let cursor = usable_start
+    for e in sorted {
+        let gap_start = align_up(cursor, MIB)
+        let lim = if e.0 < usable_end { e.0 } else { usable_end }
+        let gap_end = align_down(lim, MIB)
+        if gap_end >= gap_start + MIB {
+            gaps.push(FreeGap { start_bytes: gap_start, size_bytes: gap_end - gap_start })
+        }
+        if e.1 > cursor { cursor = e.1 }
+    }
+    gaps
+}
+
+pub fn align_up(value: u64, to: u64) -> u64 {
+    div_ceil_u64(value, to) * to
+}
+
+pub fn align_down(value: u64, to: u64) -> u64 {
+    value / to * to
+}
+
+fn compute_resize_blocker(part: PartitionInfo) -> Option<str> needs { std.sys.Env, PartSys, std.mem.Arena } {
+    let reasons: Vec<str> = []
+    match part.filesystem {
+        .None => reasons.push("it has no filesystem part can read".clone()),
+        .Some(fs) => {
+            if resize_support(.Some(fs.clone())) is .None {
+                let msg = match fs {
+                    "xfs" => "XFS can only grow, never shrink".clone(),
+                    "swap" => "swap holds nothing to keep: delete it and make a smaller one".clone(),
+                    other => "part can't resize $other",
+                }
+                reasons.push(msg)
+            }
+        },
+    }
+    if str_vec_contains(part.mountpoints.clone(), "[SWAP]") {
+        reasons.push("it is in use as swap now".clone())
+    } else if !part.mountpoints.is_empty() {
+        reasons.push("it is in use, mounted at ${std.text.join(part.mountpoints, ", ")}, and part resizes only unmounted filesystems")
+    }
+    if reasons.is_empty() && (part.used_bytes is .None) {
+        let why = match missing_probe(part.filesystem) {
+            .Some(program) => "$program is missing",
+            .None => "that needs root".clone(),
+        }
+        reasons.push("part couldn't read how much of it is in use ($why)")
+    }
+    if reasons.is_empty() { .None } else { .Some(std.text.join(reasons, "; ")) }
+}
+
+pub fn missing_probe(filesystem: Option<str>) -> Option<str> needs { std.sys.Env, PartSys, std.mem.Arena } {
+    let .Some(fs) = filesystem else { return .None }
+    let program = match fs {
+        "ext4" => "dumpe2fs",
+        "ext3" => "dumpe2fs",
+        "ext2" => "dumpe2fs",
+        "vfat" => "fsck.fat",
+        "ntfs" => "ntfsresize",
+        _ => return .None,
+    }
+    if !tool_in_path(program) { .Some(program.clone()) } else { .None }
+}
+
+pub fn min_shrink_bytes(used: u64) -> u64 {
+    align_up(used + used / 10u64 + 64u64 * MIB, MIB)
+}
+
+pub fn resize_support(filesystem: Option<str>) -> Option<ResizeTool> {
+    let .Some(fs) = filesystem else { return .None }
+    match fs {
+        "ext4" => .Some(.Ext),
+        "ext3" => .Some(.Ext),
+        "ext2" => .Some(.Ext),
+        "ntfs" => .Some(.Ntfs),
+        _ => .None,
+    }
+}
+
+fn make_partition_info(
+    disk: DiskInventory,
+    number: u32,
+    start_bytes: u64,
+    size_bytes: u64,
+    type_guid_raw: str,
+    label: Option<str>,
+    part_uuid: Option<str>,
+    attrs: Option<str>,
+    fs: Option<LsblkPart>,
+) -> PartitionInfo needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let device = partition_device(disk.target.path, number)
+    let filesystem: Option<str> = match fs {
+        .Some(f) => nonempty_str(f.fstype),
+        .None => .None,
+    }
+    let mountpoints: Vec<str> = match fs {
+        .Some(f) => f.mountpoints.clone(),
+        .None => [],
+    }
+    let fs_label: Option<str> = match fs {
+        .Some(f) => nonempty_str(f.label),
+        .None => .None,
+    }
+    let fs_uuid: Option<str> = match fs {
+        .Some(f) => nonempty_str(f.uuid),
+        .None => .None,
+    }
+    let used_bytes: Option<u64> = {
+        let mounted_used: Option<u64> = .None
+        if !mountpoints.is_empty() {
+            if fs is .Some(f) {
+                match (f.fssize, f.fsused) {
+                    (.Some(fsize), .Some(fused)) => {
+                        mounted_used = .Some(sat_sub_u64(size_bytes, sat_sub_u64(fsize, fused)))
+                    },
+                    _ => (),
+                }
+            }
+        }
+        match mounted_used {
+            .Some(u) => .Some(u),
+            .None => match probe_free_bytes(filesystem.clone(), device) {
+                .Some(free) => .Some(sat_sub_u64(size_bytes, free)),
+                .None => .None,
+            },
+        }
+    }
+    let type_guid = if type_guid_raw.len() > 4u64 { ascii_upper(type_guid_raw) } else { type_guid_raw }
+    let pu_upper: Option<str> = match part_uuid {
+        .Some(u) => .Some(ascii_upper(u)),
+        .None => .None,
+    }
+    PartitionInfo {
+        number,
+        device,
+        start_bytes,
+        size_bytes,
+        type_guid,
+        label: nonempty_str(label),
+        part_uuid: pu_upper,
+        attrs: nonempty_str(attrs),
+        filesystem,
+        fs_label,
+        fs_uuid,
+        used_bytes,
+        mountpoints,
+        min_size_bytes: .None,
+        max_size_bytes: .None,
+        resize_blocker: .None,
+    }
+}
+
+fn read_sfdisk(disk: str) -> Result<Option<SfdiskTable>, PartError> needs { PartSys, std.mem.Arena } {
+    let out = run_cmd("sfdisk", ["--json".clone(), disk.clone()], "", false)
+    if out.spawn_err is .Some(e) { return .Err(unreadable_tool("sfdisk", disk, e)) }
+    if !out.ok { return .Ok(.None) }
+    let root = match jval_parse(out.stdout) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(unreadable_tool("sfdisk", disk, "unparseable JSON: $e")),
+    }
+    let .Some(pt) = jval_get(root, "partitiontable") else {
+        return .Err(unreadable_tool("sfdisk", disk, "unparseable JSON: missing partitiontable"))
+    }
+    let label = opt_str_val(jval_get(pt.clone(), "label")) ?? ""
+    let id = opt_str_val(jval_get(pt.clone(), "id"))
+    let firstlba = opt_u64_or_none(jval_get(pt.clone(), "firstlba"))
+    let lastlba = opt_u64_or_none(jval_get(pt.clone(), "lastlba"))
+    let parts: Vec<SfdiskPart> = []
+    if jval_get(pt, "partitions") is .Some(pv) {
+        if jval_as_arr(pv) is .Some(arr) {
+            for item in arr {
+                let node = opt_str_val(jval_get(item.clone(), "node")) ?? ""
+                let start = opt_u64_or_none(jval_get(item.clone(), "start")) ?? 0u64
+                let size = opt_u64_or_none(jval_get(item.clone(), "size")) ?? 0u64
+                let part_type = opt_str_val(jval_get(item.clone(), "type")) ?? ""
+                let uuid = opt_str_val(jval_get(item.clone(), "uuid"))
+                let name = opt_str_val(jval_get(item.clone(), "name"))
+                let attrs = opt_str_val(jval_get(item, "attrs"))
+                parts.push(SfdiskPart { node, start, size, part_type, uuid, name, attrs })
+            }
+        }
+    }
+    .Ok(.Some(SfdiskTable { label, id, firstlba, lastlba, partitions: parts }))
+}
+
+fn trailing_number(node: str) -> Option<u32> {
+    let end = node.len()
+    let start = end
+    while start > 0u64 && is_ascii_digit(node.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if start == end { return .None }
+    let digits = node[start..end].clone()
+    let v = std.num.parse_u32(digits) catch { _ => return .None }
+    .Some(v)
+}
+
+fn gpt_attrs_from_flags(flags: str) -> Option<str> {
+    let trimmed = flags.trim()
+    let hex = match strip_prefix(trimmed, "0x") {
+        .Some(h) => h,
+        .None => trimmed.clone(),
+    }
+    let .Some(bits) = parse_hex_u64(hex) else { return .None }
+    let names: Vec<str> = []
+    if (bits & (1u64 << 0u64)) != 0u64 { names.push("RequiredPartition".clone()) }
+    if (bits & (1u64 << 1u64)) != 0u64 { names.push("NoBlockIOProtocol".clone()) }
+    if (bits & (1u64 << 2u64)) != 0u64 { names.push("LegacyBIOSBootable".clone()) }
+    for bit in 48u64..64u64 {
+        if (bits & (1u64 << bit)) != 0u64 {
+            names.push("GUID:$bit")
+        }
+    }
+    if names.is_empty() { .None } else { .Some(std.text.join(names, " ")) }
+}
+
+fn run_probe_tool(program: str, args: Vec<str>, device: str) -> Option<str> needs { PartSys, std.mem.Arena } {
+    let full: Vec<str> = []
+    for a in args { full.push(a.clone()) }
+    full.push(device.clone())
+    let out = run_cmd(program, full, "", false)
+    if out.spawn_err is .Some(_) { return .None }
+    let dirty_fat = program == "fsck.fat" && (out.code is .Some(1i32))
+    if out.ok || dirty_fat { .Some(out.stdout) } else { .None }
+}
+
+fn parse_dumpe2fs_field(text: str, name: str) -> Option<u64> {
+    for line in text.lines() {
+        if strip_prefix(line, name) is .Some(rest) {
+            let trimmed = trim_start_char(rest, 58u8).trim()
+            let v = std.num.parse_u64(trimmed) catch { _ => return .None }
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+fn probe_free_bytes(filesystem: Option<str>, device: str) -> Option<u64> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let .Some(fs) = filesystem else { return .None }
+    match fs {
+        "ext4" => {
+            let .Some(text) = run_probe_tool("dumpe2fs", ["-h".clone()], device) else { return .None }
+            let .Some(fb) = parse_dumpe2fs_field(text, "Free blocks") else { return .None }
+            let .Some(bs) = parse_dumpe2fs_field(text, "Block size") else { return .None }
+            .Some(fb * bs)
+        },
+        "ext3" => {
+            let .Some(text) = run_probe_tool("dumpe2fs", ["-h".clone()], device) else { return .None }
+            let .Some(fb) = parse_dumpe2fs_field(text, "Free blocks") else { return .None }
+            let .Some(bs) = parse_dumpe2fs_field(text, "Block size") else { return .None }
+            .Some(fb * bs)
+        },
+        "ext2" => {
+            let .Some(text) = run_probe_tool("dumpe2fs", ["-h".clone()], device) else { return .None }
+            let .Some(fb) = parse_dumpe2fs_field(text, "Free blocks") else { return .None }
+            let .Some(bs) = parse_dumpe2fs_field(text, "Block size") else { return .None }
+            .Some(fb * bs)
+        },
+        "vfat" => {
+            let .Some(text) = run_probe_tool("fsck.fat", ["-n".clone(), "-v".clone()], device) else { return .None }
+            let cluster: Option<u64> = .None
+            for line in text.lines() {
+                if trim_end_char(line, 32u8).ends_with("bytes per cluster") {
+                    let ws = split_ws(line)
+                    if !ws.is_empty() {
+                        let cv = std.num.parse_u64(ws[0]) catch { _ => break }
+                        cluster = .Some(cv)
+                        break
+                    }
+                }
+            }
+            let .Some(cl) = cluster else { return .None }
+            let counts: Option<str> = .None
+            let lines: Vec<str> = []
+            for line in text.lines() { lines.push(line.clone()) }
+            loop (i: u64 = lines.len()) {
+                if i == 0u64 { break }
+                if lines[i - 1u64].contains(" clusters") {
+                    counts = .Some(lines[i - 1u64].clone())
+                    break
+                }
+                continue(i - 1u64)
+            }
+            let .Some(cline) = counts else { return .None }
+            let words = split_ws(cline)
+            let frac: Option<str> = .None
+            loop (i: u64 = words.len()) {
+                if i == 0u64 { break }
+                if words[i - 1u64].contains("/") {
+                    frac = .Some(words[i - 1u64].clone())
+                    break
+                }
+                continue(i - 1u64)
+            }
+            let .Some(fraction) = frac else { return .None }
+            let .Some((used_s, total_s)) = split_once(fraction, 47u8) else { return .None }
+            let used = std.num.parse_u64(used_s) catch { _ => return .None }
+            let total = std.num.parse_u64(total_s) catch { _ => return .None }
+            .Some(sat_sub_u64(total, used) * cl)
+        },
+        "ntfs" => {
+            let .Some(text) = run_probe_tool("ntfsresize", ["--info".clone(), "--no-progress-bar".clone()], device) else { return .None }
+            let min_opt: Option<u64> = .None
+            for line in text.lines() {
+                if find_substr(line, "resize at ") is .Some(idx) {
+                    let after = line[idx + 10u64..line.len()].clone()
+                    let ws = split_ws(after)
+                    if !ws.is_empty() {
+                        let mv = std.num.parse_u64(ws[0]) catch { _ => break }
+                        min_opt = .Some(mv)
+                        break
+                    }
+                }
+            }
+            let .Some(min_b) = min_opt else { return .None }
+            let .Some(size) = probe_block_device_size(device) else { return .None }
+            .Some(sat_sub_u64(size, min_b))
+        },
+        "swap" => probe_block_device_size(device),
+        _ => .None,
+    }
+}
+
+fn find_substr(s: str, needle: str) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 { return .Some(0u64) }
+    if nlen > s.len() { return .None }
+    let lim = s.len() - nlen + 1u64
+    for i in 0..lim {
+        if s[i..i + nlen] == needle { return .Some(i) }
+    }
+    .None
+}
+
+fn probe_block_device_size(device: str) -> Option<u64> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    match block_device_bytes(device) {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+}

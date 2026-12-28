@@ -1,0 +1,247 @@
+/// strap: extract the EROFS rootfs image to a target directory (like pacstrap).
+/// Ported from tools/recstrap/src/bin/recstrap/main.rs.
+namespace strap
+
+const STRAP_HELP: str = """
+Extracts the EROFS rootfs image to a target directory. This is the pacstrap equivalent - it only extracts files; the live install docs describe the rest of the installation.
+
+Usage: strap [OPTIONS] <TARGET>
+
+Arguments:
+  <TARGET>
+          Target directory (must be mounted, e.g., /mnt)
+
+Options:
+      --rootfs <ROOTFS>
+          Rootfs image (auto-detected on the live ISO if not specified)
+
+  -f, --force
+          Shorthand for --allow-non-mountpoint --allow-nonempty
+
+      --allow-non-mountpoint
+          Allow a target directory that is not a mount point
+
+      --allow-nonempty
+          Allow a target directory that already contains files
+
+      --allow-host-root-fs
+          Allow extracting onto a filesystem the running system has mounted at / or another system directory such as /home (never implied by --force)
+
+  -q, --quiet
+          Quiet mode - minimal output for scripting
+
+  -c, --check
+          Check mode - run pre-flight validation only, don't extract
+
+      --json
+          Print progress as JSON lines on stdout (one event per line: start, progress, verify, done; with --check, one checked); errors go to stderr as JSON
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+Examples:
+  strap /mnt --check       Check the target without extracting
+  strap /mnt               Extract the live ISO's system image
+  strap /mnt --rootfs /path/to/filesystem.erofs
+
+After extraction: preview fstab with 'fstab /mnt', write it with
+'fstab /mnt --write', then inspect configuration with 'setup inspect --root /mnt'.
+"""
+
+struct StrapArgs {
+    target: str,
+    rootfs: Option<str>,
+    force: bool,
+    allow_non_mountpoint: bool,
+    allow_nonempty: bool,
+    allow_host_root_fs: bool,
+    quiet: bool,
+    check: bool,
+    json: bool,
+}
+
+fn run_strap(args: StrapArgs) needs { std.sys.Fs, std.sys.Stdio, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let started_ms = StrapSys.rs_now_ms()
+    let quiet = args.quiet || args.json
+
+    let waived: Vec<Waiver> = []
+    if args.force {
+        waived.push(.NonMountpoint)
+        waived.push(.Nonempty)
+    }
+    if args.allow_non_mountpoint { waived.push(.NonMountpoint) }
+    if args.allow_nonempty { waived.push(.Nonempty) }
+    if args.allow_host_root_fs { waived.push(.HostRootFs) }
+
+    let target = resolve_target(args.target)?
+    let inputs = strap_inputs_new(target.clone(), args.rootfs, waived)
+    let rootfs = run_all_guards(inputs)?
+
+    let checks = TOTAL_GUARDS
+    if waiver_contains(inputs.waived, .HostRootFs) { checks -= 1u64 }
+    if waiver_contains(inputs.waived, .NonMountpoint) { checks -= 1u64 }
+    if waiver_contains(inputs.waived, .Nonempty) { checks -= 1u64 }
+
+    if args.check && args.json {
+        let (img_opt, why_opt) = erofs_image_check(rootfs)?
+        let .Some(img) = img_opt else {
+            let why = match why_opt { .Some(w) => w.clone(), .None => "invalid image".clone() }
+            fail err_invalid_rootfs_format(rootfs, why)
+        }
+        let free = free_bytes_at(target)?
+        println_out(strap_event_checked_json(target, rootfs, img.bytes, free, checks))
+        return
+    }
+
+    if args.check {
+        if !quiet {
+            let bar = "======================================================================"
+            eprintln_err("")
+            eprintln_err(bar)
+            eprintln_err("PRE-FLIGHT CHECK PASSED")
+            eprintln_err(bar)
+            eprintln_err("")
+            eprintln_err("Target:    $target")
+            eprintln_err("Rootfs:    $rootfs")
+            eprintln_err("")
+            eprintln_err("All $checks validation checks passed.")
+            eprintln_err("Ready to extract. Run without --check to proceed.")
+            eprintln_err("")
+        }
+        return
+    }
+
+    if !quiet {
+        eprintln_err("Extracting $rootfs to $target...")
+    }
+    let (entries, bytes) = extract_erofs(rootfs, target, args.json)?
+
+    if args.json {
+        println_out(strap_event_verify_json())
+    }
+    verify_extraction(target)?
+
+    if args.json {
+        let now_ms = StrapSys.rs_now_ms()
+        let dur_ms = if now_ms >= started_ms { now_ms - started_ms } else { 0u64 }
+        println_out(strap_event_done_json(entries, bytes, dur_ms))
+    }
+    if !quiet {
+        eprintln_err("Extracted $rootfs to $target.")
+        eprintln_err("Next: run fstab on the target to review its mounts, then setup to configure the system.")
+    }
+}
+
+pub fn run_strap_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, StrapSys, std.mem.Arena } {
+    let argv = std.os.args()
+    let target_opt: Option<str> = .None
+    let rootfs: Option<str> = .None
+    let force = false
+    let allow_non_mountpoint = false
+    let allow_nonempty = false
+    let allow_host_root_fs = false
+    let quiet = false
+    let check = false
+    let json = false
+    let end_opts = false
+
+    let i = 0u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if !end_opts && (a == "-h" || a == "--help") {
+            println_out(STRAP_HELP)
+            return 0u8
+        } else if !end_opts && (a == "-V" || a == "--version") {
+            println_out("strap $VERSION")
+            return 0u8
+        } else if !end_opts && a == "--" {
+            end_opts = true
+        } else if !end_opts && a == "--rootfs" {
+            if i + 1u64 >= argv.len() {
+                eprintln_err("error: a value is required for '--rootfs <ROOTFS>' but none was supplied")
+                return 2u8
+            }
+            i += 1u64
+            rootfs = .Some(argv[i].clone())
+        } else if !end_opts && a.starts_with("--rootfs=") {
+            rootfs = .Some(a[9..a.len()].clone())
+        } else if !end_opts && (a == "-f" || a == "--force") {
+            force = true
+        } else if !end_opts && a == "--allow-non-mountpoint" {
+            allow_non_mountpoint = true
+        } else if !end_opts && a == "--allow-nonempty" {
+            allow_nonempty = true
+        } else if !end_opts && a == "--allow-host-root-fs" {
+            allow_host_root_fs = true
+        } else if !end_opts && (a == "-q" || a == "--quiet") {
+            quiet = true
+        } else if !end_opts && (a == "-c" || a == "--check") {
+            check = true
+        } else if !end_opts && a == "--json" {
+            json = true
+        } else if !end_opts && a.starts_with("-") && a != "-" {
+            // Handle combined short flags like -fq, -fc, etc.
+            let ok_short = a.len() > 2u64 && !a.starts_with("--")
+            if ok_short {
+                let valid = true
+                for j in 1..a.len() {
+                    let b = a.byte(j)
+                    if b == 102u8 { force = true }
+                    else if b == 113u8 { quiet = true }
+                    else if b == 99u8 { check = true }
+                    else if b == 104u8 {
+                        println_out(STRAP_HELP)
+                        return 0u8
+                    } else if b == 86u8 {
+                        println_out("strap $VERSION")
+                        return 0u8
+                    } else {
+                        valid = false
+                        break
+                    }
+                }
+                if !valid {
+                    eprintln_err("error: unexpected argument '$a' found")
+                    return 2u8
+                }
+            } else {
+                eprintln_err("error: unexpected argument '$a' found")
+                return 2u8
+            }
+        } else if target_opt is .None {
+            target_opt = .Some(a)
+        } else {
+            eprintln_err("error: unexpected argument '$a' found")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    let .Some(target) = target_opt else {
+        eprintln_err("error: the following required arguments were not provided: <TARGET>")
+        return 2u8
+    }
+
+    let args = StrapArgs {
+        target, rootfs, force, allow_non_mountpoint, allow_nonempty,
+        allow_host_root_fs, quiet, check, json,
+    }
+    run_strap(args) catch { e => {
+        if json {
+            eprintln_err(format_error_json(e))
+        } else {
+            eprintln_err("strap: ${e.format_text()}")
+        }
+        return e.code
+    } }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, StrapSys, std.mem.Arena } {
+        run_strap_main()
+    }
+}

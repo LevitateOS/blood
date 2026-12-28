@@ -1,0 +1,172 @@
+/// The ESP checks at install and running levels.
+/// Ported from tools/recboot/src/esp.rs.
+namespace boot
+
+pub const ESP_GPT_TYPE: str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+pub const ESP_MBR_TYPE: str = "0xef"
+
+pub enum Level {
+    Install,
+    Running,
+}
+
+pub struct Partition {
+    mount: str,
+    device: str,
+    partuuid: Option<str>,
+    part_type: Option<str>,
+    number: Option<u32>,
+    start_lba: Option<u64>,
+    size_lba: Option<u64>,
+}
+
+pub fn has_esp_type(p: Partition) -> bool {
+    match p.part_type {
+        .Some(t) => eq_ignore_ascii_case(t, ESP_GPT_TYPE) || eq_ignore_ascii_case(t, ESP_MBR_TYPE),
+        .None => false,
+    }
+}
+
+pub struct Checked {
+    partition: Partition,
+    warnings: Vec<str>,
+}
+
+pub fn esp_check(mount: str, level: Level, type_any: bool) -> Result<Checked, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let path = match canonicalize(mount) {
+        .Ok(p) => p,
+        .Err(err) => {
+            return .Err(err_refused("'$mount' does not exist (${err_msg(err)}); mount the EFI system partition there"))
+        },
+    }
+    let table = mount_table()
+    let mounts = match table {
+        .Ok(t) => t,
+        .Err(e) => return .Err(err_with_context(e, "reading the mount table")),
+    }
+    let found_idx: Option<u64> = .None
+    let i = mounts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if mounts[i].mount_point == path {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(mi) = found_idx else {
+        return .Err(err_refused("'$mount' is not a mount point; mount the EFI system partition there"))
+    }
+    let mounted = mounts[mi].clone()
+    let device = match canonicalize(mounted.source) {
+        .Ok(d) => d,
+        .Err(_) => mounted.source.clone(),
+    }
+    let facts = probe_partition_facts(device)
+    let sf = sysfs_facts(device)
+    let partition = Partition {
+        mount: path,
+        device: device.clone(),
+        partuuid: facts.1,
+        part_type: facts.0,
+        number: sf.0,
+        start_lba: sf.1,
+        size_lba: sf.2,
+    }
+    let type_words = partition.part_type.clone() ?? "unknown"
+    if mounted.fstype != "vfat" {
+        return .Err(err_refused("'$mount' is ${mounted.fstype} on $device with partition type $type_words, not an EFI system partition. Mount the ESP at $mount, or set the type with `sfdisk --part-type <disk> <n> U`"))
+    }
+    let warnings: Vec<str> = []
+    if !has_esp_type(partition) {
+        let text = "'$mount' is vfat on $device with partition type $type_words, not an EFI system partition"
+        match level {
+            .Install => {
+                if !type_any {
+                    return .Err(err_refused("$text. Mount the ESP at $mount, or set the type with `sfdisk --part-type <disk> <n> U`. For firmware that boots a plain FAT partition, $ESP_TYPE_ANY_FLAG skips this check"))
+                }
+                warnings.push("$text; $ESP_TYPE_ANY_FLAG was given")
+            },
+            .Running => {
+                warnings.push("$text; the system keeps working, but some firmware does not start from it")
+            },
+        }
+    }
+    .Ok(Checked { partition, warnings })
+}
+
+fn probe_partition_facts(device: str) -> (Option<str>, Option<str>) needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let out_res = run_cmd("blkid", ["-c", "/dev/null", "-p", "-o", "export", device.clone()], 15000u64)
+    if out_res is .Ok(out) {
+        if out.code == 0i32 {
+            let part_type: Option<str> = .None
+            let partuuid: Option<str> = .None
+            for line in split_lines(out.stdout) {
+                if strip_prefix(line, "PART_ENTRY_TYPE=") is .Some(v) {
+                    let lv = ascii_lower(v.trim())
+                    if !lv.is_empty() { part_type = .Some(lv) }
+                } else if strip_prefix(line, "PART_ENTRY_UUID=") is .Some(v) {
+                    let lv = ascii_lower(v.trim())
+                    if !lv.is_empty() { partuuid = .Some(lv) }
+                }
+            }
+            if partuuid is .None {
+                partuuid = match partuuid_of(device) {
+                    .Ok(p) => p,
+                    .Err(_) => .None,
+                }
+            }
+            return (part_type, partuuid)
+        }
+    }
+    let part_type: Option<str> = match blkid_probe_tag(device, "PART_ENTRY_TYPE") {
+        .Ok(.Some(t)) => .Some(ascii_lower(t)),
+        _ => .None,
+    }
+    let partuuid: Option<str> = match partuuid_of(device) {
+        .Ok(p) => p,
+        .Err(_) => .None,
+    }
+    (part_type, partuuid)
+}
+
+fn read_sysfs_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let v = std.num.parse_u64(t.trim()) catch { _ => return .None }
+    .Some(v)
+}
+
+fn sysfs_facts(device: str) -> (Option<u32>, Option<u64>, Option<u64>) needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let .Some(name) = path_file_name(device) else { return (.None, .None, .None) }
+    let entry = path_join("/sys/class/block", name)
+    let .Some(num_u64) = read_sysfs_u64(path_join(entry, "partition")) else { return (.None, .None, .None) }
+    let block = match canonicalize(entry) {
+        .Ok(canon) => {
+            let lbs = read_sysfs_u64(path_join(path_parent(canon), "queue/logical_block_size"))
+            match lbs {
+                .Some(b) if b >= 512u64 => b,
+                _ => 512u64,
+            }
+        },
+        .Err(_) => 512u64,
+    }
+    let number: Option<u32> = if num_u64 <= 4294967295u64 { .Some(num_u64.to_u32()) } else { .None }
+    let start_lba: Option<u64> = match read_sysfs_u64(path_join(entry, "start")) {
+        .Some(s) => .Some((s * 512u64) / block),
+        .None => .None,
+    }
+    let size_lba: Option<u64> = match read_sysfs_u64(path_join(entry, "size")) {
+        .Some(s) => .Some((s * 512u64) / block),
+        .None => .None,
+    }
+    (number, start_lba, size_lba)
+}
+
+pub fn esp_free_bytes(path: str) -> Result<u64, BootErr> needs { BootSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else { return .Err(err_other("invalid path '$path'")) }
+    let out: [u64; 1] = [0u64]
+    let rc = BootSys.rb_statvfs_free(cs, mut out)
+    if rc < 0i32 {
+        return .Err(err_from_errno("statvfs '$path'", -rc))
+    }
+    .Ok(out[0])
+}

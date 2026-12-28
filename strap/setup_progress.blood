@@ -1,0 +1,607 @@
+/// Durable progress for one personalization request. Secrets are never stored.
+/// Ported from tools/recstrap/src/bin/recsetup/progress.rs.
+namespace strap
+
+const PROGRESS_DIR: str = "var/lib/setup"
+const INSTALLATION_RECORD: str = "/var/lib/recab/installation.json"
+const MAX_PROGRESS_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+struct SavedProgress {
+    version: u64,
+    filesystem: str,
+    request: JVal,
+    completed: Vec<str>,
+    finished: bool,
+}
+
+pub struct Progress {
+    file: str,
+    saved: SavedProgress,
+    lock_fd: i32,
+}
+
+fn prog_fail(message: str) -> StrapErr {
+    err_new(CODE_UNSAFE_TARGET_PATH, message)
+        .fix("check the target's /$PROGRESS_DIR: it must be a root-owned directory that only root can write")
+}
+
+fn saved_to_json(s: SavedProgress) -> str {
+    let comp: Vec<JVal> = []
+    for c in s.completed { comp.push(.Str(c.clone())) }
+    jval_to_compact(.Obj([
+        ("version", .Num("${s.version}")),
+        ("filesystem", .Str(s.filesystem.clone())),
+        ("request", s.request.clone()),
+        ("completed", .Arr(move comp)),
+        ("finished", .Bool(s.finished)),
+    ]))
+}
+
+fn request_identity(req: JVal) -> JVal {
+    match req {
+        .Obj(fields) => {
+            let out: Vec<(str, JVal)> = []
+            for f in fields {
+                if f.0 == "boot" {
+                    match f.1 {
+                        .Obj(bfields) => {
+                            let bout: Vec<(str, JVal)> = []
+                            for bf in bfields {
+                                let k = bf.0.clone()
+                                if k == "kernel" || k == "initrd" || k == "slot_a" || k == "slot_b"
+                                    || k == "root_device" || k == "slot_b_erase"
+                                    || k == "esp_type_any" || k == "take_fallback"
+                                {
+                                    continue
+                                }
+                                bout.push((k, bf.1.clone()))
+                            }
+                            out.push(("boot", .Obj(move bout)))
+                        },
+                        other => out.push(("boot", other.clone())),
+                    }
+                } else {
+                    out.push((f.0.clone(), f.1.clone()))
+                }
+            }
+            .Obj(move out)
+        },
+        other => other.clone(),
+    }
+}
+
+fn is_passwords_step(step: Step) -> bool {
+    match step.action {
+        .Chroot { passwords, .. } => passwords,
+        _ => false,
+    }
+}
+
+fn step_setting(command: str) -> Option<str> {
+    if command.starts_with("setup x11-keyboard ") {
+        return .Some("x11-keyboard")
+    }
+    let .Some((_, inner)) = split_once(command, 32u8) else { return .None }
+    let idx = find_sep_dashdash(command)
+    if idx < 0i64 { return .None }
+    let after = command[(idx.to_u64() + 4u64)..command.len()]
+    let words = split_ws(after)
+    if words.len() < 2u64 || words[0] != SETUP_PROGRAM { return .None }
+    let name = words[1].clone()
+    if name == "timezone" || name == "locale" || name == "formats" || name == "keymap" || name == "hostname" || name == "autologin" {
+        .Some(name)
+    } else {
+        .None
+    }
+}
+
+fn find_sep_dashdash(s: str) -> i64 {
+    let needle = " -- "
+    if s.len() < 4u64 { return -1i64 }
+    for i in 0..(s.len() - 3u64) {
+        if s[i..i + 4u64] == needle { return i.to_i64() }
+    }
+    -1i64
+}
+
+struct FinishedSummary {
+    autologin: Option<str>,
+    guest: bool,
+    users: Vec<str>,
+    passwords: bool,
+}
+
+fn finished_of(completed: Vec<str>) -> FinishedSummary {
+    let autologin: Option<str> = .None
+    let guest = false
+    let users: Vec<str> = []
+    let passwords = false
+    for cmd in completed {
+        let pos = find_sep_dashdash(cmd)
+        if pos < 0i64 { continue }
+        let inner = cmd[(pos.to_u64() + 4u64)..cmd.len()]
+        let words = split_ws(inner)
+        if words.is_empty() { continue }
+        if words[0] == "chpasswd" {
+            passwords = true
+        } else if words[0] == SETUP_PROGRAM && words.len() >= 3u64 && words[1] == "autologin" {
+            autologin = .Some(words[2].clone())
+        } else if words[0] == SETUP_PROGRAM && words.len() >= 3u64 && words[1] == "user" {
+            users.push(words[2].clone())
+        } else if words[0] == SETUP_PROGRAM && words.len() == 3u64 && words[1] == "guest" && words[2] == "on" {
+            guest = true
+        }
+    }
+    FinishedSummary { autologin, guest, users, passwords }
+}
+
+fn login_setting(settings: str, key: str) -> Option<str> {
+    for line in settings.lines() {
+        if split_once(line, 61u8) is .Some((k, v)) {
+            if k.trim() == key {
+                return .Some(v.trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+fn forget_undone(root: Root, completed: Vec<str>) -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let users = target_account_names(root, "etc/passwd")?
+    let login = root.read("etc/reclogin.conf")? ?? ""
+    let has_autologin = match login_setting(login, "autologin") {
+        .Some(u) => !u.is_empty(),
+        .None => false,
+    }
+    let has_guest = match login_setting(login, "guest") {
+        .Some(v) => v == "on",
+        .None => false,
+    }
+    let kept: Vec<str> = []
+    for cmd in completed {
+        let done = finished_of([cmd.clone()])
+        let all_users = true
+        for u in done.users {
+            if !str_vec_contains(users, u) { all_users = false; break }
+        }
+        let al_ok = done.autologin is .None || has_autologin
+        let g_ok = !done.guest || has_guest
+        if all_users && al_ok && g_ok {
+            kept.push(cmd.clone())
+        }
+    }
+    kept
+}
+
+fn root_locked(root: Root) -> bool needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let shadow_opt = root.read("etc/shadow") catch { _ => return false }
+    let shadow = shadow_opt ?? ""
+    for line in shadow.lines() {
+        if strip_prefix(line, "root:") is .Some(rest) {
+            let hash = match split_once(rest, 58u8) {
+                .Some((h, _)) => h,
+                .None => rest.clone(),
+            }
+            return hash.is_empty() || hash.starts_with("!") || hash.starts_with("*")
+        }
+    }
+    false
+}
+
+fn filesystem_of(plan: Plan) -> str needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let table = mount_table()?
+    let .Some(m) = mount_holding(table, plan.root.path)? else {
+        fail prog_fail("installation target has no filesystem")
+    }
+    match blkid_tag(m.source, "UUID")? {
+        .Some(uuid) => "UUID=$uuid:${m.root}",
+        .None => "${m.source}:${plan.root.path}",
+    }
+}
+
+fn read_saved(file: str) -> Option<SavedProgress> needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let .Some(c_file) = cstr_of(file) else { fail prog_fail("invalid path '$file'") }
+    let fd = StrapSys.rs_open_ro_nofollow_nonblock(c_file)
+    if fd < 0i32 {
+        if -fd == ENOENT { return .None }
+        fail err_path_unresolvable(file, errno_text(-fd))
+    }
+    let st8 = [0u64; 8]
+    let src = StrapSys.rs_fstat_info(fd, mut st8)
+    if src < 0i32 {
+        let _ = StrapSys.rs_close(fd)
+        fail err_path_unresolvable(file, errno_text(-src))
+    }
+    let st = stat8_to_info(st8)
+    if !st.is_file() || st.uid != 0u32 || (st.mode & 0o77u32) != 0u32 || st.size > MAX_PROGRESS_BYTES {
+        let _ = StrapSys.rs_close(fd)
+        fail prog_fail("'$file' is not a root-only file of at most 4 MiB")
+    }
+    let cap = st.size + 1u64
+    let chunks = std.bytes.Bytes.with_capacity(st.size)
+    let tmp = [0u8; 65536]
+    let got = 0u64
+    loop {
+        let want = if cap - got < 65536u64 { cap - got } else { 65536u64 }
+        let n = StrapSys.rs_read_fd(fd, mut tmp, want)
+        if n < 0i64 {
+            let _ = StrapSys.rs_close(fd)
+            fail err_path_unresolvable(file, errno_text((-n).to_i32()))
+        }
+        if n == 0i64 { break }
+        let nu = n.to_u64()
+        chunks.push_bytes(tmp[0..nu])
+        got += nu
+        if got > MAX_PROGRESS_BYTES {
+            let _ = StrapSys.rs_close(fd)
+            fail prog_fail("'$file' is not a root-only file of at most 4 MiB")
+        }
+    }
+    let _ = StrapSys.rs_close(fd)
+    let text = chunks.to_str() catch { _ => {
+        fail err_new(CODE_UNSAFE_TARGET_PATH, "'$file' cannot be read: invalid UTF-8")
+            .fix("remove that file and run the command again; every step then runs")
+    } }
+    let .Some(jv) = jval_parse(text) else {
+        fail err_new(CODE_UNSAFE_TARGET_PATH, "'$file' cannot be read: invalid JSON")
+            .fix("remove that file and run the command again; every step then runs")
+    }
+    let .Some(ver_v) = jval_get(jv, "version") else {
+        fail err_new(CODE_UNSAFE_TARGET_PATH, "'$file' cannot be read: missing version")
+            .fix("remove that file and run the command again; every step then runs")
+    }
+    let .Some(ver) = jval_as_u64(ver_v) else {
+        fail err_new(CODE_UNSAFE_TARGET_PATH, "'$file' cannot be read: invalid version")
+            .fix("remove that file and run the command again; every step then runs")
+    }
+    let .Some(fs_v) = jval_get(jv, "filesystem") else {
+        fail err_new(CODE_UNSAFE_TARGET_PATH, "'$file' cannot be read: missing filesystem")
+            .fix("remove that file and run the command again; every step then runs")
+    }
+    let .Some(fs_s) = jval_as_str(fs_v) else {
+        fail err_new(CODE_UNSAFE_TARGET_PATH, "'$file' cannot be read: invalid filesystem")
+            .fix("remove that file and run the command again; every step then runs")
+    }
+    let .Some(req_v) = jval_get(jv, "request") else {
+        fail err_new(CODE_UNSAFE_TARGET_PATH, "'$file' cannot be read: missing request")
+            .fix("remove that file and run the command again; every step then runs")
+    }
+    let completed: Vec<str> = []
+    if jval_get(jv, "completed") is .Some(cv) {
+        if jval_as_arr(cv) is .Some(arr) {
+            for item in arr {
+                if jval_as_str(item) is .Some(cs) {
+                    completed.push(cs)
+                }
+            }
+        }
+    }
+    let finished = match jval_get(jv, "finished") {
+        .Some(fv) => jval_as_bool(fv) ?? false,
+        .None => false,
+    }
+    .Some(SavedProgress { version: ver, filesystem: fs_s, request: req_v, completed, finished })
+}
+
+fn initialized_err(r: str) -> StrapErr {
+    err_new(
+        CODE_UNSAFE_TARGET_PATH,
+        "'$r' already has an A/B installation ('$r$INSTALLATION_RECORD'): root B is a copy of root A, so changing root A now would make them differ",
+    ).fix("run the same command again to retry it, make this change on the installed system after it boots, or start the install again from the disk step")
+}
+
+fn is_boot_only(req: SetupRequest) -> bool {
+    req.boot is .Some(_)
+        && req.timezone is .None
+        && req.locale is .None
+        && req.formats is .None
+        && req.keymap is .None
+        && req.hostname is .None
+        && !req.root_password
+        && req.users.is_empty()
+        && req.autologin is .None
+        && !req.guest
+}
+
+fn unfinished_configuration_err(plan: Plan, s: SavedProgress, earlier: Option<SetupRequest>) -> StrapErr needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let r = plan.root.path
+    let list = match earlier {
+        .Some(req) => {
+            let rebuilt = build_plan(plan.root, plan.target, req) catch { _ => {
+                return err_new(
+                    CODE_INVALID_REQUEST,
+                    "refused: the configuration request in '$r/$PROGRESS_DIR/apply.json' did not finish:\n  these steps did not run: (the list cannot be rebuilt from the saved request)\nThe boot step copies root A to root B; after it, configuration can only change on the booted system.",
+                ).fix("finish the configuration first: run system-setup and choose Run again, or run the same setup apply command again. To install the boot loader anyway and configure the booted system later, pass --boot-unfinished")
+            } }
+            let missing: Vec<str> = []
+            for st in rebuilt.steps {
+                if is_passwords_step(st) || !str_vec_contains(s.completed, st.command) {
+                    missing.push(st.description.clone())
+                }
+            }
+            if missing.is_empty() {
+                "(none; it stopped before it could record that it finished)".clone()
+            } else {
+                std.text.join(missing, ", ")
+            }
+        },
+        .None => "(the list cannot be rebuilt from the saved request)".clone(),
+    }
+    err_new(
+        CODE_INVALID_REQUEST,
+        "refused: the configuration request in '$r/$PROGRESS_DIR/apply.json' did not finish:\n  these steps did not run: $list\nThe boot step copies root A to root B; after it, configuration can only change on the booted system.",
+    ).fix("finish the configuration first: run system-setup and choose Run again, or run the same setup apply command again. To install the boot loader anyway and configure the booted system later, pass --boot-unfinished")
+}
+
+fn describe_user_req(u: UserRequest) -> str {
+    let parts: Vec<str> = [
+        if u.admin { "with admin rights" } else { "without admin rights" },
+    ]
+    if !u.groups.is_empty() {
+        parts.push("in groups ${std.text.join(u.groups, ",")}")
+    }
+    if u.shell is .Some(sh) {
+        parts.push("with shell $sh")
+    }
+    std.text.join(parts, ", ")
+}
+
+fn str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn compute_residue(plan: Plan, s: SavedProgress, earlier: Option<SetupRequest>) -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let new_req = plan.request
+    let done = finished_of(s.completed)
+    let r = shell_quote(plan.root.path)
+    let remove_user = match plan.target.profile.packages {
+        .Apk => "deluser --remove-home",
+        .Rpm => "userdel -r",
+    }
+    let items: Vec<str> = []
+    if done.autologin is .Some(user) {
+        if new_req.autologin is .None {
+            items.push("it turned on autologin for '$user'; to turn it off:\n    chroot $r -- sed -i '/^[[:space:]]*autologin/d' /etc/reclogin.conf")
+        }
+    }
+    if done.guest && !new_req.guest {
+        items.push("it turned on the guest session; to turn it off:\n    chroot $r -- $SETUP_PROGRAM guest off")
+    }
+    for name in done.users {
+        let before: Option<UserRequest> = .None
+        if earlier is .Some(e) {
+            for u in e.users {
+                if u.name == name { before = .Some(u.clone()); break }
+            }
+        }
+        let after: Option<UserRequest> = .None
+        for u in new_req.users {
+            if u.name == name { after = .Some(u.clone()); break }
+        }
+        match (before, after) {
+            (_, .None) => {
+                items.push("it created user '$name'; this request does not name '$name'. To remove it:\n    chroot $r -- $remove_user $name")
+            },
+            (.Some(b), .Some(a)) => {
+                if b.admin != a.admin || !str_vec_eq(b.groups, a.groups) || !opt_str_eq(b.shell, a.shell) {
+                    items.push("it created user '$name' ${describe_user_req(b)}; this request names '$name' ${describe_user_req(a)}. An existing user is left as it is. To create it again:\n    chroot $r -- $remove_user $name")
+                }
+            },
+            _ => (),
+        }
+    }
+    let root_pw_before = match earlier {
+        .Some(e) => e.root_password,
+        .None => false,
+    }
+    if done.passwords && root_pw_before && !new_req.root_password && !root_locked(plan.root) {
+        items.push("it set a password for root; this request does not. To lock root again:\n    chroot $r -- passwd -l root")
+    }
+    items
+}
+
+fn parse_optional_saved_req(v: JVal) -> Option<SetupRequest> {
+    let r = parse_setup_request_jval(v, "saved request") catch { _ => return .None }
+    .Some(r)
+}
+
+fn decide_progress(plan: Plan, saved: Option<SavedProgress>, filesystem: str) -> (SavedProgress, Vec<str>) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let r = plan.root.path
+    let file = path_join(path_join(r, PROGRESS_DIR), "apply.json")
+    let overrides = plan.request.overrides
+    let req_jv = plan.request.to_json_val()
+
+    if saved is .Some(s) {
+        let sc = s.clone()
+        if sc.version != 1u64 {
+            fail err_new(
+                CODE_UNSAFE_TARGET_PATH,
+                "'$file' has format version ${sc.version}, and this setup reads version 1 only: it was written by another setup",
+            ).fix("finish that attempt with the setup that wrote it, or remove that file and run the command again (every step then runs)")
+        }
+        if sc.filesystem != filesystem {
+            let theirs = match split_once(sc.filesystem, 58u8) { .Some((t, _)) => t, .None => sc.filesystem.clone() }
+            let ours = match split_once(filesystem, 58u8) { .Some((t, _)) => t, .None => filesystem.clone() }
+            fail err_new(CODE_UNSAFE_TARGET_PATH, "'$file' was written for filesystem $theirs but '$r' is $ours")
+                .fix("if you re-created the filesystems, remove that file and run the command again")
+        }
+        let comp = forget_undone(plan.root, sc.completed)?
+        sc.completed = comp
+        if !overrides.restart && jval_eq(request_identity(sc.request), request_identity(req_jv)) {
+            sc.request = req_jv
+            return (sc, [])
+        }
+        // Changed request (rows 3..7).
+        if plan.root.read(INSTALLATION_RECORD)? is .Some(_) {
+            fail initialized_err(r)
+        }
+        if sc.finished {
+            return (SavedProgress { version: 1u64, filesystem: filesystem.clone(), request: req_jv, completed: [], finished: false }, [])
+        }
+        let warnings: Vec<str> = []
+        let earlier: Option<SetupRequest> = parse_optional_saved_req(sc.request)
+        let saved_boot = match jval_get(sc.request, "boot") {
+            .Some(.Null) | .None => false,
+            .Some(_) => true,
+        }
+        let boot_over_config = !saved_boot && (plan.request.boot is .Some(_))
+        if boot_over_config {
+            if !overrides.boot_unfinished {
+                fail unfinished_configuration_err(plan, sc, earlier)
+            }
+            warnings.push("the configuration request did not finish and --boot-unfinished was given: finish the configuration on the booted system")
+        }
+        if !boot_over_config && !is_boot_only(plan.request) {
+            let residue = compute_residue(plan, sc, earlier)
+            if !residue.is_empty() && !overrides.keep_earlier {
+                let text = "refused: the earlier, unfinished attempt changed things this request does not undo:"
+                for item in residue {
+                    text = "$text\n  $item"
+                }
+                fail err_new(CODE_INVALID_REQUEST, text)
+                    .fix("undo these and run the command again, or keep them with --keep-earlier (--restart runs every step again but undoes none of these)")
+            }
+            for item in residue {
+                warnings.push("kept from the earlier attempt (--keep-earlier): ${replace_all(item, "\n", " ")}")
+            }
+        }
+        if overrides.restart {
+            sc.completed = []
+            warnings.push("the earlier, unfinished request was replaced and every step of this request runs (--restart)")
+        } else {
+            warnings.push("the earlier, unfinished request was replaced; steps it finished that this request repeats are not run again")
+        }
+        sc.request = req_jv
+        sc.finished = false
+        return (sc, warnings)
+    }
+
+    if plan.root.read(INSTALLATION_RECORD)? is .Some(_) {
+        fail initialized_err(r)
+    }
+    (SavedProgress { version: 1u64, filesystem: filesystem.clone(), request: req_jv, completed: [], finished: false }, [])
+}
+
+pub fn progress_open(plan: Plan) -> (Progress, Vec<str>) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let dir = plan.root.path.clone()
+    let segs: [str; 3] = ["var", "lib", "setup"]
+    for name in segs {
+        dir = path_join(dir, name)
+        let (st_opt, rc) = sys_lstat(dir)
+        if rc == ENOENT {
+            let .Some(c_dir) = cstr_of(dir) else { fail prog_fail("invalid path '$dir'") }
+            let mk = StrapSys.rs_mkdir_mode(c_dir, if name == "setup" { 448u32 } else { 493u32 })
+            if mk < 0i32 { fail err_create_failed(dir, errno_text(-mk)) }
+            let _ = StrapSys.rs_chmod(c_dir, if name == "setup" { 448u32 } else { 493u32 })
+        } else if rc != 0i32 {
+            fail err_path_unresolvable(dir, errno_text(rc))
+        } else {
+            let .Some(m) = st_opt else { fail prog_fail("installation progress needs real root-owned state directories") }
+            if !m.is_dir() || m.uid != 0u32 || (m.mode & 0o22u32) != 0u32 {
+                fail prog_fail("installation progress needs real root-owned state directories")
+            }
+        }
+    }
+    let lock_path = path_join(dir, "apply.lock")
+    let .Some(c_lock) = cstr_of(lock_path) else { fail prog_fail("unsafe installation progress lock") }
+    let lst8 = [0u64; 8]
+    let lock_fd = StrapSys.rs_open_lock_ex_nb(c_lock, mut lst8)
+    if lock_fd <= -1000i32 {
+        fail err_new(CODE_UNSAFE_TARGET_PATH, "another setup apply owns this installation")
+            .fix("wait for the other setup apply on this target to end, then run the command again")
+    }
+    if lock_fd < 0i32 {
+        fail prog_fail("unsafe installation progress lock")
+    }
+    let file = path_join(dir, "apply.json")
+    let saved = read_saved(file) catch { e => {
+        let _ = StrapSys.rs_close(lock_fd)
+        fail e
+    } }
+    let fs_id = filesystem_of(plan) catch { e => {
+        let _ = StrapSys.rs_close(lock_fd)
+        fail e
+    } }
+    let (new_saved, warnings) = decide_progress(plan, saved, fs_id) catch { e => {
+        let _ = StrapSys.rs_close(lock_fd)
+        fail e
+    } }
+    let p = Progress { file, saved: new_saved, lock_fd }
+    progress_save(p) catch { e => {
+        let _ = StrapSys.rs_close(lock_fd)
+        fail e
+    } }
+    (p, warnings)
+}
+
+pub fn progress_preview(plan: Plan) -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let file = path_join(path_join(plan.root.path, PROGRESS_DIR), "apply.json")
+    let saved = read_saved(file) catch { e => {
+        if !is_root() { return [] }
+        fail e
+    } }
+    let fs_id = filesystem_of(plan) catch { e => {
+        if !is_root() { return [] }
+        fail e
+    } }
+    let (_, warnings) = decide_progress(plan, saved, fs_id)?
+    warnings
+}
+
+pub fn progress_step_done(p: Progress, step: Step) -> bool {
+    match step.action {
+        .Host { argv } => {
+            if argv.len() >= 2u64 && argv[0] == "recab" && argv[1] == "init" {
+                return false
+            }
+        },
+        _ => (),
+    }
+    if is_passwords_step(step) { return false }
+    str_vec_contains(p.saved.completed, step.command)
+}
+
+pub fn progress_save(p: Progress) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let data = saved_to_json(p.saved)
+    write_durable(p.file, data, 384u32)?
+}
+
+pub fn progress_mark_done(mut p: Progress, step: Step) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    if !str_vec_contains(p.saved.completed, step.command) {
+        if step_setting(step.command) is .Some(name) {
+            let kept: Vec<str> = []
+            for c in p.saved.completed {
+                let sname = step_setting(c)
+                if !(sname is .Some(sn) && sn == name) {
+                    kept.push(c.clone())
+                }
+            }
+            p.saved.completed = move kept
+        }
+        p.saved.completed.push(step.command.clone())
+        progress_save(p)?
+    }
+}
+
+pub fn progress_finish(mut p: Progress) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    p.saved.finished = true
+    progress_save(p)?
+}
+
+pub fn progress_close(p: Progress) needs { StrapSys } {
+    if p.lock_fd >= 0i32 {
+        let _ = StrapSys.rs_close(p.lock_fd)
+    }
+}

@@ -1,0 +1,377 @@
+/// The busybox initramfs that boots an installed system.
+/// Ported from tools/recinit/src/install.rs.
+namespace init
+
+pub const DEFAULT_GZIP_LEVEL: u32 = 6u32
+pub const MODULES_DIR: str = "usr/lib/modules"
+pub const KMAPS_DIR: str = "usr/share/recinit/kmaps"
+
+pub struct InstallConfig {
+    rootfs: str,
+    busybox_path: str,
+    modules_dir: str,
+    output: str,
+    gzip_level: u32,
+    microcode: Option<Vec<u8>>,
+}
+
+pub fn install_dirs() -> Vec<str> {
+    [
+        "dev",
+        "proc",
+        "sys",
+        "tmp",
+        "newroot",
+        "usr/bin",
+        "usr/sbin",
+        "usr/lib",
+        "usr/lib64",
+    ]
+}
+
+pub fn rootfs_tools() -> Vec<str> {
+    ["blkid", "e2fsck", "cryptsetup"]
+}
+
+pub fn install_init_applets() -> Vec<str> {
+    [
+        "sh",
+        "mount",
+        "insmod",
+        "cat",
+        "echo",
+        "head",
+        "tr",
+        "sleep",
+        "sync",
+        "reboot",
+        "chroot",
+        "switch_root",
+        "mkdir",
+        "cp",
+        "mv",
+        "rm",
+        "chmod",
+        "blockdev",
+        "readlink",
+        "ls",
+        "uname",
+        "printf",
+        "wc",
+        "timeout",
+        "grep",
+        "umount",
+        "sed",
+        "loadkmap",
+        "kill",
+    ]
+}
+
+pub fn keymap_dirs() -> Vec<str> {
+    [
+        "usr/lib/kbd/keymaps",
+        "usr/share/kbd/keymaps",
+        "usr/share/keymaps",
+    ]
+}
+
+pub fn build_install_initramfs(config: InstallConfig, verbose: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, InitSys, std.mem.Arena } fails { InitErr } {
+    if verbose {
+        println_out("=== Building Install Initramfs ===\n")
+    }
+    if !path_is_dir(config.rootfs) {
+        fail err("rootfs directory not found at ${config.rootfs}")
+    }
+
+    let capped_level: u32 = if config.gzip_level > 6u32 { 6u32 } else { config.gzip_level }
+    let dir = path_parent_or_dot(config.output)
+    let scratch = make_temp_dir(dir, ".initramfs-root-")?
+
+    let build_res: () = try {
+        for d in install_dirs() {
+            create_dir_all(path_join(scratch, d))?
+        }
+        for link in ["bin", "sbin", "lib"] {
+            make_symlink("usr/$link", path_join(scratch, link))?
+        }
+        make_symlink("usr/lib64", path_join(scratch, "lib64"))?
+
+        for tool in rootfs_tools() {
+            install_tool(config.rootfs, tool, scratch)?
+        }
+        let has_fast_boot = find_program(config.rootfs, "recinit-boot") catch { _ => "" }
+        if !has_fast_boot.is_empty() {
+            install_tool(config.rootfs, "recinit-boot", scratch)?
+        }
+        install_keymaps(config.rootfs, scratch, verbose)?
+
+        let applets = setup_busybox(config.busybox_path, scratch)?
+        let missing: Vec<str> = []
+        for a in install_init_applets() {
+            if !vec_contains_str(applets, a) {
+                missing.push(a.clone())
+            }
+        }
+        if !missing.is_empty() {
+            fail err("${config.busybox_path} lacks applets the installed init runs: ${str_join(missing, ", ")}")
+        }
+
+        let vars = install_split_boot_modules(
+            config.modules_dir,
+            install_storage_modules(),
+            luks_keyboard_modules(),
+            scratch,
+            MODULES_DIR,
+            verbose,
+        )?
+        vars.push(("MODULES_DIR", "/$MODULES_DIR"))
+        vars.push(("BOOT_BANNER", "installed system initramfs starting..."))
+        vars.push(("IMMUTABLE_OPTION", IMMUTABLE_OPTION))
+        vars.push(("IMMUTABLE_CONFIG", IMMUTABLE_CONFIG))
+        vars.push(("OTHER_FSCK_SECS", "$OTHER_FSCK_SECS"))
+        vars.push(("RECIPE", RECIPE))
+        vars.push(("RECIPE_RECEIPT", RECIPE_RECEIPT))
+        vars.push(("RECIPE_MODES_CHECKED", RECIPE_MODES_CHECKED))
+        vars.push(("REPAIR_MODES_SECS", "$REPAIR_MODES_SECS"))
+        vars.push(("IMMUTABLE_INIT_MARKER", IMMUTABLE_INIT_MARKER))
+        vars.push(("LUKS_INIT_MARKER", LUKS_INIT_MARKER))
+
+        for sv in settings_template_vars(config.rootfs) {
+            vars.push((sv.0.clone(), sv.1.clone()))
+        }
+        write_init(installed_template(), vars, scratch)?
+        check_installed_init(path_join(scratch, "init"))?
+    } catch { e => {
+        remove_quiet(scratch)
+        fail e
+    } }
+    let _ = build_res
+
+    let empty_prefix: [u8; 0] = []
+    match config.microcode {
+        .Some(mc) => finalize_archive(config.output, scratch, .Gzip(capped_level), mc.view_of())?,
+        .None => finalize_archive(config.output, scratch, .Gzip(capped_level), empty_prefix[0..0])?,
+    }
+
+    if verbose {
+        let meta = std.sys.Fs.stat(config.output) catch { e => fail err("reading ${config.output}: ${io_err_msg(e)}") }
+        println_out("\n=== Install Initramfs Complete ===")
+        println_out("  Output: ${config.output}")
+        println_out("  Size: ${meta.len / 1024u64} KB")
+    }
+}
+
+pub fn settings_template_vars(rootfs: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let hl = match hash_links(rootfs) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    [
+        ("SETTINGS_TEMPORARY_OPTION", SETTINGS_TEMPORARY_OPTION),
+        ("SETTINGS_DIR", SETTINGS_DIR),
+        ("SETTINGS_UPPER", SETTINGS_UPPER),
+        ("SETTINGS_WORK", SETTINGS_WORK),
+        ("SETTINGS_SET_ASIDE_DIR", SETTINGS_SET_ASIDE_DIR),
+        ("SETTINGS_MOVED_LIST", SETTINGS_MOVED_LIST),
+        ("SETTINGS_REQUESTS", SETTINGS_REQUESTS),
+        ("SETTINGS_SAVED_PREFIX", SETTINGS_SAVED_PREFIX),
+        ("SETTINGS_SAVE_POINT_PREFIX", SETTINGS_SAVE_POINT_PREFIX),
+        ("BOOTED_BIND", BOOTED_BIND),
+        ("SETTINGS_FILE", SETTINGS_FILE),
+        ("SETTINGS_SHARED", SETTINGS_SHARED),
+        ("SETTINGS_TEMPORARY", SETTINGS_TEMPORARY),
+        ("SETTINGS_LOCKED", SETTINGS_LOCKED),
+        ("SETTINGS_TEMPORARY_DIR", SETTINGS_TEMPORARY_DIR),
+        ("SETTINGS_OVERLAY_OPTIONS", SETTINGS_OVERLAY_OPTIONS),
+        ("SETTINGS_ACCOUNT_FILES", str_join(settings_account_files(), " ")),
+        ("SETTINGS_ACCOUNT_FILES_WITH_ROOT", str_join(settings_account_files_with_root(), " ")),
+        ("SETTINGS_SET_ASIDE", str_join(settings_set_aside(), " ")),
+        ("SETTINGS_REMOVE", str_join(settings_remove(rootfs), " ")),
+        ("SSL_CERTS", SSL_CERTS),
+        ("SETTINGS_HASH_LINKS", hl),
+    ]
+}
+
+fn find_program(rootfs: str, name: str) -> str needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    for dir in ["usr/sbin", "usr/bin", "sbin", "bin"] {
+        let rel = path_join(dir, name)
+        let full = path_join(rootfs, rel)
+        if path_is_symlink(full) || path_exists_follow(full) {
+            return resolve_in(rootfs, rel)?
+        }
+    }
+    fail err("rootfs $rootfs has no $name, which the installed initramfs needs")
+}
+
+fn install_tool(rootfs: str, name: str, root: str) needs { std.sys.Fs, std.sys.Process, InitSys, std.mem.Arena } fails { InitErr } {
+    let file = find_program(rootfs, name)?
+    if path_file_name(file) == "busybox" {
+        fail err("rootfs $name is a busybox applet; the installed initramfs needs the real $name (util-linux / e2fsprogs)")
+    }
+    let src = path_join(rootfs, file)
+    let dst = path_join(path_join(root, "usr/sbin"), name)
+    copy_file_mode(src, dst, 0o755u32)?
+
+    match interpreter(src)? {
+        .Some(loader) => {
+            let rel_loader = match strip_prefix(loader, "/") {
+                .Some(s) => s,
+                .None => loader,
+            }
+            copy_preserving(rootfs, rel_loader, root)?
+        },
+        .None => (),
+    }
+    let deps = get_all_dependencies(rootfs, src, [])?
+    for lib in deps {
+        let .Some(found) = find_library(rootfs, lib, []) else {
+            fail err("$name needs $lib, which rootfs $rootfs does not have")
+        }
+        let rel = path_strip_prefix(found, rootfs)
+        copy_preserving(rootfs, rel, root)?
+    }
+}
+
+struct RootfsProgram {
+    program: str,
+    loader: Option<(str, str)>,
+}
+
+fn rootfs_program_find(rootfs: str, name: str) -> RootfsProgram needs { std.sys.Fs, std.sys.Process, InitSys, std.mem.Arena } fails { InitErr } {
+    let rel = find_program(rootfs, name)?
+    let program = path_join(rootfs, rel)
+    let interp_opt = interpreter(program)?
+    match interp_opt {
+        .None => RootfsProgram { program, loader: .None },
+        .Some(interp) => {
+            let dirs: Vec<str> = []
+            let deps = get_all_dependencies(rootfs, program, [])?
+            for lib in deps {
+                let .Some(found) = find_library(rootfs, lib, []) else {
+                    fail err("$name needs $lib, which rootfs $rootfs does not have")
+                }
+                let pdir = path_parent(found)
+                let d = if pdir.is_empty() { rootfs.clone() } else { pdir }
+                let _ = vec_insert_unique_str(mut dirs, d)
+            }
+            let rel_interp = match strip_prefix(interp, "/") {
+                .Some(s) => s,
+                .None => interp,
+            }
+            let resolved = resolve_in(rootfs, rel_interp)?
+            RootfsProgram { program, loader: .Some((path_join(rootfs, resolved), str_join(dirs, ":"))) }
+        },
+    }
+}
+
+fn rootfs_program_run_bytes(prog: RootfsProgram, args: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { InitErr } {
+    match prog.loader {
+        .None => run_cmd_bytes(prog.program, args, .None)?,
+        .Some((loader, dirs)) => {
+            let full_args: Vec<str> = ["--library-path", dirs.clone(), prog.program.clone()]
+            for a in args {
+                full_args.push(a.clone())
+            }
+            run_cmd_bytes(loader, full_args, .None)?
+        },
+    }
+}
+
+struct KeymapEntry {
+    name: str,
+    path: str,
+}
+
+fn keymap_map_has(entries: Vec<KeymapEntry>, name: str) -> bool {
+    for e in entries {
+        if e.name == name { return true }
+    }
+    false
+}
+
+fn collect_keymaps(dir: str, mut found: Vec<KeymapEntry>) needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    if !path_is_dir(dir) { return }
+    let names = list_names_sorted(dir)?
+    for name in names {
+        let full = path_join(dir, name)
+        let meta = std.sys.Fs.stat(full) catch { e => fail err("reading $dir: ${io_err_msg(e)}") }
+        if meta.kind is .Dir {
+            if name != "include" {
+                collect_keymaps(full, mut found)?
+            }
+        } else {
+            let stem_opt: Option<str> = match strip_suffix(name, ".map.gz") {
+                .Some(s) => .Some(s),
+                .None => strip_suffix(name, ".map"),
+            }
+            match stem_opt {
+                .Some(stem) => {
+                    if !keymap_map_has(found, stem) {
+                        found.push(KeymapEntry { name: stem, path: full })
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+fn install_keymaps(rootfs: str, root: str, verbose: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, InitSys, std.mem.Arena } fails { InitErr } {
+    let found: Vec<KeymapEntry> = []
+    for dir in keymap_dirs() {
+        let base = path_join(rootfs, dir)
+        if path_is_dir(base) {
+            collect_keymaps(path_join(base, "xkb"), mut found)?
+            collect_keymaps(base, mut found)?
+        }
+    }
+    if found.is_empty() {
+        fail err("rootfs $rootfs has no console keymaps (${str_join(keymap_dirs(), ", ")}); the passphrase prompt needs kbd's")
+    }
+
+    let loadkeys = rootfs_program_find(rootfs, "loadkeys")?
+    let out_dir = path_join(root, KMAPS_DIR)
+    create_dir_all(out_dir)?
+
+    let left_out: Vec<str> = []
+    for km in found {
+        let output = rootfs_program_run_bytes(loadkeys, ["-q", "-u", "-b", km.path.clone()]) catch {
+            e => fail err("running the rootfs's loadkeys on ${km.path}: ${e.msg}")
+        }
+        let bkeymap = std.bytes.of_str("bkeymap")
+        if exit_is_success(output.status) && bytes_starts_with(output.stdout.view_of(), bkeymap.view_of()) {
+            let dst = path_join(out_dir, "${km.name}.bmap")
+            write_file_mode(dst, output.stdout.view_of(), 0o644u32) catch {
+                e => fail err("writing the console keymap ${km.name}: ${e.msg}")
+            }
+        } else {
+            let se = replace_all(trim_ascii(vec_to_lossy_str(output.stderr.view_of())), "\n", "; ")
+            left_out.push("console keymap ${km.name} left out: loadkeys cannot compile ${km.path}: $se")
+        }
+    }
+    for line in left_out {
+        println_out("  $line")
+    }
+    let count = found.len() - left_out.len()
+    if !path_is_file(path_join(out_dir, "us.bmap")) {
+        fail err("no US console keymap came out of rootfs $rootfs; the passphrase prompt needs it")
+    }
+    if verbose {
+        println_out("  $count console keymaps bundled for the passphrase prompt")
+    }
+}
+
+fn check_installed_init(init_path: str) needs { std.sys.Fs, std.sys.Process } fails { InitErr } {
+    let text = read_file_text(init_path)?
+    let has_marker = false
+    for l in split_lines(text) {
+        if l == LUKS_INIT_MARKER { has_marker = true }
+    }
+    if !has_marker {
+        fail err("the rendered installed /init lacks the unlock step ($LUKS_INIT_MARKER); templates/init_installed.template must keep it")
+    }
+    let output = run_cmd_status("sh", ["-n", init_path.clone()], .None) catch { e => fail err("running `sh -n` on the rendered /init: ${e.msg}") }
+    if !exit_is_success(output.status) {
+        fail err("the rendered /init does not parse (`sh -n`): ${trim_ascii(output.stderr)}")
+    }
+}

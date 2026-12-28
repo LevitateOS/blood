@@ -1,0 +1,530 @@
+/// Disk enumeration, target checks, mount-root guard, and tool availability.
+/// Ported from tools/recpart/src/preflight.rs.
+namespace part
+
+pub const SYS_BLOCK: str = "/sys/class/block"
+pub const DISK_COLUMNS: str = "PATH,TYPE,SIZE,LOG-SEC,PHY-SEC,MODEL,VENDOR,SERIAL,TRAN,ROTA,RM,RO"
+
+struct LsblkDisk {
+    path: str,
+    dev_type: str,
+    size: u64,
+    log_sec: u32,
+    phy_sec: u32,
+    model: Option<str>,
+    vendor: Option<str>,
+    serial: Option<str>,
+    tran: Option<str>,
+    rota: bool,
+    rm: bool,
+    ro: bool,
+}
+
+fn parse_lsblk_flag(v: Option<JVal>) -> bool {
+    match v {
+        .Some(.Bool(b)) => b,
+        .Some(.Str(s)) => s.trim() == "1",
+        .Some(.Num(n)) => n.trim() == "1",
+        _ => false,
+    }
+}
+
+fn lsblk_disk_is_whole(d: LsblkDisk) -> bool {
+    d.dev_type == "disk" || d.dev_type == "loop"
+}
+
+fn known_or_unknown(v: Option<str>) -> str {
+    match v {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { "unknown".clone() } else { t.clone() }
+        },
+        .None => "unknown".clone(),
+    }
+}
+
+fn lsblk_disk_into_inventory(d: LsblkDisk, medium: Option<str>) -> DiskInventory needs { PartSys, std.mem.Arena } {
+    let install_medium = match (medium, path_file_name(d.path)) {
+        (.Some(m), .Some(n)) => m == n,
+        _ => false,
+    }
+    let serial_raw: Option<str> = match d.serial {
+        .Some(s) if !s.trim().is_empty() => .Some(s.clone()),
+        _ => udev_serial(d.path),
+    }
+    DiskInventory {
+        target: DiskTarget {
+            path: d.path.clone(),
+            size_bytes: d.size,
+            logical_sector_bytes: d.log_sec,
+            physical_sector_bytes: d.phy_sec,
+        },
+        model: known_or_unknown(d.model),
+        vendor: known_or_unknown(d.vendor),
+        serial: known_or_unknown(serial_raw),
+        transport: known_or_unknown(d.tran),
+        rotational: d.rota,
+        removable: d.rm,
+        read_only: d.ro,
+        install_medium,
+    }
+}
+
+fn udev_serial(disk: str) -> Option<str> needs { PartSys, std.mem.Arena } {
+    let out = run_cmd("udevadm", ["info".clone(), "--query=property".clone(), "--name=$disk"], "", false)
+    if !out.ok { return .None }
+    let keys = ["ID_SERIAL_SHORT=".clone(), "ID_SERIAL=".clone()]
+    for key in keys {
+        for line in out.stdout.lines() {
+            if strip_prefix(line, key) is .Some(val) {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+pub fn lsblk_run(args: Vec<str>, what: str) -> Result<str, PartError> needs { PartSys, std.mem.Arena } {
+    let out = run_cmd("lsblk", args, "", false)
+    if out.spawn_err is .Some(e) {
+        return .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "lsblk can $what",
+            "failed to execute lsblk: $e",
+            "Check that the device exists and util-linux's lsblk is installed.",
+        ))
+    }
+    if !out.ok {
+        return .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "lsblk can $what",
+            out.stderr.trim().clone(),
+            "Check that the device exists and util-linux's lsblk is installed.",
+        ))
+    }
+    .Ok(out.stdout)
+}
+
+fn lsblk_disks(device: Option<str>) -> Result<Vec<LsblkDisk>, PartError> needs { PartSys, std.mem.Arena } {
+    let args: Vec<str> = ["-J".clone(), "-b".clone(), "-d".clone(), "-o".clone(), DISK_COLUMNS.clone()]
+    if device is .Some(d) { args.push(d.clone()) }
+    let stdout = lsblk_run(args, "describe block devices")?
+    let root = match jval_parse(stdout) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "lsblk JSON output is parseable",
+            "failed to parse lsblk JSON: $e",
+            "Inspect 'lsblk -J -b -d -o $DISK_COLUMNS' output.",
+        )),
+    }
+    let out: Vec<LsblkDisk> = []
+    if jval_get(root, "blockdevices") is .Some(bd) {
+        let .Some(arr) = jval_as_arr(bd) else {
+            return .Err(err_new(
+                .InvalidTargetDisk,
+                "preflight",
+                "lsblk JSON output is parseable",
+                "failed to parse lsblk JSON: blockdevices is not an array",
+                "Inspect 'lsblk -J -b -d -o $DISK_COLUMNS' output.",
+            ))
+        }
+        for item in arr {
+            let path = match req_str_field(item.clone(), "path", "lsblk") {
+                .Ok(s) => s,
+                .Err(e) => return .Err(err_new(.InvalidTargetDisk, "preflight", "lsblk JSON output is parseable", "failed to parse lsblk JSON: $e", "Inspect 'lsblk -J -b -d -o $DISK_COLUMNS' output.")),
+            }
+            let dev_type = match req_str_field(item.clone(), "type", "lsblk") {
+                .Ok(s) => s,
+                .Err(e) => return .Err(err_new(.InvalidTargetDisk, "preflight", "lsblk JSON output is parseable", "failed to parse lsblk JSON: $e", "Inspect 'lsblk -J -b -d -o $DISK_COLUMNS' output.")),
+            }
+            let size = match req_u64_field(item.clone(), "size", "lsblk") {
+                .Ok(n) => n,
+                .Err(e) => return .Err(err_new(.InvalidTargetDisk, "preflight", "lsblk JSON output is parseable", "failed to parse lsblk JSON: $e", "Inspect 'lsblk -J -b -d -o $DISK_COLUMNS' output.")),
+            }
+            let log_sec = match req_u32_field(item.clone(), "log-sec", "lsblk") {
+                .Ok(n) => n,
+                .Err(e) => return .Err(err_new(.InvalidTargetDisk, "preflight", "lsblk JSON output is parseable", "failed to parse lsblk JSON: $e", "Inspect 'lsblk -J -b -d -o $DISK_COLUMNS' output.")),
+            }
+            let phy_sec = match req_u32_field(item.clone(), "phy-sec", "lsblk") {
+                .Ok(n) => n,
+                .Err(e) => return .Err(err_new(.InvalidTargetDisk, "preflight", "lsblk JSON output is parseable", "failed to parse lsblk JSON: $e", "Inspect 'lsblk -J -b -d -o $DISK_COLUMNS' output.")),
+            }
+            let model = opt_str_or_none(opt_str_field(item.clone(), "model", "lsblk"))
+            let vendor = opt_str_or_none(opt_str_field(item.clone(), "vendor", "lsblk"))
+            let serial = opt_str_or_none(opt_str_field(item.clone(), "serial", "lsblk"))
+            let tran = opt_str_or_none(opt_str_field(item.clone(), "tran", "lsblk"))
+            let rota = parse_lsblk_flag(jval_get(item.clone(), "rota"))
+            let rm = parse_lsblk_flag(jval_get(item.clone(), "rm"))
+            let ro = parse_lsblk_flag(jval_get(item, "ro"))
+            out.push(LsblkDisk { path, dev_type, size, log_sec, phy_sec, model, vendor, serial, tran, rota, rm, ro })
+        }
+    }
+    .Ok(out)
+}
+
+fn opt_str_or_none(r: Result<Option<str>, str>) -> Option<str> {
+    match r {
+        .Ok(o) => o.clone(),
+        .Err(_) => .None,
+    }
+}
+
+pub fn tool_in_path(tool: str) -> bool needs { std.sys.Env, PartSys, std.mem.Arena } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if path_env.is_empty() { return false }
+    for dir in split_by(path_env, 58u8) {
+        if dir.is_empty() { continue }
+        let candidate = path_join(dir, tool)
+        if !path_is_file(candidate) { continue }
+        if cstr_of(candidate) is .Some(cs) {
+            let mode = PartSys.rp_stat_mode(cs)
+            if mode >= 0i32 && (mode & 0o111i32) != 0i32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn ensure_required_tools(programs: Vec<str>) -> Result<(), PartError> needs { std.sys.Env, PartSys, std.mem.Arena } {
+    for tool in programs {
+        if !tool_in_path(tool) {
+            return .Err(err_new(
+                .MissingTool,
+                "preflight",
+                "required tool '$tool' exists in PATH",
+                "'$tool' is missing",
+                "Install '$tool' and re-run part.",
+            ))
+        }
+    }
+    .Ok(())
+}
+
+pub fn ensure_root_for_apply() -> Result<(), PartError> needs { PartSys } {
+    if is_root() { return .Ok(()) }
+    .Err(err_new(
+        .NotRoot,
+        "preflight",
+        "apply runs as root",
+        "effective uid is not root",
+        "Re-run as root.",
+    ))
+}
+
+fn ensure_block_device(path: str) -> Result<(), PartError> needs { PartSys, std.mem.Arena } {
+    let is_blk = match path_is_block_device(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "target disk path exists and is a block device",
+            "failed to stat '$path': $e",
+            "Provide a valid block device path (for example /dev/sda).",
+        )),
+    }
+    if is_blk { return .Ok(()) }
+    .Err(err_new(
+        .InvalidTargetDisk,
+        "preflight",
+        "target disk path is a block device",
+        "'$path' is not a block device",
+        "Use lsblk to choose a disk path like /dev/sdX or /dev/nvme0n1.",
+    ))
+}
+
+pub fn ensure_mount_root_safe(path: str) -> Result<(), PartError> needs { PartSys, std.mem.Arena } {
+    if !path.starts_with("/") {
+        return .Err(err_new(
+            .InvalidMountRoot,
+            "preflight",
+            "mount root path is absolute",
+            "'$path' is not absolute",
+            "Use an absolute mount root path such as /mnt.",
+        ))
+    }
+    if is_protected_path(path) {
+        return .Err(err_new(
+            .InvalidMountRoot,
+            "preflight",
+            "mount root is not a protected system path",
+            "'$path' is protected",
+            "Use a non-protected path such as /mnt or /mnt/part.",
+        ))
+    }
+    .Ok(())
+}
+
+fn resolve_disk_path(path: str) -> Result<str, PartError> needs { PartSys, std.mem.Arena } {
+    match path_canonicalize(path) {
+        .Ok(c) => .Ok(c),
+        .Err(e) => .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "target disk path can be canonicalized",
+            "failed to canonicalize '$path': $e",
+            "Use a valid disk path (for example /dev/sda or /dev/nvme0n1).",
+        )),
+    }
+}
+
+pub fn ensure_disk_not_mounted(path: str) -> Result<(), PartError> needs { PartSys, std.mem.Arena } {
+    let stdout = lsblk_run(["-nr".clone(), "-o".clone(), "MOUNTPOINT".clone(), path.clone()], "list mounts on the disk and its partitions")?
+    let mounted: Vec<str> = []
+    for raw in stdout.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && line != "-" {
+            mounted.push(line.clone())
+        }
+    }
+    if mounted.is_empty() { return .Ok(()) }
+    .Err(err_new(
+        .InvalidTargetDisk,
+        "preflight",
+        "target disk and child partitions are not mounted",
+        "mounted points detected: ${std.text.join(mounted, ", ")}",
+        "Unmount all target disk partitions before destructive apply.",
+    ))
+}
+
+fn unreadable_in_use(what: str, err: str) -> PartError {
+    err_new(
+        .InvalidTargetDisk,
+        "preflight",
+        "part can tell whether the target disk is in use",
+        "cannot read $what: $err",
+        "Run part apply as root on a system with /sys and /proc mounted.",
+    )
+}
+
+pub fn ensure_disk_not_in_use(path: str) -> Result<(), PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let canonical = resolve_disk_path(path)?
+    let .Some(disk_name) = path_file_name(canonical) else {
+        return .Err(unreadable_in_use(canonical, "it names no device"))
+    }
+    let sys_dir = path_join(SYS_BLOCK, disk_name)
+    let problems: Vec<str> = []
+    let devices: Vec<(str, str)> = [(disk_name.clone(), sys_dir.clone())]
+    let pnames = partition_names(sys_dir)?
+    for pn in pnames {
+        devices.push((pn.clone(), path_join(sys_dir, pn)))
+    }
+    let device_names: Vec<str> = []
+    for dev in devices { device_names.push(dev.0.clone()) }
+
+    for dev in devices {
+        let hdir = path_join(dev.1, "holders")
+        let holders = match dir_names(hdir) {
+            .Ok(hs) => hs,
+            .Err(e) => return .Err(unreadable_in_use("/dev/${dev.0}'s holders", e)),
+        }
+        for holder in holders {
+            problems.push("/dev/${dev.0} is held by $holder")
+        }
+    }
+
+    let swaps = match read_file_text("/proc/swaps") {
+        .Ok(s) => s,
+        .Err(e) => return .Err(unreadable_in_use("/proc/swaps", e)),
+    }
+    let line_idx = 0u64
+    for line in swaps.lines() {
+        if line_idx == 0u64 { line_idx += 1u64; continue }
+        line_idx += 1u64
+        let ws = split_ws(line)
+        if ws.is_empty() { continue }
+        let swap_dev = unescape_octal(ws[0])
+        let swap_path = match path_canonicalize(swap_dev) {
+            .Ok(p) => p,
+            .Err(e) => {
+                if e.starts_with("No such file") { continue }
+                return .Err(unreadable_in_use("swap '$swap_dev'", e))
+            },
+        }
+        if path_file_name(swap_path) is .Some(sname) {
+            if str_vec_contains(device_names.clone(), sname) {
+                problems.push("$swap_path is active swap")
+            }
+        }
+    }
+
+    if problems.is_empty() {
+        if cstr_of(canonical) is .Some(cs) {
+            let rc = PartSys.rp_open_exclusive(cs)
+            if rc < 0i32 {
+                problems.push("exclusive open of $canonical failed: ${errno_text(-rc)}")
+            }
+        }
+    }
+    if problems.is_empty() { return .Ok(()) }
+    .Err(err_new(
+        .InvalidTargetDisk,
+        "preflight",
+        "target disk and its partitions are not in use (no holders, swap or exclusive openers)",
+        std.text.join(problems, "; "),
+        "Deactivate LVM/md/dm-crypt users (vgchange -an, mdadm --stop, cryptsetup close), run swapoff, and close programs using the disk before destructive apply.",
+    ))
+}
+
+fn partition_names(disk_sys_dir: str) -> Result<Vec<str>, PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let entries = match dir_names(disk_sys_dir) {
+        .Ok(es) => es,
+        .Err(e) => return .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "the kernel lists the disk's partitions",
+            e,
+            "Run part on a system with /sys mounted.",
+        )),
+    }
+    let names: Vec<str> = []
+    for name in entries {
+        let child = path_join(disk_sys_dir, name)
+        let is_dir = match path_lstat_is_dir(child) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(err_new(
+                .InvalidTargetDisk,
+                "preflight",
+                "the kernel lists the disk's partitions",
+                e,
+                "Run part on a system with /sys mounted.",
+            )),
+        }
+        if !is_dir { continue }
+        let has_part = match path_lstat_exists(path_join(child, "partition")) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(err_new(
+                .InvalidTargetDisk,
+                "preflight",
+                "the kernel lists the disk's partitions",
+                e,
+                "Run part on a system with /sys mounted.",
+            )),
+        }
+        if has_part { names.push(name.clone()) }
+    }
+    .Ok(names)
+}
+
+pub fn kernel_partition_names(disk: str) -> Result<Vec<str>, PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let .Some(name) = path_file_name(disk) else { return .Ok([]) }
+    partition_names(path_join(SYS_BLOCK, name))
+}
+
+pub fn ensure_disk_writable(path: str) -> Result<(), PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let disk = query_disk(path)?
+    if !disk.read_only { return .Ok(()) }
+    .Err(err_new(
+        .InvalidTargetDisk,
+        "preflight",
+        "target disk is writable",
+        "$path is read-only",
+        "Use a writable block device target and retry.",
+    ))
+}
+
+pub fn valid_sector_bytes(bytes: u32) -> bool {
+    bytes >= 512u32 && (bytes & (bytes - 1u32)) == 0u32
+}
+
+pub fn query_disk(path: str) -> Result<DiskInventory, PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let canonical = resolve_disk_path(path)?
+    ensure_block_device(canonical)?
+    let disks = lsblk_disks(.Some(canonical.clone()))?
+    if disks.is_empty() {
+        return .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "lsblk describes the target disk",
+            "lsblk printed nothing for $canonical",
+            "Verify the disk path is valid and accessible.",
+        ))
+    }
+    let disk = disks[0].clone()
+    if !lsblk_disk_is_whole(disk.clone()) {
+        return .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "target path resolves to whole-disk device type",
+            "device type is '${disk.dev_type}'",
+            "Target a disk device (for example /dev/sda), not a partition like /dev/sda1.",
+        ))
+    }
+    if !valid_sector_bytes(disk.log_sec) {
+        return .Err(err_new(
+            .InvalidTargetDisk,
+            "preflight",
+            "lsblk reports the disk's logical sector size",
+            "LOG-SEC is ${disk.log_sec}",
+            "Check the disk with 'lsblk -o PATH,LOG-SEC'; part needs a power of two of at least 512 bytes.",
+        ))
+    }
+    .Ok(lsblk_disk_into_inventory(disk, install_medium_disk()))
+}
+
+pub fn list_disk_inventory(all: bool) -> Result<DiskListResult, PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let medium = install_medium_disk()
+    let raw = lsblk_disks(.None)?
+    let disks: Vec<DiskInventory> = []
+    for d in raw {
+        if !lsblk_disk_is_whole(d.clone()) { continue }
+        if !all && d.dev_type == "loop" { continue }
+        if !all {
+            if path_file_name(d.path) is .Some(name) {
+                if name.starts_with("zram") { continue }
+            }
+        }
+        disks.push(lsblk_disk_into_inventory(d, medium.clone()))
+    }
+    sort_disks_by_path(mut disks)
+    .Ok(DiskListResult { schema_version: DISK_LIST_SCHEMA_VERSION, disks })
+}
+
+fn sort_disks_by_path(mut xs: Vec<DiskInventory>) {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if xs[j].target.path < xs[i].target.path {
+                let tmp = xs[i].clone()
+                xs[i] = xs[j].clone()
+                xs[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn whole_disk_name(device: str) -> Option<str> needs { PartSys, std.mem.Arena } {
+    let .Some(canon) = path_canonicalize_opt(device) else { return .None }
+    let .Some(name) = path_file_name(canon) else { return .None }
+    let entry = path_join(SYS_BLOCK, name)
+    if path_is_file(path_join(entry, "partition")) {
+        let .Some(parent) = path_canonicalize_opt(entry) else { return .None }
+        let pdir = path_parent(parent)
+        return path_file_name(pdir)
+    }
+    .Some(name)
+}
+
+fn install_medium_disk() -> Option<str> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let table = match mount_table() {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    loop (i: u64 = table.len()) {
+        if i == 0u64 { break .None }
+        let m = table[i - 1u64].clone()
+        if m.mount_point == LIVE_MEDIA_DIR {
+            if !m.source.starts_with("/") { break .None }
+            break whole_disk_name(m.source)
+        }
+        continue(i - 1u64)
+    }
+}

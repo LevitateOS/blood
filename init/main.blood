@@ -1,0 +1,302 @@
+/// init CLI - Rootless initramfs builder for Linux.
+/// Ported from tools/recinit/src/main.rs.
+namespace init
+
+const HELP_MAIN: str = """
+Rootless initramfs builder for Linux
+
+Usage: init [OPTIONS] <COMMAND>
+
+Commands:
+  build-tiny     Build a tiny initramfs for live ISO boot
+  build-install  Build the busybox initramfs that boots an installed system
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+  -q, --quiet    Quiet mode (suppress progress messages)
+  -h, --help     Print help
+  -V, --version  Print version
+
+Build an initramfs for an installed system:
+  init build-install --rootfs /mnt --busybox /path/to/busybox-static \\
+    --modules-dir /mnt/usr/lib/modules/<KERNEL-VERSION> --output initramfs-installed.img
+
+Use build-tiny for live ISO boot and build-install for an installed system.
+The module tree must match the kernel you will boot. No root privileges needed.
+Run 'init <command> --help' for the required inputs.
+"""
+
+const HELP_BUILD_TINY: str = """
+Build a tiny initramfs for live ISO boot
+
+Usage: init build-tiny [OPTIONS] --modules-dir <MODULES_DIR> --busybox <BUSYBOX> --iso-label <ISO_LABEL>
+
+Options:
+      --modules-dir <MODULES_DIR>  The kernel's module tree (e.g., /lib/modules/6.12.0)
+  -q, --quiet                      Quiet mode (suppress progress messages)
+      --busybox <BUSYBOX>          Path to static busybox binary
+  -o, --output <OUTPUT>            Output path for initramfs [default: initramfs.img]
+      --iso-label <ISO_LABEL>      ISO volume label the init looks for to find the boot media (the variant's `identity.iso_label`)
+      --boot-banner <BOOT_BANNER>  The line the init prints first [default: "initramfs starting..."]
+      --test-hooks <TEST_HOOKS>    Build a test initramfs: its init copies this tree into the live root and imports the BOOT_INJECT payload. Leave it out for release media
+      --microcode <MICROCODE>      An uncompressed early-microcode cpio archive, checked for the two vendor blobs and written in front of the compressed stream so the kernel loads microcode first. Leave it out for an image without microcode (the builder passes the archive it assembles)
+  -h, --help                       Print help
+"""
+
+const HELP_BUILD_INSTALL: str = """
+Build the busybox initramfs that boots an installed system
+
+Usage: init build-install [OPTIONS] --rootfs <ROOTFS> --busybox <BUSYBOX> --modules-dir <MODULES_DIR>
+
+Options:
+  -q, --quiet                      Quiet mode (suppress progress messages)
+      --rootfs <ROOTFS>            The installed system's rootfs (fsck and blkid come from it)
+      --busybox <BUSYBOX>          Path to static busybox binary
+      --modules-dir <MODULES_DIR>  The kernel's module tree (e.g., <rootfs>/usr/lib/modules/6.12.0)
+  -o, --output <OUTPUT>            Output path for initramfs [default: initramfs-installed.img]
+      --gzip-level <GZIP_LEVEL>    Gzip compression level (1-6; a higher one counts as 6) [default: 6]
+      --microcode <MICROCODE>      An uncompressed early-microcode cpio archive, checked for the two vendor blobs and written in front of the gzip stream so the kernel loads microcode first. Leave it out for an image without microcode (the builder passes the archive it assembles)
+  -h, --help                       Print help
+"""
+
+fn cli_err(msg: str, usage: str) -> u8 needs { std.sys.Stdio } {
+    eprintln_err("error: $msg\n\n$usage\n\nFor more information, try '--help'.")
+    2u8
+}
+
+fn take_val(args: Vec<str>, idx: u64, flag: str) -> Option<(str, u64)> {
+    let cur = args[idx].clone()
+    match strip_prefix(cur, "$flag=") {
+        .Some(v) => return .Some((v, idx + 1u64)),
+        .None => (),
+    }
+    if idx + 1u64 >= args.len() {
+        return .None
+    }
+    .Some((args[idx + 1u64].clone(), idx + 2u64))
+}
+
+fn load_microcode(path_opt: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } fails { InitErr } {
+    match path_opt {
+        .Some(path) => .Some(read_archive(path)?),
+        .None => {
+            eprintln_err("no --microcode: the image carries no early CPU microcode")
+            .None
+        },
+    }
+}
+
+fn parse_and_run_build_tiny(args: Vec<str>, start: u64, init_quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, InitSys, std.mem.Arena } {
+    let quiet = init_quiet
+    let modules_dir: Option<str> = .None
+    let busybox: Option<str> = .None
+    let output = "initramfs.img".clone()
+    let iso_label: Option<str> = .None
+    let boot_banner = "initramfs starting...".clone()
+    let test_hooks: Option<str> = .None
+    let microcode: Option<str> = .None
+    let usage = "Usage: init build-tiny [OPTIONS] --modules-dir <MODULES_DIR> --busybox <BUSYBOX> --iso-label <ISO_LABEL>"
+
+    let i = start
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            println_out(HELP_BUILD_TINY)
+            return 0u8
+        } else if arg == "-V" || arg == "--version" {
+            println_out("init $VERSION")
+            return 0u8
+        } else if arg == "-q" || arg == "--quiet" {
+            quiet = true
+            i += 1u64
+        } else if arg == "--modules-dir" || arg.starts_with("--modules-dir=") {
+            let .Some((v, next)) = take_val(args, i, "--modules-dir") else { return cli_err("a value is required for '--modules-dir <MODULES_DIR>' but none was supplied", usage) }
+            modules_dir = .Some(v)
+            i = next
+        } else if arg == "--busybox" || arg.starts_with("--busybox=") {
+            let .Some((v, next)) = take_val(args, i, "--busybox") else { return cli_err("a value is required for '--busybox <BUSYBOX>' but none was supplied", usage) }
+            busybox = .Some(v)
+            i = next
+        } else if arg == "-o" || arg == "--output" || arg.starts_with("--output=") {
+            let flag = if arg == "-o" { "-o" } else { "--output" }
+            let .Some((v, next)) = take_val(args, i, flag) else { return cli_err("a value is required for '--output <OUTPUT>' but none was supplied", usage) }
+            output = v
+            i = next
+        } else if arg == "--iso-label" || arg.starts_with("--iso-label=") {
+            let .Some((v, next)) = take_val(args, i, "--iso-label") else { return cli_err("a value is required for '--iso-label <ISO_LABEL>' but none was supplied", usage) }
+            iso_label = .Some(v)
+            i = next
+        } else if arg == "--boot-banner" || arg.starts_with("--boot-banner=") {
+            let .Some((v, next)) = take_val(args, i, "--boot-banner") else { return cli_err("a value is required for '--boot-banner <BOOT_BANNER>' but none was supplied", usage) }
+            boot_banner = v
+            i = next
+        } else if arg == "--test-hooks" || arg.starts_with("--test-hooks=") {
+            let .Some((v, next)) = take_val(args, i, "--test-hooks") else { return cli_err("a value is required for '--test-hooks <TEST_HOOKS>' but none was supplied", usage) }
+            test_hooks = .Some(v)
+            i = next
+        } else if arg == "--microcode" || arg.starts_with("--microcode=") {
+            let .Some((v, next)) = take_val(args, i, "--microcode") else { return cli_err("a value is required for '--microcode <MICROCODE>' but none was supplied", usage) }
+            microcode = .Some(v)
+            i = next
+        } else {
+            return cli_err("unexpected argument '$arg' found", usage)
+        }
+    }
+
+    let missing: Vec<str> = []
+    if modules_dir is .None { missing.push("--modules-dir <MODULES_DIR>") }
+    if busybox is .None { missing.push("--busybox <BUSYBOX>") }
+    if iso_label is .None { missing.push("--iso-label <ISO_LABEL>") }
+    if !missing.is_empty() {
+        return cli_err("the following required arguments were not provided:\n  ${str_join(missing, "\n  ")}", usage)
+    }
+
+    let .Some(md) = modules_dir else { return 2u8 }
+    let .Some(bb) = busybox else { return 2u8 }
+    let .Some(lbl) = iso_label else { return 2u8 }
+
+    let mc = load_microcode(microcode) catch { e => {
+        eprintln_err("Error: ${e.msg}")
+        return 1u8
+    } }
+    let cfg = TinyConfig {
+        modules_dir: md,
+        busybox_path: bb,
+        output,
+        iso_label: lbl,
+        boot_banner,
+        microcode: move mc,
+        test_hooks,
+    }
+    build_tiny_initramfs(cfg, !quiet) catch { e => {
+        eprintln_err("Error: ${e.msg}")
+        return 1u8
+    } }
+    0u8
+}
+
+fn parse_and_run_build_install(args: Vec<str>, start: u64, init_quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, InitSys, std.mem.Arena } {
+    let quiet = init_quiet
+    let rootfs: Option<str> = .None
+    let busybox: Option<str> = .None
+    let modules_dir: Option<str> = .None
+    let output = INITRAMFS_INSTALLED_FILENAME.clone()
+    let gzip_level = DEFAULT_GZIP_LEVEL
+    let microcode: Option<str> = .None
+    let usage = "Usage: init build-install [OPTIONS] --rootfs <ROOTFS> --busybox <BUSYBOX> --modules-dir <MODULES_DIR>"
+
+    let i = start
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            println_out(HELP_BUILD_INSTALL)
+            return 0u8
+        } else if arg == "-V" || arg == "--version" {
+            println_out("init $VERSION")
+            return 0u8
+        } else if arg == "-q" || arg == "--quiet" {
+            quiet = true
+            i += 1u64
+        } else if arg == "--rootfs" || arg.starts_with("--rootfs=") {
+            let .Some((v, next)) = take_val(args, i, "--rootfs") else { return cli_err("a value is required for '--rootfs <ROOTFS>' but none was supplied", usage) }
+            rootfs = .Some(v)
+            i = next
+        } else if arg == "--busybox" || arg.starts_with("--busybox=") {
+            let .Some((v, next)) = take_val(args, i, "--busybox") else { return cli_err("a value is required for '--busybox <BUSYBOX>' but none was supplied", usage) }
+            busybox = .Some(v)
+            i = next
+        } else if arg == "--modules-dir" || arg.starts_with("--modules-dir=") {
+            let .Some((v, next)) = take_val(args, i, "--modules-dir") else { return cli_err("a value is required for '--modules-dir <MODULES_DIR>' but none was supplied", usage) }
+            modules_dir = .Some(v)
+            i = next
+        } else if arg == "-o" || arg == "--output" || arg.starts_with("--output=") {
+            let flag = if arg == "-o" { "-o" } else { "--output" }
+            let .Some((v, next)) = take_val(args, i, flag) else { return cli_err("a value is required for '--output <OUTPUT>' but none was supplied", usage) }
+            output = v
+            i = next
+        } else if arg == "--gzip-level" || arg.starts_with("--gzip-level=") {
+            let .Some((v, next)) = take_val(args, i, "--gzip-level") else { return cli_err("a value is required for '--gzip-level <GZIP_LEVEL>' but none was supplied", usage) }
+            let parsed = std.num.parse_u32(v) catch { _ => return cli_err("invalid value '$v' for '--gzip-level <GZIP_LEVEL>': invalid digit found in string", usage) }
+            gzip_level = parsed
+            i = next
+        } else if arg == "--microcode" || arg.starts_with("--microcode=") {
+            let .Some((v, next)) = take_val(args, i, "--microcode") else { return cli_err("a value is required for '--microcode <MICROCODE>' but none was supplied", usage) }
+            microcode = .Some(v)
+            i = next
+        } else {
+            return cli_err("unexpected argument '$arg' found", usage)
+        }
+    }
+
+    let missing: Vec<str> = []
+    if rootfs is .None { missing.push("--rootfs <ROOTFS>") }
+    if busybox is .None { missing.push("--busybox <BUSYBOX>") }
+    if modules_dir is .None { missing.push("--modules-dir <MODULES_DIR>") }
+    if !missing.is_empty() {
+        return cli_err("the following required arguments were not provided:\n  ${str_join(missing, "\n  ")}", usage)
+    }
+
+    let .Some(rf) = rootfs else { return 2u8 }
+    let .Some(bb) = busybox else { return 2u8 }
+    let .Some(md) = modules_dir else { return 2u8 }
+
+    let mc = load_microcode(microcode) catch { e => {
+        eprintln_err("Error: ${e.msg}")
+        return 1u8
+    } }
+    let cfg = InstallConfig {
+        rootfs: rf,
+        busybox_path: bb,
+        modules_dir: md,
+        output,
+        gzip_level,
+        microcode: move mc,
+    }
+    build_install_initramfs(cfg, !quiet) catch { e => {
+        eprintln_err("Error: ${e.msg}")
+        return 1u8
+    } }
+    0u8
+}
+
+fn run_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, InitSys, std.mem.Arena } {
+    let args = std.os.args()
+    let quiet = false
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            println_out(HELP_MAIN)
+            return 0u8
+        } else if arg == "-V" || arg == "--version" {
+            println_out("init $VERSION")
+            return 0u8
+        } else if arg == "-q" || arg == "--quiet" {
+            quiet = true
+            i += 1u64
+        } else if arg == "build-tiny" {
+            return parse_and_run_build_tiny(args, i + 1u64, quiet)
+        } else if arg == "build-install" {
+            return parse_and_run_build_install(args, i + 1u64, quiet)
+        } else if arg == "help" {
+            if i + 1u64 < args.len() {
+                let sub = args[i + 1u64].clone()
+                if sub == "build-tiny" { println_out(HELP_BUILD_TINY); return 0u8 }
+                if sub == "build-install" { println_out(HELP_BUILD_INSTALL); return 0u8 }
+                return cli_err("unrecognized subcommand '$sub'", "Usage: init [OPTIONS] <COMMAND>")
+            }
+            println_out(HELP_MAIN)
+            return 0u8
+        } else {
+            return cli_err("unrecognized subcommand '$arg'", "Usage: init [OPTIONS] <COMMAND>")
+        }
+    }
+    eprintln_err(HELP_MAIN)
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, InitSys, std.mem.Arena } {
+        run_main()
+    }
+}

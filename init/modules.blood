@@ -1,0 +1,259 @@
+/// Kernel modules resolved through the kernel's own `depmod` metadata.
+/// Ported from tools/recinit/src/modules.rs.
+namespace init
+
+pub fn live_modules() -> Vec<str> {
+    [
+        "virtio",
+        "virtio_ring",
+        "virtio_pci",
+        "scsi_mod",
+        "cdrom",
+        "sr_mod",
+        "sd_mod",
+        "virtio_scsi",
+        "isofs",
+        "libata",
+        "libahci",
+        "ahci",
+        "virtio_blk",
+        "loop",
+        "overlay",
+    ]
+}
+
+pub fn install_storage_modules() -> Vec<str> {
+    [
+        "virtio",
+        "virtio_ring",
+        "virtio_pci",
+        "virtio_scsi",
+        "virtio_blk",
+        "scsi_mod",
+        "sd_mod",
+        "nvme-core",
+        "nvme",
+        "libata",
+        "libahci",
+        "ahci",
+        "ata_piix",
+        "usb-common",
+        "usbcore",
+        "xhci-hcd",
+        "xhci-pci",
+        "ehci-hcd",
+        "ehci-pci",
+        "usb-storage",
+        "ext4",
+        "fat",
+        "vfat",
+        "nls_cp437",
+        "nls_iso8859-1",
+        "nls_utf8",
+    ]
+}
+
+pub fn luks_keyboard_modules() -> Vec<str> {
+    [
+        "hid-asus",
+        "hid-elan",
+        "hid-lenovo",
+        "hid-rmi",
+        "i2c-hid-acpi",
+        "hyperv-keyboard",
+    ]
+}
+
+pub struct DepEntry {
+    name: str,
+    file: str,
+    deps: Vec<str>,
+}
+
+pub struct KernelModules {
+    dir: str,
+    release: str,
+    deps: Vec<DepEntry>,
+    builtin: Vec<str>,
+}
+
+pub struct Resolved {
+    files: Vec<str>,
+    builtin: Vec<str>,
+}
+
+/// `kernel/fs/ext4/ext4.ko.xz` -> `ext4`; `-` and `_` are the same to the kernel.
+pub fn module_name(path: str) -> str {
+    let file = match rsplit_once(path, 47u8) {
+        .Some((_, tail)) => tail,
+        .None => path.clone(),
+    }
+    let stem = match find_substr(file, ".ko") {
+        .Some(idx) => file[0..idx].clone(),
+        .None => file,
+    }
+    replace_byte(stem, 45u8, 95u8)
+}
+
+fn plain_name(file: str) -> str {
+    match find_substr(file, ".ko") {
+        .Some(idx) => "${file[0..idx].clone()}.ko",
+        .None => file.clone(),
+    }
+}
+
+pub fn kernel_modules_open(dir: str) -> KernelModules needs { std.sys.Fs } fails { InitErr } {
+    let release = path_file_name(dir)
+    if release.is_empty() {
+        fail err("cannot tell the kernel release from $dir")
+    }
+    let dep_text = read_file_text(path_join(dir, "modules.dep")) catch {
+        _ => fail err("$dir has no modules.dep; pass a depmod'ed /lib/modules/<release> directory")
+    }
+    let deps: Vec<DepEntry> = []
+    for line in split_lines(dep_text) {
+        match split_once(line, 58u8) {
+            .Some((file, rest)) => {
+                let reqs = split_ws(rest)
+                deps.push(DepEntry { name: module_name(file), file: file.clone(), deps: move reqs })
+            },
+            .None => (),
+        }
+    }
+    let builtin_text = read_file_text(path_join(dir, "modules.builtin")) catch {
+        _ => fail err("$dir has no modules.builtin; pass a depmod'ed /lib/modules/<release> directory")
+    }
+    let builtin: Vec<str> = []
+    for line in split_lines(builtin_text) {
+        builtin.push(module_name(line))
+    }
+    KernelModules { dir: dir.clone(), release, deps: move deps, builtin: move builtin }
+}
+
+fn find_dep_by_name(deps: Vec<DepEntry>, key: str) -> Option<str> {
+    for d in deps {
+        if d.name == key { return .Some(d.file.clone()) }
+    }
+    .None
+}
+
+fn find_requires_by_file(deps: Vec<DepEntry>, file: str) -> Option<Vec<str>> {
+    for d in deps {
+        if d.file == file { return .Some(d.deps.clone()) }
+    }
+    .None
+}
+
+fn visit_dep(file: str, deps: Vec<DepEntry>, mut seen: Vec<str>, mut files: Vec<str>) {
+    if !vec_insert_unique_str(mut seen, file.clone()) {
+        return
+    }
+    match find_requires_by_file(deps, file) {
+        .Some(reqs) => {
+            for dep in reqs {
+                visit_dep(dep, deps, mut seen, mut files)
+            }
+        },
+        .None => (),
+    }
+    files.push(file.clone())
+}
+
+pub fn kernel_modules_resolve(km: KernelModules, names: Vec<str>) -> Resolved fails { InitErr } {
+    let files: Vec<str> = []
+    let builtin: Vec<str> = []
+    let missing: Vec<str> = []
+    let seen: Vec<str> = []
+    for name in names {
+        let key = replace_byte(name, 45u8, 95u8)
+        match find_dep_by_name(km.deps, key) {
+            .Some(file) => visit_dep(file, km.deps, mut seen, mut files),
+            .None => {
+                if vec_contains_str(km.builtin, key) {
+                    builtin.push(name.clone())
+                } else {
+                    missing.push(name.clone())
+                }
+            },
+        }
+    }
+    if !missing.is_empty() {
+        fail err("kernel ${km.release} has neither a module nor a built-in for: ${str_join(missing, ", ")}")
+    }
+    Resolved { files: move files, builtin: move builtin }
+}
+
+fn decompress_module_to(src: str, dst: str) needs { std.sys.Fs, std.sys.Process, InitSys, std.mem.Arena } fails { InitErr } {
+    let ext = path_extension(src)
+    match ext {
+        .Some("zst") => {
+            let input = read_file_bytes(src)?
+            let out = std.compress.zstd.decompress(input.view_of(), MAX_INSPECT_OUT) catch { _ => fail err("decompressing $src") }
+            write_file_mode(dst, out.view_of(), 0o644u32)?
+        },
+        .Some("gz") => {
+            let input = read_file_bytes(src)?
+            let out = std.compress.gzip.decompress(input.view_of(), MAX_INSPECT_OUT) catch { _ => fail err("decompressing $src") }
+            write_file_mode(dst, out.view_of(), 0o644u32)?
+        },
+        .Some("xz") => {
+            let output = run_cmd_bytes("xz", ["-dc", src.clone()], .None) catch { e => fail err("running xz to decompress $src: ${e.msg}") }
+            if !exit_is_success(output.status) {
+                let se = trim_ascii(vec_to_lossy_str(output.stderr.view_of()))
+                fail err("xz failed on $src: $se")
+            }
+            write_file_mode(dst, output.stdout.view_of(), 0o644u32)?
+        },
+        .Some(other) => fail err("unknown module compression Some(\"$other\") for $src"),
+        .None => fail err("unknown module compression None for $src"),
+    }
+}
+
+pub fn kernel_modules_install(km: KernelModules, resolved: Resolved, root: str, modules_dir: str, decompress: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process, InitSys, std.mem.Arena } fails { InitErr } {
+    let dst_dir = path_join(path_join(root, modules_dir), km.release)
+    create_dir_all(dst_dir)?
+    let installed: Vec<str> = []
+    for file in resolved.files {
+        let src = path_join(km.dir, file)
+        let target = if decompress { plain_name(file) } else { file.clone() }
+        let dst = path_join(dst_dir, target)
+        create_dir_all(path_parent(dst))?
+        if decompress && target != file {
+            decompress_module_to(src, dst)?
+        } else {
+            copy_file_mode(src, dst, PRESERVE_MODE)?
+        }
+        installed.push(target)
+    }
+    installed
+}
+
+pub fn install_boot_modules(kernel_dir: str, names: Vec<str>, root: str, modules_dir: str, verbose: bool) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, InitSys, std.mem.Arena } fails { InitErr } {
+    let km = kernel_modules_open(kernel_dir)?
+    let resolved = kernel_modules_resolve(km, names)?
+    let paths = kernel_modules_install(km, resolved, root, modules_dir, true)?
+    if verbose {
+        println_out("  ${paths.len()} boot modules installed, ${resolved.builtin.len()} built into kernel ${km.release}")
+    }
+    [
+        ("KERNEL_RELEASE", km.release.clone()),
+        ("BOOT_MODULE_PATHS", str_join(paths, " ")),
+    ]
+}
+
+pub fn install_split_boot_modules(kernel_dir: str, storage: Vec<str>, lazy_keyboards: Vec<str>, root: str, modules_dir: str, verbose: bool) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, InitSys, std.mem.Arena } fails { InitErr } {
+    let km = kernel_modules_open(kernel_dir)?
+    let storage_res = kernel_modules_resolve(km, storage)?
+    let storage_paths = kernel_modules_install(km, storage_res, root, modules_dir, true)?
+    let kbd_res = kernel_modules_resolve(km, lazy_keyboards)?
+    let kbd_paths = kernel_modules_install(km, kbd_res, root, modules_dir, true)?
+    if verbose {
+        let builtin_count = storage_res.builtin.len() + kbd_res.builtin.len()
+        println_out("  ${storage_paths.len()} boot + ${kbd_paths.len()} lazy keyboard modules installed, $builtin_count built into kernel ${km.release}")
+    }
+    [
+        ("KERNEL_RELEASE", km.release.clone()),
+        ("BOOT_MODULE_PATHS", str_join(storage_paths, " ")),
+        ("LUKS_KEYBOARD_MODULE_PATHS", str_join(kbd_paths, " ")),
+    ]
+}

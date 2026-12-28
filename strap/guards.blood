@@ -1,0 +1,193 @@
+/// strap's pre-flight checks, in the exact order they run.
+/// Ported from tools/recstrap/src/bin/recstrap/guards.rs.
+namespace strap
+
+const MIN_FREE_BYTES: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64
+pub const TOTAL_GUARDS: u64 = 12u64
+
+@derive(Copy, Eq)
+pub enum Waiver {
+    NonMountpoint,
+    Nonempty,
+    HostRootFs,
+}
+
+pub fn waiver_contains(xs: Vec<Waiver>, target: Waiver) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+pub struct StrapInputs {
+    target: str,
+    rootfs_path: Option<str>,
+    rootfs_err_cand: str,
+    rootfs_err_msg: str,
+    rootfs_tried: Vec<str>,
+    waived: Vec<Waiver>,
+}
+
+pub fn strap_inputs_new(target: str, rootfs_arg: Option<str>, waived: Vec<Waiver>) -> StrapInputs needs { std.sys.Fs } {
+    let candidates: Vec<str> = match rootfs_arg {
+        .Some(p) => [p.clone()],
+        .None => [ROOTFS_SEARCH_PATHS[0], ROOTFS_SEARCH_PATHS[1]],
+    }
+    let found: Option<str> = .None
+    let err_cand = ""
+    let err_msg = ""
+    for cand in candidates {
+        let p = std.sys.Fs.resolve(cand) catch { e => {
+            if e.kind is .NotFound { continue }
+            err_cand = cand.clone()
+            err_msg = "${e.kind}"
+            break
+        } }
+        found = .Some(p)
+        break
+    }
+    StrapInputs {
+        target: target.clone(),
+        rootfs_path: found,
+        rootfs_err_cand: err_cand,
+        rootfs_err_msg: err_msg,
+        rootfs_tried: candidates,
+        waived: waived.clone(),
+    }
+}
+
+fn inputs_rootfs(inputs: StrapInputs) -> str fails { StrapErr } {
+    if inputs.rootfs_path is .Some(p) {
+        return p.clone()
+    }
+    if !inputs.rootfs_err_cand.is_empty() {
+        fail err_path_unresolvable(inputs.rootfs_err_cand, inputs.rootfs_err_msg)
+    }
+    fail err_rootfs_not_found(inputs.rootfs_tried)
+}
+
+pub fn free_bytes_at(target: str) -> u64 needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let (res, rc) = sys_statvfs(target)
+    if rc != 0i32 {
+        fail err_path_unresolvable(target, errno_text(rc))
+    }
+    let .Some((avail, _)) = res else { fail err_path_unresolvable(target, "statvfs failed") }
+    avail
+}
+
+fn holds_files(dir: str) -> bool needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let (dst_opt, d_rc) = sys_stat(dir)
+    if d_rc != 0i32 { fail err_path_unresolvable(dir, errno_text(d_rc)) }
+    let .Some(dst) = dst_opt else { fail err_path_unresolvable(dir, "not found") }
+    let device = dst.dev
+    let entries = std.sys.Fs.list(dir) catch { e => fail err_path_unresolvable(dir, "${e.kind}") }
+    for ent in entries {
+        if ent.name == "lost+found" { continue }
+        let path = path_join(dir, ent.name)
+        let (meta_opt, m_rc) = sys_lstat(path)
+        if m_rc != 0i32 { fail err_path_unresolvable(dir, errno_text(m_rc)) }
+        let .Some(meta) = meta_opt else { fail err_path_unresolvable(dir, "not found") }
+        if !meta.is_dir() { return true }
+        if holds_files(path)? { return true }
+        if meta.dev == device {
+            let sub = std.sys.Fs.list(path) catch { e => fail err_path_unresolvable(dir, "${e.kind}") }
+            if sub.is_empty() { return true }
+        }
+    }
+    false
+}
+
+pub fn run_all_guards(inputs: StrapInputs) -> str needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    // 1. not_protected (never waivable)
+    if is_protected_path(inputs.target) {
+        fail err_protected_path(inputs.target)
+    }
+    // 2. not_on_host_root_fs
+    if !waiver_contains(inputs.waived, .HostRootFs) {
+        if host_system_filesystem_holding(inputs.target)? is .Some(sys_dir) {
+            fail err_on_host_root_filesystem(inputs.target, sys_dir)
+        }
+    }
+    // 3. running_as_root
+    if !is_root() {
+        fail err_not_root()
+    }
+    // 4. writable
+    let .Some(c_tgt) = cstr_of(inputs.target) else { fail err_not_writable(inputs.target) }
+    if StrapSys.rs_access_w(c_tgt) != 0i32 {
+        fail err_not_writable(inputs.target)
+    }
+    // 5. mount_point
+    if !waiver_contains(inputs.waived, .NonMountpoint) {
+        let (t_opt, t_rc) = sys_stat(inputs.target)
+        if t_rc != 0i32 { fail err_path_unresolvable(inputs.target, errno_text(t_rc)) }
+        let .Some(t_st) = t_opt else { fail err_path_unresolvable(inputs.target, "not found") }
+        let pdir = path_parent(inputs.target)
+        let parent_path = if pdir.is_empty() { "/".clone() } else { pdir }
+        let (p_opt, p_rc) = sys_stat(parent_path)
+        if p_rc != 0i32 { fail err_path_unresolvable(parent_path, errno_text(p_rc)) }
+        let .Some(p_st) = p_opt else { fail err_path_unresolvable(parent_path, "not found") }
+        if t_st.dev == p_st.dev && t_st.ino != p_st.ino {
+            fail err_not_mount_point(inputs.target)
+        }
+    }
+    // 6. empty
+    if !waiver_contains(inputs.waived, .Nonempty) {
+        if holds_files(inputs.target)? {
+            fail err_target_not_empty(inputs.target)
+        }
+    }
+    // 7. enough_space
+    let avail = free_bytes_at(inputs.target)?
+    if avail < MIN_FREE_BYTES {
+        fail err_insufficient_space(MIN_FREE_BYTES / 1048576u64, avail / 1048576u64)
+    }
+    // 8. rootfs_found
+    let rootfs = inputs_rootfs(inputs)?
+    // 9. rootfs_is_image
+    let (r_opt, r_rc) = sys_stat(rootfs)
+    if r_rc != 0i32 { fail err_path_unresolvable(rootfs, errno_text(r_rc)) }
+    let .Some(r_st) = r_opt else { fail err_path_unresolvable(rootfs, "not found") }
+    if !r_st.is_file() && !r_st.is_block_device() {
+        fail err_rootfs_not_file(rootfs)
+    }
+    // 10. rootfs_outside_target
+    if path_starts_with(rootfs, inputs.target) {
+        fail err_rootfs_inside_target(rootfs, inputs.target)
+    }
+    // 11. rootfs_is_erofs
+    let (img_opt, why_opt) = erofs_image_check(rootfs) catch { e => {
+        if e.code == CODE_ROOTFS_NOT_READABLE { fail e }
+        fail err_invalid_rootfs_format(rootfs, e.message)
+    } }
+    if img_opt is .None {
+        let why = match why_opt { .Some(w) => w.clone(), .None => "invalid image".clone() }
+        fail err_invalid_rootfs_format(rootfs, why)
+    }
+    // 12. kernel_has_erofs
+    let fs_text = std.sys.Fs.read_text("/proc/filesystems") catch {
+        std.sys.IoError { kind, .. } => fail err_path_unresolvable("/proc/filesystems", "$kind"),
+        _ => fail err_path_unresolvable("/proc/filesystems", "invalid UTF-8"),
+    }
+    let has_erofs = false
+    for line in fs_text.lines() {
+        let ws = split_ws(line)
+        if !ws.is_empty() && ws[ws.len() - 1u64] == "erofs" {
+            has_erofs = true
+            break
+        }
+    }
+    if !has_erofs {
+        fail err_erofs_not_supported()
+    }
+    rootfs
+}
+
+pub fn verify_extraction(target: str) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let .Some(os_rel) = tr_os_release(target)? else {
+        fail err_extraction_verification_failed("'$target' has no etc/os-release or usr/lib/os-release")
+    }
+    let _ = profile_from_os_release(os_rel) catch { e => {
+        fail err_extraction_verification_failed("'$target': ${e.message()}")
+    } }
+}

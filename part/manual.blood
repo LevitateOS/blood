@@ -1,0 +1,1142 @@
+/// Planning an explicit layout (`plan --layout`).
+/// Ported from tools/recpart/src/manual.rs.
+namespace part
+
+const MIN_ALIGNMENT: u64 = 4096u64
+const MAX_PARTITIONS: u32 = 128u32
+
+fn m_refuse(code: ErrorCode, expectation: str, observed: str, remediation: str) -> PartError {
+    err_new(code, "layout", expectation, observed, remediation)
+}
+
+struct Planned {
+    number: u32,
+    start: u64,
+    size: u64,
+    origin: Option<PartitionInfo>,
+    change: ChangeKind,
+    new_fs: Option<Filesystem>,
+    new_label: Option<str>,
+    role: Option<Role>,
+    mountpoint: Option<str>,
+    type_guid: str,
+    name: Option<str>,
+    uuid: Option<str>,
+    attrs: Option<str>,
+}
+
+fn planned_filesystem(p: Planned) -> Option<str> {
+    match p.new_fs {
+        .Some(fs) => .Some(fs_as_str(fs)),
+        .None => match p.origin {
+            .Some(o) => o.filesystem.clone(),
+            .None => .None,
+        },
+    }
+}
+
+fn planned_fs_label(p: Planned) -> Option<str> {
+    if p.new_fs is .Some(_) {
+        p.new_label.clone()
+    } else {
+        match p.origin {
+            .Some(o) => o.fs_label.clone(),
+            .None => .None,
+        }
+    }
+}
+
+fn planned_what(p: Planned) -> str {
+    match p.origin {
+        .Some(o) => "partition ${o.number} (${o.device})",
+        .None => "new partition ${p.number}",
+    }
+}
+
+pub fn role_mountpoint(role: Role, other: Option<str>) -> Option<str> {
+    match role {
+        .Other => other,
+        _ => role_default_mountpoint(role),
+    }
+}
+
+fn default_filesystem(role: Option<Role>) -> Filesystem {
+    match role {
+        .Some(r) => role_filesystem(r),
+        .None => .Ext4,
+    }
+}
+
+fn default_label(role: Option<Role>) -> Option<str> {
+    match role {
+        .Some(r) => role_label(r),
+        .None => .None,
+    }
+}
+
+fn check_mountpoint(mp: str) -> Result<(), PartError> {
+    let ok = mp.starts_with("/") && mp.len() > 1u64 && !mp.ends_with("/")
+    if ok {
+        let segs = split_by(mp, 47u8)
+        for i in 1..segs.len() {
+            let c = segs[i]
+            if c.is_empty() || c == "." || c == ".." { ok = false; break }
+            for j in 0..c.len() {
+                if is_ascii_ws(c.byte(j)) { ok = false; break }
+            }
+            if !ok { break }
+        }
+    }
+    if ok { return .Ok(()) }
+    .Err(m_refuse(
+        .InvalidLayout,
+        "an `other` mountpoint is an absolute, normalized path other than /",
+        "mountpoint ${json_quote_str(mp)}",
+        "Give a path such as /srv or /data, without '..', spaces or a trailing slash.",
+    ))
+}
+
+fn check_label(fs: Filesystem, label: Option<str>) -> Result<(), PartError> {
+    let .Some(lbl) = label else { return .Ok(()) }
+    let max: u64 = match fs {
+        .Vfat => 11u64,
+        _ => 16u64,
+    }
+    let ok = !lbl.is_empty() && lbl.len() <= max
+    if ok {
+        for i in 0..lbl.len() {
+            if !is_ascii_graphic(lbl.byte(i)) { ok = false; break }
+        }
+    }
+    if ok { return .Ok(()) }
+    .Err(m_refuse(
+        .InvalidLayout,
+        "a ${fs_as_str(fs)} label is 1 to $max printable ASCII characters without spaces",
+        "label ${json_quote_str(lbl)}",
+        "Shorten the label, or leave it out for the role's default.",
+    ))
+}
+
+fn check_role_args(role: Option<Role>, mountpoint: Option<str>) -> Result<(), PartError> {
+    match (role, mountpoint) {
+        (.Some(.Other), .Some(mp)) => check_mountpoint(mp),
+        (.Some(.Other), .None) => .Err(m_refuse(
+            .InvalidLayout,
+            "role `other` comes with a mountpoint",
+            "role other without mountpoint",
+            "Add \"mountpoint\": \"/srv\" (or another path) to the action.",
+        )),
+        (_, .Some(mp)) => {
+            let rname = match role {
+                .Some(r) => "Some(${json_quote_str(role_as_str(r))})",
+                .None => "None".clone(),
+            }
+            .Err(m_refuse(
+                .InvalidLayout,
+                "only role `other` takes a mountpoint",
+                "mountpoint ${json_quote_str(mp)} with role $rname",
+                "Drop the mountpoint, or use role `other`.",
+            ))
+        },
+        _ => .Ok(()),
+    }
+}
+
+pub fn state_of(part: PartitionInfo) -> PartitionState {
+    PartitionState {
+        start_bytes: part.start_bytes,
+        size_bytes: part.size_bytes,
+        filesystem: part.filesystem.clone(),
+        fs_label: part.fs_label.clone(),
+    }
+}
+
+fn action_lookup(by_num: Vec<(u32, LayoutAction)>, number: u32) -> Option<LayoutAction> {
+    for kv in by_num {
+        if kv.0 == number { return .Some(kv.1.clone()) }
+    }
+    .None
+}
+
+fn has_partition_number(ps: Vec<PartitionInfo>, number: u32) -> bool {
+    for p in ps {
+        if p.number == number { return true }
+    }
+    false
+}
+
+fn partition_numbers_str(ps: Vec<PartitionInfo>) -> str {
+    let ns: Vec<str> = []
+    for p in ps { ns.push("${p.number}") }
+    "[${std.text.join(ns, ", ")}]"
+}
+
+fn sort_planned_by_number(mut xs: Vec<Planned>) {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if xs[j].number < xs[i].number {
+                let tmp = xs[i].clone()
+                xs[i] = xs[j].clone()
+                xs[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn sort_summary(mut xs: Vec<PartitionChange>) {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let a_erased = xs[i].change is .Erased
+            let b_erased = xs[j].change is .Erased
+            let a_ord = if a_erased { 0u8 } else { 1u8 }
+            let b_ord = if b_erased { 0u8 } else { 1u8 }
+            let swap = xs[j].number < xs[i].number || (xs[j].number == xs[i].number && b_ord < a_ord)
+            if swap {
+                let tmp = xs[i].clone()
+                xs[i] = xs[j].clone()
+                xs[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn sort_creates(mut xs: Vec<LayoutAction>) {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let (sa_none, za_none) = create_sort_key(xs[i].clone())
+            let (sb_none, zb_none) = create_sort_key(xs[j].clone())
+            // Keep stable order for ties
+            let swap = (!sb_none && sa_none) || (sb_none == sa_none && !zb_none && za_none)
+            if swap {
+                // Insert j before i to keep relative order stable
+                let item = xs[j].clone()
+                let k = j
+                while k > i {
+                    xs[k] = xs[k - 1u64].clone()
+                    k -= 1u64
+                }
+                xs[i] = item
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn create_sort_key(a: LayoutAction) -> (bool, bool) {
+    match a {
+        .Create { start_mb, size_mb, .. } => (start_mb is .None, size_mb is .None),
+        _ => (true, true),
+    }
+}
+
+pub fn build_manual_plan(
+    inventory: InspectResult,
+    mode: InstallMode,
+    layout: ManualLayout,
+    encrypt: EncryptArgs,
+    confirmed_guids: Vec<(u32, str)>,
+) -> Result<PartitionPlan, PartError> needs { std.sys.Env, PartSys, std.mem.Arena } {
+    let disk = inventory.disk.target.clone()
+    if layout.table_id is .Some(expected) {
+        let found = inventory.table_id ?? ""
+        if !eq_ignore_ascii_case(expected, found) {
+            return .Err(m_refuse(
+                .DiskChanged,
+                "${disk.path} still has partition table $expected",
+                "table id is ${inventory.table_id ?? "none"}",
+                "The disk changed since the layout was made: inspect it again and redo the layout.",
+            ))
+        }
+    }
+    if (inventory.table is .None) && !layout.new_table && !inventory.signatures.is_empty() {
+        let ks: Vec<str> = []
+        for s in inventory.signatures { ks.push(s.kind.clone()) }
+        return .Err(m_refuse(
+            .InvalidLayout,
+            "a layout for a disk with no partition table but with data on the whole disk sets new_table",
+            "${disk.path} has no partition table, and holds ${std.text.join(ks, ", ")} on the whole disk",
+            "Set \"new_table\": true to erase it (the plan's erased_signatures lists what is lost), or pick another disk.",
+        ))
+    }
+    let new_table = layout.new_table || (inventory.table is .None)
+    if !new_table && (inventory.table is .Mbr) {
+        return .Err(m_refuse(
+            .InvalidLayout,
+            "part edits GPT tables",
+            "${disk.path} has an MBR table",
+            "Set \"new_table\": true to replace it with GPT (this erases every partition on it), or use the template modes.",
+        ))
+    }
+
+    let by_number: Vec<(u32, LayoutAction)> = []
+    for action in layout.actions {
+        let number: u32 = match action {
+            .Keep { partition, role, mountpoint } => {
+                check_role_args(role, mountpoint)?
+                partition
+            },
+            .Delete { partition } => partition,
+            .Resize { partition, role, mountpoint, .. } => {
+                check_role_args(role, mountpoint)?
+                partition
+            },
+            .Format { partition, role, mountpoint, .. } => {
+                check_role_args(role, mountpoint)?
+                partition
+            },
+            .Create { role, mountpoint, .. } => {
+                check_role_args(role, mountpoint)?
+                continue
+            },
+        }
+        if !has_partition_number(inventory.partitions.clone(), number) {
+            return .Err(m_refuse(
+                .InvalidLayout,
+                "partition $number exists on ${disk.path}",
+                "partitions are ${partition_numbers_str(inventory.partitions.clone())}",
+                "Name partitions by the number `part inspect` reports.",
+            ))
+        }
+        if action_lookup(by_number.clone(), number) is .Some(_) {
+            return .Err(m_refuse(
+                .InvalidLayout,
+                "each partition takes at most one action",
+                "partition $number has several",
+                "Keep one action per partition (resize and format cannot be combined: delete and create instead).",
+            ))
+        }
+        if new_table && !(action is .Delete { .. }) {
+            return .Err(m_refuse(
+                .InvalidLayout,
+                "a new table erases every partition, so only `create` and `delete` actions follow it",
+                "partition $number is kept, resized or formatted with new_table",
+                "Drop new_table to edit the current table, or drop the actions on existing partitions.",
+            ))
+        }
+        by_number.push((number, action.clone()))
+    }
+
+    let planned: Vec<Planned> = []
+    let erased: Vec<PartitionInfo> = []
+    for part in inventory.partitions {
+        if new_table {
+            erased.push(part.clone())
+            continue
+        }
+        match action_lookup(by_number.clone(), part.number) {
+            .Some(.Delete { .. }) => erased.push(part.clone()),
+            .None => planned.push(Planned {
+                number: part.number,
+                start: part.start_bytes,
+                size: part.size_bytes,
+                origin: .Some(part.clone()),
+                change: .Untouched,
+                new_fs: .None,
+                new_label: .None,
+                role: .None,
+                mountpoint: .None,
+                type_guid: part.type_guid.clone(),
+                name: part.label.clone(),
+                uuid: part.part_uuid.clone(),
+                attrs: part.attrs.clone(),
+            }),
+            .Some(.Keep { role, mountpoint, .. }) => planned.push(Planned {
+                number: part.number,
+                start: part.start_bytes,
+                size: part.size_bytes,
+                origin: .Some(part.clone()),
+                change: .Untouched,
+                new_fs: .None,
+                new_label: .None,
+                role,
+                mountpoint,
+                type_guid: part.type_guid.clone(),
+                name: part.label.clone(),
+                uuid: part.part_uuid.clone(),
+                attrs: part.attrs.clone(),
+            }),
+            .Some(.Resize { role, mountpoint, .. }) => planned.push(Planned {
+                number: part.number,
+                start: part.start_bytes,
+                size: part.size_bytes,
+                origin: .Some(part.clone()),
+                change: .Resized,
+                new_fs: .None,
+                new_label: .None,
+                role,
+                mountpoint,
+                type_guid: part.type_guid.clone(),
+                name: part.label.clone(),
+                uuid: part.part_uuid.clone(),
+                attrs: part.attrs.clone(),
+            }),
+            .Some(.Format { filesystem, label, role, mountpoint, .. }) => {
+                let lbl: Option<str> = match label {
+                    .Some(l) => .Some(l.clone()),
+                    .None => default_label(role),
+                }
+                check_label(filesystem, lbl.clone())?
+                let tg = if role is .Some(_) { role_gpt_type(role, filesystem) } else { part.type_guid.clone() }
+                let nm = if role is .Some(_) { lbl.clone() } else { part.label.clone() }
+                planned.push(Planned {
+                    number: part.number,
+                    start: part.start_bytes,
+                    size: part.size_bytes,
+                    origin: .Some(part.clone()),
+                    change: .Formatted,
+                    new_fs: .Some(filesystem),
+                    new_label: lbl,
+                    role,
+                    mountpoint,
+                    type_guid: tg,
+                    name: nm,
+                    uuid: part.part_uuid.clone(),
+                    attrs: part.attrs.clone(),
+                })
+            },
+            .Some(.Create { .. }) => (),
+        }
+    }
+
+    let (usable_start, usable_end) = if new_table {
+        new_gpt_usable(disk.size_bytes, disk.logical_sector_bytes.to_u64())
+    } else {
+        (inventory.usable_start_bytes, inventory.usable_end_bytes)
+    }
+
+    let starts: Vec<u64> = []
+    for p in planned { starts.push(p.start) }
+
+    for i in 0..planned.len() {
+        let p = planned[i].clone()
+        if !(p.change is .Resized) { continue }
+        let .Some(origin) = p.origin.clone() else { continue }
+        let size_mb_opt: Option<u64> = match action_lookup(by_number.clone(), origin.number) {
+            .Some(.Resize { size_mb, .. }) => size_mb,
+            _ => continue,
+        }
+        if resize_support(origin.filesystem.clone()) is .None {
+            return .Err(m_refuse(
+                .ResizeUnsupported,
+                "part resizes ext4 and NTFS filesystems",
+                "${planned_what(p)} has filesystem ${origin.filesystem ?? "none"}",
+                "Keep this partition at its size, or delete it and create a new one (its data is lost).",
+            ))
+        }
+        if !origin.mountpoints.is_empty() {
+            return .Err(m_refuse(
+                .ResizeUnsupported,
+                "resized filesystems are unmounted (part resizes offline)",
+                "${planned_what(p)} is mounted at ${std.text.join(origin.mountpoints, ", ")}",
+                "Unmount ${origin.device} and plan again.",
+            ))
+        }
+        let limit = usable_end
+        for s in starts {
+            if s > p.start && s < limit { limit = s }
+        }
+        if usable_end < limit { limit = usable_end }
+        let new_size: u64 = match size_mb_opt {
+            .Some(0u64) => return .Err(m_refuse(
+                .InvalidLayout,
+                "size_mb is greater than 0",
+                "resize of ${planned_what(p)} to 0 MiB",
+                "Give a positive size, or delete the partition.",
+            )),
+            .Some(mb) => mb * MIB,
+            .None => {
+                let avail = sat_sub_u64(align_down(limit, MIB), p.start)
+                if avail > p.size { avail } else { p.size }
+            },
+        }
+        if p.start + new_size > limit {
+            return .Err(m_refuse(
+                .LayoutDoesNotFit,
+                "${planned_what(p)} grows only into the free space after it",
+                "${new_size / MIB} MiB asked, ${(limit - p.start) / MIB} MiB available",
+                "Grow it less, or delete the partition after it first.",
+            ))
+        }
+        if new_size < p.size {
+            let .Some(used) = origin.used_bytes else {
+                let rem = match missing_probe(origin.filesystem.clone()) {
+                    .Some(prog) => "Install '$prog' and re-run part.",
+                    .None => "Run part as root so it can read the filesystem, and check it is not damaged.".clone(),
+                }
+                return .Err(m_refuse(
+                    .ShrinkBelowUsed,
+                    "the used space of ${planned_what(p)} is known before it shrinks",
+                    "the used space could not be read",
+                    rem,
+                ))
+            }
+            let min = min_shrink_bytes(used)
+            if new_size < min {
+                return .Err(m_refuse(
+                    .ShrinkBelowUsed,
+                    "${planned_what(p)} shrinks to no less than ${min / MIB} MiB (its ${div_ceil_u64(used, MIB)} MiB in use plus headroom)",
+                    "${new_size / MIB} MiB asked",
+                    "Shrink it less, or free space on it first.",
+                ))
+            }
+        }
+        let next_change: ChangeKind = if new_size == p.size { .Untouched } else { p.change.clone() }
+        planned[i] = Planned { size: new_size, change: next_change, ..p }
+    }
+
+    let extents: Vec<(u64, u64)> = []
+    for p in planned { extents.push((p.start, p.start + p.size)) }
+    let gaps = free_gaps(usable_start, usable_end, extents)
+    let creates: Vec<LayoutAction> = []
+    for a in layout.actions {
+        if a is .Create { .. } { creates.push(a.clone()) }
+    }
+    sort_creates(mut creates)
+
+    for action in creates {
+        let .Create { size_mb, start_mb, filesystem, label, role, mountpoint } = action else { continue }
+        if size_mb is .Some(0u64) {
+            return .Err(m_refuse(
+                .InvalidLayout,
+                "size_mb is greater than 0",
+                "create with size_mb 0",
+                "Give a positive size, or omit size_mb for the rest of the free space.",
+            ))
+        }
+        let size_opt: Option<u64> = match size_mb {
+            .Some(mb) => .Some(mb * MIB),
+            .None => .None,
+        }
+        let rname = match role {
+            .Some(r) => role_as_str(r),
+            .None => "unassigned".clone(),
+        }
+        let what = "the new $rname partition"
+        let placed: Option<(u64, u64, u64)> = match start_mb {
+            .Some(smb) => {
+                let start = smb * MIB
+                let found: Option<(u64, u64, u64)> = .None
+                for gi in 0..gaps.len() {
+                    let g = gaps[gi]
+                    if g.start_bytes <= start && start < g.start_bytes + g.size_bytes {
+                        let gend = g.start_bytes + g.size_bytes
+                        let sz = size_opt ?? (gend - start)
+                        if start + sz <= gend {
+                            found = .Some((gi, start, sz))
+                        }
+                        break
+                    }
+                }
+                found
+            },
+            .None => match size_opt {
+                .Some(sz) => {
+                    let found: Option<(u64, u64, u64)> = .None
+                    for gi in 0..gaps.len() {
+                        if gaps[gi].size_bytes >= sz {
+                            found = .Some((gi, gaps[gi].start_bytes, sz))
+                            break
+                        }
+                    }
+                    found
+                },
+                .None => {
+                    let best: Option<(u64, u64, u64)> = .None
+                    let best_sz = 0u64
+                    for gi in 0..gaps.len() {
+                        if (best is .None) || gaps[gi].size_bytes > best_sz {
+                            best_sz = gaps[gi].size_bytes
+                            best = .Some((gi, gaps[gi].start_bytes, gaps[gi].size_bytes))
+                        }
+                    }
+                    best
+                },
+            },
+        }
+        let .Some((gap_index, start, size)) = placed else {
+            let sz_desc = match size_mb {
+                .Some(mb) => "$mb MiB",
+                .None => "rest of a gap".clone(),
+            }
+            let at_desc = match start_mb {
+                .Some(s) => " at $s MiB",
+                .None => "".clone(),
+            }
+            let gaps_desc = if gaps.is_empty() {
+                "none".clone()
+            } else {
+                let gs: Vec<str> = []
+                for g in gaps { gs.push("${g.start_bytes / MIB}+${g.size_bytes / MIB}") }
+                std.text.join(gs, ", ")
+            }
+            return .Err(m_refuse(
+                .LayoutDoesNotFit,
+                "$what ($sz_desc) fits in free space$at_desc",
+                "free gaps (MiB at start+size): $gaps_desc",
+                "Make it smaller, or delete or shrink a partition to free space.",
+            ))
+        }
+        let gap = gaps[gap_index]
+        let gap_end = gap.start_bytes + gap.size_bytes
+        let next_gaps: Vec<FreeGap> = []
+        for gi in 0..gaps.len() {
+            if gi == gap_index {
+                if start >= gap.start_bytes + MIB {
+                    next_gaps.push(FreeGap { start_bytes: gap.start_bytes, size_bytes: start - gap.start_bytes })
+                }
+                if gap_end >= start + size + MIB {
+                    next_gaps.push(FreeGap { start_bytes: start + size, size_bytes: gap_end - start - size })
+                }
+            } else {
+                next_gaps.push(gaps[gi].clone())
+            }
+        }
+        gaps = next_gaps
+
+        let free_num: Option<u32> = .None
+        for cand in 1u32..=MAX_PARTITIONS {
+            let used = false
+            for p in planned {
+                if p.number == cand { used = true; break }
+            }
+            if !used { free_num = .Some(cand); break }
+        }
+        let .Some(number) = free_num else {
+            return .Err(m_refuse(
+                .LayoutDoesNotFit,
+                "the GPT table has a free entry (of $MAX_PARTITIONS)",
+                "every entry is used",
+                "Delete a partition first.",
+            ))
+        }
+        let fs = filesystem ?? default_filesystem(role)
+        let lbl: Option<str> = match label {
+            .Some(l) => .Some(l.clone()),
+            .None => default_label(role),
+        }
+        check_label(fs, lbl.clone())?
+        planned.push(Planned {
+            number,
+            start,
+            size,
+            origin: .None,
+            change: .Created,
+            new_fs: .Some(fs.clone()),
+            new_label: lbl.clone(),
+            role: role.clone(),
+            mountpoint: mountpoint.clone(),
+            type_guid: role_gpt_type(role, fs),
+            name: lbl,
+            uuid: .None,
+            attrs: .None,
+        })
+    }
+    sort_planned_by_number(mut planned)
+
+    check_roles(planned.clone(), mode, disk.physical_sector_bytes)?
+    let swap_file = plan_swap_file(layout.clone(), planned.clone(), mode)?
+    let encryption = check_encryption(mut planned, mode, encrypt, confirmed_guids)?
+
+    let partitions: Vec<PartitionTemplate> = []
+    for p in planned {
+        let .Some(role) = p.role else { continue }
+        let .Some(fs_name) = planned_filesystem(p.clone()) else { continue }
+        let .Some(filesystem) = fs_from_blkid(fs_name) else { continue }
+        let mb64 = p.size / MIB
+        let mb32 = if mb64 > U32_MAX.to_u64() { U32_MAX } else { mb64.to_u32() }
+        partitions.push(PartitionTemplate {
+            index: p.number.to_u8(),
+            name: role_as_str(role),
+            filesystem,
+            label: planned_fs_label(p.clone()) ?? "",
+            gpt_type: p.type_guid.clone(),
+            size_mb: .Some(mb32),
+            mountpoint: role_mountpoint(role, p.mountpoint.clone()) ?? NOT_MOUNTED.clone(),
+        })
+    }
+
+    let resolved_layout = ResolvedLayout {
+        mode: mode.clone(),
+        efi_size_mb: role_size_mb(planned.clone(), .Efi) ?? 0u32,
+        root_size_mb: role_size_mb(planned.clone(), .Root),
+        root_a_size_mb: role_size_mb(planned.clone(), .RootA),
+        root_b_size_mb: role_size_mb(planned.clone(), .RootB),
+        state_size_mb: role_size_mb(planned.clone(), .State),
+    }
+
+    let summary: Vec<PartitionChange> = []
+    for part in erased {
+        summary.push(PartitionChange {
+            number: part.number,
+            device: part.device.clone(),
+            change: .Erased,
+            before: .Some(state_of(part.clone())),
+            after: .None,
+            role: .None,
+            mountpoint: .None,
+            encrypted: false,
+            part_uuid: .None,
+        })
+    }
+    for p in planned {
+        let encrypted = match (encryption.clone(), p.role) {
+            (.Some(ep), .Some(r)) => role_vec_contains(ep.roles, r),
+            _ => false,
+        }
+        let part_uuid: Option<str> = if encrypted {
+            match p.uuid {
+                .Some(u) => .Some(u.clone()),
+                .None => match p.origin {
+                    .Some(o) => match o.part_uuid {
+                        .Some(u) => .Some(ascii_lower(u)),
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+            }
+        } else {
+            .None
+        }
+        let before: Option<PartitionState> = match p.origin {
+            .Some(o) => .Some(state_of(o.clone())),
+            .None => .None,
+        }
+        let mp: Option<str> = match p.role {
+            .Some(r) => role_mountpoint(r, p.mountpoint.clone()),
+            .None => .None,
+        }
+        summary.push(PartitionChange {
+            number: p.number,
+            device: partition_device(disk.path, p.number),
+            change: p.change,
+            before,
+            after: .Some(PartitionState {
+                start_bytes: p.start,
+                size_bytes: p.size,
+                filesystem: planned_filesystem(p.clone()),
+                fs_label: planned_fs_label(p.clone()),
+            }),
+            role: p.role,
+            mountpoint: mp,
+            encrypted,
+            part_uuid,
+        })
+    }
+    sort_summary(mut summary)
+
+    let erased_sigs: Vec<DiskSignature> = if new_table { inventory.signatures.clone() } else { [] }
+    let script = manual_sfdisk_script(inventory, new_table, planned)
+
+    .Ok(PartitionPlan {
+        schema_version: PLAN_SCHEMA_VERSION,
+        mode: mode.clone(),
+        layout_request: layout_request_default(),
+        resolved_layout,
+        disk,
+        partitions,
+        sfdisk_script: script,
+        manual_layout: .Some(layout.clone()),
+        wipes_disk: new_table,
+        summary,
+        swap_file,
+        disk_serial: inventory.disk.serial.clone(),
+        table_id: inventory.table_id.clone(),
+        erased_signatures: erased_sigs,
+        encryption,
+    })
+}
+
+fn role_size_mb(planned: Vec<Planned>, role: Role) -> Option<u32> {
+    for p in planned {
+        if p.role is .Some(r) {
+            if role_eq(r, role) {
+                let mb = p.size / MIB
+                return .Some(if mb > U32_MAX.to_u64() { U32_MAX } else { mb.to_u32() })
+            }
+        }
+    }
+    .None
+}
+
+fn check_encryption(
+    mut planned: Vec<Planned>,
+    mode: InstallMode,
+    encrypt: EncryptArgs,
+    confirmed_guids: Vec<(u32, str)>,
+) -> Result<Option<EncryptionPlan>, PartError> needs { PartSys } {
+    if !encrypt.encrypt { return .Ok(.None) }
+    for p in planned {
+        if p.role is .Some(.Swap) {
+            return .Err(m_refuse(
+                .InvalidLayout,
+                "an encrypted install has no swap partition",
+                "the layout names a swap partition",
+                "An encrypted install keeps swap in a swap file inside the encrypted filesystem. Use `swap_file` instead of a swap partition, or leave out `--encrypt`.",
+            ))
+        }
+    }
+    for p in planned {
+        let is_home_other = match p.role {
+            .Some(.Home) => true,
+            .Some(.Other) => true,
+            _ => false,
+        }
+        let is_fmt = (p.change is .Created) || (p.change is .Formatted)
+        if is_home_other && is_fmt {
+            return .Err(m_refuse(
+                .InvalidLayout,
+                "an encrypted install formats only the root, the other root and /var",
+                "the layout formats a home or other partition",
+                "The installed initramfs opens only the root, /var and the other root. Keep this partition as it is (`keep`) and set it up after installation, or leave out `--encrypt`.",
+            ))
+        }
+    }
+    if mode is .Mutable {
+        for p in planned {
+            if p.role is .Some(.State) {
+                return .Err(m_refuse(
+                    .InvalidLayout,
+                    "an encrypted mutable install keeps /var on the encrypted root",
+                    "the layout names a state partition",
+                    "Leave /var on the root (no partition with role state, a swap file with location root), or leave out `--encrypt`.",
+                ))
+            }
+        }
+    }
+    let roles = encrypted_roles(mode)
+    let plan = EncryptionPlan { format: ENCRYPTION_FORMAT.clone(), roles: roles.clone() }
+    for role in roles {
+        for i in 0..planned.len() {
+            let p = planned[i].clone()
+            let matches_role = match p.role {
+                .Some(r) => role_eq(r, role),
+                .None => false,
+            }
+            if !matches_role { continue }
+            let is_fmt = (p.change is .Created) || (p.change is .Formatted)
+            if !is_fmt {
+                return .Err(m_refuse(
+                    .InvalidLayout,
+                    "an encrypted install formats its ${role_as_str(role)} partition",
+                    "${planned_what(p)} keeps its data",
+                    "Give it a `format` action (its data is lost), or create a new partition for the role.",
+                ))
+            }
+            if (p.change is .Created) && (p.uuid is .None) {
+                let g = match guid_lookup(confirmed_guids.clone(), p.number) {
+                    .Some(cg) => cg,
+                    .None => new_guid()?,
+                }
+                planned[i] = Planned { uuid: .Some(g), ..p }
+            }
+            break
+        }
+    }
+    .Ok(.Some(plan))
+}
+
+fn role_count(planned: Vec<Planned>, role: Role) -> u64 {
+    let c = 0u64
+    for p in planned {
+        if p.role is .Some(r) {
+            if role_eq(r, role) { c += 1u64 }
+        }
+    }
+    c
+}
+
+fn find_planned_by_role(planned: Vec<Planned>, role: Role) -> Option<Planned> {
+    for p in planned {
+        if p.role is .Some(r) {
+            if role_eq(r, role) { return .Some(p.clone()) }
+        }
+    }
+    .None
+}
+
+fn check_roles(planned: Vec<Planned>, mode: InstallMode, physical_sector: u32) -> Result<(), PartError> needs { std.sys.Env, PartSys, std.mem.Arena } {
+    for p in planned {
+        let .Some(role) = p.role else { continue }
+        let fs = planned_filesystem(p.clone())
+        let wanted: Vec<str> = match role {
+            .Efi => ["vfat".clone()],
+            .Swap => ["swap".clone()],
+            .Other => ["ext4".clone(), "vfat".clone()],
+            _ => ["ext4".clone()],
+        }
+        let ok_fs = match fs.clone() {
+            .Some(f) => str_vec_contains(wanted.clone(), f),
+            .None => false,
+        }
+        if !ok_fs {
+            let code: ErrorCode = if role is .Efi { .EfiUnsuitable } else { .InvalidLayout }
+            return .Err(m_refuse(
+                code,
+                "a partition with role ${role_as_str(role)} is ${std.text.join(wanted, " or ")}",
+                "${planned_what(p)} is ${fs ?? "unformatted"}",
+                "Format it as ${wanted[0]} (its data is lost), or pick another partition.",
+            ))
+        }
+        let keeps_data = (p.change is .Untouched) || (p.change is .Resized)
+        let must_fmt = (role is .Root) || (role is .RootA) || (role is .RootB) || (role is .State)
+        if keeps_data && must_fmt {
+            return .Err(m_refuse(
+                .InvalidLayout,
+                "the install formats its ${role_as_str(role)} partition",
+                "${planned_what(p)} keeps its data",
+                "Give it a `format` action (its data is lost), or create a new partition for the role.",
+            ))
+        }
+        if (role is .Efi) && keeps_data && !eq_ignore_ascii_case(p.type_guid, EFI_TYPE) {
+            return .Err(m_refuse(
+                .EfiUnsuitable,
+                "a reused EFI partition has the EFI system partition type",
+                "${planned_what(p)} has type ${p.type_guid}",
+                "Pick the disk's EFI system partition, or format this one with role efi.",
+            ))
+        }
+    }
+
+    let align_base = if MIN_ALIGNMENT > physical_sector.to_u64() { MIN_ALIGNMENT } else { physical_sector.to_u64() }
+    for p in planned {
+        let used = (p.role is .Some(_)) || !(p.change is .Untouched)
+        if used && (p.start % align_base) != 0u64 {
+            return .Err(m_refuse(
+                .Misaligned,
+                "a partition the install changes or uses starts on a ${align_base}-byte boundary",
+                "${planned_what(p)} starts at byte ${p.start}",
+                "Delete it and create a new partition in its place (new partitions start on 1 MiB boundaries).",
+            ))
+        }
+    }
+
+    let required: Vec<Role> = match mode {
+        .Ab => [.Efi, .RootA, .RootB, .State],
+        .Mutable => [.Efi, .Root],
+    }
+    let forbidden: Vec<Role> = match mode {
+        .Ab => [.Root],
+        .Mutable => [.RootA, .RootB],
+    }
+    let req_names: Vec<str> = []
+    for r in required { req_names.push(role_as_str(r)) }
+    for role in required {
+        let cnt = role_count(planned.clone(), role)
+        if cnt != 1u64 {
+            return .Err(m_refuse(
+                .ModeRequirements,
+                "a ${install_mode_str(mode)} layout has exactly one partition with role ${role_as_str(role)} (roles needed: ${std.text.join(req_names, ", ")})",
+                "$cnt with role ${role_as_str(role)}",
+                "Give one partition role ${role_as_str(role)}.",
+            ))
+        }
+    }
+    for role in forbidden {
+        let cnt = role_count(planned.clone(), role)
+        if cnt != 0u64 {
+            let rem = match mode {
+                .Ab => "An A/B install uses roles root_a and root_b, not root.",
+                .Mutable => "A mutable install uses role root, not root_a/root_b.",
+            }
+            return .Err(m_refuse(
+                .ModeRequirements,
+                "a ${install_mode_str(mode)} layout has no partition with role ${role_as_str(role)}",
+                "$cnt with role ${role_as_str(role)}",
+                rem,
+            ))
+        }
+    }
+    let sc = role_count(planned.clone(), .State)
+    if sc > 1u64 {
+        return .Err(m_refuse(
+            .ModeRequirements,
+            "at most one partition has role state",
+            "$sc with role state",
+            "Give role state to one partition.",
+        ))
+    }
+    match (find_planned_by_role(planned.clone(), .RootA), find_planned_by_role(planned.clone(), .RootB)) {
+        (.Some(a), .Some(b)) if a.size != b.size => {
+            return .Err(m_refuse(
+                .ModeRequirements,
+                "the A/B root slots have the same size",
+                "root_a is ${a.size / MIB} MiB, root_b is ${b.size / MIB} MiB",
+                "Give both slots the same size_mb.",
+            ))
+        },
+        _ => (),
+    }
+
+    let seen: Vec<(str, str)> = []
+    for p in planned {
+        let .Some(role) = p.role else { continue }
+        let .Some(mp) = role_mountpoint(role, p.mountpoint.clone()) else { continue }
+        let first: Option<str> = .None
+        for kv in seen {
+            if kv.0 == mp { first = .Some(kv.1.clone()); break }
+        }
+        if first is .Some(f) {
+            return .Err(m_refuse(
+                .DuplicateMountpoint,
+                "one partition mounts at $mp",
+                "$f and ${planned_what(p)} both mount there",
+                "Give each mount point to one partition.",
+            ))
+        }
+        seen.push((mp, planned_what(p)))
+    }
+
+    for p in planned {
+        let .Some(role) = p.role else { continue }
+        let changes = !(p.change is .Untouched)
+        let min_mb: u64 = match role {
+            .Root => DEFAULT_MUTABLE_MIN_ROOT_MB.to_u64(),
+            .RootA => MIN_AB_ROOT_MB.to_u64(),
+            .RootB => MIN_AB_ROOT_MB.to_u64(),
+            .State => DEFAULT_AB_MIN_STATE_MB.to_u64(),
+            .Swap => MIN_SWAP_MB,
+            _ => 0u64,
+        }
+        if changes && p.size < min_mb * MIB {
+            return .Err(m_refuse(
+                .PartitionTooSmall,
+                "a ${role_as_str(role)} partition is at least $min_mb MiB",
+                "${planned_what(p)} is ${p.size / MIB} MiB",
+                "Give it at least $min_mb MiB.",
+            ))
+        }
+        if role is .Efi {
+            let need = efi_boot_files_mb(mode)
+            if (p.change is .Created) || (p.change is .Formatted) {
+                let min = if need > MIN_NEW_EFI_MB { need } else { MIN_NEW_EFI_MB }
+                if p.size < min * MIB {
+                    return .Err(m_refuse(
+                        .EfiUnsuitable,
+                        "a new EFI partition is at least $min MiB ($need MiB of kernels and boot loader for ${install_mode_str(mode)})",
+                        "${planned_what(p)} is ${p.size / MIB} MiB",
+                        "Give the EFI partition at least $min MiB.",
+                    ))
+                }
+            } else {
+                let .Some(origin) = p.origin.clone() else { continue }
+                let .Some(used) = origin.used_bytes else {
+                    let rem = match missing_probe(origin.filesystem.clone()) {
+                        .Some(prog) => "Install '$prog' and re-run part.",
+                        .None => "Run part as root so it can read the EFI partition.".clone(),
+                    }
+                    return .Err(m_refuse(
+                        .EfiUnsuitable,
+                        "the free space of the reused EFI partition is known",
+                        "the used space of ${planned_what(p)} could not be read",
+                        rem,
+                    ))
+                }
+                let free = sat_sub_u64(p.size, used)
+                if free < need * MIB {
+                    return .Err(m_refuse(
+                        .EfiUnsuitable,
+                        "the reused EFI partition has $need MiB free for the ${install_mode_str(mode)} kernels and boot loader",
+                        "${planned_what(p)} has ${free / MIB} MiB free",
+                        "Free space on it, or create a new EFI partition (use mutable mode for one kernel).",
+                    ))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn plan_swap_file(layout: ManualLayout, planned: Vec<Planned>, mode: InstallMode) -> Result<Option<SwapFilePlan>, PartError> {
+    let .Some(req) = layout.swap_file else { return .Ok(.None) }
+    if req.size_mb < MIN_SWAP_MB {
+        return .Err(m_refuse(
+            .PartitionTooSmall,
+            "a swap file is at least $MIN_SWAP_MB MiB",
+            "swap_file.size_mb is ${req.size_mb}",
+            "Give the swap file at least $MIN_SWAP_MB MiB.",
+        ))
+    }
+    let (role, path): (Role, str) = match (req.location, mode) {
+        (.Root, .Ab) => return .Err(m_refuse(
+            .InvalidLayout,
+            "an A/B install keeps its swap file on var (the root slots are replaced by updates)",
+            "swap_file.location is root",
+            "Use \"location\": \"var\".",
+        )),
+        (.Root, .Mutable) => (.Root, "/swapfile".clone()),
+        (.Var, _) => (.State, "/var/swapfile".clone()),
+    }
+    let .Some(host) = find_planned_by_role(planned, role) else {
+        return .Err(m_refuse(
+            .InvalidLayout,
+            "the swap file's filesystem has a partition with role ${role_as_str(role)}",
+            "no partition has role ${role_as_str(role)}",
+            "Give a partition role state for /var, or put the swap file on root (mutable).",
+        ))
+    }
+    if req.size_mb * MIB > host.size / 2u64 {
+        return .Err(m_refuse(
+            .LayoutDoesNotFit,
+            "the swap file takes at most half of its ${role_as_str(role)} partition",
+            "${req.size_mb} MiB swap file on a ${host.size / MIB} MiB partition",
+            "Make the swap file smaller, or its partition larger.",
+        ))
+    }
+    .Ok(.Some(SwapFilePlan { path, size_mb: req.size_mb }))
+}
+
+fn manual_sfdisk_script(inventory: InspectResult, new_table: bool, planned: Vec<Planned>) -> str {
+    let disk = inventory.disk.target
+    let sector = disk.logical_sector_bytes.to_u64()
+    let lines: Vec<str> = ["label: gpt".clone()]
+    if !new_table {
+        if inventory.table_id is .Some(id) {
+            lines.push("label-id: $id")
+        }
+    }
+    lines.push("unit: sectors".clone())
+    if !new_table {
+        lines.push("first-lba: ${inventory.usable_start_bytes / sector}")
+        lines.push("last-lba: ${sat_sub_u64(inventory.usable_end_bytes / sector, 1u64)}")
+    }
+    lines.push("sector-size: $sector")
+    lines.push("".clone())
+    for p in planned {
+        let fields: Vec<str> = [
+            "start=${p.start / sector}",
+            "size=${p.size / sector}",
+            "type=${p.type_guid}",
+        ]
+        if p.uuid is .Some(u) { fields.push("uuid=$u") }
+        if p.name is .Some(nm) { fields.push("name=\"${sfdisk_escape(nm)}\"") }
+        if p.attrs is .Some(at) { fields.push("attrs=\"${sfdisk_escape(at)}\"") }
+        lines.push("${partition_device(disk.path, p.number)} : ${std.text.join(fields, ", ")}")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn sfdisk_escape(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 34u8 { out.push_str("\\x22") }
+        else if b == 92u8 { out.push_str("\\x5c") }
+        else if is_ascii_control(b) { out.push_str("\\x${hex_byte_lower(b)}") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() catch { _ => value.clone() }
+}

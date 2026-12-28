@@ -1,6 +1,6 @@
 # Blood OS Tools (`LevitateOS/blood`)
 
-Ports of 7 standalone tool packages (10 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
+Ports of 11 standalone tool packages (17 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
 
 > **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These ports are for evaluation and benchmarking and do not replace the Rust tools shipped in LevitateOS, EmberOS, or AcornOS releases.
 
@@ -19,6 +19,10 @@ Ports of 7 standalone tool packages (10 binaries) from [LevitateOS](https://gith
 | `iso/` | `iso` | Multi-UKI UEFI ISO builder (`uki.blood`, parallel `ukify` via `std.sys.spawn_io`, PE section reader, `systemd-sbsign`/`sbsign`, FAT16 `efiboot.img`, `xorriso`, `.sha512`) |
 | `agent/` | `agent`, `agent-launcher`, `agent-start`, `agent-check` | AI mark launcher, PAM check helper, mark starter, rule watcher (`poll` + `fork`), PTY relay, Landlock v6 / seccomp BPF / cgroup BPF loopback walls (with thin Linux syscall shim `sys_shim.c`) |
 | `firewall/` | `firewall` | nftables firewall manager (`state`, `change`, `check`, `load`, `hold`), line-aware TOML parser, netlink table lock & `v6only` dump, socket inspection, `unshare` nft validation, firewalld XML/zone/policy/service migration (264 known services), thin C shim `sys_shim.c` |
+| `init/` | `init` | Rootless initramfs builder (`build-tiny`, `build-install`), newc CPIO, pure Blood `std.compress.{gzip,zstd}` + `std.crypto.Sha256`, ELF dep collector, microcode concatenation, embedded init templates, thin C shim `sys_shim.c` |
+| `part/` | `part` | Disk inspection, layout planning (`--mode ab` / `--layout`), LUKS/argon2id + parallel mkfs execution via non-blocking `poll()` pool (`list-disks`, `inspect`, `plan`, `apply`), thin C shim `sys_shim.c` |
+| `boot/` | `boot`, `init-boot` | ESP/systemd-boot manager (`status`, `refresh`), PE `.sdmagic`, efivarfs/Secure Boot, plus PID 1 installed initramfs runner (`init-boot`) with multi-console LUKS prompt & native `switch_root`, thin C shim `sys_shim.c` |
+| `strap/` | `strap`, `chroot`, `setup` | EROFS rootfs extractor (8-worker pthread pool), bind-mounted `chroot`, and system configurator (`inspect`, `plan`, `apply`, `x11-keyboard`) with durable `apply.json` progress, thin C shim `sys_shim.c` |
 
 ## Build
 
@@ -37,6 +41,13 @@ blood build agent_launcher.main --release -o .artifacts/blood/agent-launcher
 blood build agent_start.main --release -o .artifacts/blood/agent-start
 blood build agent_check.main --release -o .artifacts/blood/agent-check
 blood build firewall.main --release -o .artifacts/blood/firewall
+blood build init.main --release -o .artifacts/blood/init
+blood build part.main --release -o .artifacts/blood/part
+blood build boot.main --release -o .artifacts/blood/boot
+blood build init_boot.main --release -o .artifacts/blood/init-boot
+blood build strap.main --release -o .artifacts/blood/strap
+blood build chroot.main --release -o .artifacts/blood/chroot
+blood build setup.main --release -o .artifacts/blood/setup
 ```
 
 ## Parity & Benchmarks
@@ -46,7 +57,7 @@ When checked out as the `blood/` submodule inside `LevitateOS`, run:
 ```sh
 python3 bench/compare.py
 # or limit to specific packages:
-python3 bench/compare.py --only iso,agent,firewall
+python3 bench/compare.py --only init,part,boot,strap
 ```
 
 Standalone, point the harness at your Rust binaries, Blood binaries, and a PE kernel image with:
@@ -58,7 +69,7 @@ REAL_KERNEL=/path/to/vmlinuz \
 python3 bench/compare.py
 ```
 
-See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 142/142 parity checklist and Rust vs Blood benchmark results.
+See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 178/178 parity checklist and Rust vs Blood benchmark results.
 
 ## License
 

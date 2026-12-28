@@ -1,0 +1,143 @@
+/// Parallel native EROFS rootfs extraction (thin Blood driver around sys_shim.c workers).
+/// Ported from tools/recstrap/src/bin/recstrap/rootfs.rs.
+namespace strap
+
+const PROGRESS_EVERY_MS: u64 = 200u64
+
+fn used_bytes_at(path: str) -> u64 needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let (res, rc) = sys_statvfs(path)
+    if rc != 0i32 {
+        fail err_path_unresolvable(path, errno_text(rc))
+    }
+    let .Some((_, used)) = res else { fail err_path_unresolvable(path, "statvfs failed") }
+    used
+}
+
+fn forget_setup_progress(target: str) needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let path = target.clone()
+    let segs: [str; 3] = ["var", "lib", "setup"]
+    for name in segs {
+        path = path_join(path, name)
+        let (st_opt, rc) = sys_lstat(path)
+        if rc != 0i32 { return }
+        let .Some(st) = st_opt else { return }
+        if !st.is_dir() { return }
+    }
+    let progress_file = path_join(path, "apply.json")
+    let .Some(c_pf) = cstr_of(progress_file) else { return }
+    let rm_rc = StrapSys.rs_remove_file(c_pf)
+    if rm_rc < 0i32 && -rm_rc != ENOENT {
+        fail err_remove_failed(progress_file, errno_text(-rm_rc))
+    }
+}
+
+fn c_err_text(buf: [u8]) -> str {
+    loop (i: u64 = 0u64) {
+        if i >= buf.len() { break slice_to_str_lossy(buf) }
+        if buf[i] == 0u8 { break slice_to_str_lossy(buf[0..i]) }
+        continue(i + 1u64)
+    }
+}
+
+pub fn extract_erofs(rootfs: str, target: str, events: bool) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let session = session_begin("strap")?
+    StrapSys.rs_signal_install_stop()
+
+    let mp = session_private_dir(mut session, "strap-erofs") catch { e => {
+        session_drop_warn(mut session)
+        fail e
+    } }
+    session_mount_image(mut session, rootfs, "erofs", mp) catch { e => {
+        session_drop_warn(mut session)
+        fail e
+    } }
+
+    let used_at_start = used_bytes_at(target) catch { e => {
+        session_drop_warn(mut session)
+        fail e
+    } }
+
+    let .Some(c_mp) = cstr_of(mp) else {
+        session_drop_warn(mut session)
+        fail err_path_unresolvable(mp, "invalid path")
+    }
+    let totals2 = [0u64; 2]
+    let err_buf = [0u8; 1024]
+    let job_id = StrapSys.rs_erofs_walk(c_mp, mut totals2, mut err_buf, 1024u64)
+    if job_id < 0i32 {
+        let msg = c_err_text(err_buf)
+        session_drop_warn(mut session)
+        fail err_new(CODE_PATH_UNRESOLVABLE, msg)
+    }
+    let total_entries = totals2[0]
+    let total_bytes = totals2[1]
+    let needed = total_bytes + total_bytes / 10u64 + 64u64 * 1024u64 * 1024u64
+    let available = free_bytes_at(target) catch { e => {
+        StrapSys.rs_erofs_abort(job_id)
+        session_drop_warn(mut session)
+        fail e
+    } }
+    if available < needed {
+        StrapSys.rs_erofs_abort(job_id)
+        session_drop_warn(mut session)
+        fail err_insufficient_space(needed / 1048576u64, available / 1048576u64)
+    }
+    forget_setup_progress(target) catch { e => {
+        StrapSys.rs_erofs_abort(job_id)
+        session_drop_warn(mut session)
+        fail e
+    } }
+    if events {
+        println_out(strap_event_start_json(target, rootfs, total_entries, total_bytes))
+    }
+
+    let .Some(c_tgt) = cstr_of(target) else {
+        StrapSys.rs_erofs_abort(job_id)
+        session_drop_warn(mut session)
+        fail err_extraction_failed("invalid target path")
+    }
+    let start_rc = StrapSys.rs_erofs_start(job_id, c_tgt, mut err_buf, 1024u64)
+    if start_rc < 0i32 {
+        let msg = c_err_text(err_buf)
+        StrapSys.rs_erofs_abort(job_id)
+        session_drop_warn(mut session)
+        fail err_extraction_failed(msg)
+    }
+
+    let poll2 = [0u64; 2]
+    let last_ms = StrapSys.rs_now_ms()
+    loop {
+        let state = StrapSys.rs_erofs_poll(job_id, mut poll2)
+        if state != 0i32 { break }
+        StrapSys.rs_sleep_ms(50u32)
+        if events {
+            let now = StrapSys.rs_now_ms()
+            if now >= last_ms + PROGRESS_EVERY_MS {
+                last_ms = now
+                let _ = StrapSys.rs_erofs_poll(job_id, mut poll2)
+                println_out(strap_event_progress_json(poll2[0], poll2[1]))
+            }
+        }
+    }
+
+    let fin2 = [0u64; 2]
+    let fin_rc = StrapSys.rs_erofs_finish(job_id, mut fin2, mut err_buf, 1024u64)
+    if fin_rc < 0i32 {
+        let msg = c_err_text(err_buf)
+        session_drop_warn(mut session)
+        fail err_extraction_failed(msg)
+    }
+
+    let entries = fin2[0]
+    let done_bytes = fin2[1]
+    let used_after = used_bytes_at(target) catch { e => {
+        session_drop_warn(mut session)
+        fail e
+    } }
+    let bytes_gained = if used_after > used_at_start { used_after - used_at_start } else { 0u64 }
+    if events {
+        println_out(strap_event_progress_json(entries, done_bytes))
+    }
+    session_close(mut session)?
+    (entries, bytes_gained)
+}

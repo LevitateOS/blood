@@ -1,0 +1,271 @@
+/// Structural check of whether a partition is root B of this install.
+/// Ported from tools/recpart/src/slot.rs.
+namespace part
+
+pub const ERASE_FLAG: str = "--slot-b-erase"
+
+pub struct PartitionFacts {
+    device: str,
+    partuuid: Option<str>,
+    disk: Option<str>,
+    size_bytes: Option<u64>,
+    gpt_type: Option<str>,
+    filesystem: Option<str>,
+    label: Option<str>,
+    probed: bool,
+}
+
+pub struct SlotCheck {
+    slot_a: PartitionFacts,
+    slot_b: PartitionFacts,
+    problems: Vec<str>,
+    candidates: Vec<PartitionFacts>,
+    passed: bool,
+}
+
+pub fn partition_facts(device: str) -> PartitionFacts needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let canonical = path_canonicalize_opt(device) ?? device.clone()
+    let name = path_file_name(canonical) ?? ""
+    let entry = path_join(SYS_BLOCK, name)
+    let is_partition = path_is_file(path_join(entry, "partition"))
+    let disk: Option<str> = if is_partition {
+        match whole_disk_name(canonical) {
+            .Some(d) => .Some(path_join("/dev", d)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let size_bytes: Option<u64> = match read_optional_text(path_join(entry, "size")) {
+        .Ok(.Some(text)) => {
+            let s = std.num.parse_u64(text.trim()) catch { _ => 0u64 }
+            if s > 0u64 { .Some(s * 512u64) } else { .None }
+        },
+        _ => .None,
+    }
+    let (probed, tags) = blkid_probe(canonical)
+    let gpt_type: Option<str> = match tag_get(tags.clone(), "PART_ENTRY_TYPE") {
+        .Some(v) => .Some(v),
+        .None => lsblk_value(canonical, "PARTTYPE"),
+    }
+    let pu_raw: Option<str> = match tag_get(tags.clone(), "PART_ENTRY_UUID") {
+        .Some(v) => .Some(v),
+        .None => match lsblk_value(canonical, "PARTUUID") {
+            .Some(v) => .Some(v),
+            .None => blkid_partuuid_via_backing(canonical),
+        },
+    }
+    let partuuid: Option<str> = match pu_raw {
+        .Some(v) => .Some(ascii_lower(v)),
+        .None => .None,
+    }
+    PartitionFacts {
+        device: device.clone(),
+        partuuid,
+        disk,
+        size_bytes,
+        gpt_type,
+        filesystem: tag_get(tags.clone(), "TYPE"),
+        label: tag_get(tags, "LABEL"),
+        probed,
+    }
+}
+
+fn tag_get(tags: Vec<(str, str)>, key: str) -> Option<str> {
+    for kv in tags {
+        if kv.0 == key {
+            if !kv.1.is_empty() { return .Some(kv.1.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+fn blkid_probe(device: str) -> (bool, Vec<(str, str)>) needs { PartSys, std.mem.Arena } {
+    let out = run_cmd("blkid", ["-p".clone(), "-o".clone(), "export".clone(), device.clone()], "", false)
+    if out.spawn_err is .Some(_) { return (false, []) }
+    let ok_code = match out.code {
+        .Some(0i32) => true,
+        .Some(2i32) => true,
+        _ => false,
+    }
+    if !ok_code { return (false, []) }
+    let tags: Vec<(str, str)> = []
+    for line in out.stdout.lines() {
+        if split_once(line, 61u8) is .Some((k, v)) {
+            tags.push((k.trim().clone(), v.trim().clone()))
+        }
+    }
+    (true, tags)
+}
+
+fn lsblk_value(device: str, column: str) -> Option<str> needs { PartSys, std.mem.Arena } {
+    let out = run_cmd("lsblk", ["-dno".clone(), column.clone(), device.clone()], "", false)
+    if !out.ok { return .None }
+    let v = out.stdout.trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+fn blkid_partuuid_via_backing(device: str) -> Option<str> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let target = device.clone()
+    let canon = path_canonicalize_opt(device) ?? device.clone()
+    if path_file_name(canon) is .Some(name) {
+        let uuid_path = "/sys/class/block/$name/dm/uuid"
+        if read_optional_text(uuid_path) is .Ok(.Some(u)) {
+            if u.trim().starts_with("CRYPT-") {
+                if dir_names("/sys/class/block/$name/slaves") is .Ok(slaves) {
+                    if slaves.len() == 1u64 {
+                        target = path_join("/dev", slaves[0])
+                    } else {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    let out = run_cmd("blkid", ["-s".clone(), "PARTUUID".clone(), "-o".clone(), "value".clone(), target], "", false)
+    if !out.ok { return .None }
+    let v = out.stdout.trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+fn disk_partitions(disk: str) -> Vec<str> needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let .Ok(entries) = dir_names(path_join(SYS_BLOCK, disk)) else { return [] }
+    let parts: Vec<str> = []
+    for e in entries {
+        if path_is_file(path_join(path_join(SYS_BLOCK, disk), "$e/partition")) {
+            parts.push(path_join("/dev", e))
+        }
+    }
+    parts.sort()
+    parts
+}
+
+fn is_linux_type(gpt_type: str) -> bool {
+    eq_ignore_ascii_case(gpt_type, LINUX_TYPE)
+}
+
+fn structural_problems(a: PartitionFacts, b: PartitionFacts) -> Vec<str> {
+    let problems: Vec<str> = []
+    match (b.disk, a.disk) {
+        (.None, _) => problems.push("it is not a partition".clone()),
+        (.Some(bd), .Some(ad)) if bd != ad => problems.push("it is on $bd, root A is on $ad"),
+        _ => (),
+    }
+    match b.gpt_type {
+        .Some(t) if !is_linux_type(t) => problems.push("its partition type is ${type_name(t)}, not Linux filesystem"),
+        .None if b.probed => problems.push("it has no GPT partition type (not a GPT partition)".clone()),
+        _ => (),
+    }
+    match (a.size_bytes, b.size_bytes) {
+        (.Some(asize), .Some(bsize)) if asize != bsize => {
+            problems.push("it is ${human_size(bsize)}, root A is ${human_size(asize)}; the two roots are the same size")
+        },
+        _ => (),
+    }
+    if (b.partuuid is .None) && b.probed {
+        problems.push("it has no PARTUUID, which root B's boot entry needs".clone())
+    }
+    problems
+}
+
+pub fn slot_b_structure(a: str, b: str) -> SlotCheck needs { std.sys.Fs, PartSys, std.mem.Arena } {
+    let slot_a = partition_facts(a)
+    let slot_b = partition_facts(b)
+    let problems = structural_problems(slot_a.clone(), slot_b.clone())
+    let a_dev = path_canonicalize_opt(a)
+    let candidates: Vec<PartitionFacts> = []
+    if slot_a.disk is .Some(d) {
+        if path_file_name(d) is .Some(disk_name) {
+            for p in disk_partitions(disk_name) {
+                let p_canon = path_canonicalize_opt(p.clone())
+                let same = match (p_canon, a_dev.clone()) {
+                    (.Some(x), .Some(y)) => x == y,
+                    _ => false,
+                }
+                if same { continue }
+                let facts = partition_facts(p.clone())
+                if structural_problems(slot_a.clone(), facts.clone()).is_empty() {
+                    candidates.push(facts)
+                }
+            }
+        }
+    }
+    SlotCheck { passed: problems.is_empty(), slot_a, slot_b, problems, candidates }
+}
+
+pub fn type_name(gpt_type: str) -> str {
+    if eq_ignore_ascii_case(gpt_type, LINUX_TYPE) { return "Linux filesystem".clone() }
+    if eq_ignore_ascii_case(gpt_type, EFI_TYPE) { return "EFI system partition".clone() }
+    if eq_ignore_ascii_case(gpt_type, SWAP_TYPE) { return "Linux swap".clone() }
+    if eq_ignore_ascii_case(gpt_type, BASIC_DATA_TYPE) { return "Microsoft basic data".clone() }
+    if eq_ignore_ascii_case(gpt_type, "E3C9E316-0B5C-4DB8-817D-F92DF00215AE") { return "Microsoft reserved".clone() }
+    if eq_ignore_ascii_case(gpt_type, "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC") { return "Windows recovery".clone() }
+    if eq_ignore_ascii_case(gpt_type, "CA7D7CCB-63ED-4C53-861C-1742536059CC") { return "Linux LUKS".clone() }
+    if eq_ignore_ascii_case(gpt_type, "E6D6D379-F507-44C2-A23C-238F2A3DF928") { return "Linux LVM".clone() }
+    if eq_ignore_ascii_case(gpt_type, "A19D880F-05FC-4D3B-A006-743F0F84911E") { return "Linux RAID".clone() }
+    if eq_ignore_ascii_case(gpt_type, "21686148-6449-6E6F-744E-656564454649") { return "BIOS boot".clone() }
+    gpt_type.clone()
+}
+
+pub fn content_words(facts: PartitionFacts) -> str {
+    if !facts.probed {
+        return "unknown contents (blkid could not read it; run as root)".clone()
+    }
+    match (facts.filesystem, facts.label) {
+        (.None, _) => "no filesystem".clone(),
+        (.Some(fs), .Some(label)) => "${article(fs)} labelled '$label'",
+        (.Some(fs), .None) => article(fs),
+    }
+}
+
+fn article(fs: str) -> str {
+    if fs == "crypto_LUKS" { return "a LUKS container".clone() }
+    if fs == "swap" { return "a swap area".clone() }
+    if fs == "BitLocker" { return "a BitLocker volume".clone() }
+    let thing = "$fs filesystem"
+    let c = if thing.is_empty() { 0u8 } else { thing.byte(0u64) }
+    let vowel = c == 97u8 || c == 101u8 || c == 105u8 || c == 111u8 || c == 117u8
+        || c == 65u8 || c == 69u8 || c == 73u8 || c == 79u8 || c == 85u8
+    if vowel { "an $thing" } else { "a $thing" }
+}
+
+pub fn short_line(facts: PartitionFacts) -> str {
+    let parts: Vec<str> = [facts.device.clone()]
+    if facts.label is .Some(lbl) { parts.push("label $lbl") }
+    if facts.size_bytes is .Some(sz) { parts.push(human_size(sz)) }
+    match (facts.filesystem, facts.probed) {
+        (.Some(fs), _) => parts.push(fs.clone()),
+        (.None, true) => parts.push("empty".clone()),
+        (.None, false) => parts.push("contents unknown".clone()),
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn refusal_text(check: SlotCheck, reasons: Vec<str>) -> str {
+    let b = check.slot_b
+    let head = "'${b.device}'"
+    let ids: Vec<str> = []
+    if b.partuuid is .Some(u) { ids.push("PARTUUID $u") }
+    if b.size_bytes is .Some(sz) { ids.push(human_size(sz)) }
+    if !ids.is_empty() {
+        head = "$head (${std.text.join(ids, ", ")})"
+    }
+    let text = "$head is not root B of this install:\n"
+    for r in reasons { text = "$text  $r\n" }
+    text = "$text  it holds ${content_words(b.clone())}\n"
+    text = "${text}Root B is the empty partition part made next to root A; `part apply` and disk-plan report it"
+    match (check.slot_a.disk, check.candidates.is_empty()) {
+        (.Some(disk), true) => text = "$text (no partition on $disk has root A's type and size).\n",
+        (.Some(disk), false) => {
+            let cs: Vec<str> = []
+            for c in check.candidates { cs.push(short_line(c.clone())) }
+            text = "$text (on $disk: ${std.text.join(cs, "; ")}).\n"
+        },
+        (.None, _) => text = "$text.\n",
+    }
+    match b.partuuid {
+        .Some(u) => "${text}To erase this partition anyway and use it as root B, pass\n  $ERASE_FLAG $u",
+        .None => "${text}It has no PARTUUID, so it cannot be used as root B: pick a partition of a GPT disk.",
+    }
+}

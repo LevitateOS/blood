@@ -1,0 +1,490 @@
+/// The firmware's boot entries: `Boot####` load options and `BootOrder` under GLOBAL_GUID.
+/// Ported from tools/recboot/src/firmware.rs.
+namespace boot
+
+const LOAD_OPTION_ACTIVE: u32 = 0x1u32
+const MEDIA: u8 = 4u8
+const MEDIA_HARD_DRIVE: u8 = 1u8
+const MEDIA_FILE_PATH: u8 = 4u8
+const END_TYPE: u8 = 0x7fu8
+const END_ENTIRE: u8 = 0xffu8
+
+pub struct LoadOption {
+    attributes: u32,
+    description: str,
+    partuuid: Option<str>,
+    file: Option<str>,
+}
+
+fn hex_pair_u8(s: str, at: u64) -> Option<u8> {
+    if at + 2u64 > s.len() { return .None }
+    let .Some(v) = parse_hex_u64(s[at..at + 2u64].clone()) else { return .None }
+    .Some(v.to_u8())
+}
+
+fn guid_bytes(text: str) -> Result<Vec<u8>, BootErr> {
+    let hex = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 45u8 { hex.push_byte(b) } // '-'
+    }
+    let hs = hex.to_str() catch { _ => return .Err(err_other("'$text' is not a GUID")) }
+    if hs.len() != 32u64 {
+        return .Err(err_other("'$text' is not a GUID"))
+    }
+    let raw: Vec<u8> = []
+    for i in 0..16u64 {
+        let .Some(byte) = hex_pair_u8(hs, i * 2u64) else {
+            return .Err(err_other("'$text' is not a GUID"))
+        }
+        raw.push(byte)
+    }
+    let out: Vec<u8> = [
+        raw[3], raw[2], raw[1], raw[0],
+        raw[5], raw[4],
+        raw[7], raw[6],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    .Ok(out)
+}
+
+fn guid_text(b: [u8]) -> str {
+    let p0 = "${hex_lower_byte(b[3])}${hex_lower_byte(b[2])}${hex_lower_byte(b[1])}${hex_lower_byte(b[0])}"
+    let p1 = "${hex_lower_byte(b[5])}${hex_lower_byte(b[4])}"
+    let p2 = "${hex_lower_byte(b[7])}${hex_lower_byte(b[6])}"
+    let p3 = "${hex_lower_byte(b[8])}${hex_lower_byte(b[9])}"
+    let p4 = "${hex_lower_byte(b[10])}${hex_lower_byte(b[11])}${hex_lower_byte(b[12])}${hex_lower_byte(b[13])}${hex_lower_byte(b[14])}${hex_lower_byte(b[15])}"
+    "$p0-$p1-$p2-$p3-$p4"
+}
+
+pub fn cannot_name(esp: Partition) -> Option<str> {
+    let guid_ok = match esp.partuuid {
+        .Some(p) => guid_bytes(p) is .Ok(_),
+        .None => false,
+    }
+    if !guid_ok || esp.number is .None || esp.start_lba is .None || esp.size_lba is .None {
+        .Some("'${esp.device}' is not a GPT partition sysfs describes (an MBR disk, for example), and a firmware entry can only name a GPT partition")
+    } else {
+        .None
+    }
+}
+
+pub fn encode_load_option(esp: Partition, file: str, description: str) -> Result<Vec<u8>, BootErr> {
+    let .Some(number) = esp.number else {
+        return .Err(err_other("'${esp.device}' is not a GPT partition sysfs describes, so no firmware entry can name it"))
+    }
+    let .Some(start) = esp.start_lba else {
+        return .Err(err_other("'${esp.device}' is not a GPT partition sysfs describes, so no firmware entry can name it"))
+    }
+    let .Some(size) = esp.size_lba else {
+        return .Err(err_other("'${esp.device}' is not a GPT partition sysfs describes, so no firmware entry can name it"))
+    }
+    let .Some(partuuid) = esp.partuuid else {
+        return .Err(err_other("'${esp.device}' is not a GPT partition sysfs describes, so no firmware entry can name it"))
+    }
+    let gbytes = guid_bytes(partuuid)?
+    let path: Vec<u8> = []
+    // HD(): 42 bytes
+    path.push(MEDIA)
+    path.push(MEDIA_HARD_DRIVE)
+    push_u16_le(mut path, 42u16)
+    push_u32_le(mut path, number)
+    push_u64_le(mut path, start)
+    push_u64_le(mut path, size)
+    push_vec_bytes(mut path, gbytes)
+    path.push(0x02u8) // GPT
+    path.push(0x02u8) // GUID signature
+    // File()
+    let name = utf16_bytes(file)
+    let flen = 4u64 + name.len()
+    if flen > 65535u64 {
+        return .Err(err_other("EFI file path too long"))
+    }
+    path.push(MEDIA)
+    path.push(MEDIA_FILE_PATH)
+    push_u16_le(mut path, flen.to_u16())
+    push_vec_bytes(mut path, name)
+    // End
+    path.push(END_TYPE)
+    path.push(END_ENTIRE)
+    path.push(4u8)
+    path.push(0u8)
+
+    if path.len() > 65535u64 {
+        return .Err(err_other("EFI device path too long"))
+    }
+    let option: Vec<u8> = []
+    push_u32_le(mut option, LOAD_OPTION_ACTIVE)
+    push_u16_le(mut option, path.len().to_u16())
+    push_vec_bytes(mut option, utf16_bytes(description))
+    push_vec_bytes(mut option, path)
+    .Ok(option)
+}
+
+pub fn decode_load_option(data: [u8]) -> Option<LoadOption> {
+    let .Some(attributes) = u32_le_at(data, 0u64) else { return .None }
+    let .Some(path_len_u16) = u16_le_at(data, 4u64) else { return .None }
+    let path_len = path_len_u16.to_u64()
+    let at = 6u64
+    let units: Vec<u16> = []
+    loop {
+        let .Some(unit) = u16_le_at(data, at) else { return .None }
+        at += 2u64
+        if unit == 0u16 { break }
+        units.push(unit)
+    }
+    let description = utf16_units_to_str(units, true) catch { _ => "" }
+    if at + path_len > data.len() { return .None }
+    let path = data[at..at + path_len]
+    let partuuid: Option<str> = .None
+    let file: Option<str> = .None
+    let node = 0u64
+    while node + 4u64 <= path.len() {
+        let kind = path[node]
+        let sub = path[node + 1u64]
+        let len = (path[node + 2u64].to_u64()) | (path[node + 3u64].to_u64() << 8u64)
+        if len < 4u64 || node + len > path.len() { break }
+        let body = path[node + 4u64..node + len]
+        if kind == MEDIA && sub == MEDIA_HARD_DRIVE && body.len() >= 38u64 && body[37] == 0x02u8 {
+            partuuid = .Some(guid_text(body[20..36]))
+        } else if kind == MEDIA && sub == MEDIA_FILE_PATH {
+            let .Ok(part) = utf16_decode(body) else { return .None }
+            file = match file {
+                .None => .Some(part),
+                .Some(before) => .Some("$before$part"),
+            }
+        } else if kind == END_TYPE && sub == END_ENTIRE {
+            break
+        }
+        node += len
+    }
+    .Some(LoadOption { attributes, description, partuuid, file })
+}
+
+pub struct Wanted {
+    file: str,
+    description: str,
+}
+
+fn wanted_efi_path(w: Wanted) -> str {
+    let sl = replace_all(w.file, "/", "\\")
+    "\\$sl"
+}
+
+pub enum EntryState {
+    Ok(bool),
+    CannotWrite(str),
+}
+
+pub fn entry_state_words(s: EntryState) -> str {
+    match s {
+        .Ok(_) => "ok".clone(),
+        .CannotWrite(why) => "cannot-write: $why",
+    }
+}
+
+fn boot_name(number: u16) -> str {
+    "Boot${hex_upper_4(number)}"
+}
+
+fn boot_number(name: str) -> Option<u16> {
+    let .Some(hex) = strip_prefix(name, "Boot") else { return .None }
+    if hex.len() != 4u64 { return .None }
+    for i in 0..4u64 {
+        if !is_ascii_hexdigit(hex.byte(i)) { return .None }
+    }
+    let .Some(v) = parse_hex_u64(hex) else { return .None }
+    .Some(v.to_u16())
+}
+
+pub fn fw_boot_order(efi: Efi) -> Result<Vec<u16>, BootErr> needs { std.sys.Fs } {
+    let data = efi_read(efi, "BootOrder", GLOBAL_GUID)? ?? []
+    let out: Vec<u16> = []
+    let i = 0u64
+    while i + 2u64 <= data.len() {
+        let v = data[i].to_u16() | (data[i + 1u64].to_u16() << 8u16)
+        out.push(v)
+        i += 2u64
+    }
+    .Ok(out)
+}
+
+pub struct BootEntry {
+    number: u16,
+    option: LoadOption,
+}
+
+pub fn fw_entries(efi: Efi) -> Result<Vec<BootEntry>, BootErr> needs { std.sys.Fs } {
+    let found: Vec<BootEntry> = []
+    for name in efi_names(efi, GLOBAL_GUID)? {
+        let .Some(number) = boot_number(name) else { continue }
+        if efi_read(efi, name, GLOBAL_GUID)? is .Some(raw) {
+            if decode_load_option(raw.view_of()) is .Some(option) {
+                found.push(BootEntry { number, option })
+            }
+        }
+    }
+    .Ok(found)
+}
+
+fn order_pos(order: Vec<u16>, target: u16) -> u64 {
+    for i in 0..order.len() {
+        if order[i] == target { return i }
+    }
+    U64_MAX
+}
+
+fn is_ours_entry_file(loader_rel: str, prev_rel: str, file: str) -> bool {
+    let lower = ascii_lower(fw_esp_relative(file))
+    eq_ignore_ascii_case(lower, loader_rel) || eq_ignore_ascii_case(lower, prev_rel)
+}
+
+struct MineEntry {
+    number: u16,
+    is_previous: bool,
+}
+
+struct RawEntry {
+    number: u16,
+    bytes: Vec<u8>,
+}
+
+fn raw_entry_get(raws: Vec<RawEntry>, number: u16) -> Option<Vec<u8>> {
+    for r in raws {
+        if r.number == number { return .Some(r.bytes.clone()) }
+    }
+    .None
+}
+
+fn place_entry(
+    efi: Efi,
+    esp: Partition,
+    mine: Vec<MineEntry>,
+    used: Vec<u16>,
+    mut taken: Vec<u16>,
+    mut order: Vec<u16>,
+    raw_entries: Vec<RawEntry>,
+    previous: bool,
+    wanted: Option<Wanted>,
+) -> Result<(Option<u16>, bool), BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    let matches: Vec<u16> = []
+    for m in mine {
+        if m.is_previous == previous {
+            matches.push(m.number)
+        }
+    }
+    let keep: Option<u16> = .None
+    let keep_pos = U64_MAX
+    let keep_num = U16_MAX
+    for n in matches {
+        let p = order_pos(order, n)
+        if keep is .None || p < keep_pos || (p == keep_pos && n < keep_num) {
+            keep = .Some(n)
+            keep_pos = p
+            keep_num = n
+        }
+    }
+    let changed = false
+    for extra in matches {
+        let is_kept = match keep {
+            .Some(k) => k == extra,
+            .None => false,
+        }
+        if !is_kept || wanted is .None {
+            efi_write(efi, boot_name(extra), GLOBAL_GUID, .None)?
+            let next_order: Vec<u16> = []
+            for o in order {
+                if o != extra { next_order.push(o) }
+            }
+            order = next_order
+            changed = true
+        }
+    }
+    let .Some(w) = wanted else { return .Ok((.None, changed)) }
+    let number: u16 = match keep {
+        .Some(n) => n,
+        .None => {
+            let found_free: Option<u16> = .None
+            for cand in 0..65536u32 {
+                let n16 = cand.to_u16()
+                if !u16_vec_contains(used, n16) && !u16_vec_contains(taken, n16) {
+                    found_free = .Some(n16)
+                    break
+                }
+            }
+            let .Some(free_n) = found_free else {
+                return .Err(err_other("every Boot#### number is taken"))
+            }
+            free_n
+        },
+    }
+    taken.push(number)
+    let data = encode_load_option(esp, wanted_efi_path(w), w.description)?
+    let differs = match raw_entry_get(raw_entries, number) {
+        .Some(old) => !bytes_eq(old, data),
+        .None => true,
+    }
+    if differs {
+        efi_write(efi, boot_name(number), GLOBAL_GUID, .Some(data))?
+        changed = true
+    }
+    .Ok((.Some(number), changed))
+}
+
+pub fn fw_ensure_entries(
+    efi: Efi,
+    esp: Partition,
+    wanted_main: Wanted,
+    wanted_previous: Option<Wanted>,
+    first: bool,
+    loader_rel: str,
+    prev_rel: str,
+) -> Result<EntryState, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    if efi_can_write(efi) is .Err(why) {
+        return .Ok(.CannotWrite(why))
+    }
+    if cannot_name(esp) is .Some(why) {
+        return .Ok(.CannotWrite(why))
+    }
+    // Check wanted files are systemd-boot PE images before touching NVRAM.
+    let check_list: Vec<Wanted> = [wanted_main.clone()]
+    if wanted_previous is .Some(wp) {
+        check_list.push(wp.clone())
+    }
+    for w in check_list {
+        let p = path_join(esp.mount, w.file)
+        let bytes = match read_bytes_err(p) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(err_with_context(e, "no firmware entry was written: '$p' cannot be read")),
+        }
+        if !is_systemd_boot(bytes.view_of()) {
+            return .Err(err_other("no firmware entry was written: '$p' is not a systemd-boot (no .sdmagic section)"))
+        }
+    }
+    let partuuid = esp.partuuid.clone() ?? ""
+    let order = fw_boot_order(efi)?
+    let original_order = order.clone()
+    let used: Vec<u16> = []
+    let raw_entries: Vec<RawEntry> = []
+    let existing: Vec<BootEntry> = []
+    for name in efi_names(efi, GLOBAL_GUID)? {
+        let .Some(number) = boot_number(name) else { continue }
+        used.push(number)
+        if efi_read(efi, name, GLOBAL_GUID)? is .Some(raw) {
+            if decode_load_option(raw.view_of()) is .Some(option) {
+                existing.push(BootEntry { number, option })
+            }
+            raw_entries.push(RawEntry { number, bytes: raw })
+        }
+    }
+    let mine: Vec<MineEntry> = []
+    for e in existing {
+        let same_part = match e.option.partuuid {
+            .Some(pu) => pu == partuuid,
+            .None => false,
+        }
+        if !same_part { continue }
+        let .Some(file) = e.option.file else { continue }
+        if is_ours_entry_file(loader_rel, prev_rel, file) {
+            mine.push(MineEntry {
+                number: e.number,
+                is_previous: ascii_lower(file).ends_with(".previous"),
+            })
+        }
+    }
+    let taken: Vec<u16> = []
+    let changed = false
+    let res_main = place_entry(efi, esp, mine, used, mut taken, mut order, raw_entries, false, .Some(wanted_main.clone()))?
+    if res_main.1 { changed = true }
+    let .Some(main_num) = res_main.0 else {
+        return .Err(err_other("main firmware entry was not placed"))
+    }
+    let res_prev = place_entry(efi, esp, mine, used, mut taken, mut order, raw_entries, true, wanted_previous)?
+    if res_prev.1 { changed = true }
+    let prev_num = res_prev.0
+
+    if first {
+        let front: Vec<u16> = [main_num]
+        if prev_num is .Some(pn) { front.push(pn) }
+        for o in order {
+            let is_prev = match prev_num {
+                .Some(pn) => o == pn,
+                .None => false,
+            }
+            if o != main_num && !is_prev {
+                front.push(o)
+            }
+        }
+        order = front
+    } else {
+        if !u16_vec_contains(order, main_num) { order.push(main_num) }
+        if prev_num is .Some(pn) {
+            if !u16_vec_contains(order, pn) { order.push(pn) }
+        }
+    }
+    let dedup: Vec<u16> = []
+    for n in order {
+        if !u16_vec_contains(dedup, n) { dedup.push(n) }
+    }
+    order = dedup
+
+    let order_changed = order.len() != original_order.len()
+    if !order_changed {
+        for i in 0..order.len() {
+            if order[i] != original_order[i] { order_changed = true; break }
+        }
+    }
+    if order_changed {
+        let data: Vec<u8> = []
+        for n in order { push_u16_le(mut data, n) }
+        efi_write(efi, "BootOrder", GLOBAL_GUID, .Some(data))?
+        changed = true
+    }
+    .Ok(.Ok(changed))
+}
+
+pub struct OurEntry {
+    number: u16,
+    description: str,
+    file: str,
+}
+
+pub fn fw_ours(efi: Efi, esp: Partition, loader_rel: str, prev_rel: str) -> Result<Vec<OurEntry>, BootErr> needs { std.sys.Fs } {
+    let order = fw_boot_order(efi)?
+    let found: Vec<OurEntry> = []
+    for e in fw_entries(efi)? {
+        let same_part = match (e.option.partuuid, esp.partuuid) {
+            (.Some(a), .Some(b)) => a == b,
+            _ => false,
+        }
+        if !same_part { continue }
+        let .Some(file) = e.option.file else { continue }
+        if is_ours_entry_file(loader_rel, prev_rel, file) {
+            found.push(OurEntry { number: e.number, description: e.option.description.clone(), file: file.clone() })
+        }
+    }
+    // Sort by (position in BootOrder, number)
+    let n = found.len()
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            let pi = order_pos(order, found[i].number)
+            let pj = order_pos(order, found[j].number)
+            let swap = pj < pi || (pj == pi && found[j].number < found[i].number)
+            if swap {
+                let tmp = found[i].clone()
+                found[i] = found[j].clone()
+                found[j] = tmp
+            }
+        }
+    }
+    .Ok(found)
+}
+
+pub fn fw_esp_relative(file: str) -> str {
+    let trimmed = trim_start_char(file, 92u8) // '\\'
+    replace_all(trimmed, "\\", "/")
+}
+
+pub fn fw_exists_on(esp: str, relative: str) -> bool needs { BootSys, std.mem.Arena } {
+    path_exists(path_join(esp, relative))
+}

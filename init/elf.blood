@@ -1,0 +1,168 @@
+/// ELF dependency analysis and symlink-preserving copying for initramfs payloads.
+/// Ported from tools/recinit/src/elf/{mod,paths,analyze,copy}.rs.
+namespace init
+
+// ---------------------------------------------------------------- paths.rs
+
+/// Find a library in standard paths within `source_root`.
+pub fn find_library(source_root: str, lib_name: str, extra_paths: Vec<str>) -> Option<str> needs { InitSys, std.sys.Fs, std.mem.Arena } {
+    let candidates: Vec<str> = [
+        path_join(path_join(source_root, "usr/lib64"), lib_name),
+        path_join(path_join(source_root, "lib64"), lib_name),
+        path_join(path_join(source_root, "usr/lib"), lib_name),
+        path_join(path_join(source_root, "lib"), lib_name),
+    ]
+    for extra in extra_paths {
+        candidates.push(path_join(path_join(source_root, extra), lib_name))
+    }
+    for p in candidates {
+        if path_exists_follow(p) || path_lstat_exists(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- analyze.rs
+
+fn readelf_env() -> Option<Vec<str>> {
+    .Some(["LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"])
+}
+
+/// Extract NEEDED library names from `readelf -d` output.
+pub fn parse_readelf_output(output: str) -> Vec<str> {
+    let libs: Vec<str> = []
+    for line in split_lines(output) {
+        if str_contains(line, "(NEEDED)") && str_contains(line, "Shared library:") {
+            match split_once(line, 91u8) {
+                .Some((_, after_l)) => {
+                    match split_once(after_l, 93u8) {
+                        .Some((lib_name, _)) => libs.push(lib_name),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    libs
+}
+
+/// Extract library dependencies from an ELF binary using `readelf -d`.
+pub fn get_library_dependencies(binary_path: str) -> Vec<str> needs { std.sys.Process, InitSys, std.mem.Arena } fails { InitErr } {
+    if !path_exists_follow(binary_path) {
+        fail err("File does not exist: $binary_path")
+    }
+    let output = run_cmd_status("readelf", ["-d", binary_path.clone()], readelf_env()) catch {
+        _ => fail err("readelf command not found - install binutils")
+    }
+    if !exit_is_success(output.status) {
+        let se = output.stderr
+        if str_contains(se, "Not an ELF file")
+            || str_contains(se, "not a dynamic executable")
+            || str_contains(se, "File format not recognized")
+            || str_contains(se, "Failed to read file header")
+            || str_contains(se, "is not readable")
+        {
+            return []
+        }
+        fail err("readelf failed on $binary_path: ${trim_ascii(se)}")
+    }
+    parse_readelf_output(output.stdout)
+}
+
+/// Recursively collect all transitive library dependencies.
+pub fn get_all_dependencies(source_root: str, binary_path: str, extra_lib_paths: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    let all_libs: Vec<str> = []
+    let to_process: Vec<str> = [binary_path.clone()]
+    let processed: Vec<str> = []
+
+    while !to_process.is_empty() {
+        let path = to_process.pop() catch { _ => break }
+        if !vec_insert_unique_str(mut processed, path.clone()) {
+            continue
+        }
+        let deps = get_library_dependencies(path)?
+        for lib_name in deps {
+            if vec_insert_unique_str(mut all_libs, lib_name.clone()) {
+                match find_library(source_root, lib_name, extra_lib_paths) {
+                    .Some(lib_path) => to_process.push(lib_path),
+                    .None => (),
+                }
+            }
+        }
+    }
+    all_libs
+}
+
+/// The ELF interpreter (dynamic loader) the binary requests, or `.None` for static binaries.
+pub fn interpreter(binary_path: str) -> Option<str> needs { std.sys.Process } fails { InitErr } {
+    let output = run_cmd_status("readelf", ["-l", binary_path.clone()], readelf_env()) catch {
+        _ => fail err("readelf command not found - install binutils")
+    }
+    if !exit_is_success(output.status) {
+        fail err("readelf failed on $binary_path: ${trim_ascii(output.stderr)}")
+    }
+    for line in split_lines(output.stdout) {
+        match find_substr(line, "Requesting program interpreter:") {
+            .Some(idx) => {
+                let start = idx + 31u64
+                let rest = trim_end_char(trim_ascii(line[start..line.len()].clone()), 93u8)
+                return .Some(rest)
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- copy.rs
+
+/// Where the symlink at `link` (relative to its root) points, relative to that root.
+pub fn link_target(link: str, target: str) -> str {
+    let joined = if target.starts_with("/") {
+        match strip_prefix(target, "/") {
+            .Some(s) => s,
+            .None => target.clone(),
+        }
+    } else {
+        path_join(path_parent(link), target)
+    }
+    normalize_rel_path(joined)
+}
+
+/// Follow `rel` (a path inside `root`) through symlinks that resolve inside `root`.
+pub fn resolve_in(root: str, rel: str) -> str needs { std.sys.Fs } fails { InitErr } {
+    let current = rel.clone()
+    for _ in 0..16 {
+        let full = path_join(root, current)
+        if !path_is_symlink(full) {
+            return current
+        }
+        let target = read_link_path(full)?
+        current = link_target(current, target)
+    }
+    fail err("too many symlinks resolving $rel in $root")
+}
+
+/// Copy `rel` from `src_root` to the same path under `dst_root`, recreating symlinks
+/// and copying their targets. Does nothing when the destination already exists.
+pub fn copy_preserving(src_root: str, rel: str, dst_root: str) needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    let src = path_join(src_root, rel)
+    let dst = path_join(dst_root, rel)
+    if path_exists_follow(dst) || path_lstat_exists(dst) {
+        return
+    }
+    let parent = path_parent(dst)
+    if parent.is_empty() {
+        fail err("path has no parent")
+    }
+    create_dir_all(parent)?
+    if path_is_symlink(src) {
+        let target = read_link_path(src)?
+        make_symlink(target, dst)?
+        copy_preserving(src_root, link_target(rel, target), dst_root)?
+    } else {
+        copy_file_mode(src, dst, PRESERVE_MODE)?
+    }
+}

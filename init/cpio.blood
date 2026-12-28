@@ -1,0 +1,177 @@
+/// Compressed newc cpio archives for initramfs images.
+/// Ported from tools/recinit/src/cpio.rs.
+namespace init
+
+pub const CPIO_HEADER_MAGIC: str = "070701"
+
+pub enum CompressionKind {
+    Gzip(u32),
+    Zstd(i32),
+}
+
+pub struct CpioWriter {
+    buf: std.bytes.Bytes,
+    next_ino: u32,
+}
+
+pub fn cpio_writer_new() -> CpioWriter {
+    CpioWriter { buf: std.bytes.Bytes.with_capacity(65536u64), next_ino: 1u32 }
+}
+
+pub fn cpio_write_padding(mut w: CpioWriter, size: u64) {
+    let padding = (4u64 - (size % 4u64)) % 4u64
+    for _ in 0..padding {
+        w.buf.push_byte(0u8)
+    }
+}
+
+pub fn cpio_write_header(mut w: CpioWriter, ino: u32, mode: u32, nlink: u32, filesize: u32, name: str) {
+    let name_bytes = std.bytes.of_str(name)
+    let namesize = (name_bytes.len() + 1u64).to_u32()
+    w.buf.push_str(CPIO_HEADER_MAGIC)
+    w.buf.push_str(format_hex8_upper(ino))
+    w.buf.push_str(format_hex8_upper(mode))
+    w.buf.push_str("00000000") // uid
+    w.buf.push_str("00000000") // gid
+    w.buf.push_str(format_hex8_upper(nlink))
+    w.buf.push_str("00000000") // mtime
+    w.buf.push_str(format_hex8_upper(filesize))
+    w.buf.push_str("00000000") // dev major
+    w.buf.push_str("00000000") // dev minor
+    w.buf.push_str("00000000") // rdev major
+    w.buf.push_str("00000000") // rdev minor
+    w.buf.push_str(format_hex8_upper(namesize))
+    w.buf.push_str("00000000") // checksum (unused in newc)
+    push_bytes_slice(mut w.buf, name_bytes.view_of())
+    w.buf.push_byte(0u8)
+    cpio_write_padding(mut w, 110u64 + namesize.to_u64())
+}
+
+pub fn cpio_add_bytes(mut w: CpioWriter, name: str, mode: u32, data: [u8]) fails { InitErr } {
+    if data.len > U32_MAX {
+        fail err("'$name' is too large for a newc archive (4 GiB at most)")
+    }
+    let filesize = data.len.to_u32()
+    let ino = w.next_ino
+    w.next_ino = w.next_ino + 1u32
+    let nlink: u32 = if (mode & 0o170000u32) == 0o040000u32 { 2u32 } else { 1u32 }
+    cpio_write_header(mut w, ino, mode, nlink, filesize, name)
+    push_bytes_slice(mut w.buf, data)
+    cpio_write_padding(mut w, data.len)
+}
+
+pub fn cpio_add_entry(mut w: CpioWriter, path: str, name: str) needs { std.sys.Fs } fails { InitErr } {
+    let meta = std.sys.Fs.stat(path) catch { e => fail err("reading $path: ${io_err_msg(e)}") }
+    let perm: u32 = meta.mode.to_u32() & 0o7777u32
+    let mode: u32 = match meta.kind {
+        .Dir => 0o040000u32 | perm,
+        .Symlink => 0o120000u32 | 0o777u32,
+        .File => 0o100000u32 | perm,
+        .Other => fail err("'$path' is not a file, directory or symlink, which init does not archive"),
+    }
+    let ino = w.next_ino
+    w.next_ino = w.next_ino + 1u32
+    let nlink: u32 = if meta.kind is .Dir { 2u32 } else { 1u32 }
+
+    match meta.kind {
+        .Dir => {
+            cpio_write_header(mut w, ino, mode, nlink, 0u32, name)
+        },
+        .Symlink => {
+            let target = read_link_path(path)?
+            let tbytes = std.bytes.of_str(target)
+            if tbytes.len() > U32_MAX {
+                fail err("'$path' is too large for a newc archive (4 GiB at most)")
+            }
+            cpio_write_header(mut w, ino, mode, nlink, tbytes.len().to_u32(), name)
+            push_bytes_slice(mut w.buf, tbytes.view_of())
+            cpio_write_padding(mut w, tbytes.len())
+        },
+        .File => {
+            if meta.len > U32_MAX {
+                fail err("'$path' is too large for a newc archive (4 GiB at most)")
+            }
+            cpio_write_header(mut w, ino, mode, nlink, meta.len.to_u32(), name)
+            if meta.len > 0u64 {
+                let data = read_file_bytes(path)?
+                push_bytes_slice(mut w.buf, data.view_of())
+                cpio_write_padding(mut w, data.len())
+            }
+        },
+        .Other => {
+            fail err("'$path' is not a file, directory or symlink, which init does not archive")
+        },
+    }
+}
+
+pub fn cpio_finish(move w: CpioWriter) -> Vec<u8> {
+    cpio_write_header(mut w, 0u32, 0u32, 1u32, 0u32, "TRAILER!!!")
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+pub fn write_tree(mut w: CpioWriter, root: str) needs { std.sys.Fs } fails { InitErr } {
+    let paths = walk_sorted(root)?
+    for path in paths {
+        let rel = path_strip_prefix(path, root)
+        let name = if rel.is_empty() { ".".clone() } else { "./$rel" }
+        cpio_add_entry(mut w, path, name)?
+    }
+}
+
+pub fn build_cpio_bytes(root: str, compression: CompressionKind) -> Vec<u8> needs { std.sys.Fs } fails { InitErr } {
+    let w = cpio_writer_new()
+    write_tree(mut w, root)?
+    let raw = cpio_finish(move w)
+    match compression {
+        .Gzip(level) => {
+            let lv: u8 = if level > 9u32 { 9u8 } else { level.to_u8() }
+            std.compress.gzip.compress_level(raw.view_of(), lv)
+        },
+        .Zstd(_level) => {
+            std.compress.zstd.compress(raw.view_of())
+        },
+    }
+}
+
+pub fn write_raw_cpio_entry(mut out: std.bytes.Bytes, hdr: [u8], name_bytes: [u8], data: [u8]) {
+    push_bytes_slice(mut out, hdr)
+    push_bytes_slice(mut out, name_bytes)
+    let name_pad = (4u64 - ((110u64 + name_bytes.len) % 4u64)) % 4u64
+    for _ in 0..name_pad { out.push_byte(0u8) }
+    push_bytes_slice(mut out, data)
+    let data_pad = (4u64 - (data.len % 4u64)) % 4u64
+    for _ in 0..data_pad { out.push_byte(0u8) }
+}
+
+/// Write `scratch`'s contents as a compressed newc cpio archive prefixed with `prefix`
+/// to a sibling temp file next to `output`, chmod 0644, and rename into place.
+/// Always cleans up `scratch` (and any temp file on failure).
+pub fn finalize_archive(output: str, scratch: str, compression: CompressionKind, prefix: [u8]) needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    let dir = path_parent_or_dot(output)
+    let entries = list_dir_sorted(scratch) catch { e => {
+        remove_quiet(scratch)
+        fail e
+    } }
+    if entries.is_empty() {
+        remove_quiet(scratch)
+        fail err("initramfs build put nothing into the archive")
+    }
+    let compressed = build_cpio_bytes(scratch, compression) catch { e => {
+        remove_quiet(scratch)
+        fail e
+    } }
+    remove_quiet(scratch)
+
+    let out_buf = std.bytes.Bytes.with_capacity(prefix.len + compressed.len())
+    push_bytes_slice(mut out_buf, prefix)
+    push_bytes_slice(mut out_buf, compressed.view_of())
+    let tmp = make_temp_file_path(dir, ".initramfs-", 0u64)
+    write_file_mode(tmp, out_buf.view_of(), 0o644u32) catch { e => {
+        remove_quiet(tmp)
+        fail e
+    } }
+    std.sys.Fs.rename(tmp, output) catch { e => {
+        remove_quiet(tmp)
+        fail err("writing $output: ${io_err_msg(e)}")
+    } }
+}

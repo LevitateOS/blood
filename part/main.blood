@@ -1,0 +1,898 @@
+/// part: inspect disks, preview partition changes, and prepare an installation target.
+/// Ported from tools/recpart/src/main.rs and tools/recpart/src/cli.rs.
+namespace part
+
+const HELP_MAIN: str = """
+Inspect disks, preview partition changes, and prepare an installation target
+
+Usage: part [OPTIONS] <COMMAND>
+
+Commands:
+  list-disks  Enumerate candidate target disks (loop devices are left out; --all lists them)
+  inspect     Show a disk's partition table, partitions (filesystem, used space, mounts) and free gaps
+  plan        Preview partition changes without changing the disk
+  apply       Partition, format and mount the target (requires --confirm DESTROY)
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --json     Emit machine-readable JSON (errors too, on stderr)
+  -h, --help     Print help
+  -V, --version  Print version
+
+Start here:
+  part list-disks
+  part inspect --disk /dev/sda
+  part plan --disk /dev/sda --mode ab
+  part apply --disk /dev/sda --mode ab --dry-run
+
+plan and --dry-run leave the disk unchanged. The default layout replaces all
+partitions; --layout supplies a custom layout. Read the plan before applying.
+Run 'part <command> --help' for options; add --json for scripts.
+"""
+
+const HELP_LIST_DISKS: str = """
+Enumerate candidate target disks (loop devices are left out; --all lists them).
+
+Usage: part list-disks [OPTIONS]
+
+Options:
+      --all   List every whole disk lsblk reports, loop and zram devices included
+      --json  Emit machine-readable JSON (errors too, on stderr)
+  -h, --help  Print help
+"""
+
+const HELP_INSPECT: str = """
+Show a disk's partition table, partitions (filesystem, used space, mounts) and free gaps.
+
+Usage: part inspect [OPTIONS] --disk <DISK>
+
+Options:
+      --disk <DISK>       Disk block device (for example /dev/sda)
+      --inventory <FILE>  Show a recorded `inspect --json` document of that disk instead of reading it (free gaps and resize bounds are recomputed).
+      --json              Emit machine-readable JSON (errors too, on stderr)
+  -h, --help              Print help
+"""
+
+const HELP_PLAN: str = """
+Preview partition changes without changing the disk.
+
+Usage: part plan [OPTIONS] --disk <DISK>
+
+Options:
+      --disk <DISK>                  Target disk block device (for example /dev/sda)
+      --mode <MODE>                  Install mode [default: ab] [possible values: ab, mutable]
+      --efi-size-mb <EFI_SIZE_MB>    EFI partition size in MiB (1024 * 1024 bytes)
+      --root-size-mb <ROOT_SIZE_MB>  Mutable root partition size in MiB (mutable mode only)
+      --root-a-size-mb <SIZE>        A/B root A partition size in MiB (ab mode only). Omit for the default: 12 GiB, less on a disk too small for it, never under 8 GiB. Root B takes the same size.
+      --root-b-size-mb <SIZE>        A/B root B partition size in MiB (ab mode only); root B is a copy of root A, so it is always root A's size
+      --state-size-mb <SIZE>         A/B state partition size in MiB (ab mode only), at least 8 GiB. Omit to use remaining space.
+      --layout <FILE>                An explicit layout (JSON: keep, delete, create, resize and format actions with roles) in place of the mode's template; `-` reads stdin.
+      --inventory <FILE>             Plan against a recorded `inspect --json` document instead of reading the disk (plan and dry-run only).
+      --encrypt                      Encrypt the installed partitions (LUKS2): A/B encrypts root A, root B and /var; mutable encrypts the one root.
+      --passphrase-file <FILE>       Read the passphrase from FILE (its first line) instead of asking on the terminal.
+      --short-passphrase             Accept a passphrase shorter than 8 characters (an empty one is still refused: cryptsetup cannot unlock with it at the boot prompt).
+      --json                         Emit machine-readable JSON (errors too, on stderr)
+  -h, --help                         Print help
+"""
+
+const HELP_APPLY: str = """
+Partition, format and mount the target (requires --confirm DESTROY).
+
+Usage: part apply [OPTIONS] --disk <DISK>
+
+Options:
+      --disk <DISK>                  Target disk block device (for example /dev/sda)
+      --mode <MODE>                  Install mode [default: ab] [possible values: ab, mutable]
+      --efi-size-mb <EFI_SIZE_MB>    EFI partition size in MiB (1024 * 1024 bytes)
+      --root-size-mb <ROOT_SIZE_MB>  Mutable root partition size in MiB (mutable mode only)
+      --root-a-size-mb <SIZE>        A/B root A partition size in MiB (ab mode only).
+      --root-b-size-mb <SIZE>        A/B root B partition size in MiB (ab mode only).
+      --state-size-mb <SIZE>         A/B state partition size in MiB (ab mode only), at least 8 GiB.
+      --layout <FILE>                An explicit layout (JSON) in place of the mode's template; `-` reads stdin.
+      --inventory <FILE>             Plan against a recorded `inspect --json` document instead of reading the disk (plan and dry-run only).
+      --encrypt                      Encrypt the installed partitions (LUKS2).
+      --passphrase-file <FILE>       Read the passphrase from FILE (its first line) instead of asking on the terminal.
+      --short-passphrase             Accept a passphrase shorter than 8 characters.
+      --mount-root <MOUNT_ROOT>      Mount root used for target topology [default: /mnt]
+      --dry-run                      Plan and print commands without touching disk state.
+      --confirm <CONFIRM>            Destructive apply confirmation token (must be DESTROY)
+      --expect <FILE>                The plan the user confirmed (`plan --json`).
+      --json                         Emit machine-readable JSON (errors too, on stderr)
+  -h, --help                         Print help
+
+Preview first:
+  part apply --disk /dev/sda --mode ab --dry-run
+
+To bind apply to a reviewed plan:
+  part plan --disk /dev/sda --mode ab --json > plan.json
+  part apply --disk /dev/sda --mode ab --expect plan.json --confirm DESTROY
+
+Use the same disk, mode, sizes and --layout for both commands. DESTROY authorizes
+the changes listed in the plan, including deletion and formatting.
+"""
+
+struct PlanArgs {
+    disk: str,
+    mode: InstallMode,
+    layout: LayoutRequest,
+    layout_file: Option<str>,
+    inventory: Option<str>,
+    encrypt: EncryptArgs,
+}
+
+struct ApplyArgs {
+    plan: PlanArgs,
+    mount_root: str,
+    dry_run: bool,
+    confirm: Option<str>,
+    expect: Option<str>,
+}
+
+fn report(err: PartError, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        eprintln_err(json_pretty(err_payload_json(err)))
+    } else {
+        eprintln_err("part: ${error_code_str(err.code)} [${err.component}]\n  Expected: ${err.expectation}\n  Found: ${err.observed}\n  Next: ${err.remediation}")
+    }
+    error_code_num(err.code)
+}
+
+fn usage_error(msg: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let err = err_new(
+            .InvalidArguments,
+            "cli",
+            "a command line part understands",
+            msg,
+            "See 'part <command> --help'.",
+        )
+        return report(err, true)
+    }
+    eprintln_err("error: $msg\n\nFor more information, try '--help'.")
+    error_code_num(.InvalidArguments)
+}
+
+fn print_json(compact: str) needs { std.sys.Stdio } {
+    println_out(json_pretty(compact))
+}
+
+fn run_list_disks(all: bool, json: bool) -> Result<(), PartError> needs { std.sys.Fs, std.sys.Stdio, PartSys, std.mem.Arena } {
+    let inv = list_disk_inventory(all)?
+    if json {
+        print_json(disk_list_result_json(inv))
+        return .Ok(())
+    }
+    println_out("part candidate disks")
+    if inv.disks.is_empty() {
+        println_out("  No candidate disks found. Check that the target disk is connected and visible to lsblk.")
+        if !all {
+            println_out("  Loop devices are left out; part list-disks --all lists them too.")
+        }
+    }
+    for disk in inv.disks {
+        println_out("  ${disk.target.path}")
+        println_out("    size: ${human_size(disk.target.size_bytes)} (${disk.target.size_bytes} bytes; sectors: logical ${disk.target.logical_sector_bytes} / physical ${disk.target.physical_sector_bytes})")
+        let ro_s = if disk.read_only { "yes" } else { "no" }
+        let rm_s = if disk.removable { "yes" } else { "no" }
+        println_out("    model: ${disk.model} | transport: ${disk.transport} | read-only: $ro_s")
+        println_out("    serial: ${disk.serial} | removable: $rm_s")
+        if disk.install_medium {
+            println_out("    installer medium (in use, cannot be the target)")
+        }
+    }
+    if !inv.disks.is_empty() {
+        println_out("\nNext: part inspect --disk <DEVICE> to check a disk's existing partitions.")
+    }
+    .Ok(())
+}
+
+fn run_inspect(disk: str, inventory_path: Option<str>, json: bool) -> Result<(), PartError> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, PartSys, std.mem.Arena } {
+    let inv = inventory_of(disk, inventory_path)?
+    if json {
+        print_json(inspect_result_json(inv))
+        return .Ok(())
+    }
+    let id_s = match inv.table_id {
+        .Some(id) => " $id",
+        .None => "".clone(),
+    }
+    println_out("${inv.disk.target.path}: ${inv.disk.target.size_bytes / MIB} MiB, ${table_type_debug(inv.table)} table$id_s")
+    println_out("  NUM DEVICE           START (MiB)       SIZE (MiB)  FS     LABEL        USED       MOUNTS")
+    if inv.partitions.is_empty() {
+        println_out("  No partitions found.")
+    }
+    for p in inv.partitions {
+        let lbl = p.fs_label ?? p.label ?? "-".clone()
+        let used_s = match p.used_bytes {
+            .Some(u) => "${div_ceil_u64(u, MIB)} MiB",
+            .None => "?".clone(),
+        }
+        let fs_s = p.filesystem ?? "-".clone()
+        let mp_s = printable_str(std.text.join(p.mountpoints, ","))
+        println_out("  ${pad_left_space("${p.number}", 3u64)} ${pad_right_space(p.device, 16u64)} start ${pad_left_space("${p.start_bytes / MIB}", 8u64)} MiB  size ${pad_left_space("${p.size_bytes / MIB}", 8u64)} MiB  ${pad_right_space(fs_s, 6u64)} ${pad_right_space(printable_str(lbl), 12u64)} used ${pad_right_space(used_s, 10u64)} $mp_s")
+    }
+    for g in inv.free {
+        println_out("      free             start ${pad_left_space("${g.start_bytes / MIB}", 8u64)} MiB  size ${pad_left_space("${g.size_bytes / MIB}", 8u64)} MiB")
+    }
+    if !inv.signatures.is_empty() {
+        println_out("  on the whole disk: ${describe_signatures(inv.signatures)}")
+    }
+    .Ok(())
+}
+
+fn describe_signatures(sigs: Vec<DiskSignature>) -> str {
+    let parts: Vec<str> = []
+    for s in sigs {
+        let lbl = match s.label {
+            .Some(l) => " ${json_quote_str(l)}",
+            .None => "".clone(),
+        }
+        parts.push("${s.kind}$lbl at byte 0x${hex_u64_lower(s.offset_bytes)}")
+    }
+    std.text.join(parts, ", ")
+}
+
+fn run_plan(args: PlanArgs, json: bool) -> Result<(), PartError> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, PartSys, std.mem.Arena } {
+    let plan = plan_for(args, .None)?
+    if json {
+        print_json(partition_plan_json(plan))
+        return .Ok(())
+    }
+    println_out("part plan")
+    println_out("  Preview only: no changes made.")
+    println_out("  mode: ${install_mode_str(plan.mode)}")
+    if plan.encryption is .Some(enc) {
+        let rs: Vec<str> = []
+        for r in enc.roles { rs.push(role_as_str(r)) }
+        println_out("  encryption: luks2 (${std.text.join(rs, ", ")})")
+    }
+    println_out("  disk: ${plan.disk.path}")
+    println_out("  size: ${human_size(plan.disk.size_bytes)} (${plan.disk.size_bytes} bytes)")
+    println_out("  serial: ${plan.disk_serial}")
+    if plan.wipes_disk {
+        println_out("\nWARNING: applying this plan replaces the partition table and erases all existing partitions on ${plan.disk.path}.")
+    }
+    println_out("\nPartitions:")
+    for c in plan.summary {
+        let rdesc = match c.role {
+            .Some(r) => "${role_as_str(r)} ${c.mountpoint ?? ""}",
+            .None => "".clone(),
+        }
+        println_out("  ${pad_left_space("${c.number}", 3u64)} ${pad_right_space(c.device, 16u64)} ${pad_right_space(change_kind_str(c.change), 9u64)} $rdesc")
+        let before_s = match c.before {
+            .Some(s) => "${human_size(s.size_bytes)}, ${s.filesystem ?? "no filesystem"}",
+            .None => "absent".clone(),
+        }
+        let after_s = match c.after {
+            .Some(s) => "${human_size(s.size_bytes)}, ${s.filesystem ?? "no filesystem"}",
+            .None => "absent".clone(),
+        }
+        println_out("      $before_s -> $after_s")
+    }
+    if plan.swap_file is .Some(file) {
+        println_out("  swap file ${file.path} (${file.size_mb} MiB)")
+    }
+    if !plan.erased_signatures.is_empty() {
+        println_out("\nErased from the whole disk: ${describe_signatures(plan.erased_signatures)}")
+    }
+    println_out("\nGenerated sfdisk script:\n")
+    print_out(plan.sfdisk_script)
+    println_out("\nNext: use 'part apply' with the same options and --dry-run to preview commands.")
+    .Ok(())
+}
+
+fn invalid_layout(path: str, observed: str) -> PartError {
+    err_new(
+        .InvalidLayout,
+        "layout",
+        "'$path' is a part layout (JSON)",
+        observed,
+        "See the layout format in part's README.",
+    )
+}
+
+fn read_stdin_all() -> Result<str, str> needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { kind, .. } => return .Err(io_err_text(kind)),
+        }
+        if n == 0u64 { break }
+        out.push_bytes(buf.view_of()[0..n])
+    }
+    let text = out.to_str() catch { _ => return .Err("stream did not contain valid UTF-8") }
+    .Ok(text)
+}
+
+fn read_layout(path: str) -> Result<ManualLayout, PartError> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = if path == "-" {
+        match read_stdin_all() {
+            .Ok(t) => t,
+            .Err(e) => return .Err(invalid_layout(path, e)),
+        }
+    } else {
+        match read_file_text(path) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(invalid_layout(path, e)),
+        }
+    }
+    let value = match jval_parse(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(invalid_layout(path, e)),
+    }
+    match parse_manual_layout_value(value) {
+        .Ok(layout) => .Ok(layout),
+        .Err(e) => .Err(invalid_layout(path, e)),
+    }
+}
+
+fn inventory_of(disk: str, recorded: Option<str>) -> Result<InspectResult, PartError> needs { std.sys.Fs, std.sys.Env, PartSys, std.mem.Arena } {
+    let .Some(path) = recorded else { return inspect_disk(disk) }
+    let inv = load_inventory(path)?
+    if inv.disk.target.path != disk {
+        return .Err(err_new(
+            .InvalidInventory,
+            "inspect",
+            "the inventory describes $disk",
+            "'$path' describes ${inv.disk.target.path}",
+            "Pass the --disk the inventory was recorded for.",
+        ))
+    }
+    .Ok(inv)
+}
+
+fn well_formed_guid(guid: str) -> bool {
+    if guid.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let b = guid.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else {
+            if !is_ascii_hexdigit(b) { return false }
+        }
+    }
+    true
+}
+
+fn confirmed_guids(expected: JVal, inventory: InspectResult) -> Vec<(u32, str)> {
+    let rows: Vec<(u32, str)> = []
+    if jval_get(expected, "summary") is .Some(sv) {
+        if jval_as_arr(sv) is .Some(arr) {
+            for row in arr {
+                let ch = jval_as_str(jval_get(row.clone(), "change") ?? .Null) ?? ""
+                let enc = jval_as_bool(jval_get(row.clone(), "encrypted") ?? .Null) ?? false
+                if ch != "created" || !enc { continue }
+                let .Some(num) = jval_as_u32(jval_get(row.clone(), "number") ?? .Null) else { continue }
+                let .Some(guid) = jval_as_str(jval_get(row, "part_uuid") ?? .Null) else { continue }
+                if well_formed_guid(guid) {
+                    rows.push((num, guid))
+                }
+            }
+        }
+    }
+    let out: Vec<(u32, str)> = []
+    for r in rows {
+        let cnt = 0u64
+        for o in rows {
+            if eq_ignore_ascii_case(r.1, o.1) { cnt += 1u64 }
+        }
+        let on_disk = false
+        for p in inventory.partitions {
+            if p.part_uuid is .Some(u) {
+                if eq_ignore_ascii_case(u, r.1) { on_disk = true; break }
+            }
+        }
+        if cnt == 1u64 && !on_disk {
+            out.push((r.0, r.1.clone()))
+        }
+    }
+    out
+}
+
+fn plan_for(args: PlanArgs, expected: Option<JVal>) -> Result<PartitionPlan, PartError> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, PartSys, std.mem.Arena } {
+    let inv = inventory_of(args.disk, args.inventory)?
+    if args.encrypt.passphrase_file is .Some(path) {
+        let pp = pp_read_from_file(path)?
+        pp_validate(pp, args.encrypt.short_passphrase)?
+    }
+    let guids: Vec<(u32, str)> = match expected {
+        .Some(exp) => confirmed_guids(exp, inv.clone()),
+        .None => [],
+    }
+    match args.layout_file {
+        .Some(path) => build_manual_plan(inv, args.mode, read_layout(path)?, args.encrypt, guids),
+        .None => build_confirmed_plan(inv, args.mode, args.layout, args.encrypt, guids),
+    }
+}
+
+fn read_expected_plan(path: str) -> Result<JVal, PartError> needs { std.sys.Fs } {
+    let text = match read_file_text(path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(err_new(
+            .InvalidExpectedPlan,
+            "apply",
+            "'$path' is a part plan document (`plan --json`)",
+            e,
+            "Pass the file 'part plan ... --json' printed for this disk and arguments.",
+        )),
+    }
+    let expected = match jval_parse(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_new(
+            .InvalidExpectedPlan,
+            "apply",
+            "'$path' is a part plan document (`plan --json`)",
+            e,
+            "Pass the file 'part plan ... --json' printed for this disk and arguments.",
+        )),
+    }
+    if !(expected is .Obj(_)) {
+        return .Err(err_new(
+            .InvalidExpectedPlan,
+            "apply",
+            "'$path' is a part plan document (`plan --json`)",
+            "the JSON is not an object",
+            "Pass the file 'part plan ... --json' printed for this disk and arguments.",
+        ))
+    }
+    let sv_ok = false
+    let sv_desc = "missing".clone()
+    if jval_get(expected.clone(), "schema_version") is .Some(sv) {
+        if jval_as_u64(sv) is .Some(ver) {
+            if ver == PLAN_SCHEMA_VERSION.to_u64() { sv_ok = true }
+            else { sv_desc = "$ver" }
+        }
+    }
+    if !sv_ok {
+        return .Err(err_new(
+            .InvalidExpectedPlan,
+            "apply",
+            "'$path' is a part plan document (`plan --json`)",
+            "schema_version $sv_desc, expected $PLAN_SCHEMA_VERSION",
+            "Pass the file 'part plan ... --json' printed for this disk and arguments.",
+        ))
+    }
+    .Ok(expected)
+}
+
+fn jval_shown(v: Option<JVal>) -> str {
+    match v {
+        .None => "none".clone(),
+        .Some(.Null) => "none".clone(),
+        .Some(.Str(s)) => s.clone(),
+        .Some(other) => jval_to_compact(other.clone()),
+    }
+}
+
+fn check_expected_plan(plan: PartitionPlan, expected: JVal, path: str) -> Result<(), PartError> {
+    let .Ok(fresh) = jval_parse(partition_plan_json(plan.clone())) else {
+        return .Err(err_new(.Internal, "apply", "plan serializes to JSON", "failed to serialize", "Report this bug."))
+    }
+    let first: Vec<str> = [
+        "disk_serial".clone(), "disk".clone(), "table_id".clone(), "erased_signatures".clone(),
+        "mode".clone(), "layout_request".clone(), "manual_layout".clone(), "encryption".clone(),
+        "summary".clone(),
+    ]
+    let rest: Vec<str> = []
+    if jval_as_obj(fresh.clone()) is .Some(ffs) {
+        for f in ffs {
+            if !str_vec_contains(first.clone(), f.0) { rest.push(f.0.clone()) }
+        }
+    }
+    if jval_as_obj(expected.clone()) is .Some(efs) {
+        for f in efs {
+            if !str_vec_contains(first.clone(), f.0) { rest.push(f.0.clone()) }
+        }
+    }
+    let rest_dedup = str_vec_dedup_sorted(mut rest)
+    let fields: Vec<str> = []
+    for k in first { fields.push(k.clone()) }
+    for k in rest_dedup { fields.push(k.clone()) }
+
+    let diff_field: Option<str> = .None
+    for f in fields {
+        let now_v = jval_get(fresh.clone(), f)
+        let then_v = jval_get(expected.clone(), f)
+        let eq = match (now_v, then_v) {
+            (.None, .None) => true,
+            (.Some(a), .Some(b)) => jval_eq(a, b),
+            _ => false,
+        }
+        if !eq {
+            diff_field = .Some(f.clone())
+            break
+        }
+    }
+    let .Some(field) = diff_field else { return .Ok(()) }
+
+    let now_v = jval_get(fresh, field)
+    let then_v = jval_get(expected, field)
+    let observed = match field {
+        "disk_serial" => "the disk's serial is ${jval_shown(now_v)}, the confirmed plan is for serial ${jval_shown(then_v)}",
+        "disk" => {
+            let keys: Vec<str> = ["path".clone(), "size_bytes".clone(), "logical_sector_bytes".clone(), "physical_sector_bytes".clone()]
+            let key = "size_bytes".clone()
+            for k in keys {
+                let a: Option<JVal> = match now_v.clone() { .Some(d) => jval_get(d, k), .None => Option.None }
+                let b: Option<JVal> = match then_v.clone() { .Some(d) => jval_get(d, k), .None => Option.None }
+                let eq = match (a, b) { (.None, .None) => true, (.Some(x), .Some(y)) => jval_eq(x, y), _ => false }
+                if !eq { key = k.clone(); break }
+            }
+            let dv_now = match now_v { .Some(d) => jval_shown(jval_get(d, key)), .None => "none".clone() }
+            let dv_then = match then_v { .Some(d) => jval_shown(jval_get(d, key)), .None => "none".clone() }
+            "the disk's $key is $dv_now, the confirmed plan has $dv_then"
+        },
+        "table_id" => "the disk's partition table id is ${jval_shown(now_v)}, the confirmed plan is for table ${jval_shown(then_v)}",
+        "erased_signatures" => "the signatures on the whole disk differ from the confirmed plan's".clone(),
+        "summary" => "the disk's partitions differ from the confirmed plan's summary".clone(),
+        other => {
+            let ns = match now_v.clone() { .Some(x) => jval_is_scalar(x), .None => true }
+            let ts = match then_v.clone() { .Some(x) => jval_is_scalar(x), .None => true }
+            if ns && ts {
+                "the plan's $other is ${jval_shown(now_v)}, the confirmed plan's is ${jval_shown(then_v)}"
+            } else {
+                "the plan's $other differs from the confirmed plan's"
+            }
+        },
+    }
+    let arg_fields: Vec<str> = ["mode".clone(), "layout_request".clone(), "manual_layout".clone(), "encryption".clone()]
+    let remediation = if str_vec_contains(arg_fields, field) {
+        "Pass apply the --mode, sizes, --layout and --encrypt the confirmed plan was made with, or confirm a new plan."
+    } else {
+        "The disk changed since this plan was made, or the plan was made without root, which sees less of some disks: inspect it again as root and confirm a new plan."
+    }
+    .Err(err_new(
+        .DiskChanged,
+        "apply",
+        "${plan.disk.path} still gives the plan confirmed in '$path'",
+        observed,
+        remediation,
+    ))
+}
+
+fn run_apply(args: ApplyArgs, json: bool) -> Result<(), PartError> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, PartSys, std.mem.Arena } {
+    if (args.plan.inventory is .Some(_)) && !args.dry_run {
+        return .Err(err_new(
+            .InvalidInventory,
+            "apply",
+            "a recorded inventory is only planned and dry-run",
+            "--inventory without --dry-run",
+            "Drop --inventory so apply reads the disk itself, or add --dry-run.",
+        ))
+    }
+    let expected: Option<JVal> = match args.expect {
+        .Some(p) => .Some(read_expected_plan(p.clone())?),
+        .None => .None,
+    }
+    let plan = plan_for(args.plan.clone(), expected.clone())?
+    match (expected, args.expect) {
+        (.Some(exp), .Some(path)) => check_expected_plan(plan.clone(), exp, path)?,
+        _ => (),
+    }
+
+    let result = execute_plan(
+        plan.clone(),
+        ApplyOptions {
+            dry_run: args.dry_run,
+            skip_disk_checks: args.plan.inventory is .Some(_),
+            confirm_token: args.confirm.clone(),
+            mount_root: args.mount_root.clone(),
+            json,
+        },
+        args.plan.encrypt,
+    )?
+
+    if json {
+        print_json(apply_result_json(result))
+        return .Ok(())
+    }
+    println_out("part apply")
+    println_out("  mode: ${install_mode_str(result.mode)}")
+    println_out("  disk: ${result.disk.path}")
+    println_out("  dry-run: ${json_bool(result.dry_run)}")
+    if plan.encryption is .Some(enc) {
+        let rs: Vec<str> = []
+        for r in enc.roles { rs.push(role_as_str(r)) }
+        println_out("  encryption: luks2 (${std.text.join(rs, ", ")})")
+    }
+    if result.dry_run {
+        println_out("  Preview only: no changes made; the install target below is not mounted by this run.")
+    } else {
+        println_out("  Partition changes completed and target filesystems mounted.")
+    }
+    println_out("\nSteps:")
+    for step in result.steps {
+        println_out("  [${step.phase}] ${step.command}")
+    }
+    if result.disk_checks_skipped {
+        println_out("\nPlanned from a recorded inventory: the live-disk checks did not run.")
+    }
+    if !result.warnings.is_empty() {
+        println_out("\nApply would refuse this disk:")
+        for w in result.warnings {
+            println_out("  $w")
+        }
+    }
+    println_out("\nInstall target: ${result.handoff.install_target}")
+    for m in result.handoff.mount_map {
+        println_out("  ${m.path} <- ${m.device}")
+    }
+    if result.encryption is .Some(enc) {
+        let shown = show_recovery_key(std.bytes.of_str(enc.recovery_key))
+        println_out("\n+----------------------------------------------------------------------+")
+        println_out("| Recovery key (type the letters without the spaces at the boot prompt): |")
+        println_out("|   $shown   |")
+        println_out("+----------------------------------------------------------------------+")
+        println_out("Write this recovery key down now and keep it away from the computer. It opens the disk if the passphrase is lost. It is not stored anywhere.")
+        if enc.key_file is .Some(kf) {
+            println_out("Disk key for 'recab init --disk-key': $kf")
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------- CLI parsing
+
+fn take_opt_val(args: Vec<str>, i: u64, flag: str) -> Result<(str, u64), str> {
+    if i + 1u64 >= args.len() {
+        return .Err("a value is required for '$flag' but none was supplied")
+    }
+    .Ok((args[i + 1u64].clone(), i + 2u64))
+}
+
+fn parse_u32_opt(flag: str, val: str) -> Result<u32, str> {
+    let n = std.num.parse_u32(val) catch {
+        _ => return .Err("invalid value '$val' for '$flag': invalid digit found in string"),
+    }
+    .Ok(n)
+}
+
+fn parse_plan_and_apply(args: Vec<str>, is_apply: bool, json_in: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, PartSys, std.mem.Arena } {
+    let json = json_in
+    let disk: Option<str> = .None
+    let mode: InstallMode = .Ab
+    let layout = layout_request_default()
+    let layout_file: Option<str> = .None
+    let inventory: Option<str> = .None
+    let encrypt = false
+    let passphrase_file: Option<str> = .None
+    let short_passphrase = false
+    let mount_root = DEFAULT_MOUNT_ROOT.clone()
+    let dry_run = false
+    let confirm: Option<str> = .None
+    let expect: Option<str> = .None
+
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            println_out(if is_apply { HELP_APPLY } else { HELP_PLAN })
+            return 0u8
+        } else if a == "--json" {
+            json = true
+            i += 1u64
+        } else if a == "--encrypt" {
+            encrypt = true
+            i += 1u64
+        } else if a == "--short-passphrase" {
+            short_passphrase = true
+            i += 1u64
+        } else if is_apply && a == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if a == "--disk" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--disk <DISK>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            disk = .Some(v); i = ni
+        } else if strip_prefix(a, "--disk=") is .Some(v) {
+            disk = .Some(v); i += 1u64
+        } else if a == "--mode" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--mode <MODE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            let .Some(m) = install_mode_parse(v) else { return usage_error("invalid value '$v' for '--mode <MODE>' [possible values: ab, mutable]", json) }
+            mode = m; i = ni
+        } else if strip_prefix(a, "--mode=") is .Some(v) {
+            let .Some(m) = install_mode_parse(v) else { return usage_error("invalid value '$v' for '--mode <MODE>' [possible values: ab, mutable]", json) }
+            mode = m; i += 1u64
+        } else if a == "--efi-size-mb" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--efi-size-mb <SIZE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            let n = match parse_u32_opt("--efi-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.efi_size_mb = .Some(n); i = ni
+        } else if strip_prefix(a, "--efi-size-mb=") is .Some(v) {
+            let n = match parse_u32_opt("--efi-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.efi_size_mb = .Some(n); i += 1u64
+        } else if a == "--root-size-mb" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--root-size-mb <SIZE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            let n = match parse_u32_opt("--root-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.root_size_mb = .Some(n); i = ni
+        } else if strip_prefix(a, "--root-size-mb=") is .Some(v) {
+            let n = match parse_u32_opt("--root-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.root_size_mb = .Some(n); i += 1u64
+        } else if a == "--root-a-size-mb" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--root-a-size-mb <SIZE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            let n = match parse_u32_opt("--root-a-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.root_a_size_mb = .Some(n); i = ni
+        } else if strip_prefix(a, "--root-a-size-mb=") is .Some(v) {
+            let n = match parse_u32_opt("--root-a-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.root_a_size_mb = .Some(n); i += 1u64
+        } else if a == "--root-b-size-mb" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--root-b-size-mb <SIZE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            let n = match parse_u32_opt("--root-b-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.root_b_size_mb = .Some(n); i = ni
+        } else if strip_prefix(a, "--root-b-size-mb=") is .Some(v) {
+            let n = match parse_u32_opt("--root-b-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.root_b_size_mb = .Some(n); i += 1u64
+        } else if a == "--state-size-mb" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--state-size-mb <SIZE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            let n = match parse_u32_opt("--state-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.state_size_mb = .Some(n); i = ni
+        } else if strip_prefix(a, "--state-size-mb=") is .Some(v) {
+            let n = match parse_u32_opt("--state-size-mb <SIZE>", v) { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout.state_size_mb = .Some(n); i += 1u64
+        } else if a == "--layout" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--layout <FILE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            layout_file = .Some(v); i = ni
+        } else if strip_prefix(a, "--layout=") is .Some(v) {
+            layout_file = .Some(v); i += 1u64
+        } else if a == "--inventory" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--inventory <FILE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            inventory = .Some(v); i = ni
+        } else if strip_prefix(a, "--inventory=") is .Some(v) {
+            inventory = .Some(v); i += 1u64
+        } else if a == "--passphrase-file" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--passphrase-file <FILE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            passphrase_file = .Some(v); i = ni
+        } else if strip_prefix(a, "--passphrase-file=") is .Some(v) {
+            passphrase_file = .Some(v); i += 1u64
+        } else if is_apply && a == "--mount-root" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--mount-root <MOUNT_ROOT>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            mount_root = v; i = ni
+        } else if is_apply && (strip_prefix(a, "--mount-root=") is .Some(v)) {
+            mount_root = v; i += 1u64
+        } else if is_apply && a == "--confirm" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--confirm <CONFIRM>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            confirm = .Some(v); i = ni
+        } else if is_apply && (strip_prefix(a, "--confirm=") is .Some(v)) {
+            confirm = .Some(v); i += 1u64
+        } else if is_apply && a == "--expect" {
+            let (v, ni) = match take_opt_val(args.clone(), i, "--expect <FILE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+            expect = .Some(v); i = ni
+        } else if is_apply && (strip_prefix(a, "--expect=") is .Some(v)) {
+            expect = .Some(v); i += 1u64
+        } else {
+            return usage_error("unexpected argument '$a' found", json)
+        }
+    }
+
+    if (layout_file is .Some(_)) && layout_request_any_set(layout.clone()) {
+        return usage_error("the argument '--layout <FILE>' cannot be used with layout size options (--efi-size-mb, --root-size-mb, --root-a-size-mb, --root-b-size-mb, --state-size-mb)", json)
+    }
+    if (passphrase_file is .Some(_)) && !encrypt {
+        return usage_error("the following required arguments were not provided:\n  --encrypt", json)
+    }
+    let .Some(disk_path) = disk else {
+        return usage_error("the following required arguments were not provided:\n  --disk <DISK>", json)
+    }
+
+    let plan_args = PlanArgs {
+        disk: disk_path,
+        mode,
+        layout,
+        layout_file,
+        inventory,
+        encrypt: EncryptArgs { encrypt, passphrase_file, short_passphrase },
+    }
+    let res = if is_apply {
+        run_apply(ApplyArgs { plan: plan_args, mount_root, dry_run, confirm, expect }, json)
+    } else {
+        run_plan(plan_args, json)
+    }
+    match res {
+        .Ok(()) => 0u8,
+        .Err(e) => report(e, json),
+    }
+}
+
+fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, PartSys, std.mem.Arena } {
+    let args = std.os.args()
+    let any_json = false
+    for a in args { if a == "--json" { any_json = true; break } }
+
+    // Allow global --json before the subcommand.
+    let sub_args: Vec<str> = []
+    let saw_sub = false
+    for a in args {
+        if !saw_sub && a == "--json" {
+            any_json = true
+            continue
+        }
+        saw_sub = true
+        sub_args.push(a.clone())
+    }
+
+    if sub_args.is_empty() {
+        return usage_error("part requires a subcommand but one was not provided\n  [subcommands: list-disks, inspect, plan, apply, help]", any_json)
+    }
+
+    let first = sub_args[0]
+    if first == "-h" || first == "--help" {
+        println_out(HELP_MAIN)
+        return 0u8
+    }
+    if first == "-V" || first == "--version" {
+        println_out("part $VERSION")
+        return 0u8
+    }
+    if first == "help" {
+        if sub_args.len() == 1u64 { println_out(HELP_MAIN); return 0u8 }
+        match sub_args[1] {
+            "list-disks" => { println_out(HELP_LIST_DISKS); return 0u8 },
+            "inspect" => { println_out(HELP_INSPECT); return 0u8 },
+            "plan" => { println_out(HELP_PLAN); return 0u8 },
+            "apply" => { println_out(HELP_APPLY); return 0u8 },
+            other => return usage_error("unrecognized subcommand '$other'", any_json),
+        }
+    }
+    if first == "list-disks" {
+        let all = false
+        let json = any_json
+        for i in 1..sub_args.len() {
+            let a = sub_args[i]
+            if a == "-h" || a == "--help" { println_out(HELP_LIST_DISKS); return 0u8 }
+            else if a == "--all" { all = true }
+            else if a == "--json" { json = true }
+            else { return usage_error("unexpected argument '$a' found", json) }
+        }
+        return match run_list_disks(all, json) {
+            .Ok(()) => 0u8,
+            .Err(e) => report(e, json),
+        }
+    }
+    if first == "inspect" {
+        let json = any_json
+        let disk: Option<str> = .None
+        let inventory: Option<str> = .None
+        let i = 1u64
+        while i < sub_args.len() {
+            let a = sub_args[i]
+            if a == "-h" || a == "--help" { println_out(HELP_INSPECT); return 0u8 }
+            else if a == "--json" { json = true; i += 1u64 }
+            else if a == "--disk" {
+                let (v, ni) = match take_opt_val(sub_args.clone(), i, "--disk <DISK>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+                disk = .Some(v); i = ni
+            } else if strip_prefix(a, "--disk=") is .Some(v) {
+                disk = .Some(v); i += 1u64
+            } else if a == "--inventory" {
+                let (v, ni) = match take_opt_val(sub_args.clone(), i, "--inventory <FILE>") { .Ok(x) => x, .Err(e) => return usage_error(e, json) }
+                inventory = .Some(v); i = ni
+            } else if strip_prefix(a, "--inventory=") is .Some(v) {
+                inventory = .Some(v); i += 1u64
+            } else {
+                return usage_error("unexpected argument '$a' found", json)
+            }
+        }
+        let .Some(disk_path) = disk else {
+            return usage_error("the following required arguments were not provided:\n  --disk <DISK>", json)
+        }
+        return match run_inspect(disk_path, inventory, json) {
+            .Ok(()) => 0u8,
+            .Err(e) => report(e, json),
+        }
+    }
+    if first == "plan" {
+        return parse_plan_and_apply(sub_args, false, any_json)
+    }
+    if first == "apply" {
+        return parse_plan_and_apply(sub_args, true, any_json)
+    }
+    if first.starts_with("-") {
+        usage_error("unexpected argument '$first' found", any_json)
+    } else {
+        usage_error("unrecognized subcommand '$first'", any_json)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, PartSys, std.mem.Arena } {
+        run_main()
+    }
+}

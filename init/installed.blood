@@ -1,0 +1,330 @@
+/// The installed A/B boot contract, shared by recab and its initramfs.
+/// Ported from tools/recinit/src/installed.rs.
+namespace init
+
+pub const IMMUTABLE_OPTION: str = "recab.immutable"
+pub const IMMUTABLE_CONFIG: str = "usr/lib/recab/immutable"
+pub const OTHER_FSCK_SECS: u32 = 60u32
+pub const IMMUTABLE_INIT_MARKER: str = "# recab-immutable-v4"
+/// External protocol marker checked by recab and recupdate.
+pub const LUKS_INIT_MARKER: str = "# recinit-luks2-v1"
+pub const LUKS_CRYPTSETUP: str = "usr/sbin/cryptsetup"
+
+// ---------------------------------------------------------------- Recipe mode repair
+
+pub const RECIPE: str = "usr/bin/recipe"
+pub const RECIPE_RECEIPT: str = "usr/lib/recipe/system.json"
+pub const RECIPE_MODES_CHECKED: str = "usr/lib/recipe/modes-checked"
+pub const REPAIR_MODES_SECS: u32 = 30u32
+
+// ---------------------------------------------------------------- Settings overlay on /etc
+
+pub const SETTINGS_TEMPORARY_OPTION: str = "recab.settings=temporary"
+pub const SETTINGS_DIR: str = "var/lib/recab/etc"
+pub const SETTINGS_UPPER: str = "upper"
+pub const SETTINGS_WORK: str = "work"
+pub const SETTINGS_SET_ASIDE_DIR: str = "set-aside"
+pub const SETTINGS_MOVED_LIST: str = ".recab-moved"
+pub const SETTINGS_REQUESTS: str = "requests"
+pub const SETTINGS_SAVED_PREFIX: str = "before-"
+pub const SETTINGS_SAVE_POINT_PREFIX: str = "saved-"
+pub const BOOTED_BIND: str = "/run/recab/booted"
+pub const SETTINGS_FILE: str = "/run/recab/settings"
+pub const SETTINGS_SHARED: str = "shared"
+pub const SETTINGS_TEMPORARY: str = "temporary"
+pub const SETTINGS_LOCKED: str = "locked"
+pub const SETTINGS_TEMPORARY_DIR: str = "/run/recab/etc-temporary"
+pub const SETTINGS_OVERLAY_OPTIONS: str = "index=off,metacopy=off,redirect_dir=off,xino=off"
+
+pub fn settings_account_files() -> Vec<str> {
+    ["passwd", "group", "shadow", "gshadow", "subuid", "subgid"]
+}
+
+pub fn settings_account_files_with_root() -> Vec<str> {
+    ["passwd", "group", "shadow"]
+}
+
+pub fn settings_set_aside() -> Vec<str> {
+    [
+        "fstab",
+        "os-release",
+        "systemd/system/systemd-remount-fs.service.d/90-recab-immutable.conf",
+        "systemd/system/systemd-update-done.service.d/90-recab-immutable.conf",
+        "systemd/system/systemd-firstboot.service.d/90-recab-immutable.conf",
+        "systemd/system/ldconfig.service.d/90-recab-immutable.conf",
+        "systemd/system/systemd-hwdb-update.service.d/90-recab-immutable.conf",
+        "NetworkManager/conf.d/90-recab-immutable.conf",
+    ]
+}
+
+pub fn settings_remove_base() -> Vec<str> {
+    [
+        "ld.so.cache",
+        "mtab",
+        ".updated",
+        "udev/hwdb.bin",
+        "group+",
+        "gshadow+",
+        "passwd+",
+        "shadow+",
+    ]
+}
+
+pub const CA_TRUST_EXTRACTED: str = "pki/ca-trust/extracted"
+pub const SSL_CERTS: str = "ssl/certs"
+pub const SSL_CERTS_BUNDLE: str = "ssl/certs/ca-certificates.crt"
+pub const CA_HASH_LINKS: str = "pki/tls/certs"
+
+pub fn trust_store_output(rootfs: str) -> Option<str> needs { std.sys.Fs } {
+    let etc = path_join(rootfs, "etc")
+    if path_lstat_is_dir(path_join(etc, CA_TRUST_EXTRACTED)) {
+        .Some(CA_TRUST_EXTRACTED)
+    } else if path_lstat_exists(path_join(etc, SSL_CERTS)) {
+        .Some(SSL_CERTS)
+    } else {
+        .None
+    }
+}
+
+pub fn hash_links(rootfs: str) -> Option<str> needs { std.sys.Fs } {
+    match trust_store_output(rootfs) {
+        .Some(output) => {
+            if output == CA_TRUST_EXTRACTED { .Some(CA_HASH_LINKS) } else { .Some(SSL_CERTS) }
+        },
+        .None => .None,
+    }
+}
+
+pub fn settings_remove(rootfs: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths = settings_remove_base()
+    match trust_store_output(rootfs) {
+        .Some(output) => {
+            if output == SSL_CERTS { paths.push(SSL_CERTS_BUNDLE.clone()) } else { paths.push(output.clone()) }
+        },
+        .None => (),
+    }
+    paths
+}
+
+// ---------------------------------------------------------------- Archive inspection
+
+pub const MAX_INSPECT_OUT: u64 = 536870912u64 // 512 MiB
+
+pub struct InstalledArchive {
+    kernel_release: str,
+    files: Vec<str>,
+    machines: Vec<u16>,
+    microcode: Vec<str>,
+    init_text: str,
+}
+
+fn invalid_installed_err() -> InitErr {
+    err("invalid installed initramfs or unsupported A/B boot protocol (needs v4)")
+}
+
+/// Decode a gzip (`1f 8b`) or zstd (`28 b5 2f fd`) stream into raw bytes.
+pub fn open_compressed_bytes(data: [u8]) -> Vec<u8> fails { InitErr } {
+    if data.len >= 4u64 && data[0] == 0x28u8 && data[1] == 0xb5u8 && data[2] == 0x2fu8 && data[3] == 0xfdu8 {
+        let out = std.compress.zstd.decompress(data, MAX_INSPECT_OUT) catch { _ => fail err("invalid zstd initramfs stream") }
+        return out
+    }
+    if data.len >= 2u64 && data[0] == 0x1fu8 && data[1] == 0x8bu8 {
+        let out = std.compress.gzip.decompress(data, MAX_INSPECT_OUT) catch { _ => fail err("invalid gzip initramfs stream") }
+        return out
+    }
+    fail err("unsupported initramfs compression (expected gzip or zstd)")
+}
+
+fn vec_insert_sorted_unique_u16(mut xs: Vec<u16>, v: u16) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+    xs.sort()
+}
+
+pub fn inspect_installed(path: str) -> InstalledArchive needs { std.sys.Fs } fails { InitErr } {
+    let raw = read_file_bytes(path) catch { _ => fail invalid_installed_err() }
+    if raw.len() < 6u64 { fail invalid_installed_err() }
+    let c = cursor_new(move raw)
+    let microcode: Vec<str> = []
+    if bytes_eq_str(c.data[0..6], "070701") {
+        let parsed = parse_prefix(mut c) catch { _ => fail invalid_installed_err() }
+        microcode = move parsed
+    }
+    let rest = cursor_rest(c)
+    let uncompressed = open_compressed_bytes(rest.view_of()) catch { _ => fail invalid_installed_err() }
+    let arch = cursor_new(move uncompressed)
+    let names: Vec<str> = []
+    let files: Vec<str> = []
+    let machines: Vec<u16> = []
+    let release: Option<str> = .None
+    let init_text = "".clone()
+    let total = 0u64
+    let executable_init = false
+
+    loop {
+        let hdr = cursor_read_exact(mut arch, 110u64) catch { _ => fail invalid_installed_err() }
+        if !bytes_eq_str(hdr[0..6], "070701") { fail invalid_installed_err() }
+        let .Some(mode) = parse_hex_u64_bytes(hdr[14..22]) else { fail invalid_installed_err() }
+        let .Some(nlink) = parse_hex_u64_bytes(hdr[38..46]) else { fail invalid_installed_err() }
+        let .Some(size) = parse_hex_u64_bytes(hdr[54..62]) else { fail invalid_installed_err() }
+        let .Some(count) = parse_hex_u64_bytes(hdr[94..102]) else { fail invalid_installed_err() }
+        if count == 0u64 || count > 4096u64 || names.len() > 100000u64 {
+            fail invalid_installed_err()
+        }
+        if size > MAX_INSPECT_OUT - total { fail invalid_installed_err() }
+        total += size
+        let name_bytes = cursor_read_exact(mut arch, count) catch { _ => fail invalid_installed_err() }
+        if name_bytes[count - 1u64] != 0u8 { fail invalid_installed_err() }
+        let name_pad = (4u64 - ((110u64 + count) % 4u64)) % 4u64
+        cursor_skip(mut arch, name_pad) catch { _ => fail invalid_installed_err() }
+        let name_no_nul = name_bytes[0..count - 1u64]
+        if bytes_eq_str(name_no_nul, "TRAILER!!!") {
+            if size != 0u64 || !executable_init { fail invalid_installed_err() }
+            while !cursor_is_empty(arch) {
+                if arch.data[arch.pos] != 0u8 { fail invalid_installed_err() }
+                arch.pos += 1u64
+            }
+            let .Some(rel) = release else { fail invalid_installed_err() }
+            return InstalledArchive {
+                kernel_release: rel,
+                files: move files,
+                machines: move machines,
+                microcode: move microcode,
+                init_text: move init_text,
+            }
+        }
+        let name_utf8 = std.text.from_utf8_slice(name_no_nul) catch { _ => fail invalid_installed_err() }
+        let name = trim_start_dot_slash(name_utf8)
+        let ftype = mode & 0o170000u64
+        if name.is_empty() || name == "." {
+            if ftype != 0o040000u64 || size != 0u64 || !vec_insert_unique_str(mut names, "".clone()) {
+                fail invalid_installed_err()
+            }
+            continue
+        }
+        if !path_is_all_normal(name) || !vec_insert_unique_str(mut names, name.clone()) {
+            fail invalid_installed_err()
+        }
+        if ftype != 0o100000u64 && ftype != 0o040000u64 && ftype != 0o120000u64 {
+            fail invalid_installed_err()
+        }
+        if ftype != 0o040000u64 && nlink != 1u64 {
+            fail invalid_installed_err()
+        }
+        let data = cursor_read_exact(mut arch, size) catch { _ => fail invalid_installed_err() }
+        let data_pad = (4u64 - (size % 4u64)) % 4u64
+        cursor_skip(mut arch, data_pad) catch { _ => fail invalid_installed_err() }
+        if data.len() >= 4u64 && data[0] == 0x7fu8 && data[1] == 69u8 && data[2] == 76u8 && data[3] == 70u8 {
+            if data.len() < 64u64 || data[4] != 2u8 || data[5] != 1u8 {
+                fail invalid_installed_err()
+            }
+            vec_insert_sorted_unique_u16(mut machines, u16_le(data[18], data[19]))
+        }
+        if ftype == 0o100000u64 {
+            files.push(name.clone())
+        }
+        if name == "init" {
+            if ftype != 0o100000u64 || (mode & 0o111u64) == 0u64 || size > 1048576u64 {
+                fail invalid_installed_err()
+            }
+            let text = std.text.from_utf8_slice(data.view_of()) catch { _ => fail invalid_installed_err() }
+            let lines = split_lines(text)
+            let has_marker = false
+            let versions: Vec<str> = []
+            for l in lines {
+                if l == IMMUTABLE_INIT_MARKER { has_marker = true }
+                match strip_prefix(l, "# recab-kernel-release=") {
+                    .Some(v) => versions.push(v),
+                    .None => (),
+                }
+            }
+            if !has_marker || versions.len() != 1u64 { fail invalid_installed_err() }
+            let ver = versions[0].clone()
+            if ver.is_empty() { fail invalid_installed_err() }
+            for i in 0..ver.len() {
+                let b = ver.byte(i)
+                if !is_ascii_alnum(b) && b != 46u8 && b != 43u8 && b != 95u8 && b != 45u8 {
+                    fail invalid_installed_err()
+                }
+            }
+            release = .Some(ver)
+            init_text = text.clone()
+            executable_init = true
+        }
+    }
+    fail invalid_installed_err()
+}
+
+pub fn check_immutable_initramfs(path: str) needs { std.sys.Fs } fails { InitErr } {
+    let _ = inspect_installed(path)?
+}
+
+pub fn has_luks_unlock(archive: InstalledArchive) -> bool {
+    if !vec_contains_str(archive.files, LUKS_CRYPTSETUP) {
+        return false
+    }
+    let lines = split_lines(archive.init_text)
+    for l in lines {
+        if l == LUKS_INIT_MARKER { return true }
+    }
+    false
+}
+
+pub fn check_luks_unlock_initramfs(path: str) needs { std.sys.Fs } fails { InitErr } {
+    let archive = inspect_installed(path)?
+    if has_luks_unlock(archive) { return }
+    let missing: Vec<str> = []
+    let has_marker = false
+    for l in split_lines(archive.init_text) {
+        if l == LUKS_INIT_MARKER { has_marker = true }
+    }
+    if !has_marker {
+        missing.push("the unlock step ($LUKS_INIT_MARKER in /init)")
+    }
+    if !vec_contains_str(archive.files, LUKS_CRYPTSETUP) {
+        missing.push("$LUKS_CRYPTSETUP and its libraries")
+    }
+    fail err("no unlock for an encrypted root: missing ${str_join(missing, " and ")}")
+}
+
+fn modules_digest_walk(root: str, rel: str, mut h: std.crypto.Sha256) needs { std.sys.Fs } fails { InitErr } {
+    let dir = if rel.is_empty() { root.clone() } else { path_join(root, rel) }
+    let names = list_names_sorted(dir)?
+    for name in names {
+        let p = if rel.is_empty() { name.clone() } else { path_join(rel, name) }
+        let full = path_join(root, p)
+        let meta = std.sys.Fs.stat(full) catch { e => fail err("reading $full: ${io_err_msg(e)}") }
+        let pbytes = std.bytes.of_str(p)
+        bytes_push_u64_le(mut h, pbytes.len())
+        h.update(pbytes.view_of())
+        if meta.kind is .Dir {
+            let tag = std.bytes.of_str("d")
+            h.update(tag.view_of())
+            modules_digest_walk(root, p, mut h)?
+        } else if meta.kind is .Symlink {
+            let target = read_link_path(full)?
+            let tbytes = std.bytes.of_str(target)
+            let tag = std.bytes.of_str("l")
+            h.update(tag.view_of())
+            bytes_push_u64_le(mut h, tbytes.len())
+            h.update(tbytes.view_of())
+        } else if meta.kind is .File {
+            let tag = std.bytes.of_str("f")
+            h.update(tag.view_of())
+            let content = read_file_bytes(full)?
+            let digest = std.crypto.sha256(content.view_of())
+            h.update(digest[0..32])
+        } else {
+            fail err("special file in kernel modules")
+        }
+    }
+}
+
+pub fn modules_digest(root: str) -> str needs { std.sys.Fs } fails { InitErr } {
+    let h = std.crypto.Sha256.new()
+    modules_digest_walk(root, "", mut h)?
+    let digest = h.finish()
+    bytes_to_hex_lower(digest[0..32])
+}
