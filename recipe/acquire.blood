@@ -1,0 +1,253 @@
+/// Source acquisition, streaming SHA-256 verification, safe archive extraction,
+/// git checkout, and FILES placement for host-executable recipes.
+namespace recipe
+
+pub fn source_archive_filename(s: SourceEntry) -> str {
+    if (s.file is .Some(f)) {
+        return f.clone()
+    }
+    match last_byte(s.url, 47u8) {
+        .Some(pos) => s.url[(pos + 1u64)..s.url.len()].clone()
+        .None => s.key.clone()
+    }
+}
+
+pub fn source_archive_format(filename: str, explicit: Option<str>) -> Option<str> {
+    if (explicit is .Some(f)) {
+        return .Some(f.clone())
+    }
+    let low = to_ascii_lower(filename)
+    if (low.ends_with(".tar.gz") || low.ends_with(".tgz")) { return .Some("tar.gz") }
+    if (low.ends_with(".tar.xz") || low.ends_with(".txz")) { return .Some("tar.xz") }
+    if (low.ends_with(".tar.bz2") || low.ends_with(".tbz2")) { return .Some("tar.bz2") }
+    if (low.ends_with(".tar.zst") || low.ends_with(".tzst")) { return .Some("tar.zst") }
+    if (low.ends_with(".zip")) { return .Some("zip") }
+    if (low.ends_with(".rpm")) { return .Some("rpm") }
+    if (low.ends_with(".deb")) { return .Some("deb") }
+    .None
+}
+
+pub fn acquire_sources(d: Declaration, downloads_dir: str, network_disabled: bool) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    mkdir_p(downloads_dir, 0o755u32)?
+    let out: Vec<(str, str)> = []
+    let host_libc = detect_host_libc()
+    for src in d.sources {
+        if (src.libc is .Some(req_libc)) {
+            if (req_libc != host_libc) {
+                continue
+            }
+        }
+        if (src.is_git) {
+            if (network_disabled) {
+                return .Err("network disabled: cannot fetch git source ${src.url}")
+            }
+            let dest = path_join(downloads_dir, src.commit)
+            if (!path_is_dir(dest)) {
+                let res = run_capture("git", ["clone", "--no-checkout", src.url.clone(), dest.clone()], ".")?
+                if (res.code != 0i32) {
+                    remove_tree(dest)
+                    return .Err("git clone failed for ${src.url}: ${res.stderr.trim()}")
+                }
+                let co = run_capture("git", ["-C", dest.clone(), "checkout", "--detach", src.commit.clone()], ".")?
+                if (co.code != 0i32) {
+                    remove_tree(dest)
+                    return .Err("git checkout ${src.commit} failed: ${co.stderr.trim()}")
+                }
+            }
+            out.push((src.key.clone(), dest))
+            continue
+        }
+        if (!is_hex_lower(src.sha256, 64u64)) {
+            return .Err("source '${src.key}' has invalid sha256: ${src.sha256}")
+        }
+        let sha_dir = path_join(downloads_dir, src.sha256)
+        mkdir_p(sha_dir, 0o755u32)?
+        let fname = source_archive_filename(src)
+        if (!is_safe_rel_component(fname)) {
+            return .Err("unsafe source filename: $fname")
+        }
+        let dst = path_join(sha_dir, fname)
+        if (path_is_file(dst)) {
+            let have = sha256_file(dst)?
+            if (have == src.sha256) {
+                out.push((src.key.clone(), dst))
+                continue
+            }
+            if (cstr_of(dst) is .Some(cs)) {
+                let _ = RecipeSys.rr_unlink(cs)
+            }
+        }
+        if (network_disabled) {
+            return .Err("network disabled: missing cached source $fname (${src.sha256})")
+        }
+        let tmp = "$dst.part"
+        let curl_args: Vec<str> = [
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto", "=https,http,file",
+            "--retry", "3",
+            "--max-time", "${d.needs.timeout_secs}",
+            "-o", tmp.clone(),
+            src.url.clone(),
+        ]
+        if (d.needs.network_max_bytes > 0u64) {
+            curl_args.push("--max-filesize")
+            curl_args.push("${d.needs.network_max_bytes}")
+        }
+        let res = run_capture("curl", curl_args.view_of(), ".")?
+        if (res.code != 0i32) {
+            if (cstr_of(tmp) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+            return .Err("download failed for ${src.url}: ${res.stderr.trim()}")
+        }
+        let got = sha256_file(tmp)?
+        if (got != src.sha256) {
+            if (cstr_of(tmp) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+            return .Err("SHA-256 mismatch for $fname: expected ${src.sha256}, got $got")
+        }
+        let .Some(tmp_c) = cstr_of(tmp) else { return .Err("invalid temp path") }
+        let .Some(dst_c) = cstr_of(dst) else { return .Err("invalid dest path") }
+        let rrc = RecipeSys.rr_rename(tmp_c, dst_c)
+        if (rrc != 0i32) {
+            return .Err("cannot move verified download into place: ${errno_str(rrc)}")
+        }
+        out.push((src.key.clone(), dst))
+    }
+    .Ok(out)
+}
+
+pub fn extract_archive_safe(archive: str, fmt: str, out_dir: str, strip_top: bool) -> Result<(), str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    remove_tree(out_dir)
+    mkdir_p(out_dir, 0o755u32)?
+    let stage = "$out_dir.__extract"
+    remove_tree(stage)
+    mkdir_p(stage, 0o755u32)?
+
+    if (fmt == "tar.gz" || fmt == "tar.xz" || fmt == "tar.bz2" || fmt == "tar.zst") {
+        // Check archive member paths before extracting to prevent path traversal.
+        let list_flag = match fmt {
+            "tar.gz" => "-tzf"
+            "tar.xz" => "-tJf"
+            "tar.bz2" => "-tjf"
+            _ => "--zstd"
+        }
+        let list_res = if (fmt == "tar.zst") {
+            run_capture("tar", ["--zstd", "-tf", archive.clone()], ".")?
+        } else {
+            run_capture("tar", [list_flag, archive.clone()], ".")?
+        }
+        if (list_res.code != 0i32) {
+            remove_tree(stage)
+            return .Err("failed to list archive $archive: ${list_res.stderr.trim()}")
+        }
+        for line in list_res.stdout.lines() {
+            if (!is_safe_archive_member(line)) {
+                remove_tree(stage)
+                return .Err("refused unsafe archive member path: $line")
+            }
+        }
+        let xres = if (fmt == "tar.zst") {
+            run_capture("tar", ["--zstd", "-xf", archive.clone(), "-C", stage.clone(), "--no-same-owner"], ".")?
+        } else {
+            let xflag = match fmt {
+                "tar.gz" => "-xzf"
+                "tar.xz" => "-xJf"
+                _ => "-xjf"
+            }
+            run_capture("tar", [xflag, archive.clone(), "-C", stage.clone(), "--no-same-owner"], ".")?
+        }
+        if (xres.code != 0i32) {
+            remove_tree(stage)
+            return .Err("failed to extract $archive: ${xres.stderr.trim()}")
+        }
+    } else if (fmt == "zip") {
+        let xres = run_capture("unzip", ["-q", "-o", archive.clone(), "-d", stage.clone()], ".")?
+        if (xres.code != 0i32) {
+            remove_tree(stage)
+            return .Err("failed to extract zip $archive: ${xres.stderr.trim()}")
+        }
+    } else {
+        remove_tree(stage)
+        return .Err("archive format '$fmt' extraction requires Ginux worker / native extractor (deferred in Blood port first pass)")
+    }
+
+    let entries = listdir(stage)
+    let src_root = stage.clone()
+    if (strip_top && entries.len() == 1u64) {
+        let sole = path_join(stage, entries[0])
+        if (path_is_dir(sole)) {
+            src_root = sole
+        }
+    }
+    copy_tree_recursive(src_root, out_dir)?
+    remove_tree(stage)
+    .Ok(())
+}
+
+pub fn place_declared_files(d: Declaration, unpacked_root: str, out_pkg_dir: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    mkdir_p(out_pkg_dir, 0o755u32)?
+    for rule in d.files {
+        if (!is_safe_archive_member(rule.src) || !is_safe_archive_member(rule.dst)) {
+            return .Err("unsafe FILES path: ${rule.src} -> ${rule.dst}")
+        }
+        let from = path_join(unpacked_root, rule.src)
+        let to = path_join(out_pkg_dir, rule.dst)
+        if (rule.src.ends_with("/") || path_is_dir(from)) {
+            copy_tree_recursive(from, to)?
+        } else {
+            let parent = path_parent(to)
+            mkdir_p(parent, 0o755u32)?
+            let mode = rule.mode ?? 0o644u32
+            copy_file_bytes(from, to, mode)?
+        }
+    }
+    .Ok(())
+}
+
+pub fn copy_tree_recursive(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let .Some(st) = lstat_path(src) else {
+        return .Err("missing path: $src")
+    }
+    if (st.is_symlink()) {
+        let .Some(target) = readlink_opt(src) else {
+            return .Err("cannot read symlink: $src")
+        }
+        mkdir_p(path_parent(dst), 0o755u32)?
+        if (cstr_of(dst) is .Some(dcs)) {
+            let _ = RecipeSys.rr_unlink(dcs)
+        }
+        let .Some(tcs) = cstr_of(target) else { return .Err("symlink target has NUL") }
+        let .Some(dcs2) = cstr_of(dst) else { return .Err("symlink path has NUL") }
+        let rc = RecipeSys.rr_symlink(tcs, dcs2)
+        if (rc != 0i32) {
+            return .Err("cannot create symlink $dst: ${errno_str(rc)}")
+        }
+        return .Ok(())
+    }
+    if (st.is_dir()) {
+        mkdir_p(dst, 0o755u32)?
+        for name in listdir(src) {
+            copy_tree_recursive(path_join(src, name), path_join(dst, name))?
+        }
+        return .Ok(())
+    }
+    mkdir_p(path_parent(dst), 0o755u32)?
+    copy_file_bytes(src, dst, st.perm().to_u32())
+}
+
+priv fn is_safe_rel_component(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\")
+}
+
+pub fn is_safe_archive_member(path: str) -> bool {
+    if (path.is_empty() || path.starts_with("/")) {
+        return false
+    }
+    for part in path.split("/") {
+        if (part == "..") {
+            return false
+        }
+    }
+    true
+}

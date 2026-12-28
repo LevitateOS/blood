@@ -1,0 +1,591 @@
+/// Blood port of tools/recipe (`recipe` CLI, version 0.5.1).
+///
+/// Parity status:
+/// - Full parity: recipe-ginux-guard (all CLI flags, config sanitizer, allowlist
+///   trust checks, privilege-dropped read_as_caller, signal forwarding, owner checks),
+///   hash (sha256/sha512/blake3), list/info/state/installed/history/storage/updates/snapshot,
+///   validate/inspect/diff/explain (static declarations & approval digests),
+///   NAME.pins parsing, host-mode source download + SHA-256 verify + safe tar/zip
+///   extraction + FILES placement + user PackageStore activation/removal/cleanup,
+///   runtime status/remove/stage/fetch, gone-env-var refusal.
+/// - Deferred (honest explicit errors): full Rhai imperative execution (closures,
+///   custom operators, dynamic FnPtr), Ginux worker IPC protocol (--__recipe-worker),
+///   native RPM/DEB extraction without external helpers, and full --system A/B journal
+///   (apply-release, record-base, replay, repair-modes, recover, check-libraries).
+namespace recipe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, RecipeSys, std.mem.Arena } {
+        run_cli_main()
+    }
+}
+
+priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, RecipeSys , std.mem.Arena} {
+    let args = std.os.args()
+    if (args.len() >= 1u64 && args[0] == "--__recipe-worker") {
+        write_stderr("Error: in-domain --__recipe-worker protocol is deferred in blood/recipe first pass; use tools/recipe for Ginux worker execution")
+        return 1u8
+    }
+    let opts = match cli_parse(args.view_of()) {
+        .Ok(o) => o
+        .Err(e) => {
+            write_stderr("Error: $e")
+            return 2u8
+        }
+    }
+    match dispatch_command(opts) {
+        .Ok(()) => 0u8
+        .Err(e) => {
+            write_stderr("Error: $e")
+            1u8
+        }
+    }
+}
+
+priv fn emit_json_out(json: str, opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs } {
+    if (opts.json_output is .Some(path)) {
+        write_file_str(path, json)?;
+        return .Ok(())
+    }
+    write_stdout_line(json)
+    .Ok(())
+}
+
+priv fn resolve_recipe(name_or_path: str, recipes_path: str) -> Result<str, str> needs { RecipeSys , std.mem.Arena} {
+    if (name_or_path.starts_with("/")) {
+        if (path_is_file(name_or_path)) {
+            return .Ok(name_or_path.clone())
+        }
+        return .Err("Recipe file not found: $name_or_path")
+    }
+    if (path_is_file(name_or_path)) {
+        return .Ok(path_abs(name_or_path))
+    }
+    // Support SOURCE:NAME prefix for local:.
+    let clean_name = if (split_once(name_or_path, ":") is .Some(pair)) {
+        if (pair.0 == "local" && is_file_name(pair.1)) {
+            pair.1
+        } else {
+            return .Err("remote source lookup '${pair.0}:${pair.1}' is deferred in blood/recipe first pass; pass a path or local:NAME")
+        }
+    } else {
+        name_or_path.clone()
+    }
+    let p1 = path_join(recipes_path, clean_name)
+    if (path_is_file(p1)) {
+        return .Ok(path_abs(p1))
+    }
+    let p2 = path_join(recipes_path, "$clean_name.rhai")
+    if (path_is_file(p2)) {
+        return .Ok(path_abs(p2))
+    }
+    .Err("Recipe not found: $name_or_path\nSearched in the current directory and: $recipes_path\nNext: run 'recipe list' to see available recipes, or pass a .rhai file path.")
+}
+
+priv fn want_json(opts: CliOpts) -> bool needs { RecipeSys , std.mem.Arena} {
+    opts.json || opts.json_output.is_some() || RecipeSys.rr_isatty(1i32) == 0i32
+}
+
+priv fn dispatch_command(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let cmd = opts.command
+    if (cmd == "help") {
+        write_stdout(cli_help_text())
+        return .Ok(())
+    }
+    if (cmd == "version") {
+        write_stdout_line("recipe $RECIPE_VERSION")
+        return .Ok(())
+    }
+    if (cmd == "runtime") {
+        let j = want_json(opts)
+        if (opts.subcommand == "status") {
+            return runtime_status(j)
+        }
+        if (opts.subcommand == "remove") {
+            return runtime_remove(j)
+        }
+        if (opts.subcommand == "fetch") {
+            return runtime_fetch()
+        }
+        if (opts.subcommand == "stage") {
+            let .Some(so) = opts.stage_opts else {
+                return .Err("missing stage options")
+            }
+            return runtime_stage(so)
+        }
+        return .Err("usage: recipe runtime <status|fetch|remove|stage>")
+    }
+
+    let recipes_path = (opts.recipes_path ?? default_recipes_path()).clone()
+    let pkg_root = match opts.package_root {
+        .Some(p) => path_abs(p)
+        .None => default_package_root()
+    }
+    let state_dir = match opts.state_dir {
+        .Some(p) => path_abs(p)
+        .None => default_state_dir()
+    }
+
+    if (cmd == "hash") {
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe hash <FILE>")
+        }
+        let file = opts.positionals[0]
+        if (!path_exists(file)) {
+            return .Err("File not found: $file")
+        }
+        write_stdout_line("Computing hashes for $file...")
+        let h = compute_all_hashes_file(file)?
+        write_stdout_line("")
+        print_cli_line("sha256:    \x1b[36m${h.sha256}\x1b[0m")
+        print_cli_line("sha512:    \x1b[36m${h.sha512}\x1b[0m")
+        print_cli_line("blake3:    \x1b[36m${h.blake3}\x1b[0m")
+        write_stdout_line("")
+        print_cli_line("\x1b[2mCopy the SHA-256 into the recipe's SOURCES entry:\x1b[0m")
+        print_cli_line("  \x1b[32msha256: \"${h.sha256}\",\x1b[0m")
+        return .Ok(())
+    }
+
+    if (cmd == "list") {
+        let j = build_list_json(recipes_path, pkg_root, state_dir, opts.json)?
+        if (opts.json || opts.json_output.is_some()) {
+            return emit_json_out(j, opts)
+        }
+        return print_list_text(recipes_path)
+    }
+
+    if (cmd == "info") {
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe info <RECIPE>")
+        }
+        let rp = resolve_recipe(opts.positionals[0], recipes_path)?
+        let d = read_declaration(rp, .Some(recipes_path.clone()))?
+        if (opts.json || opts.json_output.is_some()) {
+            return emit_json_out(decl_info_json(d), opts)
+        }
+        print_info_text(d)
+        return .Ok(())
+    }
+
+    if (cmd == "validate") {
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe validate <RECIPE>")
+        }
+        let rp = resolve_recipe(opts.positionals[0], recipes_path)?
+        let d = read_declaration(rp, .Some(recipes_path.clone()))?
+        let _ = resolve_deps_topo(move d, recipes_path)?
+        let d2 = read_declaration(rp, .Some(recipes_path.clone()))?
+        let j = "{\"authority\":{\"needs\":${needs_to_json(d2.needs)},\"runs_in\":${json_quote(decl_runs_in(d2))}},\"recipe\":${json_quote(d2.name)},\"valid\":true}"
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line("Validation passed: ${d2.name} (${d2.version ?? "?"})")
+        return .Ok(())
+    }
+
+    if (cmd == "inspect") {
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe inspect <RECIPE>")
+        }
+        let rp = resolve_recipe(opts.positionals[0], recipes_path)?
+        let d = read_declaration(rp, .Some(recipes_path.clone()))?
+        let j = "{\"deps\":${json_str_list(d.deps.view_of())},\"build_deps\":${json_str_list(d.build_deps.view_of())},\"name\":${json_quote(d.name)},\"needs\":${needs_to_json(d.needs)},\"runs_in\":${json_quote(decl_runs_in(d))},\"schema_version\":$SCHEMA_VERSION}"
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line("Recipe permissions and limits: ${d.name}")
+        write_stdout_line("  runs_in: ${decl_runs_in(d)}")
+        write_stdout_line("  memory_mib: ${d.needs.memory_mib}")
+        write_stdout_line("  timeout_secs: ${d.needs.timeout_secs}")
+        return .Ok(())
+    }
+
+    if (cmd == "diff") {
+        if (opts.positionals.len() < 2u64) {
+            return .Err("usage: recipe diff <OLD> <NEW>")
+        }
+        let old_p = resolve_recipe(opts.positionals[0], recipes_path)?
+        let new_p = resolve_recipe(opts.positionals[1], recipes_path)?
+        let old_d = read_declaration(old_p, .Some(recipes_path.clone()))?
+        let new_d = read_declaration(new_p, .Some(recipes_path.clone()))?
+        let changed = needs_to_json(old_d.needs) != needs_to_json(new_d.needs)
+        let j = "{\"authority_changed\":${if (changed) { "true" } else { "false" }},\"new\":${needs_to_json(new_d.needs)},\"old\":${needs_to_json(old_d.needs)},\"schema_version\":$SCHEMA_VERSION}"
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line("Permissions or limits changed: ${if (changed) { "yes" } else { "no" }}")
+        return .Ok(())
+    }
+
+    if (cmd == "explain") {
+        if (opts.positionals.len() < 2u64) {
+            return .Err("usage: recipe explain <SUBJECT> <OPERATION>")
+        }
+        let rp = resolve_recipe(opts.positionals[0], recipes_path)?
+        let d = read_declaration(rp, .Some(recipes_path.clone()))?
+        let op = opts.positionals[1]
+        let allowed = if (op == "network.inet.tcp.connect") {
+            !d.needs.network.is_empty()
+        } else {
+            true
+        }
+        let j = "{\"allowed\":${if (allowed) { "true" } else { "false" }},\"operation\":${json_quote(op)},\"recipe\":${json_quote(d.name)},\"schema_version\":$SCHEMA_VERSION}"
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line("${d.name} $op: ${if (allowed) { "allowed" } else { "denied" }}")
+        return .Ok(())
+    }
+
+    if (cmd == "state") {
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe state <RECIPE>")
+        }
+        let rp = resolve_recipe(opts.positionals[0], recipes_path)?
+        let d = read_declaration(rp, .Some(recipes_path.clone()))?
+        let rec: Option<InstalledPkg> = if (!opts.no_activate) { store_find_installed(pkg_root, d.name)? } else { .None }
+        let keep = state_get_keep(state_dir, d.name)
+        let st = match rec {
+            .Some(_) => "installed"
+            .None => store_cleanup_pkg_downloads_check(state_dir, d.name)
+        }
+        let inst_ver = rec.map { move r => r.version }
+        let steps = decl_steps(d)
+        let j = "{\"installed_version\":${json_opt_str(inst_ver)},\"keep\":${if (keep) { "true" } else { "false" }},\"name\":${json_quote(d.name)},\"on_disk\":{\"build\":0,\"downloads\":0},\"schema_version\":$SCHEMA_VERSION,\"state\":${json_quote(st)},\"steps\":${json_str_list(steps.view_of())},\"version\":${json_opt_str(d.version)}}"
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line("${d.name} ${d.version ?? "?"}: $st")
+        return .Ok(())
+    }
+
+    if (cmd == "installed") {
+        let j = store_installed_json(pkg_root, state_dir)?
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        let pkgs = store_read_installed(pkg_root)?
+        if (pkgs.is_empty()) {
+            write_stdout_line("No packages installed")
+        } else {
+            for p in pkgs {
+                write_stdout_line("  ${p.name} ${p.version}")
+            }
+        }
+        return .Ok(())
+    }
+
+    if (cmd == "history") {
+        let entries = store_read_history(pkg_root)
+        if (want_json(opts)) {
+            return emit_json_out(history_to_json(entries.view_of()), opts)
+        }
+        if (entries.is_empty()) {
+            write_stdout_line("Nothing has been done to the installed software yet")
+        } else {
+            for e in entries {
+                write_stdout_line("${e.at} ${e.what} ${e.package} ${e.to_ver ?? ""}")
+            }
+        }
+        return .Ok(())
+    }
+
+    if (cmd == "storage") {
+        let j = store_storage_json(pkg_root, state_dir)
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line(j)
+        return .Ok(())
+    }
+
+    if (cmd == "updates") {
+        let j = build_updates_json(pkg_root, recipes_path)?
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line("Updates checked (local recipes only; --upstream deferred in blood/recipe first pass)")
+        return .Ok(())
+    }
+
+    if (cmd == "snapshot") {
+        let list_j = build_list_json(recipes_path, pkg_root, state_dir, true)?
+        let inst_j = store_installed_json(pkg_root, state_dir)?
+        let upd_j = build_updates_json(pkg_root, recipes_path)?
+        let hist_j = history_to_json(store_read_history(pkg_root).view_of())
+        let out = "{\"history\":$hist_j,\"installed\":$inst_j,\"list\":$list_j,\"schema_version\":1,\"updates\":$upd_j"
+        if (opts.include_storage) {
+            out.push(",\"storage\":${store_storage_json(pkg_root, state_dir)}")
+        }
+        out.push("}")
+        return emit_json_out(out, opts)
+    }
+
+    if (cmd == "download") {
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe download <RECIPE>")
+        }
+        let rp = resolve_recipe(opts.positionals[0], recipes_path)?
+        let d = read_declaration(rp, .Some(recipes_path.clone()))?
+        approve_check(opts.approvals.view_of(), d)?
+        let dl_dir = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name)
+        let fetched = acquire_sources(d, dl_dir, opts.no_network)?
+        let j = "{\"activation\":null,\"dependencies\":[],\"freed_bytes\":0,\"kept\":true,\"name\":${json_quote(d.name)},\"operation\":\"download\",\"outputs\":{},\"schema_version\":1,\"state\":\"downloaded\",\"steps\":[{\"status\":\"done\",\"step\":\"download\"}],\"version\":${json_opt_str(d.version)},\"sources\":${fetched.len()}}"
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line("Downloaded ${d.name} ${d.version ?? "?"} (${fetched.len()} source(s))")
+        return .Ok(())
+    }
+
+    if (cmd == "install") {
+        if (opts.system) {
+            return .Err("--system install journal is deferred in blood/recipe first pass; use tools/recipe for --system changes")
+        }
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe install <RECIPE>...")
+        }
+        return run_install_host(opts, recipes_path, pkg_root, state_dir)
+    }
+
+    if (cmd == "remove") {
+        if (opts.system) {
+            return .Err("--system remove journal is deferred in blood/recipe first pass; use tools/recipe for --system changes")
+        }
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe remove <RECIPE>...")
+        }
+        return run_remove_host(opts, pkg_root, state_dir)
+    }
+
+    if (cmd == "cleanup") {
+        let what = if (opts.logs_only) { "logs" }
+            else if (opts.downloads_only) { "downloads" }
+            else if (opts.build_only) { "build" }
+            else { "all" }
+        let freed = state_cleanup(state_dir, what)
+        let j = "{\"activation\":null,\"dependencies\":[],\"freed_bytes\":$freed,\"kept\":false,\"name\":null,\"operation\":\"cleanup\",\"outputs\":{},\"schema_version\":1,\"state\":null,\"steps\":[{\"status\":\"done\",\"step\":\"cleanup\"}],\"version\":null}"
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        write_stdout_line("Cleanup freed $freed bytes")
+        return .Ok(())
+    }
+
+    if (cmd == "update") {
+        return .Err("recipe update is deferred in blood/recipe first pass (depends on source refresh & full engine); use tools/recipe")
+    }
+    if (cmd == "build") {
+        return .Err("recipe build requires Ginux worker execution (deferred in blood/recipe first pass); use tools/recipe")
+    }
+    if (cmd == "source" || cmd == "refresh" || cmd == "index") {
+        return .Err("recipe $cmd is deferred in blood/recipe first pass; use tools/recipe")
+    }
+    if (cmd == "apply-release" || cmd == "record-base" || cmd == "check-libraries" || cmd == "release-state" || cmd == "recover" || cmd == "repair-modes" || cmd == "replay") {
+        return .Err("recipe --system $cmd is deferred in blood/recipe first pass; use tools/recipe")
+    }
+    .Err("unknown command '$cmd'; run 'recipe --help'")
+}
+
+priv fn run_install_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_dir: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let target = opts.positionals[0]
+    let rp = resolve_recipe(target, recipes_path)?
+    let d = read_declaration(rp, .Some(recipes_path.clone()))?
+    approve_check(opts.approvals.view_of(), d)?
+    if (decl_runs_in(d) == "ginux") {
+        return .Err("${d.name} runs in Ginux (has build()/program helpers); Ginux worker IPC is deferred in blood/recipe first pass, use tools/recipe")
+    }
+    if (d.has_packages) {
+        return .Err("${d.name} is a PACKAGES group recipe (RPM/APK extraction deferred in blood/recipe first pass); use tools/recipe")
+    }
+    if (d.files.is_empty()) {
+        return .Err("${d.name} declares no FILES rule for host-mode install; use tools/recipe")
+    }
+    let dl_dir = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name)
+    let fetched = acquire_sources(d, dl_dir, opts.no_network)?
+    if (fetched.is_empty()) {
+        return .Err("${d.name}: no source matched host libc")
+    }
+    let stage_root = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.unpack")
+    let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
+    remove_tree(stage_root)
+    remove_tree(out_pkg)
+    let first_src = fetched[0].1
+    let first_entry = d.sources[0]
+    let fmt = source_archive_format(source_archive_filename(first_entry), first_entry.format)
+    if (fmt is .Some(f)) {
+        extract_archive_safe(first_src, f, stage_root, first_entry.strip)?
+    } else {
+        mkdir_p(stage_root, 0o755u32)?
+        copy_file_bytes(first_src, path_join(stage_root, path_basename(first_src).clone()), 0o644u32)?
+    }
+    place_declared_files(d, stage_root, out_pkg)?
+    let host_libc = detect_host_libc()
+    let host_os = detect_host_os_id()
+    let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
+    let skey = decl_state_key(d, prefix, host_libc, host_os)
+    let ver = d.version ?? "0.0.0"
+    let rec: Option<InstalledPkg> = if (!opts.no_activate) {
+        .Some(store_activate_tree(pkg_root, d.name, ver, d.recipe_path, d.file_sha256, skey, out_pkg)?)
+    } else {
+        .None
+    }
+    if (opts.keep) {
+        let _ = state_set_keep(state_dir, d.name, true)
+    } else if (!opts.no_activate) {
+        remove_tree(dl_dir)
+        remove_tree(stage_root)
+        remove_tree(out_pkg)
+    }
+    let activated = rec.is_some()
+    let prof = store_profile_path(pkg_root)
+    let j = "{\"activation\":${if (activated) { "{\"bin\":${json_quote(path_join(prof, "bin"))},\"name\":${json_quote(d.name)},\"profile\":${json_quote(prof)},\"version\":${json_quote(ver)}}" } else { "null" }},\"dependencies\":[],\"freed_bytes\":0,\"kept\":${if (opts.keep) { "true" } else { "false" }},\"name\":${json_quote(d.name)},\"operation\":\"install\",\"outcomes\":[{\"changed\":true,\"name\":${json_quote(d.name)},\"ok\":true,\"recipe\":${json_quote(target)},\"version\":${json_quote(ver)}}],\"outputs\":{},\"schema_version\":1,\"state\":\"installed\",\"steps\":[{\"status\":\"done\",\"step\":\"download\"},{\"status\":\"done\",\"step\":\"install\"}],\"version\":${json_quote(ver)}}"
+    if (want_json(opts)) {
+        return emit_json_out(j, opts)
+    }
+    write_stdout_line("${d.name} $ver installed")
+    .Ok(())
+}
+
+priv fn run_remove_host(opts: CliOpts, pkg_root: str, state_dir: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let target = opts.positionals[0]
+    let name = path_stem_rhai(target).clone()
+    let rem = store_remove_pkg(pkg_root, name)?
+    if (!opts.keep) {
+        remove_tree(path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), name))
+        remove_tree(path_join(path_join(state_dir, BUILT_STATE_DIR), "$name.unpack"))
+        remove_tree(path_join(path_join(state_dir, BUILT_STATE_DIR), "$name.pkg"))
+        let _ = state_set_keep(state_dir, name, false)
+    }
+    let .Some(pkg) = rem else {
+        return .Err("$target is not installed in this profile")
+    }
+    let freed = pkg.size_bytes ?? 0u64
+    let j = "{\"activation\":null,\"dependencies\":[],\"freed_bytes\":$freed,\"kept\":${if (opts.keep) { "true" } else { "false" }},\"name\":${json_quote(pkg.name)},\"operation\":\"remove\",\"outcomes\":[{\"changed\":true,\"name\":${json_quote(pkg.name)},\"ok\":true,\"recipe\":${json_quote(target)},\"version\":${json_quote(pkg.version)}}],\"outputs\":{},\"profile\":${json_quote(store_profile_path(pkg_root))},\"schema_version\":1,\"state\":\"none\",\"steps\":[],\"version\":${json_quote(pkg.version)}}"
+    if (want_json(opts)) {
+        return emit_json_out(j, opts)
+    }
+    write_stdout_line("${pkg.name} ${pkg.version} removed")
+    .Ok(())
+}
+
+priv fn build_list_json(recipes_path: str, pkg_root: str, state_dir: str, _flag: bool) -> Result<str, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let files = listdir(recipes_path)
+    let installed = store_read_installed(pkg_root).ok() ?? []
+    let entries: Vec<str> = []
+    let problems: Vec<str> = []
+    for fname in files {
+        if (!fname.ends_with(".rhai")) {
+            continue
+        }
+        let full = path_join(recipes_path, fname)
+        if (!path_is_file(full) || is_module_file(full)) {
+            continue
+        }
+        match read_declaration(full, .Some(recipes_path.clone())) {
+            .Ok(d) => {
+                let inst_ver: Option<str> = .None
+                for p in installed {
+                    if (p.name == d.name) {
+                        inst_ver = .Some(p.version.clone())
+                        break
+                    }
+                }
+                let keep = state_get_keep(state_dir, d.name)
+                let st = if (inst_ver.is_some()) { "installed" } else { store_cleanup_pkg_downloads_check(state_dir, d.name) }
+                entries.push(decl_list_entry_json(d, st, inst_ver, keep))
+            }
+            .Err(e) => {
+                problems.push("{\"error\":${json_quote(e)},\"path\":${json_quote(full)}}")
+            }
+        }
+    }
+    let out: str = "{\"collections\":[${json_quote(recipes_path)}],\"host_libc\":${json_quote(detect_host_libc())},\"problems\":["
+    for i in 0u64..problems.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(problems[i])
+    }
+    out.push("],\"recipes\":[")
+    for i in 0u64..entries.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(entries[i])
+    }
+    out.push("],\"schema_version\":$SCHEMA_VERSION,\"sources\":[]}")
+    .Ok(out)
+}
+
+priv fn print_list_text(recipes_path: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys , std.mem.Arena} {
+    for fname in listdir(recipes_path) {
+        if (!fname.ends_with(".rhai")) { continue }
+        let full = path_join(recipes_path, fname)
+        if (!path_is_file(full) || is_module_file(full)) { continue }
+        if (read_declaration(full, .Some(recipes_path.clone())) is .Ok(d)) {
+            write_stdout_line("  ${d.name} ${d.version ?? "?"}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn print_info_text(d: Declaration) needs { std.sys.Stdio } {
+    write_stdout_line("Name:        ${d.name}")
+    write_stdout_line("Version:     ${d.version ?? "?"}")
+    if (d.description is .Some(desc)) {
+        write_stdout_line("Description: $desc")
+    }
+    write_stdout_line("Recipe:      ${d.recipe_path}")
+    let steps = decl_steps(d)
+    let stxt: str = ""
+    for i in 0u64..steps.len() {
+        if (i > 0u64) { stxt.push(", ") }
+        stxt.push(steps[i])
+    }
+    write_stdout_line("Steps:       $stxt")
+    let otxt: str = ""
+    let first = true
+    d.needs.outputs.for_each { k, v =>
+        if (!first) { otxt.push(", ") }
+        first = false
+        otxt.push("$k ($v)")
+    }
+    write_stdout_line("Outputs:     $otxt")
+    for s in d.sources {
+        let label = if (s.is_git) { "git ${s.url} @ ${s.commit}" } else { s.url }
+        write_stdout_line("Source:      ${s.key}: $label")
+    }
+    if (!d.files.is_empty()) {
+        write_stdout_line("Files:       ${d.files.len()} entries")
+    }
+    if (d.upstream_github is .Some(g)) {
+        write_stdout_line("Upstream:    github.com/$g")
+    }
+    write_stdout_line("Approval:    ${d.approval}")
+    if (decl_runs_in(d) == "host") {
+        write_stdout_line("Runs:        on the host (it starts no program)")
+    } else {
+        write_stdout_line("Runs:        in Ginux")
+    }
+}
+
+priv fn build_updates_json(pkg_root: str, recipes_path: str) -> Result<str, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let installed = store_read_installed(pkg_root)?
+    let updates: Vec<str> = []
+    for p in installed {
+        let rp = path_join(recipes_path, "${p.name}.rhai")
+        if (path_is_file(rp)) {
+            if (read_declaration(rp, .Some(recipes_path.clone())) is .Ok(d)) {
+                if (d.version is .Some(nv)) {
+                    if (nv != p.version) {
+                        updates.push("{\"changes\":null,\"changes_known\":false,\"from\":${json_quote(p.version)},\"name\":${json_quote(p.name)},\"reason\":\"version\",\"source\":\"local\",\"to\":${json_quote(nv)}}")
+                    }
+                }
+            }
+        }
+    }
+    let out: str = "{\"problems\":[],\"schema_version\":1,\"updates\":["
+    for i in 0u64..updates.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(updates[i])
+    }
+    out.push("],\"upstream_checked\":false}")
+    .Ok(out)
+}

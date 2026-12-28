@@ -1,0 +1,226 @@
+/// Ginux runtime defaults, gone-env-var refusal, `recipe runtime status|remove|stage|fetch`,
+/// and instance config rendering matching guard.blood / InstanceConfig::render.
+namespace recipe
+
+pub const RT_GINUX_CLI: str = "/usr/libexec/recipe/ginux"
+pub const RT_GINUX_HELPER: str = "/usr/libexec/ginux/ginux-helper"
+pub const RT_GUARD_HELPER: str = "/usr/libexec/recipe/recipe-ginux-guard"
+pub const RT_IMAGE_ALLOWLIST: str = "/usr/libexec/recipe/runtime-images"
+pub const RT_GINUX_IMAGE_TOOL: str = "/usr/libexec/ginux/ginux-image"
+pub const RT_GINUX_RUNTIME: str = "/usr/libexec/ginux/ginux-runtime"
+pub const RT_GINUX_ALLOCATOR: str = "/usr/lib64/ginux/libginux_allocator.so"
+pub const RT_STATE_ROOT: str = "/var/lib/recipe/ginux"
+pub const RT_RUN_ROOT: str = "/run/recipe/ginux"
+pub const RT_SUDOERS: str = "/etc/sudoers.d/recipe-ginux"
+pub const RT_IMAGE_LAYOUT: str = "/usr/share/recipe/runtime/compiler.oci.tar"
+pub const RT_ROOT_REFERENCE: str = "/usr/share/recipe/runtime/root-reference"
+pub const RT_MINIMAL_IMAGE_LAYOUT: str = "/usr/share/recipe/runtime/minimal.oci.tar"
+pub const RT_MINIMAL_REFERENCE: str = "/usr/share/recipe/runtime/minimal-reference"
+pub const RT_SOURCES: str = "/usr/share/recipe/sources"
+
+priv const RT_PROFILE_SH: str = """
+# System software belongs to the root it is installed in (/usr/lib/recipe); on an
+# A/B system that is the booted one. On a system without an A/B pair, software
+# installed for this computer also lives in /var/lib/recipe. Both are on everyone's
+# PATH, /var/lib/recipe first, and a user's own software wins.
+# When a package's command hides a system one of the same name, Recipe says so once,
+# on install ("NAME's 'CMD' now comes before /usr/bin/CMD on your PATH"), and
+# 'recipe list' shows it.
+# Beside each of these bin folders is a share folder, with the menu entries, icons and
+# file types of the same software: XDG_DATA_DIRS names those, in the same order.
+XDG_DATA_DIRS="$${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+case ":$$XDG_DATA_DIRS:" in *:/usr/lib/recipe/profile/share:*) ;; *) XDG_DATA_DIRS="/usr/lib/recipe/profile/share:$$XDG_DATA_DIRS" ;; esac
+case ":$$PATH:" in *:/usr/lib/recipe/profile/bin:*) ;; *) PATH="/usr/lib/recipe/profile/bin:$$PATH" ;; esac
+if [ ! -f /usr/lib/recab/immutable ]; then
+    case ":$$PATH:" in *:/var/lib/recipe/profile/bin:*) ;; *) PATH="/var/lib/recipe/profile/bin:$$PATH" ;; esac
+    case ":$$XDG_DATA_DIRS:" in *:/var/lib/recipe/profile/share:*) ;; *) XDG_DATA_DIRS="/var/lib/recipe/profile/share:$$XDG_DATA_DIRS" ;; esac
+fi
+recipe_user_bin=
+if [ "$$(id -u)" -ne 0 ]; then recipe_user_bin="$${XDG_DATA_HOME:-$$HOME/.local/share}/recipe/profile/bin"; fi
+if [ -n "$$recipe_user_bin" ]; then case ":$$PATH:" in *:"$$recipe_user_bin":*) ;; *) PATH="$$recipe_user_bin:$$PATH" ;; esac; fi
+if [ -n "$$recipe_user_bin" ]; then case ":$$XDG_DATA_DIRS:" in *:"$${recipe_user_bin%/bin}/share":*) ;; *) XDG_DATA_DIRS="$${recipe_user_bin%/bin}/share:$$XDG_DATA_DIRS" ;; esac; fi
+export XDG_DATA_DIRS
+export PATH
+unset recipe_user_bin
+"""
+
+priv const RT_ENV_CONF: str = """
+# Where the desktop finds the menu entries, icons, file types and D-Bus services of
+# software installed with Recipe: a user's own first, then the system's.
+# /etc/profile.d/recipe.sh sets the same for the login session. systemd's user manager
+# starts D-Bus before that is read, and D-Bus looks for services only where this says.
+XDG_DATA_DIRS=$${XDG_DATA_HOME:-$$HOME/.local/share}/recipe/profile/share:/usr/lib/recipe/profile/share:$${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
+"""
+
+priv const RT_SUDOERS_TMPL: str = """
+# Recipe runs every build that starts a program inside a Ginux instance.
+# Written by 'recipe runtime stage --sudoers @GROUP@'.
+%@GROUP@ ALL=(root) NOPASSWD: /usr/libexec/recipe/recipe-ginux-guard --protocol 1 --state-root /var/lib/recipe/ginux --run-root /run/recipe/ginux *
+"""
+
+pub fn refuse_gone_variables() -> Result<(), str> needs { RecipeSys , std.mem.Arena} {
+    let pairs: Vec<(str, str)> = [
+        ("GINUX_BIN", "RECIPE_GINUX"),
+        ("GINUX_ROOT", "RECIPE_IMAGE"),
+        ("GINUX_ROOTFS", "RECIPE_IMAGE_LAYOUT"),
+        ("GINUX_MINIMAL_ROOT", "RECIPE_MINIMAL_IMAGE"),
+        ("GINUX_MINIMAL_ROOTFS", "RECIPE_MINIMAL_IMAGE_LAYOUT"),
+    ]
+    for p in pairs {
+        if (env_get(p.0).is_some()) {
+            return .Err("backend startup failure: ${p.0} is gone; set ${p.1} instead (or unset ${p.0})")
+        }
+    }
+    .Ok(())
+}
+
+pub fn runtime_status(want_json: bool) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys , std.mem.Arena} {
+    refuse_gone_variables()?
+    let ginux_cli = env_get("RECIPE_GINUX") ?? RT_GINUX_CLI
+    let state_root = env_get("RECIPE_GINUX_STATE_ROOT") ?? RT_STATE_ROOT
+    let run_root = env_get("RECIPE_GINUX_RUN_ROOT") ?? RT_RUN_ROOT
+    let full_ref: Option<str> = match env_get("RECIPE_IMAGE") {
+        .Some(v) => .Some(v)
+        .None => match read_file_str(RT_ROOT_REFERENCE) { .Ok(s) => .Some(s.trim()), .Err(_) => .None }
+    }
+    let min_ref: Option<str> = match env_get("RECIPE_MINIMAL_IMAGE") {
+        .Some(v) => .Some(v)
+        .None => match read_file_str(RT_MINIMAL_REFERENCE) { .Ok(s) => .Some(s.trim()), .Err(_) => .None }
+    }
+    let cli_ok = path_is_file(ginux_cli)
+    let helper_ok = path_is_file(RT_GINUX_HELPER)
+    let guard_ok = path_is_file(RT_GUARD_HELPER)
+    let img_ok = path_is_file(RT_GINUX_IMAGE_TOOL)
+    let rt_ok = path_is_file(RT_GINUX_RUNTIME)
+    let alloc_ok = path_is_file(RT_GINUX_ALLOCATOR)
+    let sudoers_ok = path_is_file(RT_SUDOERS)
+    if (want_json) {
+        let j = "{\"schema_version\":1,\"ginux_cli\":${json_quote(ginux_cli)},\"ginux_cli_present\":${if (cli_ok) { "true" } else { "false" }},\"helper_present\":${if (helper_ok) { "true" } else { "false" }},\"guard_present\":${if (guard_ok) { "true" } else { "false" }},\"image_tool_present\":${if (img_ok) { "true" } else { "false" }},\"runtime_present\":${if (rt_ok) { "true" } else { "false" }},\"allocator_present\":${if (alloc_ok) { "true" } else { "false" }},\"sudoers_present\":${if (sudoers_ok) { "true" } else { "false" }},\"state_root\":${json_quote(state_root)},\"run_root\":${json_quote(run_root)},\"image\":${json_opt_str(full_ref)},\"minimal_image\":${json_opt_str(min_ref)},\"sources\":${json_quote(RT_SOURCES)}}"
+        write_stdout_line(j)
+    } else {
+        write_stdout_line("Ginux CLI:      $ginux_cli (${if (cli_ok) { "present" } else { "missing" }})")
+        write_stdout_line("Ginux helper:   $RT_GINUX_HELPER (${if (helper_ok) { "present" } else { "missing" }})")
+        write_stdout_line("Recipe guard:   $RT_GUARD_HELPER (${if (guard_ok) { "present" } else { "missing" }})")
+        write_stdout_line("State root:     $state_root")
+        write_stdout_line("Run root:       $run_root")
+        write_stdout_line("Sudoers rule:   $RT_SUDOERS (${if (sudoers_ok) { "present" } else { "missing" }})")
+        write_stdout_line("Runtime image:  ${full_ref ?? "not configured"}")
+        write_stdout_line("Minimal image:  ${min_ref ?? "not configured"}")
+        write_stdout_line("Sources:        $RT_SOURCES")
+    }
+    .Ok(())
+}
+
+pub fn runtime_remove(want_json: bool) -> Result<(), str> needs { std.sys.Stdio, RecipeSys , std.mem.Arena} {
+    let dir = default_images_dir()
+    let freed = tree_size_bytes(dir)
+    remove_tree(dir)
+    let sys_bytes = tree_size_bytes(env_get("RECIPE_GINUX_STATE_ROOT") ?? RT_STATE_ROOT)
+    if (want_json) {
+        write_stdout_line("{\"freed_bytes\":$freed,\"path\":${json_quote(dir)},\"remaining_bytes\":0,\"schema_version\":1,\"system_bytes\":$sys_bytes}")
+    } else {
+        write_stdout_line("Deleted $freed bytes of downloaded runtime images from $dir.")
+    }
+    .Ok(())
+}
+
+pub struct StageOpts {
+    pub root: str,
+    pub prefix: str,
+    pub ginux_cli: str,
+    pub ginux_helper: str,
+    pub ginux_image: str,
+    pub ginux_runtime: str,
+    pub ginux_allocator: str,
+    pub recipe_guard: str,
+    pub reference: str,
+    pub image: Option<str>,
+    pub minimal_reference: Option<str>,
+    pub minimal_image: Option<str>,
+    pub catalog: str,
+    pub sudoers: Option<str>,
+}
+
+pub fn runtime_stage(opts: StageOpts) -> Result<(), str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let _ = guard_check_image(opts.reference).map_err { move f => f.line }?
+    let pfx = opts.prefix
+    if (!pfx.starts_with("/")) {
+        return .Err("--prefix must be absolute: $pfx")
+    }
+    let rel_pfx = pfx[1u64..pfx.len()].clone()
+    let base_pfx = path_join(opts.root, rel_pfx)
+    let libexec_recipe = path_join(base_pfx, "libexec/recipe")
+    let libexec_ginux = path_join(opts.root, "usr/libexec/ginux")
+    let lib64_ginux = path_join(opts.root, "usr/lib64/ginux")
+    let share_rt = path_join(opts.root, "usr/share/recipe/runtime")
+    let share_src = path_join(opts.root, "usr/share/recipe/sources")
+    mkdir_p(libexec_recipe, 0o755u32)?
+    mkdir_p(libexec_ginux, 0o755u32)?
+    mkdir_p(lib64_ginux, 0o755u32)?
+    mkdir_p(share_rt, 0o755u32)?
+    mkdir_p(share_src, 0o755u32)?
+    mkdir_p(path_join(opts.root, "etc/profile.d"), 0o755u32)?
+    mkdir_p(path_join(opts.root, "etc/environment.d"), 0o755u32)?
+
+    copy_file_bytes(opts.ginux_cli, path_join(libexec_recipe, "ginux"), 0o755u32)?
+    copy_file_bytes(opts.recipe_guard, path_join(libexec_recipe, "recipe-ginux-guard"), 0o755u32)?
+    copy_file_bytes(opts.ginux_helper, path_join(libexec_ginux, "ginux-helper"), 0o755u32)?
+    copy_file_bytes(opts.ginux_image, path_join(libexec_ginux, "ginux-image"), 0o755u32)?
+    copy_file_bytes(opts.ginux_runtime, path_join(libexec_ginux, "ginux-runtime"), 0o755u32)?
+    copy_file_bytes(opts.ginux_allocator, path_join(lib64_ginux, "libginux_allocator.so"), 0o755u32)?
+
+    let allowlist = "${opts.reference}\n"
+    write_file_str(path_join(share_rt, "root-reference"), "${opts.reference}\n")?
+    if (opts.image is .Some(img)) {
+        copy_file_bytes(img, path_join(share_rt, "compiler.oci.tar"), 0o644u32)?
+    }
+    if (opts.minimal_reference is .Some(mref)) {
+        let _ = guard_check_image(mref).map_err { move f => f.line }?
+        allowlist.push("$mref\n")
+        write_file_str(path_join(share_rt, "minimal-reference"), "$mref\n")?
+        if (opts.minimal_image is .Some(mimg)) {
+            copy_file_bytes(mimg, path_join(share_rt, "minimal.oci.tar"), 0o644u32)?
+        }
+    }
+    write_file_str(path_join(libexec_recipe, "runtime-images"), allowlist)?
+    copy_tree_recursive(opts.catalog, path_join(share_src, "official"))?
+    write_file_str(path_join(opts.root, "etc/profile.d/recipe.sh"), RT_PROFILE_SH)?
+    write_file_str(path_join(opts.root, "etc/environment.d/50-recipe.conf"), RT_ENV_CONF)?
+    if (opts.sudoers is .Some(grp)) {
+        mkdir_p(path_join(opts.root, "etc/sudoers.d"), 0o750u32)?
+        let rules = RT_SUDOERS_TMPL.replace("@GROUP@", grp)
+        let sp = path_join(opts.root, "etc/sudoers.d/recipe-ginux")
+        write_file_str(sp, rules)?
+        if (cstr_of(sp) is .Some(cs)) {
+            let _ = RecipeSys.rr_chmod(cs, 0o440u32)
+        }
+    }
+    .Ok(())
+}
+
+pub fn runtime_fetch() -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys , std.mem.Arena} {
+    refuse_gone_variables()?
+    let ginux_cli = env_get("RECIPE_GINUX") ?? RT_GINUX_CLI
+    if (!path_is_file(ginux_cli)) {
+        return .Err("ginux CLI not found at $ginux_cli; set RECIPE_GINUX or run recipe runtime stage")
+    }
+    let state_root = env_get("RECIPE_GINUX_STATE_ROOT") ?? RT_STATE_ROOT
+    let run_root = env_get("RECIPE_GINUX_RUN_ROOT") ?? RT_RUN_ROOT
+    let full_ref: Option<str> = match env_get("RECIPE_IMAGE") {
+        .Some(v) => .Some(v)
+        .None => match read_file_str(RT_ROOT_REFERENCE) { .Ok(s) => .Some(s.trim()), .Err(_) => .None }
+    }
+    let .Some(r) = full_ref else {
+        return .Err("no runtime image configured (set RECIPE_IMAGE or install $RT_ROOT_REFERENCE)")
+    }
+    let layout = env_get("RECIPE_IMAGE_LAYOUT") ?? RT_IMAGE_LAYOUT
+    if (!path_is_file(layout)) {
+        return .Err("runtime image layout not found at $layout (remote OCI image download not yet ported in blood/recipe)")
+    }
+    let res = run_capture(ginux_cli, ["--state-root", state_root, "--run-root", run_root, "import-image", r.clone(), layout.clone()], ".")?
+    if (res.code != 0i32) {
+        return .Err("ginux import-image failed: ${res.stderr.trim()}")
+    }
+    write_stdout_line("$r (from $layout)")
+    .Ok(())
+}

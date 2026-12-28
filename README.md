@@ -27,6 +27,7 @@ Ports of 15 standalone tool packages (21 binaries) from [LevitateOS](https://git
 | `mcp/` | `mcp` | Stdio JSON-RPC 2.0 MCP server (`0.9.0`, `allow`, `connect`, 26 base + 5 conditional `login_page_*` + 11 conditional `kde_*` tools) with inline image `Reply` blocks, `services.states` fast path, `before_line()` binary search, `logs.read` cursor, run cut markers/chunking/signaling, `inotify`+`journalctl --follow` events, lazy `ui://recmcp/app`, `std.crypto` HMAC-SHA256/SHA-256 (**pre-alpha unaudited crypto caveat**), thin C shim `sys_shim.c` |
 | `install-split/` | `install-split` | Live-ISO split-pane terminal host (`--look`, `--smoke`, PTY multiplexing, VT100/ANSI emulator, combining/ZWJ clusters with `ATTR_HAS_TAIL`, bracketed paste + CSI u host-key handling, OSC 52 passthrough, truecolor dimming, frame diffing, `POLLOUT` write queue, `SIGWINCH`), thin C shim `sys_shim.c` |
 | `update/` | `update` | Signed release checker/downloader/updater (8 subcommands, Ed25519 + revocation union, auto-resume on cut downloads, `memfd` curl headers, 3-way parallel `fetch-parts`, `dlopen("libzstd.so.1")` streaming tar+zstd, host initramfs tailoring, `RENAME_EXCHANGE`, `efivarfs` check) — **uses pre-alpha unaudited `std.crypto` for Ed25519/SHA-256** |
+| `recipe/` | `recipe`, `recipe-ginux-guard` | Package manager port (`0.5.1`): full `recipe-ginux-guard` parity, Rhai static declaration parser & `NAME.pins` reader, `hash`/`list`/`info`/`validate`/`inspect`/`diff`/`explain`/`state`/`installed`/`history`/`storage`/`updates`/`snapshot`, host-mode download/SHA-256/extract/store/remove/cleanup, `runtime status|remove|stage|fetch` (full Rhai eval, `--__recipe-worker`, RPM/DEB, and `--system` journal deferred; see `recipe/README.md`) — **uses pre-alpha unaudited `std.crypto`/`std.hash`** |
 
 ## Build
 
@@ -56,6 +57,8 @@ blood build ab.main --release -o .artifacts/blood/ab
 blood build mcp.main --release -o .artifacts/blood/mcp
 blood build install_split.main --release -o .artifacts/blood/install-split
 blood build update.main --release -o .artifacts/blood/update
+blood build recipe.main --release -o .artifacts/blood/recipe
+blood build recipe_guard.main --release -o .artifacts/blood/recipe-ginux-guard
 ```
 
 ## Parity & Benchmarks
@@ -91,7 +94,7 @@ cargo xtask prebuilt get blood ab
 cargo xtask prebuilt publish blood ab
 ```
 
-Current `blood` family names (10 of 12 `TOOLS`): `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `update`, `mcp`, `firewall`, `agent`, and `install-split`. `release-key` is intentionally excluded (see warning above). Only `levitate-recipe` (future `blood/recipe`) and `recweb` remain unported.
+Current `blood` family names (11 of 12 `TOOLS`): `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `update`, `mcp`, `firewall`, `agent`, `recipe`, and `install-split`. `release-key` is intentionally excluded (see warning above). Only `recweb` remains unported.
 
 When a Blood port is proven ready to replace its Rust counterpart, flipping its `backend` from `Backend::Rust` to `Backend::Blood` in `distro/builder/src/recipe/tools.rs` compiles and publishes it under `tools/<rec*>` for LevitateOS, EmberOS, AcornOS (once Blood supports static musl), and BloodLoss alike, and automatically retires its `blood/<name>` entry.
 

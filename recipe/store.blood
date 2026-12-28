@@ -1,0 +1,665 @@
+/// User and system package store management, receipts (.installed.json schema 1/2),
+/// generation directories, atomic profile symlink swap, history, keep flags,
+/// storage breakdown (7 kinds), cleanup, and source registry.
+namespace recipe
+
+pub const GENERATIONS_DIR: str = "package-generations"
+pub const PACKAGES_DIR: str = ".packages"
+pub const RECEIPT_FILE: str = ".installed.json"
+pub const HISTORY_FILE: str = ".history.json"
+pub const KEEP_DIR: str = "keep"
+pub const LOGS_DIR: str = "logs"
+pub const DOWNLOADS_STATE_DIR: str = "downloads"
+pub const BUILT_STATE_DIR: str = "built"
+pub const UNFINISHED_DIR: str = "unfinished"
+
+pub struct PackageFileEntry {
+    pub path: str,
+    pub link: Option<str>,
+}
+
+pub struct InstalledPkg {
+    pub name: str,
+    pub version: str,
+    pub recipe: str,
+    pub files: Vec<PackageFileEntry>,
+    pub source: Option<str>,
+    pub commit: Option<str>,
+    pub sha256: Option<str>,
+    pub installed_on: Option<u64>,
+    pub size_bytes: Option<u64>,
+    pub state_key: Option<str>,
+}
+
+pub struct HistoryRecord {
+    pub at: u64,
+    pub what: str,
+    pub package: str,
+    pub from_ver: Option<str>,
+    pub to_ver: Option<str>,
+    pub source: Option<str>,
+}
+
+pub fn default_recipes_path() -> str needs { RecipeSys , std.mem.Arena} {
+    if (env_get("RECIPE_PATH") is .Some(p)) {
+        return p
+    }
+    let data_home = match env_get("XDG_DATA_HOME") {
+        .Some(d) if !d.is_empty() => d
+        _ => path_join(env_get("HOME") ?? ".", ".local/share")
+    }
+    path_join(data_home, "recipe/recipes")
+}
+
+pub fn default_package_root() -> str needs { RecipeSys , std.mem.Arena} {
+    if (RecipeSys.rr_geteuid() == 0u32) {
+        return "/var/lib/recipe"
+    }
+    let data_home = match env_get("XDG_DATA_HOME") {
+        .Some(d) if !d.is_empty() => d
+        _ => path_join(env_get("HOME") ?? ".", ".local/share")
+    }
+    path_join(data_home, "recipe")
+}
+
+pub fn default_state_dir() -> str needs { RecipeSys , std.mem.Arena} {
+    let state_home = match env_get("XDG_STATE_HOME") {
+        .Some(d) if !d.is_empty() => d
+        _ => path_join(env_get("HOME") ?? ".", ".local/state")
+    }
+    path_join(state_home, "recipe")
+}
+
+pub fn default_images_dir() -> str needs { RecipeSys , std.mem.Arena} {
+    let cache_home = match env_get("XDG_CACHE_HOME") {
+        .Some(d) if !d.is_empty() => d
+        _ => path_join(env_get("HOME") ?? ".", ".cache")
+    }
+    path_join(cache_home, "recipe/images")
+}
+
+pub fn store_profile_path(pkg_root: str) -> str {
+    path_join(pkg_root, "profile")
+}
+
+pub fn store_package_prefix(pkg_root: str, name: str) -> str {
+    path_join(path_join(store_profile_path(pkg_root), PACKAGES_DIR), name)
+}
+
+pub fn store_valid_name(name: str) -> bool {
+    if (name.is_empty() || name.len() > 64u64 || name.starts_with(".") || name.starts_with("-")) {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8 || b == 46u8 || b == 45u8 || b == 43u8
+        if (!ok) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn store_read_installed(pkg_root: str) -> Result<Vec<InstalledPkg>, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let profile = store_profile_path(pkg_root)
+    if (!path_exists(profile)) {
+        return .Ok([])
+    }
+    let receipt_path = path_join(profile, RECEIPT_FILE)
+    if (!path_is_file(receipt_path)) {
+        return .Ok([])
+    }
+    let text = read_file_str(receipt_path)?
+    parse_receipt_json(text)
+}
+
+priv fn parse_receipt_json(text: str) -> Result<Vec<InstalledPkg>, str> {
+    let doc = match (try std.json.decode<std.json.Value>(text)) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid receipt JSON: $e")
+    }
+    let out: Vec<InstalledPkg> = []
+    let .Some(pkgs_obj) = doc.get_view("packages") else { return .Ok(out) }
+    match pkgs_obj {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let pv = values.get(i)
+                let name = json_v_str(pv, "name") ?? keys.get(i).clone()
+                let version = json_v_str(pv, "version") ?? ""
+                let recipe_p = json_v_str(pv, "recipe") ?? ""
+                let source = json_v_str(pv, "source")
+                let commit = json_v_str(pv, "commit")
+                let sha256 = json_v_str(pv, "sha256")
+                let installed_on = json_v_u64(pv, "installed_on")
+                let size_bytes = json_v_u64(pv, "size_bytes")
+                let state_key = json_v_str(pv, "state_key")
+                let files: Vec<PackageFileEntry> = []
+                if (pv.get_view("files") is .Some(.List { items })) {
+                    for fi in 0u64..items.len() {
+                        let fv = items.get(fi)
+                        match fv {
+                            .Str { value: p } => files.push(PackageFileEntry { path: p.clone(), link: .None })
+                            .Object { .. } => {
+                                if (json_v_str(fv, "path") is .Some(fp)) {
+                                    files.push(PackageFileEntry { path: fp, link: json_v_str(fv, "link") })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out.push(InstalledPkg {
+                    name: name,
+                    version: version,
+                    recipe: recipe_p,
+                    files: files,
+                    source: source,
+                    commit: commit,
+                    sha256: sha256,
+                    installed_on: installed_on,
+                    size_bytes: size_bytes,
+                    state_key: state_key,
+                })
+            }
+        }
+        _ => {}
+    }
+    out.sort_by { a, b =>
+        if (a.name < b.name) { .Less }
+        else if (a.name > b.name) { .Greater }
+        else { .Equal }
+    }
+    .Ok(out)
+}
+
+pub fn json_v_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value: s }) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn json_v_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(.Number { value: n }) => (try std.num.parse_u64(n.text)).ok()
+        _ => .None
+    }
+}
+
+pub fn store_find_installed(pkg_root: str, name: str) -> Result<Option<InstalledPkg>, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let list = store_read_installed(pkg_root)?
+    for i in 0u64..list.len() {
+        if (list[i].name == name) {
+            let p = list[i]
+            return .Ok(.Some(InstalledPkg {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                recipe: p.recipe.clone(),
+                files: clone_pkg_files(p.files.view_of()),
+                source: p.source.clone(),
+                commit: p.commit.clone(),
+                sha256: p.sha256.clone(),
+                installed_on: p.installed_on,
+                size_bytes: p.size_bytes,
+                state_key: p.state_key.clone(),
+            }))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn serialize_receipt(pkgs: [InstalledPkg], schema: u32) -> str {
+    let out: str = "{\"schema_version\":$schema,\"packages\":{"
+    for i in 0u64..pkgs.len {
+        if (i > 0u64) { out.push(",") }
+        let p = pkgs[i]
+        out.push(json_quote(p.name))
+        out.push(":{\"name\":${json_quote(p.name)},\"version\":${json_quote(p.version)},\"recipe\":${json_quote(p.recipe)},\"files\":[")
+        for j in 0u64..p.files.len() {
+            if (j > 0u64) { out.push(",") }
+            let f = p.files[j]
+            if (schema >= 2u32) {
+                out.push("{\"path\":${json_quote(f.path)}")
+                if (f.link is .Some(l)) {
+                    out.push(",\"link\":${json_quote(l)}")
+                }
+                out.push("}")
+            } else {
+                out.push(json_quote(f.path))
+            }
+        }
+        out.push("]")
+        if (p.source is .Some(s)) { out.push(",\"source\":${json_quote(s)}") }
+        if (p.commit is .Some(c)) { out.push(",\"commit\":${json_quote(c)}") }
+        if (p.sha256 is .Some(h)) { out.push(",\"sha256\":${json_quote(h)}") }
+        if (p.installed_on is .Some(ts)) { out.push(",\"installed_on\":$ts") }
+        if (p.size_bytes is .Some(sz)) { out.push(",\"size_bytes\":$sz") }
+        if (p.state_key is .Some(sk)) { out.push(",\"state_key\":${json_quote(sk)}") }
+        out.push("}")
+    }
+    out.push("}}\n")
+    out
+}
+
+pub fn store_activate_tree(
+    pkg_root: str,
+    name: str,
+    version: str,
+    recipe_path: str,
+    sha256: str,
+    state_key: str,
+    payload_dir: str,
+) -> Result<InstalledPkg, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    if (!store_valid_name(name)) {
+        return .Err("invalid package name: $name")
+    }
+    mkdir_p(pkg_root, 0o755u32)?
+    let gens_dir = path_join(pkg_root, GENERATIONS_DIR)
+    mkdir_p(gens_dir, 0o755u32)?
+
+    let existing = store_read_installed(pkg_root)?
+    let prev_ver: Option<str> = .None
+    let next_pkgs: Vec<InstalledPkg> = []
+    while (!existing.is_empty()) {
+        match (try existing.pop()) {
+            .Ok(p) => {
+                if (p.name == name) {
+                    prev_ver = .Some(p.version.clone())
+                } else {
+                    next_pkgs.push(move p)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+
+    let now_u = RecipeSys.rr_now_unix_secs()
+    let ts: u64 = if (now_u > 0i64) { now_u.to_u64() } else { 0u64 }
+    let rnd: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let _ = RecipeSys.rr_random_bytes(mut rnd.slice_mut(0u64, 8u64), 8u64)
+    let gen_id = "gen-$ts-${hex_encode(rnd.view_of())}"
+    let gen_dir = path_join(gens_dir, gen_id)
+    let pkgs_in_gen = path_join(gen_dir, PACKAGES_DIR)
+    mkdir_p(pkgs_in_gen, 0o755u32)?
+
+    // Carry over other active packages from current profile.
+    let old_profile = store_profile_path(pkg_root)
+    let old_target = readlink_opt(old_profile)
+    for other in next_pkgs {
+        let old_pkg_dir = path_join(path_join(old_profile, PACKAGES_DIR), other.name)
+        if (path_is_dir(old_pkg_dir)) {
+            copy_tree_recursive(old_pkg_dir, path_join(pkgs_in_gen, other.name))?
+        }
+    }
+
+    // Install the new package tree.
+    let dst_pkg = path_join(pkgs_in_gen, name)
+    copy_tree_recursive(payload_dir, dst_pkg)?
+    let files: Vec<PackageFileEntry> = []
+    collect_pkg_files(dst_pkg, "", mut files)
+    let size = tree_size_bytes(dst_pkg)
+
+    let record = InstalledPkg {
+        name: name.clone(),
+        version: version.clone(),
+        recipe: recipe_path.clone(),
+        files: files,
+        source: .None,
+        commit: .None,
+        sha256: .Some(sha256.clone()),
+        installed_on: .Some(ts),
+        size_bytes: .Some(size),
+        state_key: .Some(state_key.clone()),
+    }
+    next_pkgs.push(InstalledPkg {
+        name: record.name.clone(),
+        version: record.version.clone(),
+        recipe: record.recipe.clone(),
+        files: clone_pkg_files(record.files.view_of()),
+        source: record.source.clone(),
+        commit: record.commit.clone(),
+        sha256: record.sha256.clone(),
+        installed_on: record.installed_on,
+        size_bytes: record.size_bytes,
+        state_key: record.state_key.clone(),
+    })
+    next_pkgs.sort_by { a, b =>
+        if (a.name < b.name) { .Less }
+        else if (a.name > b.name) { .Greater }
+        else { .Equal }
+    }
+
+    // Build profile/bin symlinks for every package's bin/* executables.
+    let bin_dir = path_join(gen_dir, "bin")
+    mkdir_p(bin_dir, 0o755u32)?
+    for pkg in next_pkgs {
+        let pbin = path_join(path_join(pkgs_in_gen, pkg.name), "bin")
+        if (path_is_dir(pbin)) {
+            for cmd in listdir(pbin) {
+                let link_p = path_join(bin_dir, cmd)
+                let rel_target = "../$PACKAGES_DIR/${pkg.name}/bin/$cmd"
+                if (cstr_of(link_p) is .Some(lcs)) {
+                    let _ = RecipeSys.rr_unlink(lcs)
+                    if (cstr_of(rel_target) is .Some(tcs)) {
+                        let _ = RecipeSys.rr_symlink(tcs, lcs)
+                    }
+                }
+            }
+        }
+    }
+
+    let schema = detect_receipt_schema(old_profile)
+    let receipt_txt = serialize_receipt(next_pkgs.view_of(), schema)
+    write_file_str(path_join(gen_dir, RECEIPT_FILE), receipt_txt)?
+
+    // Atomic symlink swap of profile -> package-generations/<gen_id>.
+    let rel_gen = "$GENERATIONS_DIR/$gen_id"
+    swap_profile_symlink(pkg_root, rel_gen)?
+
+    // Delete replaced generation after durable swap.
+    if (old_target is .Some(ot)) {
+        let old_abs = if (ot.starts_with("/")) { ot } else { path_join(pkg_root, ot) }
+        if (old_abs != gen_dir) {
+            remove_tree(old_abs)
+        }
+    }
+
+    let what = if (prev_ver.is_some()) { "update" } else { "install" }
+    let _ = store_append_history(pkg_root, HistoryRecord {
+        at: ts,
+        what: what,
+        package: name.clone(),
+        from_ver: prev_ver,
+        to_ver: .Some(version.clone()),
+        source: .Some("local"),
+    })
+    .Ok(record)
+}
+
+pub fn store_remove_pkg(pkg_root: str, name: str) -> Result<Option<InstalledPkg>, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let existing = store_read_installed(pkg_root)?
+    let removed: Option<InstalledPkg> = .None
+    let kept: Vec<InstalledPkg> = []
+    while (!existing.is_empty()) {
+        match (try existing.pop()) {
+            .Ok(p) => {
+                if (p.name == name) {
+                    removed = .Some(move p)
+                } else {
+                    kept.push(move p)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    let .Some(rem) = removed else { return .Ok(.None) }
+
+    let gens_dir = path_join(pkg_root, GENERATIONS_DIR)
+    mkdir_p(gens_dir, 0o755u32)?
+    let now_u = RecipeSys.rr_now_unix_secs()
+    let ts: u64 = if (now_u > 0i64) { now_u.to_u64() } else { 0u64 }
+    let rnd: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let _ = RecipeSys.rr_random_bytes(mut rnd.slice_mut(0u64, 8u64), 8u64)
+    let gen_id = "gen-$ts-${hex_encode(rnd.view_of())}"
+    let gen_dir = path_join(gens_dir, gen_id)
+    let pkgs_in_gen = path_join(gen_dir, PACKAGES_DIR)
+    mkdir_p(pkgs_in_gen, 0o755u32)?
+
+    let old_profile = store_profile_path(pkg_root)
+    let old_target = readlink_opt(old_profile)
+    let bin_dir = path_join(gen_dir, "bin")
+    mkdir_p(bin_dir, 0o755u32)?
+    for other in kept {
+        let old_pkg_dir = path_join(path_join(old_profile, PACKAGES_DIR), other.name)
+        if (path_is_dir(old_pkg_dir)) {
+            copy_tree_recursive(old_pkg_dir, path_join(pkgs_in_gen, other.name))?
+            let pbin = path_join(path_join(pkgs_in_gen, other.name), "bin")
+            if (path_is_dir(pbin)) {
+                for cmd in listdir(pbin) {
+                    let link_p = path_join(bin_dir, cmd)
+                    let rel_target = "../$PACKAGES_DIR/${other.name}/bin/$cmd"
+                    if (cstr_of(link_p) is .Some(lcs)) {
+                        let _ = RecipeSys.rr_unlink(lcs)
+                        if (cstr_of(rel_target) is .Some(tcs)) {
+                            let _ = RecipeSys.rr_symlink(tcs, lcs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let schema = detect_receipt_schema(old_profile)
+    write_file_str(path_join(gen_dir, RECEIPT_FILE), serialize_receipt(kept.view_of(), schema))?
+    swap_profile_symlink(pkg_root, "$GENERATIONS_DIR/$gen_id")?
+    if (old_target is .Some(ot)) {
+        let old_abs = if (ot.starts_with("/")) { ot } else { path_join(pkg_root, ot) }
+        if (old_abs != gen_dir) {
+            remove_tree(old_abs)
+        }
+    }
+    let _ = store_append_history(pkg_root, HistoryRecord {
+        at: ts,
+        what: "remove",
+        package: rem.name.clone(),
+        from_ver: .Some(rem.version.clone()),
+        to_ver: .None,
+        source: rem.source.clone(),
+    })
+    .Ok(.Some(rem))
+}
+
+priv fn swap_profile_symlink(pkg_root: str, rel_target: str) -> Result<(), str> needs { RecipeSys , std.mem.Arena} {
+    let profile = store_profile_path(pkg_root)
+    let tmp = path_join(pkg_root, ".profile.tmp")
+    if (cstr_of(tmp) is .Some(tcs)) {
+        let _ = RecipeSys.rr_unlink(tcs)
+    }
+    let .Some(rel_c) = cstr_of(rel_target) else { return .Err("invalid generation path") }
+    let .Some(tmp_c) = cstr_of(tmp) else { return .Err("invalid temp profile path") }
+    let src = RecipeSys.rr_symlink(rel_c, tmp_c)
+    if (src != 0i32) {
+        return .Err("cannot create profile symlink: ${errno_str(src)}")
+    }
+    let .Some(prof_c) = cstr_of(profile) else { return .Err("invalid profile path") }
+    let rrc = RecipeSys.rr_rename(tmp_c, prof_c)
+    if (rrc != 0i32) {
+        let _ = RecipeSys.rr_unlink(tmp_c)
+        return .Err("cannot activate profile symlink: ${errno_str(rrc)}")
+    }
+    .Ok(())
+}
+
+priv fn detect_receipt_schema(old_profile: str) -> u32 needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let rp = path_join(old_profile, RECEIPT_FILE)
+    if (path_is_file(rp)) {
+        if (read_file_str(rp) is .Ok(txt)) {
+            match (try std.json.decode<std.json.Value>(txt)) {
+                .Ok(v) => {
+                    if (json_v_u64(v, "schema_version") is .Some(2u64)) {
+                        return 2u32
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    1u32
+}
+
+priv fn collect_pkg_files(dir: str, rel_prefix: str, mut out: Vec<PackageFileEntry>) needs { RecipeSys , std.mem.Arena} {
+    for name in listdir(dir) {
+        let full = path_join(dir, name)
+        let rel = if (rel_prefix.is_empty()) { name.clone() } else { "$rel_prefix/$name" }
+        let .Some(st) = lstat_path(full) else { continue }
+        if (st.is_dir() && !st.is_symlink()) {
+            collect_pkg_files(full, rel, mut out)
+        } else if (st.is_symlink()) {
+            out.push(PackageFileEntry { path: rel, link: readlink_opt(full) })
+        } else {
+            out.push(PackageFileEntry { path: rel, link: .None })
+        }
+    }
+}
+
+priv fn clone_pkg_files(xs: [PackageFileEntry]) -> Vec<PackageFileEntry> {
+    let out: Vec<PackageFileEntry> = []
+    for i in 0u64..xs.len {
+        out.push(PackageFileEntry { path: xs[i].path.clone(), link: xs[i].link.clone() })
+    }
+    out
+}
+
+pub fn store_read_history(pkg_root: str) -> Vec<HistoryRecord> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let hp = path_join(pkg_root, HISTORY_FILE)
+    if (!path_is_file(hp)) {
+        return []
+    }
+    let .Ok(txt) = read_file_str(hp) else { return [] }
+    let .Ok(doc) = (try std.json.decode<std.json.Value>(txt)) else { return [] }
+    let out: Vec<HistoryRecord> = []
+    if (doc.get_view("history") is .Some(.List { items })) {
+        for i in 0u64..items.len() {
+            let ev = items.get(i)
+            out.push(HistoryRecord {
+                at: json_v_u64(ev, "at") ?? 0u64,
+                what: json_v_str(ev, "what") ?? "",
+                package: json_v_str(ev, "package") ?? "",
+                from_ver: json_v_str(ev, "from"),
+                to_ver: json_v_str(ev, "to"),
+                source: json_v_str(ev, "source"),
+            })
+        }
+    }
+    out
+}
+
+pub fn store_append_history(pkg_root: str, move entry: HistoryRecord) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    mkdir_p(pkg_root, 0o755u32)?
+    let existing = store_read_history(pkg_root)
+    let out: Vec<HistoryRecord> = [entry]
+    for i in 0u64..existing.len() {
+        if (i >= 199u64) { break }
+        out.push(existing[i].clone())
+    }
+    let json = history_to_json(out.view_of())
+    write_file_str(path_join(pkg_root, HISTORY_FILE), json)
+}
+
+pub fn history_to_json(entries: [HistoryRecord]) -> str {
+    let out: str = "{\"history\":["
+    for i in 0u64..entries.len {
+        if (i > 0u64) { out.push(",") }
+        let e = entries[i]
+        out.push("{\"at\":${e.at},\"from\":${json_opt_str(e.from_ver)},\"package\":${json_quote(e.package)},\"source\":${json_opt_str(e.source)},\"to\":${json_opt_str(e.to_ver)},\"what\":${json_quote(e.what)}}")
+    }
+    out.push("],\"schema_version\":1}")
+    out
+}
+
+pub fn state_get_keep(state_dir: str, name: str) -> bool needs { RecipeSys , std.mem.Arena} {
+    path_is_file(path_join(path_join(state_dir, KEEP_DIR), name))
+}
+
+pub fn state_set_keep(state_dir: str, name: str, on: bool) -> Result<(), str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let dir = path_join(state_dir, KEEP_DIR)
+    let p = path_join(dir, name)
+    if (on) {
+        mkdir_p(dir, 0o755u32)?
+        write_file_str(p, "1\n")
+    } else {
+        if (cstr_of(p) is .Some(cs)) {
+            let _ = RecipeSys.rr_unlink(cs)
+        }
+        .Ok(())
+    }
+}
+
+pub fn store_installed_json(pkg_root: str, state_dir: str) -> Result<str, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let pkgs = store_read_installed(pkg_root)?
+    let profile = store_profile_path(pkg_root)
+    let out: str = "{\"packages\":["
+    for i in 0u64..pkgs.len() {
+        if (i > 0u64) { out.push(",") }
+        let p = pkgs[i]
+        let keep = state_get_keep(state_dir, p.name)
+        out.push("{\"files\":[")
+        for j in 0u64..p.files.len() {
+            if (j > 0u64) { out.push(",") }
+            let f = p.files[j]
+            out.push("{\"path\":${json_quote(f.path)}")
+            if (f.link is .Some(l)) { out.push(",\"link\":${json_quote(l)}") }
+            out.push("}")
+        }
+        out.push("],\"hidden\":[],\"installed_on\":${json_opt_u64(p.installed_on)},\"keep\":${if (keep) { "true" } else { "false" }},\"name\":${json_quote(p.name)},\"on_disk\":{\"build\":0,\"downloads\":0},\"recipe\":${json_quote(p.recipe)},\"sha256\":${json_opt_str(p.sha256)},\"size_bytes\":${json_opt_u64(p.size_bytes)},\"state\":\"installed\",\"update\":null,\"version\":${json_quote(p.version)}}")
+    }
+    out.push("],\"profile\":${json_quote(profile)},\"schema_version\":1}")
+    .Ok(out)
+}
+
+pub fn store_storage_json(pkg_root: str, state_dir: str) -> str needs { RecipeSys , std.mem.Arena} {
+    let profile = store_profile_path(pkg_root)
+    let installed_b = tree_size_bytes(path_join(pkg_root, GENERATIONS_DIR))
+    let downloads_b = tree_size_bytes(path_join(state_dir, DOWNLOADS_STATE_DIR))
+    let built_b = tree_size_bytes(path_join(state_dir, BUILT_STATE_DIR))
+    let unfinished_b = tree_size_bytes(path_join(state_dir, UNFINISHED_DIR))
+    let images_dir = default_images_dir()
+    let image_b = tree_size_bytes(images_dir)
+    let logs_dir = path_join(state_dir, LOGS_DIR)
+    let logs_b = tree_size_bytes(logs_dir)
+    let total = installed_b + downloads_b + built_b + unfinished_b + image_b + logs_b
+    let out: str = "{\"kinds\":["
+    out.push(storage_kind_json("installed", installed_b, .None, "recipe remove NAME"))
+    out.push(",")
+    out.push(storage_kind_json("downloaded", downloads_b, .None, "recipe cleanup NAME --downloads"))
+    out.push(",")
+    out.push(storage_kind_json("built", built_b, .None, "recipe cleanup NAME --build"))
+    out.push(",")
+    out.push(storage_kind_json("kept", 0u64, .None, "recipe cleanup NAME"))
+    out.push(",")
+    out.push(storage_kind_json("unfinished", unfinished_b, .None, "recipe cleanup NAME --build"))
+    out.push(",")
+    out.push(storage_kind_json("build_image", image_b, .Some(images_dir), "recipe runtime remove"))
+    out.push(",")
+    out.push(storage_kind_json("logs", logs_b, .Some(logs_dir), "recipe cleanup --logs"))
+    out.push("],\"profile\":${json_quote(profile)},\"schema_version\":1,\"state_dir\":${json_quote(state_dir)},\"total_bytes\":$total}")
+    out
+}
+
+priv fn storage_kind_json(kind: str, bytes: u64, path: Option<str>, remove_cmd: str) -> str {
+    "{\"bytes\":$bytes,\"kind\":${json_quote(kind)},\"path\":${json_opt_str(path)},\"programs\":[],\"removable\":true,\"remove\":${json_quote(remove_cmd)}}"
+}
+
+pub fn state_cleanup(state_dir: str, what: str) -> u64 needs { RecipeSys , std.mem.Arena} {
+    let freed: u64 = 0u64
+    if (what == "logs") {
+        let p = path_join(state_dir, LOGS_DIR)
+        freed += tree_size_bytes(p)
+        remove_tree(p)
+        return freed
+    }
+    if (what == "downloads" || what == "all") {
+        let p = path_join(state_dir, DOWNLOADS_STATE_DIR)
+        freed += tree_size_bytes(p)
+        remove_tree(p)
+    }
+    if (what == "build" || what == "all") {
+        let pb = path_join(state_dir, BUILT_STATE_DIR)
+        freed += tree_size_bytes(pb)
+        remove_tree(pb)
+        let pu = path_join(state_dir, UNFINISHED_DIR)
+        freed += tree_size_bytes(pu)
+        remove_tree(pu)
+    }
+    freed
+}
+
+pub fn store_cleanup_pkg_downloads_check(state_dir: str, name: str) -> str needs { RecipeSys , std.mem.Arena} {
+    let dl = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), name)
+    let bl = path_join(path_join(state_dir, BUILT_STATE_DIR), name)
+    if (path_is_dir(bl)) { "built" }
+    else if (path_is_dir(dl)) { "downloaded" }
+    else { "none" }
+}

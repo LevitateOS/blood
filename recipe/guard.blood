@@ -1,0 +1,1111 @@
+/// Complete port of tools/recipe/src/bin/recipe-ginux-guard.rs.
+/// Enforces Recipe's sudoers boundary around /usr/libexec/ginux/ginux-helper.
+namespace recipe
+
+pub const GUARD_VERSION: str = "0.5.1"
+priv const GUARD_ME: str = "recipe-ginux-guard"
+priv const GUARD_HELPER: str = "/usr/libexec/ginux/ginux-helper"
+priv const GUARD_STATE_ROOT: str = "/var/lib/recipe/ginux"
+priv const GUARD_RUN_ROOT: str = "/run/recipe/ginux"
+priv const GUARD_STAGING: str = "/run/recipe/guard"
+priv const GUARD_STALE_SECS: u64 = 86400u64
+priv const GUARD_HELPER_PATH: str = "/usr/sbin:/usr/bin:/sbin:/bin"
+priv const GUARD_MAX_CONFIG_READ: u64 = 65536u64
+priv const GUARD_IMAGE_ALLOWLIST: str = "/usr/libexec/recipe/runtime-images"
+priv const GUARD_MAX_ALLOWLIST_READ: u64 = 65536u64
+priv const GUARD_MAX_NAME: u64 = 64u64
+priv const GUARD_MAX_MEMBER_PATH: u64 = 4096u64
+priv const GUARD_MAX_EXTRACT_PATHS: u64 = 16u64
+priv const GUARD_MAX_ENV_ENTRY: u64 = 256u64
+priv const GUARD_MAX_IMAGE: u64 = 128u64
+
+priv const GUARD_USAGE: i32 = 64i32
+priv const GUARD_INVALID: i32 = 65i32
+priv const GUARD_UNREADABLE: i32 = 66i32
+priv const GUARD_UNAVAILABLE: i32 = 69i32
+priv const GUARD_OSERR: i32 = 71i32
+priv const GUARD_NOPERM: i32 = 77i32
+
+struct GuardFail {
+    code: i32,
+    line: str,
+}
+
+struct GuardCaller {
+    uid: u32,
+    gid: u32,
+}
+
+struct GuardSanitized {
+    text: str,
+    root: str,
+    overcommit: bool,
+}
+
+struct GuardConfig {
+    id: str,
+    root: str,
+    env: Vec<str>,
+    vcpus: i64,
+    memory_mib: i64,
+    backend: str,
+    writable: Vec<str>,
+    ports: Vec<u16>,
+    work_max_bytes: Option<i64>,
+}
+
+enum GuardImages {
+    Any,
+    Listed(str),
+}
+
+enum GuardReq {
+    Exec(Vec<str>),
+    Import(str, str),
+}
+
+pub fn run_guard_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, RecipeSys , std.mem.Arena} {
+    RecipeSys.rr_harden_process()
+    match guard_dispatch() {
+        .Ok(code) => code.to_u8()
+        .Err(f) => {
+            write_stderr(f.line)
+            f.code.to_u8()
+        }
+    }
+}
+
+priv fn gfail(code: i32, line: str) -> GuardFail {
+    GuardFail { code: code, line: line.clone() }
+}
+
+priv fn gusage(reason: str) -> GuardFail {
+    gfail(
+        GUARD_USAGE,
+        "usage: $GUARD_ME --protocol 1 --state-root $GUARD_STATE_ROOT --run-root $GUARD_RUN_ROOT COMMAND [ARGUMENT]... ($reason)",
+    )
+}
+
+priv fn ginvalid(reason: str) -> GuardFail {
+    gfail(GUARD_INVALID, "$GUARD_ME: refused instance config: $reason")
+}
+
+priv fn gos_err(what: str, err: str) -> GuardFail {
+    gfail(GUARD_OSERR, "$GUARD_ME: $what: $err")
+}
+
+priv fn guard_dispatch() -> Result<i32, GuardFail> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, RecipeSys , std.mem.Arena} {
+    let args = std.os.args()
+    if (args.len() >= 1u64 && args[0] == "--check-config") {
+        let images = GuardImages.Any
+        let file: str = ""
+        if (args.len() == 2u64) {
+            images = .Any
+            file = args[1].clone()
+        } else if (args.len() == 4u64 && args[1] == "--image-allowlist") {
+            images = .Listed(args[2].clone())
+            file = args[3].clone()
+        } else {
+            return .Err(gfail(GUARD_USAGE, "usage: $GUARD_ME --check-config [--image-allowlist LIST] FILE"))
+        }
+        let bytes = guard_read_bounded_path(file, GUARD_INVALID)?
+        let _ = guard_sanitize_config(bytes.view_of(), .None, images)?
+        return .Ok(0i32)
+    }
+    if (args.len() == 1u64 && args[0] == "--version") {
+        write_stdout_line("$GUARD_ME $GUARD_VERSION")
+        return .Ok(0i32)
+    }
+    let caller = guard_caller()?
+    let req = guard_parse_args(args.view_of(), caller.uid)?
+    guard_require_root()?
+    match req {
+        .Exec(verb) => {
+            let .Some(root_cs) = cstr_of("/") else { return .Err(gos_err("cannot enter /", "invalid path")) }
+            let rc = RecipeSys.rr_chdir(root_cs)
+            if (rc != 0i32) {
+                return .Err(gos_err("cannot enter /", errno_str(rc)))
+            }
+            let full_args = guard_helper_args(verb.view_of())
+            let packed = pack_args(full_args.view_of())
+            let .Some(exe_cs) = cstr_of(GUARD_HELPER) else { return .Err(gfail(GUARD_UNAVAILABLE, "$GUARD_ME: invalid helper path")) }
+            let .Some(path_cs) = cstr_of(GUARD_HELPER_PATH) else { return .Err(gfail(GUARD_UNAVAILABLE, "$GUARD_ME: invalid PATH")) }
+            let .Some(lc_cs) = cstr_of("C") else { return .Err(gfail(GUARD_UNAVAILABLE, "$GUARD_ME: invalid LC_ALL")) }
+            let er = RecipeSys.rr_exec_clean_replace(exe_cs, packed.view_of(), packed.len(), full_args.len(), path_cs, lc_cs)
+            .Err(gfail(GUARD_UNAVAILABLE, "$GUARD_ME: cannot run $GUARD_HELPER: ${errno_str(er)}"))
+        }
+        .Import(name, cfg_path) => guard_import(caller, name, cfg_path)
+    }
+}
+
+priv fn guard_require_root() -> Result<(), GuardFail> needs { RecipeSys , std.mem.Arena} {
+    let real = RecipeSys.rr_getuid()
+    let eff = RecipeSys.rr_geteuid()
+    if (real != 0u32 || eff != 0u32) {
+        return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: runs only as root, through sudo (uid $real, effective $eff)"))
+    }
+    .Ok(())
+}
+
+priv fn guard_env_id(name: str) -> Result<Option<u32>, GuardFail> needs { RecipeSys , std.mem.Arena} {
+    let .Some(val) = env_get(name) else { return .Ok(.None) }
+    match parse_canon_u64(val) {
+        .Some(n) if n < 4294967295u64 => .Ok(.Some(n.to_u32()))
+        _ => .Err(gfail(GUARD_NOPERM, "$GUARD_ME: $name is not an id number: ${escape_ascii_str(val)}"))
+    }
+}
+
+priv fn guard_caller() -> Result<GuardCaller, GuardFail> needs { RecipeSys , std.mem.Arena} {
+    let su = guard_env_id("SUDO_UID")?
+    let sg = guard_env_id("SUDO_GID")?
+    match (su, sg) {
+        (.Some(uid), .Some(gid)) => .Ok(GuardCaller { uid: uid, gid: gid })
+        (.None, .None) => match env_get("DOAS_USER") {
+            .Some(user) => guard_account(user)
+            .None => .Ok(GuardCaller { uid: 0u32, gid: 0u32 })
+        }
+        _ => .Err(gfail(GUARD_NOPERM, "$GUARD_ME: SUDO_UID and SUDO_GID must both be set by sudo"))
+    }
+}
+
+priv fn guard_account(name: str) -> Result<GuardCaller, GuardFail> needs { RecipeSys , std.mem.Arena} {
+    let .Some(cs) = cstr_of(name) else {
+        return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: DOAS_USER names no account: ${escape_ascii_str(name)}"))
+    }
+    let ids: Vec<u32> = Vec.filled<u32>(2u64, 0u32)
+    if (RecipeSys.rr_getpwnam_ids(cs, mut ids.slice_mut(0u64, 2u64)) != 0i32) {
+        return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: DOAS_USER names no account: ${escape_ascii_str(name)}"))
+    }
+    .Ok(GuardCaller { uid: ids[0], gid: ids[1] })
+}
+
+priv fn guard_check_root_arg(args: [str], idx: u64, opt: str, kind: str, fixed: str) -> Result<(), GuardFail> {
+    if (idx >= args.len || args[idx] != opt) {
+        return .Err(gusage("$opt $fixed is required"))
+    }
+    if (idx + 1u64 >= args.len) {
+        return .Err(gusage("$opt $fixed is required"))
+    }
+    if (args[idx + 1u64] != fixed) {
+        return .Err(gfail(GUARD_USAGE, "untrusted $kind root: ${escape_ascii_str(args[idx + 1u64])} (only Recipe's $fixed is allowed)"))
+    }
+    .Ok(())
+}
+
+priv fn guard_parse_args(args: [str], caller_uid: u32) -> Result<GuardReq, GuardFail> {
+    if (args.len == 0u64 || args[0] != "--protocol") {
+        return .Err(gusage("the first argument is --protocol"))
+    }
+    if (args.len < 2u64 || args[1] != "1") {
+        let got = if (args.len >= 2u64) { args[1] } else { "" }
+        return .Err(gfail(GUARD_USAGE, "unsupported helper protocol: ${escape_ascii_str(got)}"))
+    }
+    guard_check_root_arg(args, 2u64, "--state-root", "state", GUARD_STATE_ROOT)?
+    guard_check_root_arg(args, 4u64, "--run-root", "run", GUARD_RUN_ROOT)?
+    if (args.len < 7u64) {
+        return .Err(gusage("COMMAND is missing"))
+    }
+    let verb = args[6]
+    let rest = args[7u64..args.len]
+    if (verb == "import") {
+        if (rest.len != 2u64) {
+            return .Err(gusage("$verb: arguments are not in the shape Recipe passes"))
+        }
+        guard_check_name(rest[0], caller_uid)?
+        if (rest[1].is_empty() || rest[1].len() > GUARD_MAX_MEMBER_PATH) {
+            return .Err(gusage("import: CONFIG is an empty or overlong path"))
+        }
+        return .Ok(.Import(rest[0].clone(), rest[1].clone()))
+    }
+    if (verb == "inject") {
+        let ok_len = rest.len == 8u64 || (rest.len == 9u64 && rest[8] == "--seal")
+        if (!ok_len || rest[1] != "--max-bytes" || rest[3] != "--max-members" || rest[5] != "--max-path") {
+            return .Err(gusage("$verb: arguments are not in the shape Recipe passes"))
+        }
+        guard_check_bounds(verb, rest[2], rest[4], rest[6])?
+        guard_check_member_path(verb, rest[7])?
+        guard_check_name(rest[0], caller_uid)?
+        return .Ok(.Exec(guard_collect_verb(verb, rest)))
+    }
+    if (verb == "start") {
+        if (rest.len != 6u64 || rest[1] != "--wait" || rest[4] != "--stream-console" || rest[5] != "--full-audit") {
+            return .Err(gusage("$verb: arguments are not in the shape Recipe passes"))
+        }
+        if (parse_canon_u64(rest[2]).is_none() || parse_canon_u64(rest[3]).is_none()) {
+            return .Err(gusage("start: --wait takes a PID and a START number"))
+        }
+        guard_check_name(rest[0], caller_uid)?
+        return .Ok(.Exec(guard_collect_verb(verb, rest)))
+    }
+    if (verb == "status") {
+        let ok = rest.len == 1u64 || (rest.len == 3u64 && rest[1] == "--format" && rest[2] == "json")
+        if (!ok) {
+            return .Err(gusage("$verb: arguments are not in the shape Recipe passes"))
+        }
+        guard_check_name(rest[0], caller_uid)?
+        return .Ok(.Exec(guard_collect_verb(verb, rest)))
+    }
+    if (verb == "stop" || verb == "delete") {
+        if (rest.len != 1u64) {
+            return .Err(gusage("$verb: arguments are not in the shape Recipe passes"))
+        }
+        guard_check_name(rest[0], caller_uid)?
+        return .Ok(.Exec(guard_collect_verb(verb, rest)))
+    }
+    if (verb == "extract") {
+        if (rest.len < 7u64 || rest[1] != "--max-bytes" || rest[3] != "--max-members" || rest[5] != "--max-path") {
+            return .Err(gusage("$verb: arguments are not in the shape Recipe passes"))
+        }
+        guard_check_bounds(verb, rest[2], rest[4], rest[6])?
+        let paths = rest[7u64..rest.len]
+        if (paths.len == 0u64 || paths.len > GUARD_MAX_EXTRACT_PATHS) {
+            return .Err(gusage("extract: 1 to $GUARD_MAX_EXTRACT_PATHS PATHs"))
+        }
+        for i in 0u64..paths.len {
+            guard_check_member_path(verb, paths[i])?
+        }
+        guard_check_name(rest[0], caller_uid)?
+        return .Ok(.Exec(guard_collect_verb(verb, rest)))
+    }
+    .Err(gusage("COMMAND ${escape_ascii_str(verb)} is not one Recipe uses"))
+}
+
+priv fn guard_collect_verb(verb: str, rest: [str]) -> Vec<str> {
+    let out: Vec<str> = [verb.clone()]
+    for i in 0u64..rest.len {
+        out.push(rest[i].clone())
+    }
+    out
+}
+
+priv fn guard_check_name(name: str, caller_uid: u32) -> Result<(), GuardFail> {
+    let charset_ok = name.len() <= GUARD_MAX_NAME
+    if (charset_ok) {
+        for i in 0u64..name.len() {
+            let b = name.byte(i)
+            let ok = (b >= 97u8 && b <= 122u8)
+                || (b >= 65u8 && b <= 90u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 95u8 || b == 46u8 || b == 45u8
+            if (!ok) {
+                charset_ok = false
+                break
+            }
+        }
+    }
+    let owner_ok = false
+    if (charset_ok && name.starts_with("recipe-")) {
+        let after = name[7u64..name.len()]
+        if (first_byte(after, 45u8) is .Some(dash)) {
+            let uid_s = after[0u64..dash]
+            let tail = after[(dash + 1u64)..after.len()]
+            if (!tail.is_empty()) {
+                if (caller_uid == 0u32) {
+                    if (parse_canon_u64(uid_s) is .Some(u)) {
+                        owner_ok = u <= 4294967295u64
+                    }
+                } else {
+                    owner_ok = uid_s == "$caller_uid"
+                }
+            }
+        }
+    }
+    if (owner_ok) {
+        return .Ok(())
+    }
+    let owner_label = if (caller_uid == 0u32) { "UID" } else { "$caller_uid" }
+    .Err(gfail(GUARD_USAGE, "invalid instance name: ${escape_ascii_str(name)} (this caller may use recipe-$owner_label-NAME, at most $GUARD_MAX_NAME bytes of [A-Za-z0-9_.-])"))
+}
+
+priv fn guard_check_bounds(verb: str, b1: str, b2: str, b3: str) -> Result<(), GuardFail> {
+    let vals: Vec<str> = [b1.clone(), b2.clone(), b3.clone()]
+    for v in vals {
+        match parse_canon_u64(v) {
+            .Some(n) if n > 0u64 => {}
+            _ => return .Err(gusage("$verb: bound ${escape_ascii_str(v)} is not a positive number"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn guard_check_member_path(verb: str, path: str) -> Result<(), GuardFail> {
+    let ok = path.len() <= GUARD_MAX_MEMBER_PATH && path.starts_with("/")
+    if (ok) {
+        for i in 0u64..path.len() {
+            let b = path.byte(i)
+            if (b < 32u8 || b == 127u8) {
+                ok = false
+                break
+            }
+        }
+    }
+    if (ok && path != "/") {
+        let rest = path[1u64..path.len()].clone()
+        for part in rest.split("/") {
+            if (part.is_empty() || part == "." || part == "..") {
+                ok = false
+                break
+            }
+        }
+    }
+    if (ok) {
+        return .Ok(())
+    }
+    .Err(gusage("$verb: PATH ${escape_ascii_str(path)} is not a plain absolute path"))
+}
+
+priv fn guard_helper_args(verb: [str]) -> Vec<str> {
+    let out: Vec<str> = ["--protocol", "1", "--state-root", GUARD_STATE_ROOT, "--run-root", GUARD_RUN_ROOT]
+    for i in 0u64..verb.len {
+        out.push(verb[i].clone())
+    }
+    out
+}
+
+priv fn guard_read_error(code: u32, path: str, unreadable: i32) -> GuardFail {
+    let shown = escape_ascii_str(path)
+    if (code == 2u32) {
+        return gfail(unreadable, "configuration is not readable: $shown (missing, not permitted to the caller, or a symbolic link)")
+    }
+    if (code == 3u32) {
+        return ginvalid("$shown is not a regular file")
+    }
+    if (code == 4u32) {
+        return ginvalid("$shown is larger than $GUARD_MAX_CONFIG_READ bytes")
+    }
+    gfail(unreadable, "configuration cannot be read: $shown")
+}
+
+priv fn guard_read_bounded_path(path: str, unreadable: i32) -> Result<Vec<u8>, GuardFail> needs { RecipeSys , std.mem.Arena} {
+    let .Some(cs) = cstr_of(path) else {
+        return .Err(ginvalid("the path has a NUL byte"))
+    }
+    let fd = RecipeSys.rr_open_ro_nofollow(cs)
+    if (fd < 0i32) {
+        return .Err(guard_read_error(2u32, path, unreadable))
+    }
+    let out_code: Vec<u32> = [0u32]
+    let slot = RecipeSys.rr_read_bounded_fd_dyn(fd, GUARD_MAX_CONFIG_READ, mut out_code.slice_mut(0u64, 1u64))
+    let _ = RecipeSys.rr_close(fd)
+    if (slot < 0i32) {
+        let rc = if (out_code[0] != 0u32) { out_code[0] } else { 5u32 }
+        return .Err(guard_read_error(rc, path, unreadable))
+    }
+    .Ok(take_buf_bytes(slot))
+}
+
+priv fn guard_read_as_caller(path: str, caller: GuardCaller) -> Result<Vec<u8>, GuardFail> needs { RecipeSys , std.mem.Arena} {
+    let .Some(cs) = cstr_of(path) else {
+        return .Err(gusage("import: CONFIG has a NUL byte"))
+    }
+    let out_code: Vec<u32> = [0u32]
+    let slot = RecipeSys.rr_read_as_caller_dyn(cs, caller.uid, caller.gid, GUARD_MAX_CONFIG_READ, mut out_code.slice_mut(0u64, 1u64))
+    if (slot < 0i32) {
+        let code = out_code[0]
+        if (code == 6u32) {
+            return .Err(gfail(GUARD_OSERR, "$GUARD_ME: cannot take the caller's identity (uid ${caller.uid}) to read the config"))
+        }
+        if (code == 7u32) {
+            return .Err(gfail(GUARD_OSERR, "$GUARD_ME: the config reader was killed"))
+        }
+        if (code >= 2u32 && code <= 5u32) {
+            return .Err(guard_read_error(code, path, GUARD_UNREADABLE))
+        }
+        return .Err(gfail(GUARD_OSERR, "$GUARD_ME: the config reader failed"))
+    }
+    .Ok(take_buf_bytes(slot))
+}
+
+priv fn guard_import(caller: GuardCaller, name: str, cfg_path: str) -> Result<i32, GuardFail> needs { std.sys.Stdio, std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let bytes = guard_read_as_caller(cfg_path, caller)?
+    let images = if (caller.uid == 0u32) { GuardImages.Any } else { GuardImages.Listed(GUARD_IMAGE_ALLOWLIST) }
+    let san = guard_sanitize_config(bytes.view_of(), .Some(name.clone()), images)?
+    let own = guard_owner(name, caller)?
+    let .Some(root_cs) = cstr_of("/") else { return .Err(gos_err("cannot enter /", "invalid path")) }
+    let crc = RecipeSys.rr_chdir(root_cs)
+    if (crc != 0i32) {
+        return .Err(gos_err("cannot enter /", errno_str(crc)))
+    }
+    guard_prune(san.root)
+    let staged_dir = guard_stage_write(san.text)?
+    let staged_file = path_join(staged_dir, "config.toml")
+    let verb: Vec<str> = ["import", name.clone(), staged_file]
+    if (own is .Some(pair)) {
+        verb.push("--owner")
+        verb.push(pair.0)
+        verb.push(pair.1)
+    }
+    if (san.overcommit) {
+        verb.push("--work-overcommit")
+    }
+    let full_args = guard_helper_args(verb.view_of())
+    let packed = pack_args(full_args.view_of())
+    let .Some(exe_cs) = cstr_of(GUARD_HELPER) else {
+        remove_tree(staged_dir)
+        return .Err(gfail(GUARD_UNAVAILABLE, "$GUARD_ME: invalid helper path"))
+    }
+    let meta: Vec<u64> = Vec.filled<u64>(2u64, 0u64)
+    let rc = RecipeSys.rr_exec_clean_wait_fwd(exe_cs, packed.view_of(), packed.len(), full_args.len(), 0i32, mut meta.slice_mut(0u64, 2u64))
+    remove_tree(staged_dir)
+    if (rc != 0i32) {
+        return .Err(gfail(GUARD_UNAVAILABLE, "$GUARD_ME: cannot run $GUARD_HELPER: ${errno_str(rc)}"))
+    }
+    if (meta[0] == 1u64) {
+        return .Ok(meta[1].to_i32())
+    }
+    let sig = if (meta[1] > 0u64) { meta[1].to_i32() } else { 9i32 }
+    RecipeSys.rr_reraise_signal(sig)
+    .Ok(128i32 + sig)
+}
+
+priv fn guard_owner(name: str, caller: GuardCaller) -> Result<Option<(str, str)>, GuardFail> needs { std.sys.Fs } {
+    if (!name.starts_with("recipe-")) {
+        return .Ok(.None)
+    }
+    let parts = name[7u64..name.len()].clone().split("-")
+    if (parts.len() < 2u64) {
+        return .Ok(.None)
+    }
+    let .Some(pid) = parse_canon_u64(parts[1]) else { return .Ok(.None) }
+    if (pid == 0u64 || pid > 2147483647u64) {
+        return .Ok(.None)
+    }
+    let .Ok(stat) = read_file_str("/proc/$pid/stat") else {
+        return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: the instance name ${escape_ascii_str(name)} names process $pid, which does not exist; Recipe names its instances after its own process, so run Recipe again"))
+    }
+    let close_pos = find_last_substr(stat, ") ")
+    let .Some(cp) = close_pos else {
+        return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: the instance name ${escape_ascii_str(name)} names process $pid, whose /proc record cannot be read; Recipe names its instances after its own process, so run Recipe again"))
+    }
+    let after = stat[(cp + 2u64)..stat.len()].clone()
+    let fields = after.split(" ")
+    if (fields.len() <= 19u64) {
+        return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: the instance name ${escape_ascii_str(name)} names process $pid, whose /proc record cannot be read; Recipe names its instances after its own process, so run Recipe again"))
+    }
+    let .Some(start) = parse_canon_u64(fields[19]) else {
+        return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: the instance name ${escape_ascii_str(name)} names process $pid, whose /proc record cannot be read; Recipe names its instances after its own process, so run Recipe again"))
+    }
+    if (caller.uid != 0u32) {
+        let .Ok(status) = read_file_str("/proc/$pid/status") else {
+            return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: the instance name ${escape_ascii_str(name)} names process $pid, which does not exist; Recipe names its instances after its own process, so run Recipe again"))
+        }
+        let real_uid: Option<u64> = .None
+        for line in status.lines() {
+            if (line.starts_with("Uid:")) {
+                let tail = line[4u64..line.len()].trim()
+                let toks = tail.split("\t")
+                let first = toks[0].trim()
+                if (first.contains(" ")) {
+                    let sp = first.split(" ")
+                    real_uid = parse_canon_u64(sp[0])
+                } else {
+                    real_uid = parse_canon_u64(first)
+                }
+                break
+            }
+        }
+        if (real_uid != .Some(caller.uid.to_u64())) {
+            return .Err(gfail(GUARD_NOPERM, "$GUARD_ME: the instance name ${escape_ascii_str(name)} names process $pid, which is not a process of uid ${caller.uid}; Recipe names its instances after its own process, so run Recipe again"))
+        }
+    }
+    .Ok(.Some(("$pid", "$start")))
+}
+
+priv fn find_last_substr(hay: str, needle: str) -> Option<u64> {
+    if (needle.is_empty() || needle.len() > hay.len()) {
+        return .None
+    }
+    let i = hay.len() - needle.len() + 1u64
+    while (i > 0u64) {
+        i -= 1u64
+        if (hay[i..(i + needle.len())] == needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn guard_prune(image: str) needs { std.sys.Stdio, RecipeSys , std.mem.Arena} {
+    let .Ok(text) = guard_read_allowlist(GUARD_IMAGE_ALLOWLIST) else { return }
+    let keep: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in text.lines() {
+        let t = line.trim()
+        if (!t.is_empty() && !t.starts_with("#")) {
+            if (split_once(t, "@sha256:") is .Some(pair)) {
+                if (is_hex_lower(pair.1, 64u64) && seen.insert(pair.1.clone())) {
+                    keep.push(pair.1.clone())
+                }
+            }
+        }
+    }
+    if (split_once(image, "@sha256:") is .Some(pair)) {
+        if (is_hex_lower(pair.1, 64u64) && seen.insert(pair.1.clone())) {
+            keep.push(pair.1.clone())
+        }
+    }
+    keep.sort()
+    let verb: Vec<str> = ["prune", "--keep"]
+    for h in keep {
+        verb.push(h.clone())
+    }
+    let full_args = guard_helper_args(verb.view_of())
+    let packed = pack_args(full_args.view_of())
+    let .Some(exe_cs) = cstr_of(GUARD_HELPER) else { return }
+    let meta: Vec<u64> = Vec.filled<u64>(2u64, 0u64)
+    let rc = RecipeSys.rr_exec_clean_wait_fwd(exe_cs, packed.view_of(), packed.len(), full_args.len(), 1i32, mut meta.slice_mut(0u64, 2u64))
+    if (rc != 0i32) {
+        write_stderr("$GUARD_ME: warning: cannot run $GUARD_HELPER prune: ${errno_str(rc)}; the run goes on")
+    } else if (!(meta[0] == 1u64 && meta[1] == 0u64)) {
+        write_stderr("$GUARD_ME: warning: removing cached images of replaced runtime images failed; the run goes on")
+    }
+}
+
+priv fn guard_trusted_dir(path: str, create_mode: Option<u32>) -> Result<(), GuardFail> needs { RecipeSys , std.mem.Arena} {
+    if (create_mode is .Some(mode)) {
+        if (cstr_of(path) is .Some(cs)) {
+            let rc = RecipeSys.rr_mkdir(cs, mode)
+            if (rc != 0i32 && rc != (0i32 - EEXIST)) {
+                return .Err(gos_err("cannot create $path", errno_str(rc)))
+            }
+        }
+    }
+    let .Some(st) = lstat_path(path) else {
+        return .Err(gfail(GUARD_OSERR, "$GUARD_ME: $path is not a root-owned directory closed to group and others"))
+    }
+    if (!st.is_dir() || st.uid != 0u64 || (st.perm() & 0o022u64) != 0u64) {
+        return .Err(gfail(GUARD_OSERR, "$GUARD_ME: $path is not a root-owned directory closed to group and others"))
+    }
+    .Ok(())
+}
+
+priv fn guard_stage_write(text: str) -> Result<str, GuardFail> needs { RecipeSys , std.mem.Arena} {
+    guard_trusted_dir("/run", .None)?
+    guard_trusted_dir("/run/recipe", .Some(0o755u32))?
+    guard_trusted_dir(GUARD_STAGING, .Some(0o700u32))?
+    guard_sweep_stale()
+    let rnd: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let rrc = RecipeSys.rr_random_bytes(mut rnd.slice_mut(0u64, 16u64), 16u64)
+    if (rrc != 0i32) {
+        return .Err(gos_err("no random bytes", errno_str(rrc)))
+    }
+    let dir = path_join(GUARD_STAGING, hex_encode(rnd.view_of()))
+    let .Some(dir_cs) = cstr_of(dir) else { return .Err(gos_err("invalid staging dir", "NUL byte")) }
+    let mrc = RecipeSys.rr_mkdir(dir_cs, 0o700u32)
+    if (mrc != 0i32) {
+        return .Err(gos_err("cannot create $dir", errno_str(mrc)))
+    }
+    let file = path_join(dir, "config.toml")
+    let data = std.bytes.of_str(text)
+    match write_file_mode_nofollow(file, data.view_of(), 0o600u32) {
+        .Ok(_) => .Ok(dir)
+        .Err(e) => {
+            remove_tree(dir)
+            .Err(gos_err("cannot write $file", e))
+        }
+    }
+}
+
+priv fn guard_sweep_stale() needs { RecipeSys , std.mem.Arena} {
+    let now = RecipeSys.rr_now_unix_secs()
+    if (now <= 0i64) {
+        return
+    }
+    let now_u = now.to_u64()
+    for name in listdir(GUARD_STAGING) {
+        let p = path_join(GUARD_STAGING, name)
+        if (stat_path(p) is .Some(st)) {
+            if (now_u > st.mtime && (now_u - st.mtime) > GUARD_STALE_SECS) {
+                remove_tree(p)
+            }
+        }
+    }
+}
+
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    match (try s.find(sep)) {
+        .Ok(idx) => .Some((s[0u64..idx].clone(), s[(idx + sep.len())..s.len()].clone()))
+        .Err(_) => .None
+    }
+}
+
+priv fn guard_tbl_only(map: Map<str, TomlVal>, prefix: str, allowed: [str]) -> Result<(), GuardFail> {
+    let bad: Option<str> = .None
+    map.for_each { k, _ =>
+        let found = false
+        for i in 0u64..allowed.len {
+            if (allowed[i] == k) {
+                found = true
+                break
+            }
+        }
+        if (!found && bad.is_none()) {
+            bad = .Some(k.clone())
+        }
+    }
+    if (bad is .Some(k)) {
+        let full = if (prefix.is_empty()) { escape_ascii_str(k) } else { "$prefix.${escape_ascii_str(k)}" }
+        return .Err(ginvalid("unknown key $full"))
+    }
+    .Ok(())
+}
+
+priv fn guard_tbl_key_label(prefix: str, key: str) -> str {
+    if (prefix.is_empty()) { escape_ascii_str(key) } else { "$prefix.${escape_ascii_str(key)}" }
+}
+
+priv fn guard_tbl_str(map: Map<str, TomlVal>, prefix: str, key: str) -> Result<str, GuardFail> {
+    match map.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Ok(s)
+            .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is not a string"))
+        }
+        .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is missing"))
+    }
+}
+
+priv fn guard_tbl_int(map: Map<str, TomlVal>, prefix: str, key: str, lo: i64, hi: i64) -> Result<i64, GuardFail> {
+    match map.get_view(key) {
+        .Some(v) => match v.as_int() {
+            .Some(n) if n >= lo && n <= hi => .Ok(n)
+            _ => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} must be an integer from $lo to $hi"))
+        }
+        .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is missing"))
+    }
+}
+
+priv fn guard_tbl_bool(map: Map<str, TomlVal>, prefix: str, key: str) -> Result<bool, GuardFail> {
+    match map.get_view(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => .Ok(b)
+            .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is not a boolean"))
+        }
+        .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is missing"))
+    }
+}
+
+priv fn guard_tbl_strs(map: Map<str, TomlVal>, prefix: str, key: str) -> Result<Vec<str>, GuardFail> {
+    match map.get_view(key) {
+        .Some(v) => match v.as_arr_view() {
+            .Some(arr) => {
+                let out: Vec<str> = []
+                for item in arr {
+                    match item.as_str() {
+                        .Some(s) => out.push(s)
+                        .None => return .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is not a list of strings"))
+                    }
+                }
+                .Ok(out)
+            }
+            .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is not a list of strings"))
+        }
+        .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is missing"))
+    }
+}
+
+priv fn guard_tbl_table(map: Map<str, TomlVal>, prefix: str, key: str) -> Result<view Map<str, TomlVal>, GuardFail> from { map } {
+    match map.get_view(key) {
+        .Some(v) => match v.as_table_view() {
+            .Some(t) => .Ok(t)
+            .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is not a table"))
+        }
+        .None => .Err(ginvalid("${guard_tbl_key_label(prefix, key)} is missing"))
+    }
+}
+
+priv fn guard_exact_str(map: Map<str, TomlVal>, prefix: str, key: str, want: str) -> Result<(), GuardFail> {
+    let got = guard_tbl_str(map, prefix, key)?
+    if (got != want) {
+        return .Err(ginvalid("${guard_tbl_key_label(prefix, key)} must be ${json_quote(want)}"))
+    }
+    .Ok(())
+}
+
+priv fn guard_exact_list(map: Map<str, TomlVal>, prefix: str, key: str, want: [str]) -> Result<(), GuardFail> {
+    let got = guard_tbl_strs(map, prefix, key)?
+    let same = got.len() == want.len
+    if (same) {
+        for i in 0u64..want.len {
+            if (got[i] != want[i]) {
+                same = false
+                break
+            }
+        }
+    }
+    if (!same) {
+        return .Err(ginvalid("${guard_tbl_key_label(prefix, key)} must be ${toml_str_list(want)}"))
+    }
+    .Ok(())
+}
+
+priv fn guard_allow_list(shared: bool) -> Vec<str> {
+    let out: Vec<str> = [
+        "syscall.*",
+        "filesystem.path.read",
+        "filesystem.path.write",
+        "device.console.read",
+        "device.console.write",
+        "time.clock.read",
+        "signal.virtual.deliver",
+        "credential.virtual.set",
+        "memory.virtual.manage",
+    ]
+    if (shared) {
+        out.push("network.inet.tcp.connect")
+    }
+    out
+}
+
+priv fn guard_deny_list(shared: bool) -> Vec<str> {
+    let out: Vec<str> = [
+        "device.mmio.direct",
+        "device.dma.direct",
+        "network.packet.raw",
+        "syscall.accept*",
+        "syscall.bind",
+        "syscall.listen",
+    ]
+    if (!shared) {
+        out.push("syscall.connect")
+        out.push("syscall.*msg")
+        out.push("syscall.shutdown")
+        out.push("syscall.getsockname")
+        out.push("syscall.getpeername")
+        out.push("syscall.*sockopt")
+    }
+    out
+}
+
+priv fn guard_sanitize_config(bytes: [u8], name: Option<str>, images: GuardImages) -> Result<GuardSanitized, GuardFail> needs { RecipeSys , std.mem.Arena} {
+    let text = match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(s) => s
+        .Err(_) => return .Err(ginvalid("it is not UTF-8"))
+    }
+    let doc = match toml_parse(text) {
+        .Ok(m) => m
+        .Err(e) => return .Err(ginvalid("it is not TOML: ${escape_ascii_str(e)}"))
+    }
+    guard_tbl_only(doc, "", ["schema_version", "instance", "resources", "execution", "access", "contract", "storage", "devices", "network", "audit", "failure"])?
+    let _ = guard_tbl_int(doc, "", "schema_version", 1i64, 1i64)?
+
+    let instance = guard_tbl_table(doc, "", "instance")?
+    guard_tbl_only(instance, "instance", ["id", "root", "init", "args", "environment"])?
+    let id = guard_tbl_str(instance, "instance", "id")?
+    let id_ok = !id.is_empty() && id.len() <= GUARD_MAX_NAME && !id.starts_with(".")
+    if (id_ok) {
+        for i in 0u64..id.len() {
+            let b = id.byte(i)
+            let ok = (b >= 97u8 && b <= 122u8)
+                || (b >= 65u8 && b <= 90u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 95u8 || b == 46u8 || b == 45u8
+            if (!ok) {
+                id_ok = false
+                break
+            }
+        }
+    }
+    if (!id_ok) {
+        return .Err(ginvalid("instance.id is not an instance identifier"))
+    }
+    let root = guard_tbl_str(instance, "instance", "root")?
+    guard_check_image(root)?
+    if (images is .Listed(list_path)) {
+        guard_check_allowlisted(root, list_path)?
+    }
+    guard_exact_str(instance, "instance", "init", "/inputs/recipe-worker")?
+    guard_exact_list(instance, "instance", "args", ["--__recipe-worker", "/inputs/main.rhai"])?
+    let env_list = guard_tbl_strs(instance, "instance", "environment")?
+    let seen_env: Set<str> = Set.new()
+    for entry in env_list {
+        let fits = entry.len() <= GUARD_MAX_ENV_ENTRY
+        if (fits) {
+            for i in 0u64..entry.len() {
+                let b = entry.byte(i)
+                if (b < 32u8 || b == 127u8) {
+                    fits = false
+                    break
+                }
+            }
+        }
+        let ok = false
+        if (fits) {
+            if (split_once(entry, "=") is .Some(kv)) {
+                let vn = kv.0
+                if ((vn == "PATH" || vn == "RECIPE_WORKER" || vn == "RECIPE_INVOCATION" || vn == "TMPDIR") && seen_env.insert(vn)) {
+                    ok = true
+                }
+            }
+        }
+        if (!ok) {
+            return .Err(ginvalid("instance.environment entry ${escape_ascii_str(entry)} is not one of PATH, RECIPE_WORKER, RECIPE_INVOCATION, TMPDIR once, at most $GUARD_MAX_ENV_ENTRY bytes without control characters"))
+        }
+    }
+
+    let resources = guard_tbl_table(doc, "", "resources")?
+    guard_tbl_only(resources, "resources", ["vcpus", "memory_mib"])?
+    let vcpus = guard_tbl_int(resources, "resources", "vcpus", 1i64, 16i64)?
+    let memory_mib = guard_tbl_int(resources, "resources", "memory_mib", 16i64, 1048576i64)?
+
+    let execution = guard_tbl_table(doc, "", "execution")?
+    guard_tbl_only(execution, "execution", ["profile", "backend"])?
+    guard_exact_str(execution, "execution", "profile", "balanced")?
+    let backend = guard_tbl_str(execution, "execution", "backend")?
+    let writable: Vec<str> = if (backend == "ptrace-native") {
+        ["/work", "/out"]
+    } else if (backend == "kernel") {
+        ["/work", "/out", "/tmp", "/dev/shm"]
+    } else {
+        return .Err(ginvalid("execution.backend ${escape_ascii_str(backend)} is not one Recipe uses"))
+    }
+
+    let access = guard_tbl_table(doc, "", "access")?
+    guard_tbl_only(access, "access", ["uid", "gid"])?
+    let _ = guard_tbl_int(access, "access", "uid", 1000i64, 1000i64)?
+    let _ = guard_tbl_int(access, "access", "gid", 1000i64, 1000i64)?
+
+    let network = guard_tbl_table(doc, "", "network")?
+    guard_tbl_only(network, "network", ["backend"])?
+    let net_be = guard_tbl_str(network, "network", "backend")?
+    let shared = if (net_be == "none") {
+        false
+    } else if (net_be == "shared") {
+        true
+    } else {
+        return .Err(ginvalid("network.backend must be \"none\" or \"shared\""))
+    }
+
+    let contract = guard_tbl_table(doc, "", "contract")?
+    if (shared) {
+        guard_tbl_only(contract, "contract", ["version", "catalog", "default", "allow", "deny", "filesystem", "network"])?
+    } else {
+        if (contract.contains("network")) {
+            return .Err(ginvalid("contract.network needs network.backend = \"shared\""))
+        }
+        guard_tbl_only(contract, "contract", ["version", "catalog", "default", "allow", "deny", "filesystem"])?
+    }
+    let _ = guard_tbl_int(contract, "contract", "version", 1i64, 1i64)?
+    let _ = guard_tbl_int(contract, "contract", "catalog", 1002i64, 1002i64)?
+    guard_exact_str(contract, "contract", "default", "deny")?
+    guard_exact_list(contract, "contract", "allow", guard_allow_list(shared).view_of())?
+    guard_exact_list(contract, "contract", "deny", guard_deny_list(shared).view_of())?
+
+    let fs_tbl = guard_tbl_table(contract, "contract", "filesystem")?
+    guard_tbl_only(fs_tbl, "contract.filesystem", ["default", "read", "write", "create", "deny"])?
+    guard_exact_str(fs_tbl, "contract.filesystem", "default", "deny")?
+    guard_exact_list(fs_tbl, "contract.filesystem", "read", ["/"])?
+    guard_exact_list(fs_tbl, "contract.filesystem", "write", writable.view_of())?
+    guard_exact_list(fs_tbl, "contract.filesystem", "create", writable.view_of())?
+    guard_exact_list(fs_tbl, "contract.filesystem", "deny", ["/inputs"])?
+
+    let ports: Vec<u16> = []
+    if (shared) {
+        let out_tbl = guard_tbl_table(contract, "contract", "network")?
+        guard_tbl_only(out_tbl, "contract.network", ["default", "outbound"])?
+        guard_exact_str(out_tbl, "contract.network", "default", "deny")?
+        let out_list = guard_tbl_strs(out_tbl, "contract.network", "outbound")?
+        for entry in out_list {
+            let ok_port: Option<u16> = .None
+            if (entry.starts_with("tcp:")) {
+                if (parse_canon_u64(entry[4u64..entry.len()]) is .Some(pv)) {
+                    if (pv > 0u64 && pv <= 65535u64) {
+                        let p16 = pv.to_u16()
+                        if (ports.is_empty() || p16 > ports[ports.len() - 1u64]) {
+                            ok_port = .Some(p16)
+                        }
+                    }
+                }
+            }
+            match ok_port {
+                .Some(p16) => ports.push(p16)
+                .None => return .Err(ginvalid("contract.network.outbound entry ${escape_ascii_str(entry)} is not tcp:PORT in ascending order"))
+            }
+        }
+        if (ports.is_empty() || ports.len() > 8u64) {
+            return .Err(ginvalid("contract.network.outbound must name 1 to 8 ports"))
+        }
+    }
+
+    let storage = guard_tbl_table(doc, "", "storage")?
+    guard_tbl_only(storage, "storage", ["assignments", "work_max_bytes", "work_overcommit"])?
+    guard_exact_list(storage, "storage", "assignments", [])?
+    let work_max: Option<i64> = if (storage.contains("work_max_bytes")) {
+        .Some(guard_tbl_int(storage, "storage", "work_max_bytes", 268435456i64, 1099511627776i64)?)
+    } else {
+        .None
+    }
+    let overcommit = if (storage.contains("work_overcommit")) {
+        if (!guard_tbl_bool(storage, "storage", "work_overcommit")?) {
+            return .Err(ginvalid("storage.work_overcommit must be true when present"))
+        }
+        true
+    } else {
+        false
+    }
+
+    let devices = guard_tbl_table(doc, "", "devices")?
+    guard_tbl_only(devices, "devices", ["assignments"])?
+    guard_exact_list(devices, "devices", "assignments", ["null", "random", "urandom"])?
+
+    let audit = guard_tbl_table(doc, "", "audit")?
+    guard_tbl_only(audit, "audit", ["enabled"])?
+    if (!guard_tbl_bool(audit, "audit", "enabled")?) {
+        return .Err(ginvalid("audit.enabled must be true"))
+    }
+
+    let failure = guard_tbl_table(doc, "", "failure")?
+    guard_tbl_only(failure, "failure", ["policy"])?
+    guard_exact_str(failure, "failure", "policy", "stop")?
+
+    let final_id = (name ?? id).clone()
+    let rendered = guard_render_config(GuardConfig {
+        id: final_id,
+        root: root.clone(),
+        env: env_list,
+        vcpus: vcpus,
+        memory_mib: memory_mib,
+        backend: backend,
+        writable: writable,
+        ports: ports,
+        work_max_bytes: work_max,
+    })
+    .Ok(GuardSanitized { text: rendered, root: root, overcommit: overcommit })
+}
+
+pub fn guard_check_image(reference: str) -> Result<(), GuardFail> {
+    let ok = reference.len() <= GUARD_MAX_IMAGE && !reference.starts_with("/") && !reference.contains("..")
+    if (ok) {
+        for i in 0u64..reference.len() {
+            let b = reference.byte(i)
+            let c = (b >= 97u8 && b <= 122u8)
+                || (b >= 65u8 && b <= 90u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 95u8 || b == 46u8 || b == 58u8 || b == 47u8 || b == 64u8 || b == 45u8
+            if (!c) {
+                ok = false
+                break
+            }
+        }
+    }
+    if (ok) {
+        if (split_once(reference, "@sha256:") is .Some(pair)) {
+            if (is_hex_lower(pair.1, 64u64)) {
+                if (split_once(pair.0, "/") is .Some(reg)) {
+                    if (!reg.0.is_empty() && !reg.0.contains(":")) {
+                        let parts_ok = true
+                        for p in reg.1.split("/") {
+                            if (p.is_empty()) {
+                                parts_ok = false
+                                break
+                            }
+                        }
+                        if (parts_ok) {
+                            return .Ok(())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Err(ginvalid("instance.root ${escape_ascii_str(reference)} is not REGISTRY/REPO@sha256:<64 hex>"))
+}
+
+priv fn guard_check_allowlisted(reference: str, list_path: str) -> Result<(), GuardFail> needs { RecipeSys , std.mem.Arena} {
+    let way = "an administrator installs the runtime image with `sudo recipe runtime fetch`"
+    let text = match guard_read_allowlist(list_path) {
+        .Ok(t) => t
+        .Err(reason) => return .Err(ginvalid("untrusted image allowlist ${escape_ascii_str(list_path)}: $reason; no image is allowed for this caller ($way)"))
+    }
+    for line in text.lines() {
+        let t = line.trim()
+        if (!t.is_empty() && !t.starts_with("#") && t == reference) {
+            return .Ok(())
+        }
+    }
+    .Err(ginvalid("instance.root ${escape_ascii_str(reference)} is not a runtime image root installed on this host (it is not listed in ${escape_ascii_str(list_path)}); $way"))
+}
+
+pub fn guard_read_allowlist(list_path: str) -> Result<str, str> needs { RecipeSys , std.mem.Arena} {
+    if (!list_path.starts_with("/")) {
+        return .Err("it is not an absolute path")
+    }
+    let cur = path_parent(list_path)
+    loop {
+        let .Some(st) = lstat_path(cur) else {
+            return .Err("$cur: cannot stat")
+        }
+        if (!st.is_dir() || st.uid != 0u64 || (st.perm() & 0o022u64) != 0u64) {
+            return .Err("$cur is not a root-owned directory closed to group and others")
+        }
+        if (cur == "/") {
+            break
+        }
+        cur = path_parent(cur)
+    }
+    let .Some(cs) = cstr_of(list_path) else {
+        return .Err("the path has a NUL byte")
+    }
+    let fd = RecipeSys.rr_open_ro_nofollow(cs)
+    if (fd < 0i32) {
+        return .Err("it cannot be opened (missing, or a symbolic link): ${errno_str(fd)}")
+    }
+    let st_out: Vec<u64> = Vec.filled<u64>(13u64, 0u64)
+    if (RecipeSys.rr_fstat(fd, mut st_out.slice_mut(0u64, 13u64)) != 0i32) {
+        let _ = RecipeSys.rr_close(fd)
+        return .Err("cannot stat it")
+    }
+    let mode = st_out[2]
+    let uid = st_out[4]
+    if ((mode & S_IFMT) != S_IFREG || uid != 0u64 || (mode & 0o022u64) != 0u64) {
+        let _ = RecipeSys.rr_close(fd)
+        return .Err("it is not a regular file owned by root and closed to group and others")
+    }
+    let out_code: Vec<u32> = [0u32]
+    let slot = RecipeSys.rr_read_bounded_fd_dyn(fd, GUARD_MAX_ALLOWLIST_READ, mut out_code.slice_mut(0u64, 1u64))
+    let _ = RecipeSys.rr_close(fd)
+    if (slot < 0i32) {
+        if (out_code[0] == 4u32) {
+            return .Err("it is larger than $GUARD_MAX_ALLOWLIST_READ bytes")
+        }
+        return .Err("cannot read it")
+    }
+    match take_buf_str(slot) {
+        .Some(s) => .Ok(s)
+        .None => .Err("it is not UTF-8")
+    }
+}
+
+pub fn guard_render_config(cfg: GuardConfig) -> str {
+    let shared = !cfg.ports.is_empty()
+    let out: str = "schema_version = 1\n\n[instance]\n"
+    out.push("id = ${json_quote(cfg.id)}\n")
+    out.push("root = ${json_quote(cfg.root)}\n")
+    out.push("init = \"/inputs/recipe-worker\"\n")
+    out.push("args = [\"--__recipe-worker\", \"/inputs/main.rhai\"]\n")
+    out.push("environment = ${toml_str_list(cfg.env.view_of())}\n")
+    out.push("\n[resources]\nvcpus = ${cfg.vcpus}\nmemory_mib = ${cfg.memory_mib}\n")
+    out.push("\n[execution]\nprofile = \"balanced\"\nbackend = ${json_quote(cfg.backend)}\n")
+    out.push("\n[access]\nuid = 1000\ngid = 1000\n")
+    out.push("\n[contract]\nversion = 1\ncatalog = 1002\ndefault = \"deny\"\n")
+    out.push("allow = ${toml_str_list(guard_allow_list(shared).view_of())}\n")
+    out.push("deny = ${toml_str_list(guard_deny_list(shared).view_of())}\n")
+    let wlist = toml_str_list(cfg.writable.view_of())
+    out.push("\n[contract.filesystem]\ndefault = \"deny\"\nread = [\"/\"]\nwrite = $wlist\ncreate = $wlist\ndeny = [\"/inputs\"]\n")
+    if (shared) {
+        let plist: Vec<str> = []
+        for p in cfg.ports {
+            plist.push("tcp:$p")
+        }
+        out.push("\n[contract.network]\ndefault = \"deny\"\noutbound = ${toml_str_list(plist.view_of())}\n")
+    }
+    out.push("\n[storage]\nassignments = []\n")
+    if (cfg.work_max_bytes is .Some(wb)) {
+        out.push("work_max_bytes = $wb\n")
+    }
+    out.push("\n[devices]\nassignments = [\"null\", \"random\", \"urandom\"]\n")
+    let nbe = if (shared) { "shared" } else { "none" }
+    out.push("\n[network]\nbackend = \"$nbe\"\n")
+    out.push("\n[audit]\nenabled = true\n")
+    out.push("\n[failure]\npolicy = \"stop\"\n")
+    out
+}

@@ -1,0 +1,683 @@
+/// Rhai lexer, static declaration reader, and lightweight evaluator subset
+/// covering recipes/*.rhai (const literals, #{...} maps, arrays, strings,
+/// octal/hex/decimal numbers, imports, extends, fn metadata, and host helper calls).
+///
+/// Deferred advanced Rhai features (closures with captures, custom operators,
+/// dynamic FnPtr, eval, full regex switch, deeply nested module scopes) are
+/// intentionally reported honestly rather than silently mis-evaluated.
+namespace recipe
+
+pub enum RhaiVal {
+    Unit,
+    Bool(bool),
+    Int(i64),
+    Float(str),
+    Str(str),
+    Arr(Vec<RhaiVal>),
+    MapVal(Vec<(str, RhaiVal)>),
+}
+
+pub fn RhaiVal.as_str(v: RhaiVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn RhaiVal.as_int(v: RhaiVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn RhaiVal.as_bool(v: RhaiVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn RhaiVal.map_get_view(v: RhaiVal, key: str) -> Option<view RhaiVal> from { v } {
+    match v {
+        .MapVal(entries) => {
+            for i in 0u64..entries.len() {
+                if (entries[i].0 == key) {
+                    return entries.get_view(i).map { move p => p.1 }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn rhai_val_to_json(v: RhaiVal) -> str {
+    match v {
+        .Unit => "null"
+        .Bool(b) => if (b) { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Float(f) => f.clone()
+        .Str(s) => json_quote(s)
+        .Arr(items) => {
+            let out: str = "["
+            for i in 0u64..items.len() {
+                if (i > 0u64) {
+                    out.push(",")
+                }
+                out.push(rhai_val_to_json(items[i]))
+            }
+            out.push("]")
+            out
+        }
+        .MapVal(entries) => {
+            // Sort keys deterministically like serde_json BTreeMap output.
+            let idxs: Vec<u64> = []
+            for i in 0u64..entries.len() {
+                idxs.push(i)
+            }
+            idxs.sort_by { a, b =>
+                if (entries[a].0 < entries[b].0) {
+                    .Less
+                } else if (entries[a].0 > entries[b].0) {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+            let out: str = "{"
+            for i in 0u64..idxs.len() {
+                if (i > 0u64) {
+                    out.push(",")
+                }
+                let k = entries[idxs[i]].0
+                out.push(json_quote(k))
+                out.push(":")
+                out.push(rhai_val_to_json(entries[idxs[i]].1))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+pub enum RTokKind {
+    Ident,
+    Str,
+    Int,
+    Float,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    HashBrace,
+    Comma,
+    Colon,
+    DoubleColon,
+    Semi,
+    Eq,
+    Dot,
+    Plus,
+    Minus,
+    Other,
+    Eof,
+}
+
+pub struct RTok {
+    pub kind: RTokKind,
+    pub text: str,
+    pub int_val: i64,
+    pub line: u64,
+}
+
+pub fn rhai_lex(src: str) -> Result<Vec<RTok>, str> {
+    let toks: Vec<RTok> = []
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    let n = src.len()
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 32u8 || b == 9u8 || b == 13u8) {
+            i += 1u64
+            continue
+        }
+        if (b == 10u8) {
+            line += 1u64
+            i += 1u64
+            continue
+        }
+        if (b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8) {
+            i += 2u64
+            while (i < n && src.byte(i) != 10u8) {
+                i += 1u64
+            }
+            continue
+        }
+        if (b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8) {
+            i += 2u64
+            let depth: u64 = 1u64
+            while (i < n && depth > 0u64) {
+                let c = src.byte(i)
+                if (c == 10u8) { line += 1u64 }
+                if (c == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8) {
+                    depth += 1u64
+                    i += 2u64
+                } else if (c == 42u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8) {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if (b == 35u8 && i + 1u64 < n && src.byte(i + 1u64) == 123u8) {
+            toks.push(RTok { kind: .HashBrace, text: "#{", int_val: 0i64, line: line })
+            i += 2u64
+            continue
+        }
+        if (b == 34u8) {
+            let start_line = line
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while (i < n) {
+                let c = src.byte(i)
+                i += 1u64
+                if (c == 34u8) {
+                    closed = true
+                    break
+                }
+                if (c == 10u8) { line += 1u64 }
+                if (c == 92u8 && i < n) {
+                    let e = src.byte(i)
+                    i += 1u64
+                    if (e == 34u8) { buf.push_byte(34u8) }
+                    else if (e == 92u8) { buf.push_byte(92u8) }
+                    else if (e == 110u8) { buf.push_byte(10u8) }
+                    else if (e == 114u8) { buf.push_byte(13u8) }
+                    else if (e == 116u8) { buf.push_byte(9u8) }
+                    else if (e == 48u8) { buf.push_byte(0u8) }
+                    else { buf.push_byte(e) }
+                } else {
+                    buf.push_byte(c)
+                }
+            }
+            if (!closed) {
+                return .Err("unterminated string at line $start_line")
+            }
+            let s = buf.to_str() ?? ""
+            toks.push(RTok { kind: .Str, text: s, int_val: 0i64, line: start_line })
+            continue
+        }
+        if (b == 96u8) {
+            let start_line = line
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            while (i < n) {
+                let c = src.byte(i)
+                i += 1u64
+                if (c == 96u8) { break }
+                if (c == 10u8) { line += 1u64 }
+                buf.push_byte(c)
+            }
+            let s = buf.to_str() ?? ""
+            toks.push(RTok { kind: .Str, text: s, int_val: 0i64, line: start_line })
+            continue
+        }
+        if (b == 39u8) {
+            let start_line = line
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            while (i < n) {
+                let c = src.byte(i)
+                i += 1u64
+                if (c == 39u8) { break }
+                if (c == 92u8 && i < n) {
+                    buf.push_byte(src.byte(i))
+                    i += 1u64
+                } else {
+                    buf.push_byte(c)
+                }
+            }
+            toks.push(RTok { kind: .Str, text: buf.to_str() ?? "", int_val: 0i64, line: start_line })
+            continue
+        }
+        if (b >= 48u8 && b <= 57u8) {
+            let start = i
+            let is_float = false
+            if (b == 48u8 && i + 1u64 < n && (src.byte(i + 1u64) == 111u8 || src.byte(i + 1u64) == 79u8)) {
+                i += 2u64
+                let val: i64 = 0i64
+                while (i < n && ((src.byte(i) >= 48u8 && src.byte(i) <= 55u8) || src.byte(i) == 95u8)) {
+                    let c = src.byte(i)
+                    if (c != 95u8) { val = val * 8i64 + (c - 48u8).to_i64() }
+                    i += 1u64
+                }
+                toks.push(RTok { kind: .Int, text: src[start..i].clone(), int_val: val, line: line })
+                continue
+            }
+            if (b == 48u8 && i + 1u64 < n && (src.byte(i + 1u64) == 120u8 || src.byte(i + 1u64) == 88u8)) {
+                i += 2u64
+                let val: i64 = 0i64
+                while (i < n) {
+                    let c = src.byte(i)
+                    if (c == 95u8) { i += 1u64; continue }
+                    if (c >= 48u8 && c <= 57u8) { val = val * 16i64 + (c - 48u8).to_i64(); i += 1u64 }
+                    else if (c >= 97u8 && c <= 102u8) { val = val * 16i64 + (c - 97u8 + 10u8).to_i64(); i += 1u64 }
+                    else if (c >= 65u8 && c <= 70u8) { val = val * 16i64 + (c - 65u8 + 10u8).to_i64(); i += 1u64 }
+                    else { break }
+                }
+                toks.push(RTok { kind: .Int, text: src[start..i].clone(), int_val: val, line: line })
+                continue
+            }
+            while (i < n && ((src.byte(i) >= 48u8 && src.byte(i) <= 57u8) || src.byte(i) == 95u8)) {
+                i += 1u64
+            }
+            if (i + 1u64 < n && src.byte(i) == 46u8 && src.byte(i + 1u64) >= 48u8 && src.byte(i + 1u64) <= 57u8) {
+                is_float = true
+                i += 1u64
+                while (i < n && ((src.byte(i) >= 48u8 && src.byte(i) <= 57u8) || src.byte(i) == 95u8)) {
+                    i += 1u64
+                }
+            }
+            let raw = src[start..i].clone()
+            let clean = raw.replace("_", "")
+            if (is_float) {
+                toks.push(RTok { kind: .Float, text: clean, int_val: 0i64, line: line })
+            } else {
+                let val = (try std.num.parse_i64(clean)).ok() ?? 0i64
+                toks.push(RTok { kind: .Int, text: clean, int_val: val, line: line })
+            }
+            continue
+        }
+        if (is_ident_start(b)) {
+            let start = i
+            while (i < n && is_ident_cont(src.byte(i))) {
+                i += 1u64
+            }
+            toks.push(RTok { kind: .Ident, text: src[start..i].clone(), int_val: 0i64, line: line })
+            continue
+        }
+        if (b == 58u8 && i + 1u64 < n && src.byte(i + 1u64) == 58u8) {
+            toks.push(RTok { kind: .DoubleColon, text: "::", int_val: 0i64, line: line })
+            i += 2u64
+            continue
+        }
+        if (b == 40u8) { toks.push(RTok { kind: .LParen, text: "(", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 41u8) { toks.push(RTok { kind: .RParen, text: ")", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 91u8) { toks.push(RTok { kind: .LBracket, text: "[", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 93u8) { toks.push(RTok { kind: .RBracket, text: "]", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 123u8) { toks.push(RTok { kind: .LBrace, text: "{", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 125u8) { toks.push(RTok { kind: .RBrace, text: "}", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 44u8) { toks.push(RTok { kind: .Comma, text: ",", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 58u8) { toks.push(RTok { kind: .Colon, text: ":", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 59u8) { toks.push(RTok { kind: .Semi, text: ";", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 61u8) { toks.push(RTok { kind: .Eq, text: "=", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 46u8) { toks.push(RTok { kind: .Dot, text: ".", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 43u8) { toks.push(RTok { kind: .Plus, text: "+", int_val: 0i64, line: line }); i += 1u64; continue }
+        if (b == 45u8) { toks.push(RTok { kind: .Minus, text: "-", int_val: 0i64, line: line }); i += 1u64; continue }
+        toks.push(RTok { kind: .Other, text: src[i..(i + 1u64)].clone(), int_val: 0i64, line: line })
+        i += 1u64
+    }
+    toks.push(RTok { kind: .Eof, text: "", int_val: 0i64, line: line })
+    .Ok(toks)
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+pub struct RhaiFnDef {
+    pub name: str,
+    pub arity: u64,
+}
+
+pub struct RhaiImport {
+    pub path: str,
+    pub alias: str,
+}
+
+pub struct RhaiParsed {
+    pub extends: Option<str>,
+    pub imports: Vec<RhaiImport>,
+    pub consts: Map<str, RhaiVal>,
+    pub lets: Map<str, RhaiVal>,
+    pub functions: Vec<RhaiFnDef>,
+    pub dep_names: Vec<str>,
+    pub build_dep_names: Vec<str>,
+    pub uses_run_helpers: bool,
+}
+
+priv fn is_tok_ident(t: RTok, name: str) -> bool {
+    match t.kind {
+        .Ident => t.text == name
+        _ => false
+    }
+}
+
+priv fn parse_literal(toks: [RTok], mut pos: u64) -> Result<RhaiVal, str> {
+    if (pos >= toks.len) {
+        return .Err("unexpected EOF in literal")
+    }
+    let t = toks[pos]
+    match t.kind {
+        .Str => {
+            pos += 1u64
+            .Ok(.Str(t.text.clone()))
+        }
+        .Int => {
+            pos += 1u64
+            .Ok(.Int(t.int_val))
+        }
+        .Float => {
+            pos += 1u64
+            .Ok(.Float(t.text.clone()))
+        }
+        .Minus => {
+            pos += 1u64
+            if (pos < toks.len && (toks[pos].kind is .Int)) {
+                let v = 0i64 - toks[pos].int_val
+                pos += 1u64
+                .Ok(.Int(v))
+            } else {
+                .Err("unsupported negative literal at line ${t.line}")
+            }
+        }
+        .Ident if t.text == "true" => {
+            pos += 1u64
+            .Ok(.Bool(true))
+        }
+        .Ident if t.text == "false" => {
+            pos += 1u64
+            .Ok(.Bool(false))
+        }
+        .Ident if t.text == "()" => {
+            pos += 1u64
+            .Ok(.Unit)
+        }
+        .LParen => {
+            if (pos + 1u64 < toks.len && (toks[pos + 1u64].kind is .RParen)) {
+                pos += 2u64
+                return .Ok(.Unit)
+            }
+            pos += 1u64
+            let inner = parse_literal(toks, mut pos)?
+            if (pos < toks.len && (toks[pos].kind is .RParen)) {
+                pos += 1u64
+            }
+            .Ok(inner)
+        }
+        .LBracket => {
+            pos += 1u64
+            let items: Vec<RhaiVal> = []
+            while (pos < toks.len && !(toks[pos].kind is .RBracket)) {
+                if (toks[pos].kind is .Eof) {
+                    return .Err("unterminated array at line ${t.line}")
+                }
+                items.push(parse_literal(toks, mut pos)?)
+                if (pos < toks.len && (toks[pos].kind is .Comma)) {
+                    pos += 1u64
+                } else {
+                    break
+                }
+            }
+            if (pos >= toks.len || !(toks[pos].kind is .RBracket)) {
+                return .Err("expected ']' at line ${t.line}")
+            }
+            pos += 1u64
+            .Ok(.Arr(items))
+        }
+        .HashBrace => {
+            pos += 1u64
+            let entries: Vec<(str, RhaiVal)> = []
+            while (pos < toks.len && !(toks[pos].kind is .RBrace)) {
+                if (toks[pos].kind is .Eof) {
+                    return .Err("unterminated map literal at line ${t.line}")
+                }
+                let kt = toks[pos]
+                let key = match kt.kind {
+                    .Ident => kt.text.clone()
+                    .Str => kt.text.clone()
+                    _ => return .Err("expected map key at line ${kt.line}")
+                }
+                pos += 1u64
+                if (pos >= toks.len || !(toks[pos].kind is .Colon)) {
+                    return .Err("expected ':' after map key '$key' at line ${kt.line}")
+                }
+                pos += 1u64
+                let val = parse_literal(toks, mut pos)?
+                entries.push((key, move val))
+                if (pos < toks.len && (toks[pos].kind is .Comma)) {
+                    pos += 1u64
+                } else {
+                    break
+                }
+            }
+            if (pos >= toks.len || !(toks[pos].kind is .RBrace)) {
+                return .Err("expected '}' at line ${t.line}")
+            }
+            pos += 1u64
+            .Ok(.MapVal(entries))
+        }
+        _ => .Err("non-literal expression '${t.text}' at line ${t.line}")
+    }
+}
+
+priv fn skip_balanced_block(toks: [RTok], mut pos: u64) {
+    let depth: u64 = 0u64
+    while (pos < toks.len) {
+        match toks[pos].kind {
+            .LBrace | .HashBrace => depth += 1u64
+            .RBrace => {
+                if (depth == 0u64) {
+                    return
+                }
+                depth -= 1u64
+                if (depth == 0u64) {
+                    pos += 1u64
+                    return
+                }
+            }
+            .Eof => return
+            _ => {}
+        }
+        pos += 1u64
+    }
+}
+
+priv fn skip_to_semi(toks: [RTok], mut pos: u64) {
+    let depth: u64 = 0u64
+    while (pos < toks.len) {
+        match toks[pos].kind {
+            .LParen | .LBracket | .LBrace | .HashBrace => depth += 1u64
+            .RParen | .RBracket | .RBrace => {
+                if (depth > 0u64) { depth -= 1u64 }
+            }
+            .Semi if depth == 0u64 => {
+                pos += 1u64
+                return
+            }
+            .Eof => return
+            _ => {}
+        }
+        pos += 1u64
+    }
+}
+
+priv fn is_program_helper(name: str) -> bool {
+    name == "exec" || name == "exec_checked" || name == "exec_output" || name == "shell"
+        || name == "run" || name == "run_checked" || name == "cmake" || name == "meson"
+        || name == "ninja" || name == "make" || name == "cargo" || name == "go_build"
+        || name == "configure_script" || name == "autoreconf" || name == "patch"
+        || name == "git_clone" || name == "strip_binary" || name == "patchelf"
+}
+
+pub fn rhai_parse_static(src: str) -> Result<RhaiParsed, str> {
+    let extends: Option<str> = .None
+    for line in src.lines() {
+        let t = line.trim()
+        if (t.starts_with("//! extends:")) {
+            let target = t[12u64..t.len()].trim()
+            if (!target.is_empty()) {
+                extends = .Some(target)
+            }
+        }
+    }
+    let toks = rhai_lex(src)?
+    let tv = toks.view_of()
+    let consts: Map<str, RhaiVal> = Map.new()
+    let lets: Map<str, RhaiVal> = Map.new()
+    let imports: Vec<RhaiImport> = []
+    let functions: Vec<RhaiFnDef> = []
+    let dep_names: Vec<str> = []
+    let build_dep_names: Vec<str> = []
+    let uses_run_helpers = false
+    let pos: u64 = 0u64
+    let brace_depth: u64 = 0u64
+    while (pos < tv.len) {
+        let tok = tv[pos]
+        if (tok.kind is .Eof) {
+            break
+        }
+        if (brace_depth == 0u64) {
+            if (is_tok_ident(tok, "import")) {
+                pos += 1u64
+                if (pos < tv.len && (tv[pos].kind is .Str)) {
+                    let ipath = tv[pos].text.clone()
+                    pos += 1u64
+                    let alias: str = ""
+                    if (pos < tv.len && is_tok_ident(tv[pos], "as")) {
+                        pos += 1u64
+                        if (pos < tv.len && (tv[pos].kind is .Ident)) {
+                            alias = tv[pos].text.clone()
+                            pos += 1u64
+                        }
+                    }
+                    imports.push(RhaiImport { path: ipath, alias: alias })
+                }
+                skip_to_semi(tv, mut pos)
+                continue
+            }
+            if (is_tok_ident(tok, "const") || is_tok_ident(tok, "let")) {
+                let is_const = is_tok_ident(tok, "const")
+                pos += 1u64
+                if (pos < tv.len && (tv[pos].kind is .Ident)) {
+                    let name = tv[pos].text.clone()
+                    pos += 1u64
+                    if (pos < tv.len && (tv[pos].kind is .Eq)) {
+                        pos += 1u64
+                        let want_lit = is_const && (
+                            name == "RECIPE_API" || name == "NEEDS" || name == "ABOUT"
+                            || name == "PACKAGE" || name == "SOURCES" || name == "FILES"
+                            || name == "PACKAGES" || name == "ACCOUNTS" || name == "UPSTREAM"
+                            || name == "RERUN"
+                        )
+                        if (want_lit) {
+                            let val = parse_literal(tv, mut pos)?
+                            consts.insert(name, move val)
+                            skip_to_semi(tv, mut pos)
+                            continue
+                        }
+                        if (name == "deps" || name == "build_deps") {
+                            match parse_literal(tv, mut pos) {
+                                .Ok(val) => {
+                                    if (val is .Arr(xs)) {
+                                        for item in xs {
+                                            if (item is .Str(s)) {
+                                                if (name == "deps") {
+                                                    dep_names.push(s.clone())
+                                                } else {
+                                                    build_dep_names.push(s.clone())
+                                                }
+                                            }
+                                        }
+                                    }
+                                    lets.insert(name, move val)
+                                }
+                                .Err(_) => {}
+                            }
+                            skip_to_semi(tv, mut pos)
+                            continue
+                        }
+                        if (is_const) {
+                            match parse_literal(tv, mut pos) {
+                                .Ok(val) => consts.insert(name, move val)
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                }
+                skip_to_semi(tv, mut pos)
+                continue
+            }
+            if (is_tok_ident(tok, "fn")) {
+                pos += 1u64
+                if (pos < tv.len && (tv[pos].kind is .Ident)) {
+                    let fname = tv[pos].text.clone()
+                    pos += 1u64
+                    let arity: u64 = 0u64
+                    if (pos < tv.len && (tv[pos].kind is .LParen)) {
+                        pos += 1u64
+                        let expecting = true
+                        while (pos < tv.len && !(tv[pos].kind is .RParen)) {
+                            if (tv[pos].kind is .Comma) {
+                                expecting = true
+                            } else if (expecting && (tv[pos].kind is .Ident)) {
+                                arity += 1u64
+                                expecting = false
+                            }
+                            pos += 1u64
+                        }
+                        if (pos < tv.len && (tv[pos].kind is .RParen)) {
+                            pos += 1u64
+                        }
+                    }
+                    functions.push(RhaiFnDef { name: fname, arity: arity })
+                    // Scan body for program-launching helper calls.
+                    let start = pos
+                    skip_balanced_block(tv, mut pos)
+                    for k in start..pos {
+                        if (k + 1u64 < tv.len && (tv[k].kind is .Ident) && (tv[k + 1u64].kind is .LParen)) {
+                            if (is_program_helper(tv[k].text)) {
+                                uses_run_helpers = true
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+        match tok.kind {
+            .LBrace | .HashBrace => brace_depth += 1u64
+            .RBrace => if (brace_depth > 0u64) { brace_depth -= 1u64 }
+            _ => {}
+        }
+        pos += 1u64
+    }
+    .Ok(RhaiParsed {
+        extends: extends,
+        imports: imports,
+        consts: consts,
+        lets: lets,
+        functions: functions,
+        dep_names: dep_names,
+        build_dep_names: build_dep_names,
+        uses_run_helpers: uses_run_helpers,
+    })
+}
+
+pub fn rhai_has_fn(parsed: RhaiParsed, name: str) -> bool {
+    for f in parsed.functions {
+        if (f.name == name) {
+            return true
+        }
+    }
+    false
+}

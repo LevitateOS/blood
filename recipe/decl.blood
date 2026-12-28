@@ -1,0 +1,758 @@
+/// Recipe declarations, NEEDS, approval/state digests, catalog entries,
+/// module detection, and index.json publishing/parsing.
+namespace recipe
+
+pub const SCHEMA_VERSION: u32 = 1u32
+pub const RECIPE_API_VERSION: i64 = 1i64
+pub const INDEX_FILE: str = "index.json"
+pub const SOURCE_FILE: str = "repo.toml"
+
+pub struct InputNeed {
+    pub kind: str,
+    pub optional: bool,
+}
+
+pub struct NeedsDecl {
+    pub inputs: Map<str, InputNeed>,
+    pub defines: Map<str, Option<str>>,
+    pub outputs: Map<str, str>,
+    pub network: Vec<str>,
+    pub memory_mib: u64,
+    pub storage_max_objects: u64,
+    pub storage_max_bytes: Option<u64>,
+    pub timeout_secs: u64,
+    pub network_max_bytes: u64,
+    pub runtime: str,
+    pub work_max_bytes: Option<u64>,
+}
+
+pub struct SourceEntry {
+    pub key: str,
+    pub is_git: bool,
+    pub url: str,
+    pub sha256: str,
+    pub commit: str,
+    pub tag: Option<str>,
+    pub file: Option<str>,
+    pub format: Option<str>,
+    pub strip: bool,
+    pub libc: Option<str>,
+}
+
+pub struct FileRule {
+    pub src: str,
+    pub dst: str,
+    pub mode: Option<u32>,
+    pub source_name: Option<str>,
+}
+
+pub struct Declaration {
+    pub recipe_path: str,
+    pub name: str,
+    pub version: Option<str>,
+    pub description: Option<str>,
+    pub about_json: str,
+    pub upstream_json: str,
+    pub upstream_github: Option<str>,
+    pub upstream_prefix: Option<str>,
+    pub needs: NeedsDecl,
+    pub deps: Vec<str>,
+    pub build_deps: Vec<str>,
+    pub sources: Vec<SourceEntry>,
+    pub files: Vec<FileRule>,
+    pub has_packages: bool,
+    pub pins_version: Option<str>,
+    pub pins_path: Option<str>,
+    pub rerun: bool,
+    pub has_build: bool,
+    pub has_configure: bool,
+    pub has_verify: bool,
+    pub has_latest: bool,
+    pub has_cleanup: bool,
+    pub uses_run_helpers: bool,
+    pub file_sha256: str,
+    pub source_digests: Vec<(str, str)>,
+    pub also_reads: Vec<(str, str)>,
+    pub approval: str,
+}
+
+pub fn decl_steps(d: Declaration) -> Vec<str> {
+    let steps: Vec<str> = []
+    if (!d.sources.is_empty() || d.has_packages) {
+        steps.push("download")
+    }
+    if (d.has_build) {
+        steps.push("build")
+    }
+    steps.push("install")
+    steps.push("cleanup")
+    steps
+}
+
+pub fn decl_listed_functions(d: Declaration) -> Vec<str> {
+    let out: Vec<str> = []
+    if (d.has_build) { out.push("build") }
+    if (d.has_configure) { out.push("configure") }
+    if (d.has_verify) { out.push("verify") }
+    if (d.has_latest) { out.push("latest") }
+    out
+}
+
+pub fn decl_runs_in(d: Declaration) -> str {
+    if (d.uses_run_helpers) {
+        "ginux"
+    } else {
+        "host"
+    }
+}
+
+pub fn is_source_name(name: str) -> bool {
+    if (name.is_empty()) {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        if (!ok) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_file_name(name: str) -> bool {
+    if (name.is_empty() || name.starts_with(".")) {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 46u8 || b == 95u8 || b == 43u8 || b == 45u8
+        if (!ok) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_module_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(src) = read_file_str(path) else { return false }
+    if (!src.contains("RECIPE_API") && !src.contains("NEEDS")) {
+        return true
+    }
+    let .Ok(parsed) = rhai_parse_static(src) else { return false }
+    !parsed.consts.contains("RECIPE_API") && !parsed.consts.contains("NEEDS")
+}
+
+pub fn detect_host_libc() -> str needs { RecipeSys , std.mem.Arena} {
+    if (path_exists("/lib/ld-musl-x86_64.so.1")) {
+        return "musl"
+    }
+    "glibc"
+}
+
+pub fn detect_host_os_id() -> Option<str> needs { std.sys.Fs } {
+    let .Ok(text) = read_file_str("/etc/os-release") else { return .None }
+    for line in text.lines() {
+        if (line.starts_with("ID=")) {
+            let v = line[3u64..line.len()].trim().replace("\"", "")
+            if (!v.is_empty()) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+pub fn read_declaration(recipe_path: str, search_path: Option<str>) -> Result<Declaration, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let abs_path = path_abs(recipe_path)
+    let raw_bytes = read_file_bytes(abs_path)?
+    let file_sha = sha256_hex_bytes(raw_bytes.view_of())
+    let src = (try std.text.from_utf8(raw_bytes)).map_err { move _ => "$abs_path is not UTF-8" }?
+    let parsed = rhai_parse_static(src)?
+
+    let dir = path_parent(abs_path)
+    let digests: Vec<(str, str)> = [(abs_path.clone(), file_sha.clone())]
+    let also_reads: Vec<(str, str)> = []
+
+    // Record extends base if declared.
+    if (parsed.extends is .Some(base_rel)) {
+        let base_path = resolve_related_file(dir, base_rel, search_path)
+        if (base_path is .Some(bp)) {
+            if (sha256_file(bp) is .Ok(bsha)) {
+                digests.push((bp.clone(), bsha.clone()))
+                also_reads.push((content_name_of(abs_path, bp).clone(), bsha))
+            }
+        }
+    }
+    // Record imported modules.
+    for imp in parsed.imports {
+        if (resolve_related_file(dir, imp.path, search_path) is .Some(mp)) {
+            if (sha256_file(mp) is .Ok(msha)) {
+                if (!contains_digest_path(digests.view_of(), mp)) {
+                    digests.push((mp.clone(), msha.clone()))
+                    also_reads.push((content_name_of(abs_path, mp).clone(), msha))
+                }
+            }
+        }
+    }
+
+    // Refuse API 2 old hooks.
+    for f in parsed.functions {
+        if (f.name == "acquire" || f.name == "install" || f.name == "remove"
+            || f.name == "is_acquired" || f.name == "is_built" || f.name == "is_installed") {
+            return .Err("$abs_path: old hook fn ${f.name}() is no longer supported in RECIPE_API 1")
+        }
+    }
+
+    match parsed.consts.get_view("RECIPE_API") {
+        .Some(.Int(1i64)) => {}
+        .Some(other) => return .Err("$abs_path: RECIPE_API must be 1, got ${rhai_val_to_json(other)}")
+        .None => return .Err("$abs_path: missing const RECIPE_API = 1;")
+    }
+
+    let stem = path_stem_rhai(abs_path)
+    let needs = parse_needs_decl(parsed.consts.get_view("NEEDS"))?
+
+    let pkg_name = stem.clone()
+    let pkg_ver: Option<str> = .None
+    let pkg_desc: Option<str> = .None
+    if (parsed.consts.get_view("PACKAGE") is .Some(pv)) {
+        if (pv.map_get_view("name") is .Some(.Str(n))) {
+            pkg_name = n.clone()
+        }
+        if (pv.map_get_view("version") is .Some(.Str(v))) {
+            pkg_ver = .Some(v.clone())
+        }
+        if (pv.map_get_view("description") is .Some(.Str(ds))) {
+            pkg_desc = .Some(ds.clone())
+        }
+    }
+
+    let has_packages = parsed.consts.contains("PACKAGES")
+    let pins_ver: Option<str> = .None
+    let pins_p: Option<str> = .None
+    if (has_packages) {
+        let pp = pins_path_of(abs_path)
+        if (path_exists(pp)) {
+            let pbytes = read_file_bytes(pp)?
+            let psha = sha256_hex_bytes(pbytes.view_of())
+            digests.push((pp.clone(), psha.clone()))
+            also_reads.push((content_name_of(abs_path, pp).clone(), psha))
+            let ptext = (try std.text.from_utf8(pbytes)).map_err { move _ => "$pp is not UTF-8" }?
+            let pf = pins_parse(pp, ptext)?
+            pins_ver = .Some(pf.version.clone())
+            pins_p = .Some(pp)
+            if (pkg_ver.is_none()) {
+                pkg_ver = .Some(pf.version)
+            }
+        }
+    }
+
+    let about_json = match parsed.consts.get_view("ABOUT") {
+        .Some(av) => rhai_val_to_json(av)
+        .None => "null"
+    }
+    let upstream_github: Option<str> = .None
+    let upstream_prefix: Option<str> = .None
+    let upstream_json = match parsed.consts.get_view("UPSTREAM") {
+        .Some(uv) => {
+            if (uv.map_get_view("github") is .Some(.Str(g))) {
+                upstream_github = .Some(g.clone())
+            }
+            if (uv.map_get_view("prefix") is .Some(.Str(pr))) {
+                upstream_prefix = .Some(pr.clone())
+            }
+            rhai_val_to_json(uv)
+        }
+        .None => if (rhai_has_fn(parsed, "latest")) { "{\"latest\":true}" } else { "null" }
+    }
+
+    let sources = parse_sources_decl(parsed.consts.get_view("SOURCES"))?
+    let files = parse_files_decl(parsed.consts.get_view("FILES"))?
+    let rerun = match parsed.consts.get_view("RERUN") {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
+
+    let approval = compute_approval(abs_path, file_sha, digests.view_of())
+
+    .Ok(Declaration {
+        recipe_path: abs_path,
+        name: pkg_name,
+        version: pkg_ver,
+        description: pkg_desc,
+        about_json: about_json,
+        upstream_json: upstream_json,
+        upstream_github: upstream_github,
+        upstream_prefix: upstream_prefix,
+        needs: needs,
+        deps: parsed.dep_names,
+        build_deps: parsed.build_dep_names,
+        sources: sources,
+        files: files,
+        has_packages: has_packages,
+        pins_version: pins_ver,
+        pins_path: pins_p,
+        rerun: rerun,
+        has_build: rhai_has_fn(parsed, "build"),
+        has_configure: rhai_has_fn(parsed, "configure"),
+        has_verify: rhai_has_fn(parsed, "verify"),
+        has_latest: rhai_has_fn(parsed, "latest"),
+        has_cleanup: rhai_has_fn(parsed, "cleanup"),
+        uses_run_helpers: parsed.uses_run_helpers,
+        file_sha256: file_sha,
+        source_digests: digests,
+        also_reads: also_reads,
+        approval: approval,
+    })
+}
+
+priv fn contains_digest_path(ds: [(str, str)], path: str) -> bool {
+    for i in 0u64..ds.len {
+        if (ds[i].0 == path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_related_file(dir: str, rel: str, search_path: Option<str>) -> Option<str> needs { RecipeSys , std.mem.Arena} {
+    let p1 = path_join(dir, rel)
+    if (path_is_file(p1)) {
+        return .Some(path_abs(p1))
+    }
+    if (search_path is .Some(sp)) {
+        let p2 = path_join(sp, rel)
+        if (path_is_file(p2)) {
+            return .Some(path_abs(p2))
+        }
+    }
+    .None
+}
+
+priv fn content_name_of(recipe_path: str, file_path: str) -> str {
+    let folder = path_parent(recipe_path)
+    let prefix = folder.clone()
+    if (!prefix.ends_with("/")) {
+        prefix.push("/")
+    }
+    if (file_path.starts_with(prefix)) {
+        return file_path[prefix.len()..file_path.len()].clone()
+    }
+    path_basename(file_path)
+}
+
+priv fn compute_approval(recipe_path: str, file_sha: str, digests: [(str, str)]) -> str {
+    let others: Vec<(str, str)> = []
+    for i in 0u64..digests.len {
+        if (digests[i].0 != recipe_path) {
+            others.push((content_name_of(recipe_path, digests[i].0).clone(), digests[i].1.clone()))
+        }
+    }
+    others.sort_by { a, b =>
+        if (a.0 < b.0) { .Less }
+        else if (a.0 > b.0) { .Greater }
+        else { .Equal }
+    }
+    let out: str = "[["
+    out.push(json_quote(content_name_of(recipe_path, recipe_path)))
+    out.push(",")
+    out.push(json_quote(file_sha))
+    out.push("],[")
+    for i in 0u64..others.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push("[")
+        out.push(json_quote(others[i].0))
+        out.push(",")
+        out.push(json_quote(others[i].1))
+        out.push("]")
+    }
+    out.push("]]")
+    sha256_hex_str(out)
+}
+
+pub fn decl_state_key(d: Declaration, prefix: Option<str>, host_libc: str, host_os_id: Option<str>) -> str {
+    let out: str = "[\"recipe-state-key-v1\","
+    out.push(json_quote(d.name))
+    out.push(",")
+    out.push(json_quote(d.file_sha256))
+    out.push(",")
+    out.push(json_opt_str(prefix))
+    out.push(",")
+    out.push(json_quote(host_libc))
+    out.push(",")
+    out.push(json_opt_str(host_os_id))
+    out.push(",[")
+    for i in 0u64..d.also_reads.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(json_quote(d.also_reads[i].0))
+        out.push(":")
+        out.push(json_quote(d.also_reads[i].1))
+    }
+    out.push("]]")
+    sha256_hex_str(out)
+}
+
+priv fn parse_needs_decl(val: Option<view RhaiVal>) -> Result<NeedsDecl, str> {
+    let .Some(v) = val else { return .Err("missing const NEEDS = #{ ... };") }
+    let .MapVal(entries) = v else { return .Err("NEEDS must be a map literal #{ ... }") }
+    let inputs: Map<str, InputNeed> = Map.new()
+    let defines: Map<str, Option<str>> = Map.new()
+    let outputs: Map<str, str> = Map.new()
+    let network: Vec<str> = []
+    let memory_mib: u64 = 2048u64
+    let storage_max_objects: u64 = 16384u64
+    let storage_max_bytes: Option<u64> = .None
+    let timeout_secs: u64 = 300u64
+    let network_max_bytes: u64 = 0u64
+    let runtime: str = "full"
+    let work_max_bytes: Option<u64> = .None
+
+    for pair in entries {
+        let k = pair.0
+        let ev = pair.1
+        if (k == "inputs") {
+            if (ev is .MapVal(ms)) {
+                for ip in ms {
+                    if (ip.1 is .Str(kind_s)) {
+                        let opt = kind_s.ends_with("?")
+                        let base = if (opt) { kind_s[0u64..(kind_s.len() - 1u64)].clone() } else { kind_s.clone() }
+                        inputs.insert(ip.0.clone(), InputNeed { kind: base, optional: opt })
+                    }
+                }
+            }
+        } else if (k == "defines") {
+            if (ev is .MapVal(ds)) {
+                for dp in ds {
+                    match dp.1 {
+                        .Str(s) => defines.insert(dp.0.clone(), .Some(s.clone()))
+                        _ => defines.insert(dp.0.clone(), .None)
+                    }
+                }
+            }
+        } else if (k == "outputs") {
+            if (ev is .MapVal(os)) {
+                for op in os {
+                    if (op.1 is .Str(ok)) {
+                        outputs.insert(op.0.clone(), ok.clone())
+                    }
+                }
+            }
+        } else if (k == "network") {
+            if (ev is .Arr(xs)) {
+                let seen_net: Set<str> = Set.new()
+                for item in xs {
+                    if (item is .Str(s)) {
+                        let low = to_ascii_lower(s)
+                        if (seen_net.insert(low.clone())) {
+                            network.push(low)
+                        }
+                    }
+                }
+                network.sort()
+            }
+        } else if (k == "memory_mib") {
+            if (ev is .Int(n)) { memory_mib = n.to_u64() }
+        } else if (k == "storage_max_objects") {
+            if (ev is .Int(n)) { storage_max_objects = n.to_u64() }
+        } else if (k == "storage_max_bytes") {
+            if (ev is .Int(n)) { storage_max_bytes = .Some(n.to_u64()) }
+        } else if (k == "timeout_secs") {
+            if (ev is .Int(n)) { timeout_secs = n.to_u64() }
+        } else if (k == "network_max_bytes") {
+            if (ev is .Int(n)) { network_max_bytes = n.to_u64() }
+        } else if (k == "runtime") {
+            if (ev is .Str(s)) { runtime = s.clone() }
+        } else if (k == "work_max_bytes") {
+            if (ev is .Int(n)) { work_max_bytes = .Some(n.to_u64()) }
+        }
+    }
+    .Ok(NeedsDecl {
+        inputs: inputs,
+        defines: defines,
+        outputs: outputs,
+        network: network,
+        memory_mib: memory_mib,
+        storage_max_objects: storage_max_objects,
+        storage_max_bytes: storage_max_bytes,
+        timeout_secs: timeout_secs,
+        network_max_bytes: network_max_bytes,
+        runtime: runtime,
+        work_max_bytes: work_max_bytes,
+    })
+}
+
+priv fn parse_sources_decl(val: Option<view RhaiVal>) -> Result<Vec<SourceEntry>, str> {
+    let out: Vec<SourceEntry> = []
+    let .Some(.MapVal(entries)) = val else { return .Ok(out) }
+    for pair in entries {
+        let key = pair.0.clone()
+        let sv = pair.1
+        if (sv is .MapVal(_)) {
+            let url = match sv.map_get_view("url") { .Some(.Str(s)) => s.clone(), _ => "" }
+            let sha = match sv.map_get_view("sha256") { .Some(.Str(s)) => s.clone(), _ => "" }
+            let git = match sv.map_get_view("git") { .Some(.Str(s)) => s.clone(), _ => "" }
+            let commit = match sv.map_get_view("commit") { .Some(.Str(s)) => s.clone(), _ => "" }
+            let tag: Option<str> = match sv.map_get_view("tag") { .Some(.Str(s)) => .Some(s.clone()), _ => .None }
+            let file: Option<str> = match sv.map_get_view("file") { .Some(.Str(s)) => .Some(s.clone()), _ => .None }
+            let format: Option<str> = match sv.map_get_view("format") { .Some(.Str(s)) => .Some(s.clone()), _ => .None }
+            let strip = match sv.map_get_view("strip") { .Some(.Bool(b)) => b, _ => true }
+            let libc: Option<str> = match sv.map_get_view("libc") { .Some(.Str(s)) => .Some(s.clone()), _ => .None }
+            let is_git = !git.is_empty()
+            out.push(SourceEntry {
+                key: key,
+                is_git: is_git,
+                url: if (is_git) { git } else { url },
+                sha256: sha,
+                commit: commit,
+                tag: tag,
+                file: file,
+                format: format,
+                strip: strip,
+                libc: libc,
+            })
+        }
+    }
+    .Ok(out)
+}
+
+priv fn parse_files_decl(val: Option<view RhaiVal>) -> Result<Vec<FileRule>, str> {
+    let out: Vec<FileRule> = []
+    let .Some(.Arr(items)) = val else { return .Ok(out) }
+    for item in items {
+        if (item is .Arr(cols)) {
+            if (cols.len() >= 2u64) {
+                let src = match cols[0] { .Str(s) => s.clone(), _ => "" }
+                let dst = match cols[1] { .Str(s) => s.clone(), _ => "" }
+                let mode: Option<u32> = if (cols.len() >= 3u64) {
+                    match cols[2] { .Int(m) => .Some(m.to_u32()), _ => .None }
+                } else {
+                    .None
+                }
+                if (!src.is_empty() && !dst.is_empty()) {
+                    out.push(FileRule { src: src, dst: dst, mode: mode, source_name: .None })
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn needs_to_json(n: NeedsDecl) -> str {
+    let out: str = "{\"defines\":{"
+    let first = true
+    n.defines.for_each { k, v =>
+        if (!first) { out.push(",") }
+        first = false
+        out.push(json_quote(k))
+        out.push(":")
+        out.push(json_opt_str(v))
+    }
+    out.push("},\"inputs\":{")
+    first = true
+    n.inputs.for_each { k, v =>
+        if (!first) { out.push(",") }
+        first = false
+        out.push(json_quote(k))
+        out.push(":{\"kind\":")
+        out.push(json_quote(v.kind))
+        out.push(",\"optional\":")
+        out.push(if (v.optional) { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("},\"memory_mib\":${n.memory_mib},\"network\":")
+    out.push(json_str_list(n.network.view_of()))
+    out.push(",\"network_max_bytes\":${n.network_max_bytes},\"outputs\":{")
+    first = true
+    n.outputs.for_each { k, v =>
+        if (!first) { out.push(",") }
+        first = false
+        out.push(json_quote(k))
+        out.push(":")
+        out.push(json_quote(v))
+    }
+    out.push("},")
+    if (n.runtime != "full") {
+        out.push("\"runtime\":${json_quote(n.runtime)},")
+    }
+    out.push("\"storage_max_bytes\":")
+    out.push(json_opt_u64(n.storage_max_bytes))
+    out.push(",\"storage_max_objects\":${n.storage_max_objects},\"timeout_secs\":${n.timeout_secs}")
+    if (n.work_max_bytes is .Some(wb)) {
+        out.push(",\"work_max_bytes\":$wb")
+    }
+    out.push("}")
+    out
+}
+
+pub fn json_str_list(items: [str]) -> str {
+    let out: str = "["
+    for i in 0u64..items.len {
+        if (i > 0u64) { out.push(",") }
+        out.push(json_quote(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn network_note_of(network: [str]) -> Option<str> {
+    if (network.len == 0u64) {
+        return .None
+    }
+    let ports: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0u64..network.len {
+        if (last_byte(network[i], 58u8) is .Some(pos)) {
+            let p_s = network[i][(pos + 1u64)..network[i].len()]
+            if (parse_canon_u64(p_s) is .Some(p)) {
+                if (seen.insert(p)) {
+                    ports.push(p)
+                }
+            }
+        }
+    }
+    if (ports.is_empty()) {
+        return .None
+    }
+    ports.sort()
+    let named: str = if (ports.len() == 1u64) {
+        "port ${ports[0]}"
+    } else {
+        let rest: str = ""
+        for i in 0u64..(ports.len() - 1u64) {
+            if (i > 0u64) { rest.push(", ") }
+            rest.push("${ports[i]}")
+        }
+        "ports $rest and ${ports[ports.len() - 1u64]}"
+    }
+    .Some("Programs this recipe starts can reach any address on TCP $named, not only the hosts in NEEDS.network: Ginux grants network access by port.")
+}
+
+pub fn decl_info_json(d: Declaration) -> str {
+    let steps = decl_steps(d)
+    let fns = decl_listed_functions(d)
+    let out: str = "{"
+    out.push("\"about\":${d.about_json},")
+    out.push("\"account_reason\":null,")
+    out.push("\"also_reads\":[")
+    for i in 0u64..d.also_reads.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push("{\"path\":${json_quote(d.also_reads[i].0)},\"sha256\":${json_quote(d.also_reads[i].1)}}")
+    }
+    out.push("],")
+    out.push("\"approval\":${json_quote(d.approval)},")
+    out.push("\"build_deps\":${json_str_list(d.build_deps.view_of())},")
+    out.push("\"deps\":${json_str_list(d.deps.view_of())},")
+    out.push("\"description\":${json_opt_str(d.description)},")
+    out.push("\"functions\":${json_str_list(fns.view_of())},")
+    out.push("\"name\":${json_quote(d.name)},")
+    out.push("\"needs\":${needs_to_json(d.needs)},")
+    out.push("\"network_note\":${json_opt_str(network_note_of(d.needs.network.view_of()))},")
+    out.push("\"not_runnable_override\":null,")
+    out.push("\"not_runnable_reason\":null,")
+    out.push("\"path\":${json_quote(d.recipe_path)},")
+    out.push("\"runs_here\":true,")
+    out.push("\"runs_in\":${json_quote(decl_runs_in(d))},")
+    out.push("\"schema_version\":$SCHEMA_VERSION,")
+    out.push("\"sha256\":${json_quote(d.file_sha256)},")
+    out.push("\"steps\":${json_str_list(steps.view_of())},")
+    out.push("\"upstream\":${d.upstream_json},")
+    out.push("\"version\":${json_opt_str(d.version)}")
+    out.push("}")
+    out
+}
+
+pub fn decl_list_entry_json(d: Declaration, state_s: str, installed_ver: Option<str>, keep: bool) -> str {
+    let steps = decl_steps(d)
+    let fns = decl_listed_functions(d)
+    let out: str = "{"
+    out.push("\"about\":${d.about_json},")
+    out.push("\"account_reason\":null,")
+    out.push("\"build_deps\":${json_str_list(d.build_deps.view_of())},")
+    out.push("\"deps\":${json_str_list(d.deps.view_of())},")
+    out.push("\"description\":${json_opt_str(d.description)},")
+    out.push("\"functions\":${json_str_list(fns.view_of())},")
+    out.push("\"installed_version\":${json_opt_str(installed_ver)},")
+    out.push("\"keep\":${if (keep) { "true" } else { "false" }},")
+    out.push("\"name\":${json_quote(d.name)},")
+    out.push("\"needs\":${needs_to_json(d.needs)},")
+    out.push("\"not_runnable_reason\":null,")
+    out.push("\"path\":${json_quote(d.recipe_path)},")
+    out.push("\"runs_here\":true,")
+    out.push("\"runs_in\":${json_quote(decl_runs_in(d))},")
+    out.push("\"sha256\":${json_quote(d.file_sha256)},")
+    out.push("\"state\":${json_quote(state_s)},")
+    out.push("\"steps\":${json_str_list(steps.view_of())},")
+    out.push("\"upstream\":${d.upstream_json},")
+    out.push("\"version\":${json_opt_str(d.version)}")
+    out.push("}")
+    out
+}
+
+pub fn approve_parse(text: str) -> Result<(str, str), str> {
+    let .Some(eq) = last_byte(text, 61u8) else {
+        return .Err("expected NAME=DIGEST, a recipe name and its `approval` in `recipe info NAME --json`")
+    }
+    let name = text[0u64..eq].clone()
+    let digest = text[(eq + 1u64)..text.len()].clone()
+    if (name.is_empty() || name.contains("/") || name.contains(":") || name.ends_with(".rhai")) {
+        return .Err("\"$name\" is not a recipe name: give it as `recipe info` does, without a source and without .rhai")
+    }
+    if (!is_hex_any(digest, 64u64)) {
+        return .Err("\"$digest\" is not an approval digest: 64 hexadecimal digits")
+    }
+    .Ok((name, to_ascii_lower(digest)))
+}
+
+pub fn approve_check(approvals: [(str, str)], d: Declaration) -> Result<(), str> {
+    if (approvals.len == 0u64) {
+        return .Ok(())
+    }
+    for i in 0u64..approvals.len {
+        if (approvals[i].0 == d.name && approvals[i].1 == d.approval) {
+            return .Ok(())
+        }
+    }
+    .Err("Nothing was started: not every recipe that would run is approved.\n  ${d.name} is not approved with its current digest ${d.approval} (${d.recipe_path})\nNext: read these recipes again, then give --approve NAME=DIGEST for each recipe that may run ('recipe info NAME' shows the digest).")
+}
+
+pub fn resolve_deps_topo(move root: Declaration, search_path: str) -> Result<Vec<Declaration>, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let visited: Set<str> = Set.new()
+    let visiting: Set<str> = Set.new()
+    let order: Vec<Declaration> = []
+    topo_visit(move root, search_path, mut visited, mut visiting, mut order)?
+    .Ok(order)
+}
+
+priv fn topo_visit(
+    move d: Declaration,
+    search_path: str,
+    mut visited: Set<str>,
+    mut visiting: Set<str>,
+    mut order: Vec<Declaration>,
+) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (visited.contains(d.name)) {
+        return .Ok(())
+    }
+    if (visiting.contains(d.name)) {
+        return .Err("dependency cycle involving ${d.name}")
+    }
+    let _ = visiting.insert(d.name.clone())
+    let all_deps: Vec<str> = []
+    for dep in d.deps { all_deps.push(dep.clone()) }
+    for bdep in d.build_deps { all_deps.push(bdep.clone()) }
+    for dep in all_deps {
+        let dp = path_join(search_path, "$dep.rhai")
+        if (path_is_file(dp)) {
+            let sub = read_declaration(dp, .Some(search_path.clone()))?
+            topo_visit(move sub, search_path, mut visited, mut visiting, mut order)?
+        }
+    }
+    let _ = visiting.remove(d.name)
+    let _ = visited.insert(d.name.clone())
+    order.push(move d)
+    .Ok(())
+}

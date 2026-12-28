@@ -1,0 +1,242 @@
+/// Parser for NAME.pins files beside recipes declaring PACKAGES.
+/// Format:
+///   # comment
+///   version 2026.11.16
+///   [glibc rpm]  or  [emberos glibc rpm]
+///   NAME SHA256 BYTES VAR URL LICENCE
+namespace recipe
+
+pub struct PinEntry {
+    pub name: str,
+    pub sha256: str,
+    pub bytes: u64,
+    pub has_var: bool,
+    pub url: str,
+    pub licence: Option<str>,
+}
+
+pub struct PinSection {
+    pub os_id: Option<str>,
+    pub libc: str,
+    pub format: str,
+    pub packages: Vec<PinEntry>,
+}
+
+pub struct PinsFile {
+    pub path: str,
+    pub version: str,
+    pub sections: Vec<PinSection>,
+}
+
+pub fn pins_path_of(recipe_path: str) -> str {
+    if (recipe_path.ends_with(".rhai")) {
+        let base = recipe_path[0u64..(recipe_path.len() - 5u64)].clone()
+        base.push(".pins")
+        return base
+    }
+    let out = recipe_path.clone()
+    out.push(".pins")
+    out
+}
+
+pub fn pins_read(path: str) -> Result<PinsFile, str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
+    let .Some(st) = lstat_path(path) else {
+        return .Err("cannot read $path")
+    }
+    if (st.is_symlink()) {
+        return .Err("$path must be a regular file, not a symlink")
+    }
+    let text = read_file_str(path)?
+    pins_parse(path, text)
+}
+
+pub fn pins_parse(path: str, text: str) -> Result<PinsFile, str> {
+    let fname = path_basename(path)
+    let version: Option<str> = .None
+    let sections: Vec<PinSection> = []
+    let seen_urls: Set<str> = Set.new()
+    let lines = text.lines()
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1u64
+        let line = lines[idx]
+        if (line.trim().is_empty() || line.starts_with("#")) {
+            continue
+        }
+        if (line.starts_with("version ")) {
+            if (version.is_some() || !sections.is_empty()) {
+                return .Err("$fname:$line_no: one `version` line, before the first section")
+            }
+            let val = line[8u64..line.len()].trim()
+            if (val.is_empty() || val.contains(" ") || val.contains("\t")) {
+                return .Err("$fname:$line_no: `version V` needs one word")
+            }
+            version = .Some(val)
+            continue
+        }
+        if (line.starts_with("[")) {
+            if (!line.ends_with("]")) {
+                return .Err("$fname:$line_no: a section header is [LIBC FORMAT] or [OS_ID LIBC FORMAT]")
+            }
+            let inner = line[1u64..(line.len() - 1u64)].clone()
+            let parts = inner.split(" ")
+            let os_id: Option<str> = .None
+            let libc: str = ""
+            let fmt: str = ""
+            if (parts.len() == 2u64) {
+                libc = parts[0].clone()
+                fmt = parts[1].clone()
+            } else if (parts.len() == 3u64) {
+                let oid = parts[0]
+                if (oid.is_empty() || !is_os_id(oid)) {
+                    return .Err("$fname:$line_no: OS_ID is lowercase letters, digits and '_', not \"$oid\"")
+                }
+                os_id = .Some(oid.clone())
+                libc = parts[1].clone()
+                fmt = parts[2].clone()
+            } else {
+                return .Err("$fname:$line_no: a section header is [LIBC FORMAT] or [OS_ID LIBC FORMAT]")
+            }
+            if (libc != "glibc" && libc != "musl" && libc != "any") {
+                return .Err("$fname:$line_no: LIBC is glibc, musl or any, not \"$libc\"")
+            }
+            if (fmt != "rpm" && fmt != "apk") {
+                return .Err("$fname:$line_no: FORMAT is rpm or apk, not \"$fmt\"")
+            }
+            if ((libc == "glibc" && fmt == "apk") || (libc == "musl" && fmt == "rpm")) {
+                return .Err("$fname:$line_no: glibc packages are rpm and musl packages are apk")
+            }
+            if (version.is_none()) {
+                return .Err("$fname:$line_no: the `version` line comes first")
+            }
+            for s in sections {
+                if (s.os_id == os_id && s.libc == libc) {
+                    return .Err("$fname:$line_no: a second [$inner] section")
+                }
+            }
+            sections.push(PinSection { os_id: os_id, libc: libc, format: fmt, packages: [] })
+            continue
+        }
+        if (sections.is_empty()) {
+            return .Err("$fname:$line_no: a package line before any [LIBC FORMAT]")
+        }
+        let fields = split_max(line, 32u8, 6u64)
+        if (fields.len() != 6u64) {
+            return .Err("$fname:$line_no: a package line is NAME SHA256 BYTES VAR URL LICENCE")
+        }
+        let pkg = fields[0].clone()
+        let sha = fields[1].clone()
+        let bytes_s = fields[2]
+        let var_s = fields[3]
+        let url = fields[4].clone()
+        let lic = fields[5].trim()
+        if (pkg.is_empty()) {
+            return .Err("$fname:$line_no: the package name is empty")
+        }
+        if (!is_hex_lower(sha, 64u64)) {
+            return .Err("$fname:$line_no: SHA256 is 64 lower-case hex digits")
+        }
+        let .Some(bytes) = (try std.num.parse_u64(bytes_s)).ok() else {
+            return .Err("$fname:$line_no: BYTES is a number")
+        }
+        let has_var = if (var_s == "var") {
+            true
+        } else if (var_s == "-") {
+            false
+        } else {
+            return .Err("$fname:$line_no: VAR is `var` or `-`, not \"$var_s\"")
+        }
+        if (!url.starts_with("https://") || url.ends_with("/")) {
+            return .Err("$fname:$line_no: URL is an https:// address of a file")
+        }
+        if (!seen_urls.insert(url.clone())) {
+            return .Err("$fname:$line_no: $url is pinned twice")
+        }
+        if (lic.is_empty()) {
+            return .Err("$fname:$line_no: LICENCE is empty; write -")
+        }
+        let last = sections.len() - 1u64
+        sections[last].packages.push(PinEntry {
+            name: pkg,
+            sha256: sha,
+            bytes: bytes,
+            has_var: has_var,
+            url: url,
+            licence: if (lic == "-") { .None } else { .Some(lic) },
+        })
+    }
+    let .Some(ver) = version else {
+        return .Err("$fname has no `version` line")
+    }
+    .Ok(PinsFile { path: path.clone(), version: ver, sections: sections })
+}
+
+pub fn pins_section_for(pins: PinsFile, libc: str, os_id: Option<str>) -> Option<view PinSection> from { pins } {
+    if (os_id is .Some(oid)) {
+        for i in 0u64..pins.sections.len() {
+            let s = pins.sections.get_view(i)
+            if (s is .Some(sv)) {
+                if (sv.os_id == .Some(oid.clone()) && sv.libc == libc) {
+                    return .Some(sv)
+                }
+            }
+        }
+    }
+    for i in 0u64..pins.sections.len() {
+        let s = pins.sections.get_view(i)
+        if (s is .Some(sv)) {
+            if (sv.os_id.is_none() && sv.libc == libc) {
+                return .Some(sv)
+            }
+        }
+    }
+    for i in 0u64..pins.sections.len() {
+        let s = pins.sections.get_view(i)
+        if (s is .Some(sv)) {
+            if (sv.os_id.is_none() && sv.libc == "any") {
+                return .Some(sv)
+            }
+        }
+    }
+    .None
+}
+
+pub fn pin_section_bytes(s: PinSection) -> u64 {
+    let sum: u64 = 0u64
+    for p in s.packages {
+        sum += p.bytes
+    }
+    sum
+}
+
+pub fn pin_entry_filename(p: PinEntry) -> str {
+    match last_byte(p.url, 47u8) {
+        .Some(pos) => p.url[(pos + 1u64)..p.url.len()].clone()
+        .None => p.url.clone()
+    }
+}
+
+priv fn is_os_id(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if (!ok) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_max(s: str, sep: u8, max_parts: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while (i < s.len() && out.len() + 1u64 < max_parts) {
+        if (s.byte(i) == sep) {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
