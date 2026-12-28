@@ -1,4 +1,4 @@
-# Bloodloss Tools (`LevitateOS/blood`)
+# BloodLoss Tools (`LevitateOS/blood`)
 
 Ports of 15 standalone tool packages (21 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
 
@@ -93,7 +93,7 @@ cargo xtask prebuilt publish blood ab
 
 Current `blood` family names (10 of 12 `TOOLS`): `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `update`, `mcp`, `firewall`, `agent`, and `install-split`. `release-key` is intentionally excluded (see warning above). Only `levitate-recipe` (future `blood/recipe`) and `recweb` remain unported.
 
-When a Blood port is proven ready to replace its Rust counterpart, flipping its `backend` from `Backend::Rust` to `Backend::Blood` in `distro/builder/src/recipe/tools.rs` compiles and publishes it under `tools/<rec*>` for LevitateOS, EmberOS, AcornOS (once Blood supports static musl), and Bloodloss alike, and automatically retires its `blood/<name>` entry.
+When a Blood port is proven ready to replace its Rust counterpart, flipping its `backend` from `Backend::Rust` to `Backend::Blood` in `distro/builder/src/recipe/tools.rs` compiles and publishes it under `tools/<rec*>` for LevitateOS, EmberOS, AcornOS (once Blood supports static musl), and BloodLoss alike, and automatically retires its `blood/<name>` entry.
 
 ## License
 
