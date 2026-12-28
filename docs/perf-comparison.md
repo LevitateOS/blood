@@ -258,13 +258,13 @@ All three Blood fix waves (A, B, C) and three Rust performance backports (`insta
 
 ## 7. On an Installed LevitateOS Computer (2026-12-28)
 
-Commit `57a0030` against the Rust programs of the same day, on LevitateOS with an A/B installation: Intel Core
+Commit `57a0030` (`ab status`: the fix after it) against the Rust programs of the same day, on LevitateOS with an A/B installation: Intel Core
 i5-1240P, fast cores only, as an ordinary user, with `bench/on_levitateos.py`. Medians; Rust and Blood take turns.
 Differences under 3% count as the same.
 
 | Job | Rust | Blood | Result |
 |---|---:|---:|---|
-| `ab status --json` | **28 ms** | 342–354 ms | Rust **12×**, 18 MiB against 112 MiB of memory; same output |
+| `ab status --json` | 27.6 ms | 27.2 ms | the same; 18 MiB against 29 MiB of memory; same output |
 | `init build-tiny` | **13.9 ms** | 18.3 ms | Rust **1.32×** |
 | `mcp` start and list its tools | 1.75 ms | **1.51 ms** | Blood **1.16×** |
 | `release-key` sign 64 MiB | 239 ms | **221 ms** | Blood **1.08×** (DO NOT USE) |
@@ -280,6 +280,11 @@ Differences under 3% count as the same.
 The processor has SHA instructions, which the Xeon of section 6 has not: that is why signing differs less here.
 Not measured: `fstab /` and `boot status` (they need root there), `iso` (its tools are not installed),
 `power` (it could restart the computer), and `update check` (it waits for the network).
+
+`ab status` took 342 ms and 112 MiB at `57a0030`, 12 times as long as in Rust. It built every value of both roots'
+receipts (13.6 MB each, nearly all of it file lists) for three strings per package. It now reads past what it does not
+need, as the Rust tool does; the part that skips is C (`rab_json_skip`). `ab changes`, `ab compare` and `ab copy` need the
+file lists, still build all of it, and were not measured here.
 
 Start with `--version`, 200 runs in each of two rounds, in ms:
 

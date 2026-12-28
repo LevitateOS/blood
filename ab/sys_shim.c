@@ -4,8 +4,10 @@
  * termios, inotify, mounts, and streaming subprocess I/O.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <emmintrin.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -199,6 +201,133 @@ static int rab_append(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t
     memcpy(*buf + *len, src, n);
     *len = need;
     return 0;
+}
+
+/* ---- Skipping JSON (receipt.blood) ----
+ * What is not wanted of Recipe's receipt, which is megabytes of file lists, is
+ * checked and passed over as serde's IgnoredAny does it. Each function takes an
+ * index into `p` and returns the one after what it read, 0 when malformed. */
+
+static uint64_t js_space(const uint8_t *p, uint64_t len, uint64_t i) {
+    while (i < len && (p[i] == ' ' || p[i] == '\n' || p[i] == '\t' || p[i] == '\r')) i++;
+    return i;
+}
+
+/* The first quote, backslash or control character from `i` on, or `len`;
+ * sixteen bytes at a time. */
+static uint64_t js_plain(const uint8_t *p, uint64_t len, uint64_t i) {
+    const __m128i quote = _mm_set1_epi8('"'), slash = _mm_set1_epi8('\\'), ctl = _mm_set1_epi8(31);
+    for (; i + 16 <= len; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        __m128i hit = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, quote), _mm_cmpeq_epi8(v, slash)),
+                                   _mm_cmpeq_epi8(_mm_min_epu8(v, ctl), v));
+        int bits = _mm_movemask_epi8(hit);
+        if (bits) return i + (uint64_t)__builtin_ctz((unsigned)bits);
+    }
+    while (i < len && p[i] != '"' && p[i] != '\\' && p[i] >= 32) i++;
+    return i;
+}
+
+static uint64_t js_string(const uint8_t *p, uint64_t len, uint64_t i) {
+    if (i >= len || p[i] != '"') return 0;
+    i++;
+    for (;;) {
+        i = js_plain(p, len, i);
+        if (i >= len || p[i] < 32) return 0;
+        if (p[i] == '"') return i + 1;
+        if (++i >= len) return 0;
+        uint8_t e = p[i++];
+        if (e == 'u') { /* surrogates need no partner in what is skipped */
+            if (len - i < 4) return 0;
+            for (int k = 0; k < 4; k++)
+                if (!isxdigit(p[i++])) return 0;
+        } else if (e == 0 || !strchr("\"\\/bfnrt", e)) {
+            return 0;
+        }
+    }
+}
+
+/* A member's key and colon. */
+static uint64_t js_key(const uint8_t *p, uint64_t len, uint64_t i) {
+    i = js_string(p, len, i);
+    if (!i) return 0;
+    i = js_space(p, len, i);
+    return i < len && p[i] == ':' ? i + 1 : 0;
+}
+
+static uint64_t js_digits(const uint8_t *p, uint64_t len, uint64_t i) {
+    uint64_t from = i;
+    while (i < len && p[i] >= '0' && p[i] <= '9') i++;
+    return i > from ? i : 0;
+}
+
+static uint64_t js_number(const uint8_t *p, uint64_t len, uint64_t i) {
+    if (i < len && p[i] == '-') i++;
+    i = i < len && p[i] == '0' ? i + 1 : js_digits(p, len, i);
+    if (i && i < len && p[i] == '.') i = js_digits(p, len, i + 1);
+    if (i && i < len && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        if (i < len && (p[i] == '+' || p[i] == '-')) i++;
+        i = js_digits(p, len, i);
+    }
+    return i;
+}
+
+/* Past any one value, however deeply nested: the closing bytes of what is open
+ * are kept on the heap. -1 when malformed. */
+int64_t rab_json_skip(const uint8_t *p, uint64_t len, uint64_t i) {
+    uint8_t *open = NULL;
+    uint64_t depth = 0, cap = 0;
+    int64_t end = -1;
+    for (;;) {
+        i = js_space(p, len, i);
+        if (i >= len) goto done;
+        uint8_t c = p[i];
+        if (c == '[' || c == '{') {
+            uint8_t close = c == '[' ? ']' : '}';
+            i = js_space(p, len, i + 1);
+            if (i >= len) goto done;
+            if (p[i] != close) {
+                if (rab_append(&open, &depth, &cap, &close, 1) < 0) goto done;
+                if (close == '}' && !(i = js_key(p, len, i))) goto done;
+                continue;
+            }
+            i++;
+        } else if (c == '"') {
+            i = js_string(p, len, i);
+        } else if (c == '-' || (c >= '0' && c <= '9')) {
+            i = js_number(p, len, i);
+        } else if (len - i >= 4 && (!memcmp(p + i, "null", 4) || !memcmp(p + i, "true", 4))) {
+            i += 4;
+        } else if (len - i >= 5 && !memcmp(p + i, "false", 5)) {
+            i += 5;
+        } else {
+            goto done;
+        }
+        if (!i) goto done;
+        /* A value ended: close what ends here, then go to the next one. */
+        for (;;) {
+            if (depth == 0) {
+                end = (int64_t)i;
+                goto done;
+            }
+            uint8_t close = open[depth - 1];
+            i = js_space(p, len, i);
+            if (i >= len) goto done;
+            if (p[i] == close) {
+                depth--;
+                i++;
+                continue;
+            }
+            if (p[i] != ',') goto done;
+            i++;
+            if (close == '}' && !(i = js_key(p, len, js_space(p, len, i)))) goto done;
+            break;
+        }
+    }
+done:
+    free(open);
+    return end;
 }
 
 /* ---- Basic process / time / errno ---- */
@@ -2075,28 +2204,57 @@ int32_t rab_read_all_fd_dyn(int32_t fd, uint64_t max_bytes, uint64_t *out_len) {
     *out_len = 0;
     uint8_t *buf = NULL;
     uint64_t len = 0, cap = 0;
-    uint8_t tmp[16384];
+    /* A regular file is read in one piece, the second read finding its end.
+     * What says size 0 (/proc) or grows meanwhile gets a growing buffer. */
+    uint64_t want = 16384;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        (max_bytes == 0 || (uint64_t)st.st_size <= max_bytes))
+        want = (uint64_t)st.st_size + 1;
     for (;;) {
-        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (len == cap) {
+            uint64_t ncap = cap == 0 ? want : cap * 2;
+            uint8_t *p = ncap > cap ? (uint8_t *)realloc(buf, (size_t)ncap) : NULL;
+            if (!p) {
+                free(buf);
+                return -ENOMEM;
+            }
+            buf = p;
+            cap = ncap;
+        }
+        ssize_t n = read(fd, buf + len, (size_t)(cap - len));
         if (n < 0) {
             if (errno == EINTR) continue;
+            int e = errno;
             free(buf);
-            return -errno;
+            return -e;
         }
         if (n == 0) break;
-        if (max_bytes > 0 && (len > max_bytes || (uint64_t)n > max_bytes - len)) {
+        len += (uint64_t)n;
+        if (max_bytes > 0 && len > max_bytes) {
             free(buf);
             return -EFBIG;
-        }
-        if (rab_append(&buf, &len, &cap, tmp, (size_t)n) < 0) {
-            free(buf);
-            return -ENOMEM;
         }
     }
     int32_t slot = rab_buf_alloc_take(buf, len);
     if (slot < 0) return slot;
     *out_len = len;
     return slot;
+}
+
+/* Read into `dst` until `len` bytes or the end; the number read. */
+int64_t rab_read_fill(int32_t fd, uint8_t *dst, uint64_t len) {
+    uint64_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, dst + got, (size_t)(len - got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n == 0) break;
+        got += (uint64_t)n;
+    }
+    return (int64_t)got;
 }
 
 int32_t rab_read_file_dyn(const char *path, uint64_t max_bytes, uint64_t *out_len) {

@@ -197,12 +197,17 @@ fn receipt_parse_root(text: str) -> Result<JVal, AbErr> {
     let .Some(svn) = jval_as_u64(sv) else {
         return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
     }
+    receipt_schema_check(svn)?
+    .Ok(doc)
+}
+
+fn receipt_schema_check(svn: u64) -> Result<(), AbErr> {
     if svn.to_u32() != RECEIPT_SCHEMA_VERSION {
         return .Err(err_refuse(
             "/$RECEIPT_PATH has format $svn, and this ab reads format $RECEIPT_SCHEMA_VERSION; start the root with the newer system and run the command there"
         ))
     }
-    .Ok(doc)
+    .Ok(())
 }
 
 fn is_utf8_boundary(s: str, idx: u64) -> bool {
@@ -211,32 +216,205 @@ fn is_utf8_boundary(s: str, idx: u64) -> bool {
     (s.byte(idx) & 0xC0u8) != 0x80u8
 }
 
-pub fn receipt_versions(text: Option<str>) -> Result<std.Map<str, PkgVersion>, AbErr> {
+// ---- Versions only: one pass over the text, the file lists skipped ----
+//
+// Accepts and refuses what serde does for the Rust tool (receipt::versions).
+// Each jr_ function takes a position in `bs` and returns the one after what it
+// read; `None` is malformed.
+
+/// Past any value, checked and not decoded. In C: the file lists are all but
+/// a few bytes of the receipt.
+fn jr_skip_value(bs: [u8], start: u64) -> Option<u64> needs { AbSys } {
+    let end = AbSys.rab_json_skip(bs, bs.len(), start)
+    if end < 0i64 { .None } else { .Some(end.to_u64()) }
+}
+
+/// Where a walk through an object or an array stands.
+struct JrAt {
+    pos: u64,
+    close: u8,
+    count: u64,
+    seen: u32, // the named fields met, a bit each
+}
+
+fn jr_enter(bs: [u8], start: u64) -> Option<JrAt> {
+    let i = jp_skip_ws(bs, start)
+    if i >= bs.len() { return .None }
+    let close: u8 = if bs[i] == 91u8 { 93u8 } else if bs[i] == 123u8 { 125u8 } else { return .None }
+    .Some(JrAt { pos: i + 1u64, close, count: 0u64, seen: 0u32 })
+}
+
+/// Whether another item follows; `at.pos` is then on it, else after the end.
+fn jr_more(bs: [u8], mut at: JrAt) -> Option<bool> {
+    let i = jp_skip_ws(bs, at.pos)
+    if i >= bs.len() { return .None }
+    if bs[i] == at.close {
+        at.pos = i + 1u64
+        return .Some(false)
+    }
+    if at.count > 0u64 {
+        if bs[i] != 44u8 { return .None }
+        i = jp_skip_ws(bs, i + 1u64)
+    }
+    at.pos = i
+    at.count += 1u64
+    .Some(true)
+}
+
+/// The key of the member at `at.pos`, which then is on its value.
+fn jr_key(bs: [u8], mut at: JrAt) -> Option<str> {
+    let (key, after) = jp_parse_string(bs, at.pos)?
+    let i = jp_skip_ws(bs, after)
+    if i >= bs.len() || bs[i] != 58u8 { return .None }
+    at.pos = jp_skip_ws(bs, i + 1u64)
+    .Some(key)
+}
+
+/// The next of a struct's `names` fields, which serde reads from an object
+/// (other keys ignored, a named one only once) or from an array in order. The
+/// result is its index, with `at.pos` on the value, or `names.len()` at the end.
+fn jr_field(bs: [u8], mut at: JrAt, names: [str]) -> Option<u64> needs { AbSys } {
+    loop {
+        if !jr_more(bs, mut at)? { return .Some(names.len()) }
+        let k = names.len()
+        if at.close == 93u8 {
+            k = at.count - 1u64
+            if k >= names.len() { return .None }
+        } else {
+            let key = jr_key(bs, mut at)?
+            for j in 0..names.len() {
+                if names[j] == key { k = j; break }
+            }
+            if k == names.len() {
+                at.pos = jr_skip_value(bs, at.pos)?
+                continue
+            }
+        }
+        let bit = 1u32 << k.to_u32()
+        if (at.seen & bit) != 0u32 { return .None }
+        at.seen = at.seen | bit
+        return .Some(k)
+    }
+}
+
+/// An account is only checked: a `name`, and a `group` that may be null.
+fn jr_account(bs: [u8], start: u64) -> Option<u64> needs { AbSys } {
+    let names: [str; 2] = ["name", "group"]
+    let at = jr_enter(bs, start)?
+    loop {
+        let k = jr_field(bs, mut at, names)?
+        if k == 2u64 { break }
+        if k == 1u64 && jp_match_lit(bs, at.pos, "null") {
+            at.pos += 4u64
+        } else {
+            let (_, next) = jp_parse_string(bs, at.pos)?
+            at.pos = next
+        }
+    }
+    if (at.seen & 1u32) == 0u32 { return .None }
+    .Some(at.pos)
+}
+
+fn jr_accounts(bs: [u8], start: u64) -> Option<u64> needs { AbSys } {
+    let at = jr_enter(bs, start)?
+    if at.close != 93u8 { return .None }
+    while jr_more(bs, mut at)? {
+        at.pos = jr_account(bs, at.pos)?
+    }
+    .Some(at.pos)
+}
+
+fn jr_package(bs: [u8], start: u64) -> Option<(PkgVersion, u64)> needs { AbSys } {
+    let names: [str; 5] = ["version", "recipe", "recipe_digest", "files", "accounts"]
+    let version = "".clone()
+    let recipe = "".clone()
+    let digest = "".clone()
+    let at = jr_enter(bs, start)?
+    loop {
+        let k = jr_field(bs, mut at, names)?
+        if k == 5u64 { break }
+        if k < 3u64 {
+            let (s, next) = jp_parse_string(bs, at.pos)?
+            if k == 0u64 { version = s } else if k == 1u64 { recipe = s } else { digest = s }
+            at.pos = next
+        } else if k == 3u64 {
+            at.pos = jr_skip_value(bs, at.pos)?
+        } else {
+            at.pos = jr_accounts(bs, at.pos)?
+        }
+    }
+    if (at.seen & 15u32) != 15u32 { return .None } // all but accounts
+    .Some((PkgVersion { version, digest, recipe }, at.pos))
+}
+
+/// The schema version and the packages of the whole text.
+fn jr_receipt(bs: [u8], mut out: std.Map<str, PkgVersion>) -> Option<u64> needs { AbSys } {
+    let names: [str; 2] = ["schema_version", "packages"]
+    let schema = 0u64
+    let at = jr_enter(bs, 0u64)?
+    loop {
+        let k = jr_field(bs, mut at, names)?
+        if k == 2u64 { break }
+        if k == 0u64 {
+            let next = jr_skip_value(bs, at.pos)?
+            let digits = std.text.from_utf8_slice(bs[at.pos..next]) catch { _ => return .None }
+            schema = parse_u64_strict(digits)?
+            if schema > 4294967295u64 { return .None }
+            at.pos = next
+        } else {
+            let pkgs = jr_enter(bs, at.pos)?
+            if pkgs.close != 125u8 { return .None }
+            while jr_more(bs, mut pkgs)? {
+                let name = jr_key(bs, mut pkgs)?
+                let (version, next) = jr_package(bs, pkgs.pos)?
+                std.Map.insert(mut out, name, version)
+                pkgs.pos = next
+            }
+            at.pos = pkgs.pos
+        }
+    }
+    if at.seen != 3u32 || jp_skip_ws(bs, at.pos) != bs.len() { return .None }
+    .Some(schema)
+}
+
+fn receipt_versions_of(bs: [u8]) -> Result<std.Map<str, PkgVersion>, AbErr> needs { AbSys } {
     let out: std.Map<str, PkgVersion> = std.Map.new()
-    let .Some(t) = text else { return .Ok(out) }
-    let doc = receipt_parse_root(t)?
-    let .Some(.Obj(pkgs)) = jval_get(doc, "packages") else {
+    let .Some(schema) = jr_receipt(bs, mut out) else {
         return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
     }
-    for kv in pkgs {
-        if !(kv.1 is .Obj(_)) {
-            return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
-        }
-        let ver = match jval_get(kv.1.clone(), "version") {
-            .Some(v) => match jval_as_str(v) { .Some(s) => s, .None => return .Err(err_generic("/$RECEIPT_PATH has a non-string package version")) },
-            .None => "".clone(),
-        }
-        let dig = match jval_get(kv.1.clone(), "recipe_digest") {
-            .Some(v) => match jval_as_str(v) { .Some(s) => s, .None => return .Err(err_generic("/$RECEIPT_PATH has a non-string recipe_digest")) },
-            .None => "".clone(),
-        }
-        let rec = match jval_get(kv.1.clone(), "recipe") {
-            .Some(v) => match jval_as_str(v) { .Some(s) => s, .None => return .Err(err_generic("/$RECEIPT_PATH has a non-string recipe path")) },
-            .None => "".clone(),
-        }
-        std.Map.insert(mut out, kv.0.clone(), PkgVersion { version: ver, digest: dig, recipe: rec })
-    }
+    receipt_schema_check(schema)?
     .Ok(out)
+}
+
+pub fn receipt_versions(text: Option<str>) -> Result<std.Map<str, PkgVersion>, AbErr> needs { AbSys } {
+    let .Some(t) = text else { return .Ok(std.Map.new()) }
+    let bytes = std.bytes.of_str(t)
+    receipt_versions_of(bytes.view_of())
+}
+
+fn receipt_versions_utf8(bs: [u8]) -> Option<std.Map<str, PkgVersion>> needs { AbSys } {
+    let _ = std.text.from_utf8_slice(bs) catch { _ => return .None }
+    match receipt_versions_of(bs) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+/// The versions of the receipt of the root at `root`, for `status`: `None`
+/// when there is none that can be read. The file is parsed where it was read,
+/// without a copy of it as a str.
+pub fn receipt_versions_at(root: str) -> Option<std.Map<str, PkgVersion>> needs { AbSys, std.mem.Arena } {
+    let r = match root_open(root) { .Ok(r) => r, .Err(_) => return .None }
+    let found = root_open_resolved(r.clone(), RECEIPT_PATH)
+    root_close(r)
+    let fd = match found { .Ok(.Some(fd)) => fd, _ => return .None }
+    // Read straight into a buffer of the file's size: no copy of megabytes.
+    let size: u64 = match sys_fstat(fd) { .Ok(st) if st.size <= 67108864u64 => st.size, _ => 0u64 } // 64 MiB
+    let bytes = std.Vec.zeroed_u8(size)
+    let out: Option<std.Map<str, PkgVersion>> = if AbSys.rab_read_fill(fd, mut bytes, size) == size.to_i64() {
+        receipt_versions_utf8(bytes.view_of())
+    } else {
+        .None
+    }
+    let _ = AbSys.rab_close(fd)
+    out
 }
 
 fn parse_file_record(row: Vec<JVal>, prev_path: str) -> Result<(str, Recorded), AbErr> {
