@@ -260,24 +260,24 @@ All three Blood fix waves (A, B, C) and three Rust performance backports (`insta
 
 ## 7. On an Installed LevitateOS Computer (2026-12-28)
 
-Commit `57a0030` (`ab status`: the fix after it) against the Rust programs of the same day, on LevitateOS with an A/B installation: Intel Core
-i5-1240P, fast cores only, as an ordinary user, with `bench/on_levitateos.py`. Medians; Rust and Blood take turns.
+Commit `b7913dc` against the Rust programs of the same day, on LevitateOS with an A/B installation: Intel Core
+i5-1240P, fast cores only, as an ordinary user, with `bench/on_levitateos.py`, in two rounds (signing, keys and `guest` answers in one). Medians; Rust and Blood take turns.
 Differences under 3% count as the same.
 
 | Job | Rust | Blood | Result |
 |---|---:|---:|---|
-| `ab status --json` | 27.6 ms | 27.2 ms | the same; 18 MiB against 29 MiB of memory; same output |
-| `init build-tiny` | **13.9 ms** | 18.3 ms | Rust **1.32×** |
-| `mcp` start and list its tools | 1.75 ms | **1.51 ms** | Blood **1.16×** |
-| `release-key` sign 64 MiB | 239 ms | **221 ms** | Blood **1.08×** (DO NOT USE) |
-| `release-key` verify 64 MiB | 150 ms | **141 ms** | Blood **1.07×** (DO NOT USE) |
-| `release-key` verify 1 MiB | 3.05 ms | **2.89 ms** | Blood **1.06×** (DO NOT USE) |
-| `guest`, 20,000 answers | 116 ms | **108 ms** | Blood **1.08×** |
-| `release-key` encrypt / decrypt a key | 447 / 447 ms | 440 / 438 ms | the same |
-| `firewall state` / `change --preview` / `check` | 9.7 / 10.0 / 9.6 ms | 9.7 / 9.8 / 9.7 ms | the same |
-| `agent list` | 2.0 ms | 2.0 ms | the same |
-| `agent-start --find sh` | 0.39 ms | 0.38 ms | the same |
-| `part list-disks` | 2.7 ms | 2.6 ms | the same |
+| `ab status --json` | 27.3 ms | 27.3 ms | the same; 18 MiB against 29 MiB of memory (at `57a0030`); same output |
+| `init build-tiny` | **13.6 ms** | 18.3 ms | Rust **1.35×** |
+| `mcp` start and list its tools | 2.26 ms | **1.87 ms** | Blood **1.21×** |
+| `release-key` sign 64 MiB | 237 ms | **221 ms** | Blood **1.07×** (DO NOT USE) |
+| `release-key` verify 64 MiB | 149 ms | **140 ms** | Blood **1.06×** (DO NOT USE) |
+| `release-key` verify 1 MiB | 3.00 ms | 2.93 ms | the same (DO NOT USE) |
+| `guest`, 20,000 answers | 119 ms | **109 ms** | Blood **1.09×** |
+| `release-key` encrypt / decrypt a key | 449 / 446 ms | 441 / 439 ms | the same |
+| `firewall state` / `change --preview` / `check` | 9.6 / 10.0 / 9.6 ms | 9.5 / **9.5** / 9.5 ms | the same, but for the preview: Blood **1.05×** |
+| `agent list` | 2.00 ms | 1.97 ms | the same (second round; the first was unquiet) |
+| `agent-start --find sh` | 0.38 ms | 0.37 ms | the same |
+| `part list-disks` | 2.8 ms | 2.8 ms | the same |
 
 The processor has SHA instructions, which the Xeon of section 6 has not: that is why signing differs less here.
 Not measured: `fstab /` and `boot status` (they need root there), `iso` (its tools are not installed),
@@ -292,31 +292,57 @@ Start with `--version`, 200 runs in each of two rounds, in ms:
 
 | Program | Rust | Blood | Blood faster by |
 |---|---:|---:|---:|
-| `guest` | 0.347 | 0.312 | 1.10× / 1.13× |
-| `levitate-release-key` | 0.383 | 0.298 | 1.24× / 1.34× |
-| `fstab` | 0.415 | 0.330 | 1.22× / 1.30× |
-| `iso` | 0.436 | 0.339 | 1.26× / 1.32× |
-| `agent` | 0.390 | 0.345 | 1.13× / 1.13× |
-| `agent-launcher` | 0.383 | 0.350 | 1.05× / 1.14× |
-| `agent-start` | 0.347 | 0.312 | 1.10× / 1.12× |
-| `agent-check` | 0.417 | 0.396 | 1.10× / 1.02× |
-| `firewall` | 0.459 | 0.339 | 1.38× / 1.33× |
-| `init` | 0.484 | 0.368 | 1.32× / 1.31× |
-| `part` | 0.462 | 0.331 | 1.39× / 1.41× |
-| `boot` | 0.404 | 0.318 | 1.28× / 1.26× |
-| `init-boot` | 0.287 | 0.289 | 0.99× / 1.00× |
-| `strap` | 0.413 | 0.316 | 1.35× / 1.27× |
-| `chroot` | 0.360 | 0.311 | 1.15× / 1.17× |
-| `setup` | 0.488 | 0.355 | 1.37× / 1.38× |
-| `ab` | 0.575 | 0.400 | 1.37× / 1.52× |
-| `mcp` | 0.545 | 0.406 | 1.39× / 1.30× |
-| `install-split` | 0.395 | 0.310 | 1.26× / 1.29× |
-| `update` | 0.538 | 0.377 | 1.47× / 1.39× |
-| `power` | 0.455 | 0.428 | 1.07× / 1.04× |
+| `guest` | 0.347 | 0.309 | 1.11× / 1.13× |
+| `levitate-release-key` | 0.402 | 0.325 | 1.23× / 1.25× |
+| `fstab` | 0.436 | 0.344 | 1.25× / 1.29× |
+| `iso` | 0.522 | 0.422 | 1.22× / 1.26× |
+| `agent` | 0.395 | 0.352 | 1.13× / 1.12× |
+| `agent-launcher` | 0.400 | 0.354 | 1.11× / 1.15× |
+| `agent-start` | 0.387 | 0.346 | 1.13× / 1.10× |
+| `agent-check` | 0.359 | 0.319 | 1.16× / 1.09× |
+| `firewall` | 0.485 | 0.372 | 1.32× / 1.29× |
+| `init` | 0.465 | 0.359 | 1.30× / 1.29× |
+| `part` | 0.453 | 0.316 | 1.45× / 1.43× |
+| `boot` | 0.413 | 0.317 | 1.32× / 1.29× |
+| `init-boot` | 0.291 | 0.299 | 0.99× / 0.95× |
+| `strap` | 0.413 | 0.322 | 1.30× / 1.26× |
+| `chroot` | 0.351 | 0.312 | 1.13× / 1.12× |
+| `setup` | 0.477 | 0.353 | 1.31× / 1.40× |
+| `ab` | 0.607 | 0.425 | 1.41× / 1.44× |
+| `mcp` | 0.538 | 0.397 | 1.30× / 1.44× |
+| `install-split` | 0.386 | 0.301 | 1.23× / 1.33× |
+| `update` | 0.497 | 0.351 | 1.45× / 1.39× |
+| `power` | 0.359 | 0.310 | 1.16× / 1.16× |
+
+Sizes at `b7913dc`, stripped, in KiB:
+
+| Program | Rust | Blood | Blood against Rust |
+|---|---:|---:|---:|
+| `update` | 4,546 | 1,527 | -66% |
+| `install-split` | 788 | 415 | -47% |
+| `strap` | 898 | 483 | -46% |
+| `ab` | 4,400 | 2,459 | -44% |
+| `setup` | 1,572 | 931 | -41% |
+| `part` | 1,667 | 999 | -40% |
+| `boot` | 946 | 583 | -38% |
+| `init` | 2,188 | 1,359 | -38% |
+| `firewall` | 2,057 | 1,371 | -33% |
+| `mcp` | 5,225 | 3,875 | -26% |
+| `levitate-release-key` | 1,038 | 779 | -25% |
+| `power` | 348 | 267 | -23% |
+| `fstab` | 832 | 731 | -12% |
+| `iso` | 922 | 843 | -9% |
+| `chroot` | 410 | 375 | -9% |
+| `init-boot` | 542 | 547 | +1% |
+| `agent-launcher` | 1,314 | 1,395 | +6% |
+| `agent-start` | 430 | 463 | +8% |
+| `agent-check` | 630 | 739 | +17% |
+| `agent` | 761 | 983 | +29% |
+| `guest` | 431 | 759 | +76% |
 
 ### `recipe`, `login` and `web` on the same computer (2026-12-28)
 
-Commit `6fdef11` against the Rust programs of the same day (`recipe` 0.5.1, `reclogin` 0.5.0, `recweb` 0.6.0), with
+`web` at commit `b7913dc`, `recipe` and `login` at `6fdef11` (they have not changed since), against the Rust programs of the same day (`recipe` 0.5.1, `reclogin` 0.5.0, `recweb` 0.6.0), with
 `bench/on_levitateos_software.py`. `recipe` and `recweb` are workspace release builds; the three `reclogin` programs are the
 published build `login-screen-b77a22bfea21c698`. Medians; Rust and Blood take turns. Differences under 3% count as the same.
 
@@ -328,18 +354,18 @@ published build `login-screen-b77a22bfea21c698`. Medians; Rust and Blood take tu
 | `recipe hash`, 64 MiB | **147 ms** | 172 ms | Rust **1.17×** |
 | `login-page check` | **3.0 ms** | 4.6 ms | Rust **1.55×** |
 | `login-page preview`, 1920x1080 | **136 ms** | 349 ms | Rust **2.6×**, and it draws the page in more detail |
-| `web` `/installed` | 1.42 s | **0.78 s** | Blood **1.8×** |
-| `web` `/browse` | 1.42 s | **0.71 s** | Blood **2.0×** |
-| `web` `/storage` | 1.10 s | **0.64 s** | Blood **1.7×** |
-| `web` `/roots` | 52 ms | **27 ms** | Blood **1.9×** |
-| `web` `/logs` | 46 ms | **18 ms** | Blood **2.5×** (2.1× to 3.5×) |
-| `web` `/services` | 0.66 s | **0.58 s** | Blood **1.1×** |
-| `web` `/network` | 1.07 s | **1.02 s** | Blood **1.05×** |
+| `web` `/installed` | 1.43 s | **0.78 s** | Blood **1.8×** |
+| `web` `/browse` | 1.43 s | **0.71 s** | Blood **2.0×** |
+| `web` `/storage` | 1.09 s | **0.64 s** | Blood **1.7×** |
+| `web` `/roots` | 51 ms | **27 ms** | Blood **1.9×** |
+| `web` `/logs` | 53 ms | **18 ms** | Blood **3.0×** (2.4× to 3.4×) |
+| `web` `/services` | 0.65 s | **0.58 s** | Blood **1.1×** |
+| `web` `/network` | 1.09 s | **1.00 s** | Blood **1.08×** |
 | `web` `/sources` | 0.57 s | 0.58 s | the same |
-| `web` `/firewall` | **0.25 ms** | 0.65 ms | Rust **2.6×** |
+| `web` `/firewall` | **0.23 ms** | 0.64 ms | Rust **2.7×** |
 
 Every `web` page had the same length in both. They ran with `--dev`, with the computer's own `recipe` 0.4.1, so signing in
-and TLS are not in it. Memory of `web` after the heavy pages: 14.9 MiB in Rust, 15.1 in Blood.
+and TLS are not in it. Memory of `web` after the heavy pages: 15.1 MiB in Rust, 15.3 in Blood.
 
 | Program | Size, Rust | Size, Blood | Start, Rust | Start, Blood |
 |---|---:|---:|---:|---:|
@@ -348,7 +374,7 @@ and TLS are not in it. Memory of `web` after the heavy pages: 14.9 MiB in Rust, 
 | `logind` | 2,670 KiB | 587 KiB | 0.78 ms | 0.58 ms |
 | `login-greeter` | 6,686 KiB | 939 KiB | 1.25 ms | 0.51 ms |
 | `login-page` | 6,646 KiB | 1,087 KiB | 0.63 ms | 0.49 ms |
-| `web` | 5,513 KiB | 3,231 KiB | 0.50 ms | 0.37 ms |
+| `web` | 5,513 KiB | 3,391 KiB | 0.63 ms | 0.46 ms |
 
 The size of `recipe` does not compare yet: the Blood one does not run a recipe's own steps (see `recipe/README.md`). The
 login programs draw with the system's Cairo and Pango in Blood; in Rust the drawing is inside the program.
