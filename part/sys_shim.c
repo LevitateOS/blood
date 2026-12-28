@@ -201,6 +201,74 @@ int32_t rp_isatty_stdin(void) {
     return isatty(STDIN_FILENO) ? 1 : 0;
 }
 
+static uint8_t *g_stdin_buf = NULL;
+static uint64_t g_stdin_len = 0;
+
+/*
+ * Read all bytes from STDIN_FILENO into a dynamically grown heap buffer.
+ * Returns >= 0 total byte count on success, or -1 on error (errno set).
+ */
+int64_t rp_read_stdin_all(void) {
+    free(g_stdin_buf);
+    g_stdin_buf = NULL;
+    g_stdin_len = 0;
+    uint64_t cap = 4096;
+    uint8_t *buf = (uint8_t *)malloc((size_t)cap);
+    if (!buf) {
+        errno = ENOMEM;
+        return -1;
+    }
+    uint64_t len = 0;
+    for (;;) {
+        if (len == cap) {
+            if (cap > UINT64_MAX / 2) {
+                free(buf);
+                errno = ENOMEM;
+                return -1;
+            }
+            uint64_t ncap = cap * 2;
+            uint8_t *nb = (uint8_t *)realloc(buf, (size_t)ncap);
+            if (!nb) {
+                free(buf);
+                errno = ENOMEM;
+                return -1;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        ssize_t n = read(STDIN_FILENO, buf + len, (size_t)(cap - len));
+        if (n > 0) {
+            len += (uint64_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            int saved = errno;
+            free(buf);
+            errno = saved;
+            return -1;
+        }
+    }
+    g_stdin_buf = buf;
+    g_stdin_len = len;
+    return (int64_t)len;
+}
+
+int64_t rp_stdin_copy_slice(uint64_t off, uint8_t *dst, uint64_t cap) {
+    if (!g_stdin_buf || off >= g_stdin_len || cap == 0) return 0;
+    uint64_t rem = g_stdin_len - off;
+    uint64_t n = rem < cap ? rem : cap;
+    memcpy(dst, g_stdin_buf + off, (size_t)n);
+    return (int64_t)n;
+}
+
+void rp_stdin_free(void) {
+    free(g_stdin_buf);
+    g_stdin_buf = NULL;
+    g_stdin_len = 0;
+}
+
 int32_t rp_random_bytes(uint8_t *buf, uint64_t len) {
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -errno;
@@ -555,6 +623,48 @@ int32_t rp_cmd_stdout_len(int32_t handle) {
 int32_t rp_cmd_stderr_len(int32_t handle) {
     if (handle < 0 || handle >= RP_MAX_PROCS || !g_procs[handle].active) return -1;
     return (int32_t)g_procs[handle].err_len;
+}
+
+uint64_t rp_cmd_out_len_u64(int32_t handle, int32_t which) {
+    if (handle < 0 || handle >= RP_MAX_PROCS || !g_procs[handle].active) return 0;
+    RpProc *p = &g_procs[handle];
+    return which == 0 ? p->out_len : p->err_len;
+}
+
+int64_t rp_cmd_copy_slice(int32_t handle, int32_t which, uint64_t off, uint8_t *dst, uint64_t cap) {
+    if (handle < 0 || handle >= RP_MAX_PROCS || !g_procs[handle].active) return -1;
+    RpProc *p = &g_procs[handle];
+    const uint8_t *src = which == 0 ? p->out_buf : p->err_buf;
+    uint64_t total = which == 0 ? p->out_len : p->err_len;
+    if (!src || off >= total || cap == 0) return 0;
+    uint64_t rem = total - off;
+    uint64_t n = rem < cap ? rem : cap;
+    memcpy(dst, src + off, (size_t)n);
+    return (int64_t)n;
+}
+
+/* Wait until a subprocess finishes and all pipes drain, without freeing its buffers. */
+int32_t rp_cmd_wait(int32_t handle) {
+    if (handle < 0 || handle >= RP_MAX_PROCS || !g_procs[handle].active) return -1;
+    RpProc *p = &g_procs[handle];
+    while (p->in_w >= 0 || p->out_r >= 0 || p->err_r >= 0 || !p->exited) {
+        pump_proc(p);
+        if (p->in_w < 0 && p->out_r < 0 && p->err_r < 0 && p->exited) break;
+        struct pollfd pfds[3];
+        nfds_t nfds = 0;
+        if (p->in_w >= 0) { pfds[nfds].fd = p->in_w; pfds[nfds].events = POLLOUT; pfds[nfds].revents = 0; nfds++; }
+        if (p->out_r >= 0) { pfds[nfds].fd = p->out_r; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+        if (p->err_r >= 0) { pfds[nfds].fd = p->err_r; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+        if (nfds == 0) {
+            if (!p->exited) {
+                pid_t r = waitpid(p->pid, &p->status, 0);
+                if (r == p->pid || r < 0) p->exited = 1;
+            }
+            break;
+        }
+        poll(pfds, nfds, 20);
+    }
+    return 0;
 }
 
 int32_t rp_cmd_copy_out(int32_t handle, uint8_t *out_buf, uint64_t out_cap, uint8_t *err_buf, uint64_t err_cap,

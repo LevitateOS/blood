@@ -5,6 +5,7 @@
  * stdlib does not expose directly.
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -24,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -99,6 +101,21 @@ int32_t ra_lock_fd(int32_t fd) {
     fl.l_type = F_WRLCK;
     fl.l_whence = SEEK_SET;
     return fcntl(fd, F_SETLKW, &fl);
+}
+int32_t ra_ftruncate_zero_seek(int32_t fd) {
+    if (lseek(fd, 0, SEEK_SET) < 0) return -1;
+    return ftruncate(fd, 0);
+}
+int32_t ra_fstat_is_file(int32_t fd) {
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -1;
+    return S_ISREG(st.st_mode) ? 1 : 0;
+}
+int32_t ra_flock_ex_nb(int32_t fd) {
+    return flock(fd, LOCK_EX | LOCK_NB);
+}
+void ra_pause_forever(void) {
+    for (;;) pause();
 }
 int32_t ra_trylock_fd(int32_t fd) {
     struct flock fl;
@@ -193,18 +210,49 @@ int32_t ra_getgroups_has(uint32_t target_gid) {
     return yes;
 }
 
-int32_t ra_getgrouplist_pack(const char *name, uint32_t primary_gid, uint32_t *out, int32_t cap) {
-    int ngroups = cap;
-    gid_t *tmp = malloc((size_t)cap * sizeof(gid_t));
-    if (!tmp) return -1;
-    int rc = getgrouplist(name, (gid_t)primary_gid, tmp, &ngroups);
-    if (rc < 0) {
+int32_t ra_getgrouplist_dyn(const char *name, uint32_t primary_gid, uint64_t *out_handle, uint64_t *out_count) {
+    *out_handle = 0;
+    *out_count = 0;
+    int cap = 64;
+    for (;;) {
+        gid_t *tmp = malloc((size_t)cap * sizeof(gid_t));
+        if (!tmp) return -1;
+        int ngroups = cap;
+        int rc = getgrouplist(name, (gid_t)primary_gid, tmp, &ngroups);
+        if (rc >= 0) {
+            uint32_t *u32 = NULL;
+            if (ngroups > 0) {
+                u32 = malloc((size_t)ngroups * sizeof(uint32_t));
+                if (!u32) { free(tmp); return -1; }
+                for (int i = 0; i < ngroups; i++) u32[i] = (uint32_t)tmp[i];
+            }
+            free(tmp);
+            *out_count = (uint64_t)ngroups;
+            *out_handle = (uint64_t)(uintptr_t)u32;
+            return ngroups;
+        }
         free(tmp);
-        return -1;
+        if (ngroups <= cap) {
+            if (cap >= 65536) return -1;
+            cap *= 2;
+        } else {
+            cap = ngroups;
+        }
     }
-    for (int i = 0; i < ngroups; i++) out[i] = (uint32_t)tmp[i];
-    free(tmp);
-    return ngroups;
+}
+
+void ra_buf_copy_free(uint64_t handle, uint8_t *dst, uint64_t len) {
+    if (handle == 0) return;
+    void *src = (void *)(uintptr_t)handle;
+    if (dst && len > 0) memcpy(dst, src, (size_t)len);
+    free(src);
+}
+
+void ra_u32_copy_free(uint64_t handle, uint32_t *dst, uint64_t count) {
+    if (handle == 0) return;
+    void *src = (void *)(uintptr_t)handle;
+    if (dst && count > 0) memcpy(dst, src, (size_t)count * sizeof(uint32_t));
+    free(src);
 }
 
 int32_t ra_setgroups(const uint32_t *gids, size_t n) {
@@ -253,18 +301,27 @@ uint64_t ra_now_secs(void) {
     return (uint64_t)ts.tv_sec;
 }
 
-/* Pack current environ as NUL-separated bytes into buf. Returns needed bytes (or -1). */
-int64_t ra_environ_pack(uint8_t *buf, size_t cap) {
+/* Dynamically pack current environ as NUL-separated bytes. */
+int32_t ra_environ_pack_dyn(uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0;
+    *out_len = 0;
     if (!environ) return 0;
     size_t pos = 0;
     for (char **e = environ; *e; e++) {
-        size_t len = strlen(*e) + 1;
-        if (pos + len <= cap) {
-            memcpy(buf + pos, *e, len);
-        }
-        pos += len;
+        pos += strlen(*e) + 1;
     }
-    return (int64_t)pos;
+    if (pos == 0) return 0;
+    uint8_t *buf = malloc(pos);
+    if (!buf) return -1;
+    size_t off = 0;
+    for (char **e = environ; *e; e++) {
+        size_t len = strlen(*e) + 1;
+        memcpy(buf + off, *e, len);
+        off += len;
+    }
+    *out_len = (uint64_t)off;
+    *out_handle = (uint64_t)(uintptr_t)buf;
+    return 0;
 }
 
 /* -------------------- sockets & SCM_RIGHTS -------------------- */
@@ -322,6 +379,7 @@ int32_t ra_unix_dgram_syslog(void) {
 }
 
 int32_t ra_shutdown_rd(int32_t fd) { return shutdown(fd, SHUT_RD); }
+int32_t ra_shutdown_wr(int32_t fd) { return shutdown(fd, SHUT_WR); }
 
 int32_t ra_set_timeout_ms(int32_t fd, int32_t which_send, uint64_t ms) {
     struct timeval tv;
@@ -489,14 +547,16 @@ int32_t ra_openpty(uint16_t rows, uint16_t cols, int32_t *out_master, int32_t *o
     return 0;
 }
 
-int32_t ra_tty_take_raw(int32_t fd, uint8_t *saved_termios_64) {
+int32_t ra_tty_take_raw(int32_t fd, uint8_t *saved_termios_64, int32_t preserve_oflag) {
     int front = tcgetpgrp(fd);
     if (front >= 0 && front != getpgrp()) return 1; /* background */
     struct termios t;
     memset(&t, 0, sizeof(t));
     if (tcgetattr(fd, &t) != 0) return -1;
     memcpy(saved_termios_64, &t, sizeof(t));
+    tcflag_t old_oflag = t.c_oflag;
     cfmakeraw(&t);
+    if (preserve_oflag) t.c_oflag = old_oflag;
     return tcsetattr(fd, TCSADRAIN, &t);
 }
 
@@ -645,6 +705,15 @@ int32_t ra_execve_packed(
     return -1;
 }
 
+static int32_t move_fd_away_if_low(int32_t fd, int32_t target) {
+    if (fd >= 0 && fd < 3 && fd != target) {
+        int nf = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (nf < 0) _exit(126);
+        return nf;
+    }
+    return fd;
+}
+
 /* Spawn child with explicit std fds, optional inherited extra fd (kept open across exec),
  * optional unblocked signal mask, optional PDEATHSIG to parent, optional alarm & uid/gid drop. */
 int32_t ra_spawn_packed(
@@ -668,10 +737,30 @@ int32_t ra_spawn_packed(
         if (cwd && cwd[0]) {
             if (chdir(cwd) < 0) _exit(126);
         }
-        if (stdin_fd >= 0 && stdin_fd != 0) dup2(stdin_fd, 0);
-        if (stdout_fd >= 0 && stdout_fd != 1) dup2(stdout_fd, 1);
-        if (stderr_fd >= 0 && stderr_fd != 2) dup2(stderr_fd, 2);
-        if (keep_fd >= 0) fcntl(keep_fd, F_SETFD, 0);
+        int s0 = move_fd_away_if_low(stdin_fd, 0);
+        int s1 = move_fd_away_if_low(stdout_fd, 1);
+        int s2 = move_fd_away_if_low(stderr_fd, 2);
+        if (s0 >= 0 && s0 != stdin_fd) { if (stdout_fd == stdin_fd) s1 = s0; if (stderr_fd == stdin_fd) s2 = s0; }
+        if (s1 >= 0 && s1 != stdout_fd) { if (stderr_fd == stdout_fd) s2 = s1; }
+        int kfd = keep_fd;
+        if (kfd >= 0 && kfd < 3) {
+            int nk = fcntl(kfd, F_DUPFD_CLOEXEC, 3);
+            if (nk < 0) _exit(126);
+            kfd = nk;
+        }
+        if (s0 >= 0) {
+            if (s0 != 0) { if (dup2(s0, 0) < 0) _exit(126); }
+            else fcntl(0, F_SETFD, 0);
+        }
+        if (s1 >= 0) {
+            if (s1 != 1) { if (dup2(s1, 1) < 0) _exit(126); }
+            else fcntl(1, F_SETFD, 0);
+        }
+        if (s2 >= 0) {
+            if (s2 != 2) { if (dup2(s2, 2) < 0) _exit(126); }
+            else fcntl(2, F_SETFD, 0);
+        }
+        if (kfd >= 0) fcntl(kfd, F_SETFD, 0);
         if (reset_sigmask) {
             sigset_t empty;
             sigemptyset(&empty);
@@ -768,6 +857,41 @@ static struct sock_filter ra_bpf(uint16_t code, uint8_t jt, uint8_t jf, uint32_t
     return f;
 }
 
+static size_t ra_append_ways_out(struct sock_filter *filter, size_t i) {
+    /* socketpair: allow only SOCK_STREAM and SOCK_SEQPACKET */
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 0, 6, (uint32_t)SYS_socketpair);
+    filter[i++] = ra_bpf(BPF_LD | BPF_W | BPF_ABS, 0, 0, 24);
+    filter[i++] = ra_bpf(BPF_ALU | BPF_AND | BPF_K, 0, 0, 0xfU);
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, SOCK_STREAM);
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, SOCK_SEQPACKET);
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    /* setsockopt: deny SOL_SOCKET + SO_BROADCAST */
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 0, 6, (uint32_t)SYS_setsockopt);
+    filter[i++] = ra_bpf(BPF_LD | BPF_W | BPF_ABS, 0, 0, 24);
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 0, 2, SOL_SOCKET);
+    filter[i++] = ra_bpf(BPF_LD | BPF_W | BPF_ABS, 0, 0, 32);
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, SO_BROADCAST);
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
+    return i;
+}
+
+int32_t ra_install_ways_out(void) {
+    struct sock_filter filter[32];
+    size_t i = 0;
+    filter[i++] = ra_bpf(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4); /* arch */
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH_X86_64);
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
+    filter[i++] = ra_bpf(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0); /* nr */
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JGE | BPF_K, 0, 1, 0x40000000U); /* x32 */
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
+    i = ra_append_ways_out(filter, i);
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    struct sock_fprog prog = { (unsigned short)i, filter };
+    return prctl(PR_SET_SECCOMP, (unsigned long)SECCOMP_MODE_FILTER, &prog, 0, 0);
+}
+
 int32_t ra_install_look_seccomp(void) {
     static const long refused[] = {
         SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register,
@@ -780,7 +904,7 @@ int32_t ra_install_look_seccomp(void) {
     const uint32_t ns_flags = CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS |
                               CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
     const size_t n_ref = sizeof(refused) / sizeof(refused[0]);
-    struct sock_filter filter[128];
+    struct sock_filter filter[160];
     size_t i = 0;
     filter[i++] = ra_bpf(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4); /* arch */
     filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH_X86_64);
@@ -802,6 +926,7 @@ int32_t ra_install_look_seccomp(void) {
     filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AF_NETLINK);
     filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EAFNOSUPPORT);
     filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    i = ra_append_ways_out(filter, i);
     for (size_t k = 0; k < n_ref; k++) {
         filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, (uint32_t)refused[k]);
         filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
@@ -877,4 +1002,51 @@ int32_t ra_udp_loopback_blocked(void) {
     ssize_t n = sendto(fd, &b, 1, 0, (struct sockaddr *)&dst, sizeof(dst));
     close(fd);
     return n < 0 ? 1 : 0;
+}
+
+int32_t ra_udp_v4_blocked(const char *ip, uint16_t port) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 1;
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &dst.sin_addr) != 1) { close(fd); return 1; }
+    char b = '?';
+    ssize_t n = sendto(fd, &b, 1, 0, (struct sockaddr *)&dst, sizeof(dst));
+    close(fd);
+    return n < 0 ? 1 : 0;
+}
+
+int32_t ra_udp6_loopback_blocked(void) {
+    int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 1;
+    struct sockaddr_in6 dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin6_family = AF_INET6;
+    dst.sin6_port = htons(9);
+    dst.sin6_addr = in6addr_loopback;
+    char b = '?';
+    ssize_t n = sendto(fd, &b, 1, 0, (struct sockaddr *)&dst, sizeof(dst));
+    close(fd);
+    return n < 0 ? 1 : 0;
+}
+
+int32_t ra_socketpair_dgram_blocked(void) {
+    int pair[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0) {
+        close(pair[0]);
+        close(pair[1]);
+        return 0;
+    }
+    return 1;
+}
+
+int32_t ra_broadcast_blocked(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 1;
+    int one = 1;
+    int rc = setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    close(fd);
+    return rc == 0 ? 0 : 1;
 }

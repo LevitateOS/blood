@@ -444,14 +444,109 @@ static char **build_child_env(const uint8_t *env_buf, uint64_t env_len, uint64_t
     return out;
 }
 
+/* ---- Dynamic byte-buffer slot table for subprocess capture and bulk pread ---- */
+
+#define RS_MAX_DYN_BUFS 16
+
+typedef struct {
+    int active;
+    uint8_t *data;
+    uint64_t len;
+    uint64_t cap;
+} rs_dyn_buf_t;
+
+static rs_dyn_buf_t g_dyn_bufs[RS_MAX_DYN_BUFS];
+
+static int dyn_buf_alloc_slot(void) {
+    for (int i = 0; i < RS_MAX_DYN_BUFS; i++) {
+        if (!g_dyn_bufs[i].active) {
+            memset(&g_dyn_bufs[i], 0, sizeof(g_dyn_bufs[i]));
+            g_dyn_bufs[i].active = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int dyn_buf_append(rs_dyn_buf_t *b, const uint8_t *src, uint64_t n) {
+    if (n == 0) return 0;
+    if (b->len > UINT64_MAX - n) return -1;
+    uint64_t need = b->len + n;
+    if (need > b->cap) {
+        uint64_t ncap = b->cap == 0 ? 4096 : b->cap;
+        while (ncap < need) {
+            if (ncap > UINT64_MAX / 2) { ncap = need; break; }
+            ncap *= 2;
+        }
+        uint8_t *nb = (uint8_t *)realloc(b->data, (size_t)ncap);
+        if (!nb) return -1;
+        b->data = nb;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, src, (size_t)n);
+    b->len = need;
+    return 0;
+}
+
+int64_t rs_buf_copy_slice(int32_t slot, uint64_t off, uint8_t *dst, uint64_t cap) {
+    if (slot < 0 || slot >= RS_MAX_DYN_BUFS || !g_dyn_bufs[slot].active) return -1;
+    rs_dyn_buf_t *b = &g_dyn_bufs[slot];
+    if (!b->data || off >= b->len || cap == 0) return 0;
+    uint64_t rem = b->len - off;
+    uint64_t n = rem < cap ? rem : cap;
+    memcpy(dst, b->data + off, (size_t)n);
+    return (int64_t)n;
+}
+
+void rs_buf_free(int32_t slot) {
+    if (slot < 0 || slot >= RS_MAX_DYN_BUFS || !g_dyn_bufs[slot].active) return;
+    free(g_dyn_bufs[slot].data);
+    memset(&g_dyn_bufs[slot], 0, sizeof(g_dyn_bufs[slot]));
+}
+
 /*
- * Spawn exe with inherited stdio (interactive chroot, mount(8)).
- * Returns >= 0 exit status (128+sig on signal), or -errno on fork/exec failure.
+ * Allocate len bytes and fill them from fd at offset using pread(2).
+ * Returns slot handle >= 0 (with length written to *out_got), or -errno on error.
  */
-int32_t rs_exec_status(const char *exe,
-                       const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
-                       const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
-                       int32_t reset_sigs) {
+int32_t rs_pread_alloc(int32_t fd, uint64_t offset, uint64_t len, uint64_t *out_got) {
+    *out_got = 0;
+    if (len == 0) return -EINVAL;
+    int slot = dyn_buf_alloc_slot();
+    if (slot < 0) return -EAGAIN;
+    uint8_t *buf = (uint8_t *)malloc((size_t)len);
+    if (!buf) {
+        g_dyn_bufs[slot].active = 0;
+        return -ENOMEM;
+    }
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, (size_t)(len - done), (off_t)(offset + done));
+        if (n > 0) {
+            done += (uint64_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            int e = errno;
+            free(buf);
+            g_dyn_bufs[slot].active = 0;
+            return -e;
+        }
+    }
+    g_dyn_bufs[slot].data = buf;
+    g_dyn_bufs[slot].len = done;
+    g_dyn_bufs[slot].cap = len;
+    *out_got = done;
+    return slot;
+}
+
+static int32_t exec_status_impl(const char *chroot_root,
+                                const char *exe,
+                                const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                                const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
+                                int32_t reset_sigs) {
+    extern char **environ;
     int errpipe[2];
     if (pipe2(errpipe, O_CLOEXEC) != 0) return -errno;
     pid_t pid = fork();
@@ -472,7 +567,18 @@ int32_t rs_exec_status(const char *exe,
             (void)write(errpipe[1], &e, sizeof(e));
             _exit(127);
         }
-        execvpe(exe, argv, envp);
+        if (chroot_root != NULL) {
+            if (chroot(chroot_root) != 0 || chdir("/") != 0) {
+                int e = errno;
+                (void)write(errpipe[1], &e, sizeof(e));
+                _exit(127);
+            }
+            environ = envp;
+            execvp(argv[0], argv);
+        } else {
+            environ = envp;
+            execvp(exe, argv);
+        }
         int e = errno;
         (void)write(errpipe[1], &e, sizeof(e));
         _exit(127);
@@ -493,39 +599,67 @@ int32_t rs_exec_status(const char *exe,
     return -EPROTO;
 }
 
-static int err_len_last_nl(const uint8_t *buf, uint64_t len, uint64_t cap) {
-    if (len == 0 || cap == 0) return 1;
-    uint64_t idx = len - 1;
-    if (idx >= cap) return 1;
-    return buf[idx] == '\n';
+/*
+ * Spawn exe with inherited stdio (interactive chroot, mount(8)).
+ * Returns >= 0 exit status (128+sig on signal), or -errno on fork/exec failure.
+ */
+int32_t rs_exec_status(const char *exe,
+                       const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                       const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
+                       int32_t reset_sigs) {
+    return exec_status_impl(NULL, exe, args_buf, args_len, args_n, env_buf, env_len, env_n, reset_sigs);
 }
 
 /*
- * Spawn exe with piped stdout/stderr and optional stdin.
- * If stream_stderr != 0, stderr bytes are echoed to STDERR_FILENO as they arrive.
- * Returns exit code (>= 0), 1000+sig if killed by signal, or -errno if spawn failed.
- * out_len[0] = stdout bytes captured; out_len[1] = stderr bytes captured;
- * out_len[2] = 1 if stdin write failed (broken pipe / EIO), else 0.
+ * Fork, chroot(root), chdir("/"), and execvp(argv[0], argv) with inherited stdio.
+ * Returns >= 0 exit status (128+sig on signal), or -errno on fork/chroot/exec failure.
  */
-int32_t rs_exec_capture(const char *exe,
-                        const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
-                        const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
-                        const uint8_t *stdin_buf, uint64_t stdin_len,
-                        int32_t has_stdin, int32_t reset_sigs, int32_t stream_stderr,
-                        uint8_t *out_buf, uint64_t out_cap,
-                        uint8_t *err_buf, uint64_t err_cap,
-                        uint64_t *out_meta3) {
+int32_t rs_chroot_exec_status(const char *root,
+                              const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                              const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
+                              int32_t reset_sigs) {
+    return exec_status_impl(root, NULL, args_buf, args_len, args_n, env_buf, env_len, env_n, reset_sigs);
+}
+
+static int32_t exec_capture_dyn_impl(const char *chroot_root,
+                                     const char *exe,
+                                     const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                                     const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
+                                     const uint8_t *stdin_buf, uint64_t stdin_len,
+                                     int32_t has_stdin, int32_t reset_sigs, int32_t stream_stderr,
+                                     uint64_t *out_meta5) {
+    extern char **environ;
+    out_meta5[0] = 0;
+    out_meta5[1] = 0;
+    out_meta5[2] = 0;
+    out_meta5[3] = (uint64_t)(int64_t)-1;
+    out_meta5[4] = (uint64_t)(int64_t)-1;
+
+    int out_slot = dyn_buf_alloc_slot();
+    if (out_slot < 0) return -EAGAIN;
+    int err_slot = dyn_buf_alloc_slot();
+    if (err_slot < 0) {
+        rs_buf_free(out_slot);
+        return -EAGAIN;
+    }
+
     int pin[2] = { -1, -1 }, pout[2], perr[2], pexec[2];
-    if (has_stdin && pipe2(pin, O_CLOEXEC) != 0) return -errno;
+    if (has_stdin && pipe2(pin, O_CLOEXEC) != 0) {
+        int e = errno;
+        rs_buf_free(out_slot); rs_buf_free(err_slot);
+        return -e;
+    }
     if (pipe2(pout, O_CLOEXEC) != 0) {
         int e = errno;
         if (has_stdin) { close(pin[0]); close(pin[1]); }
+        rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
     if (pipe2(perr, O_CLOEXEC) != 0) {
         int e = errno;
         if (has_stdin) { close(pin[0]); close(pin[1]); }
         close(pout[0]); close(pout[1]);
+        rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
     if (pipe2(pexec, O_CLOEXEC) != 0) {
@@ -533,6 +667,7 @@ int32_t rs_exec_capture(const char *exe,
         if (has_stdin) { close(pin[0]); close(pin[1]); }
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
+        rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
 
@@ -543,6 +678,7 @@ int32_t rs_exec_capture(const char *exe,
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
         close(pexec[0]); close(pexec[1]);
+        rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
     if (pid == 0) {
@@ -568,7 +704,18 @@ int32_t rs_exec_capture(const char *exe,
             (void)write(pexec[1], &e, sizeof(e));
             _exit(127);
         }
-        execvpe(exe, argv, envp);
+        if (chroot_root != NULL) {
+            if (chroot(chroot_root) != 0 || chdir("/") != 0) {
+                int e = errno;
+                (void)write(pexec[1], &e, sizeof(e));
+                _exit(127);
+            }
+            environ = envp;
+            execvp(argv[0], argv);
+        } else {
+            environ = envp;
+            execvp(exe, argv);
+        }
         int e = errno;
         (void)write(pexec[1], &e, sizeof(e));
         _exit(127);
@@ -586,8 +733,10 @@ int32_t rs_exec_capture(const char *exe,
     fcntl(out_r, F_SETFL, O_NONBLOCK);
     fcntl(err_r, F_SETFL, O_NONBLOCK);
 
-    uint64_t in_off = 0, o_len = 0, e_len = 0;
+    uint64_t in_off = 0;
     uint64_t stdin_err = 0;
+    int last_err_nl = 1;
+    uint64_t err_seen = 0;
     if (has_stdin && stdin_len == 0) { close(in_w); in_w = -1; }
 
     while (in_w >= 0 || out_r >= 0 || err_r >= 0) {
@@ -618,13 +767,7 @@ int32_t rs_exec_capture(const char *exe,
             for (;;) {
                 ssize_t n = read(out_r, tmp, sizeof(tmp));
                 if (n > 0) {
-                    uint64_t copy = (uint64_t)n;
-                    if (o_len < out_cap) {
-                        uint64_t space = out_cap - o_len;
-                        if (copy > space) copy = space;
-                        memcpy(out_buf + o_len, tmp, (size_t)copy);
-                        o_len += copy;
-                    }
+                    (void)dyn_buf_append(&g_dyn_bufs[out_slot], tmp, (uint64_t)n);
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -642,13 +785,9 @@ int32_t rs_exec_capture(const char *exe,
                         ssize_t ignored = write(STDERR_FILENO, tmp, (size_t)n);
                         (void)ignored;
                     }
-                    uint64_t copy = (uint64_t)n;
-                    if (e_len < err_cap) {
-                        uint64_t space = err_cap - e_len;
-                        if (copy > space) copy = space;
-                        memcpy(err_buf + e_len, tmp, (size_t)copy);
-                        e_len += copy;
-                    }
+                    last_err_nl = (tmp[n - 1] == '\n');
+                    err_seen += (uint64_t)n;
+                    (void)dyn_buf_append(&g_dyn_bufs[err_slot], tmp, (uint64_t)n);
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -659,7 +798,7 @@ int32_t rs_exec_capture(const char *exe,
         }
     }
 
-    if (stream_stderr && e_len > 0 && err_len_last_nl(err_buf, e_len, err_cap) == 0) {
+    if (stream_stderr && err_seen > 0 && last_err_nl == 0) {
         ssize_t ignored = write(STDERR_FILENO, "\n", 1);
         (void)ignored;
     }
@@ -669,17 +808,74 @@ int32_t rs_exec_capture(const char *exe,
     close(pexec[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -errno;
+        if (errno != EINTR) {
+            int e = errno;
+            rs_buf_free(out_slot); rs_buf_free(err_slot);
+            return -e;
+        }
     }
-    out_meta3[0] = o_len;
-    out_meta3[1] = e_len;
-    out_meta3[2] = stdin_err;
     if (got == (ssize_t)sizeof(exec_err) && exec_err != 0) {
+        rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -exec_err;
     }
+    out_meta5[0] = g_dyn_bufs[out_slot].len;
+    out_meta5[1] = g_dyn_bufs[err_slot].len;
+    out_meta5[2] = stdin_err;
+    out_meta5[3] = (uint64_t)out_slot;
+    out_meta5[4] = (uint64_t)err_slot;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 1000 + WTERMSIG(status);
+    rs_buf_free(out_slot); rs_buf_free(err_slot);
     return -EPROTO;
+}
+
+int32_t rs_exec_capture_dyn(const char *exe,
+                            const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                            const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
+                            const uint8_t *stdin_buf, uint64_t stdin_len,
+                            int32_t has_stdin, int32_t reset_sigs, int32_t stream_stderr,
+                            uint64_t *out_meta5) {
+    return exec_capture_dyn_impl(NULL, exe, args_buf, args_len, args_n, env_buf, env_len, env_n,
+                                 stdin_buf, stdin_len, has_stdin, reset_sigs, stream_stderr, out_meta5);
+}
+
+int32_t rs_chroot_exec_capture_dyn(const char *root,
+                                   const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                                   const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
+                                   const uint8_t *stdin_buf, uint64_t stdin_len,
+                                   int32_t has_stdin, int32_t reset_sigs, int32_t stream_stderr,
+                                   uint64_t *out_meta5) {
+    return exec_capture_dyn_impl(root, NULL, args_buf, args_len, args_n, env_buf, env_len, env_n,
+                                 stdin_buf, stdin_len, has_stdin, reset_sigs, stream_stderr, out_meta5);
+}
+
+int32_t rs_exec_capture(const char *exe,
+                        const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                        const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
+                        const uint8_t *stdin_buf, uint64_t stdin_len,
+                        int32_t has_stdin, int32_t reset_sigs, int32_t stream_stderr,
+                        uint8_t *out_buf, uint64_t out_cap,
+                        uint8_t *err_buf, uint64_t err_cap,
+                        uint64_t *out_meta3) {
+    uint64_t meta5[5];
+    int32_t rc = rs_exec_capture_dyn(exe, args_buf, args_len, args_n, env_buf, env_len, env_n,
+                                     stdin_buf, stdin_len, has_stdin, reset_sigs, stream_stderr, meta5);
+    if (rc < 0) {
+        out_meta3[0] = 0; out_meta3[1] = 0; out_meta3[2] = 0;
+        return rc;
+    }
+    int32_t out_slot = (int32_t)meta5[3];
+    int32_t err_slot = (int32_t)meta5[4];
+    uint64_t ol = meta5[0] < out_cap ? meta5[0] : out_cap;
+    uint64_t el = meta5[1] < err_cap ? meta5[1] : err_cap;
+    if (ol > 0) (void)rs_buf_copy_slice(out_slot, 0, out_buf, ol);
+    if (el > 0) (void)rs_buf_copy_slice(err_slot, 0, err_buf, el);
+    rs_buf_free(out_slot);
+    rs_buf_free(err_slot);
+    out_meta3[0] = ol;
+    out_meta3[1] = el;
+    out_meta3[2] = meta5[2];
+    return rc;
 }
 
 /* ---- Parallel native EROFS extraction ---- */
@@ -792,11 +988,18 @@ static char *join_rel(const char *base, const char *rel) {
     return out;
 }
 
-static void remove_if_symlink(const char *path) {
+static int remove_if_symlink(const char *path, char *err_out, size_t err_cap) {
     struct stat st;
-    if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) {
-        (void)unlink(path);
+    if (lstat(path, &st) == 0) {
+        if (S_ISLNK(st.st_mode) && unlink(path) != 0 && errno != ENOENT) {
+            snprintf(err_out, err_cap, "removing symlink %s: %s", path, strerror(errno));
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        snprintf(err_out, err_cap, "inspecting %s: %s", path, strerror(errno));
+        return -1;
     }
+    return 0;
 }
 
 static int copy_xattrs(const char *src, int dst_fd, const char *dst,
@@ -1137,7 +1340,12 @@ static void *erofs_worker(void *arg) {
             free(src); free(dst);
             break;
         }
-        remove_if_symlink(dst);
+        char rm_err[512];
+        if (remove_if_symlink(dst, rm_err, sizeof(rm_err)) != 0) {
+            job_set_err(job, "%s", rm_err);
+            close(sfd); free(src); free(dst);
+            break;
+        }
         int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (dfd < 0) {
             job_set_err(job, "creating %s: %s", dst, strerror(errno));
@@ -1241,7 +1449,12 @@ int32_t rs_erofs_start(int32_t job_id, const char *dst_root, uint8_t *err_buf, u
             return -1;
         }
         char *dst = join_rel(dst_root, job->dirs[i].rel);
-        remove_if_symlink(dst);
+        char rm_err[512];
+        if (remove_if_symlink(dst, rm_err, sizeof(rm_err)) != 0) {
+            snprintf((char *)err_buf, (size_t)err_cap, "%s", rm_err);
+            free(dst);
+            return -1;
+        }
         if (mkdir(dst, 0755) != 0 && errno != EEXIST) {
             snprintf((char *)err_buf, (size_t)err_cap, "creating directory %s: %s", dst, strerror(errno));
             free(dst);

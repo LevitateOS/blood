@@ -197,6 +197,7 @@ fn client_stop(uid_opt: Option<u32>) -> Result<str, str> needs { std.sys.Env, Ag
             return .Err("nothing was stopped: the request could not be sent.")
         }
     }
+    let _ = AgentSys.ra_shutdown_wr(fd)
     let res = wire_read_frame(fd)
     let _ = AgentSys.ra_close(fd)
     match res {
@@ -595,11 +596,16 @@ fn ask_password(program: str, token: str) -> Result<(), str> needs { std.sys.Fs,
     let cwd = std.sys.Fs.read_link("/proc/self/cwd") catch { _ => "/" }
     let .Some(cwd_cs) = cstr_of(cwd) else { return .Err("bad cwd") }
     let empty_g: Vec<u32> = []
+    let null_fd = match cstr_of("/dev/null") {
+        .Some(nc) => AgentSys.ra_open(nc, O_RDWR | O_CLOEXEC, 0u32),
+        .None => -1i32,
+    }
     let pid = AgentSys.ra_spawn_packed(
         exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
-        -1i32, -1i32, 2i32, -1i32, 0i32, 0i32, 0u32,
+        null_fd, null_fd, 2i32, -1i32, 0i32, 0i32, 0u32,
         -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs,
     )
+    if null_fd >= 0i32 { let _ = AgentSys.ra_close(null_fd) }
     if pid < 0i32 {
         return .Err("not started: the password was not given. Without a terminal it cannot be asked for, so start it from a terminal.")
     }
@@ -810,10 +816,11 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
     }
     let saved_tty = [0u8; 64]
     let has_raw = false
+    let preserve_oflag: i32 = if t1 { 0i32 } else { 1i32 }
     if master >= 0i32 {
         let _ = AgentSys.ra_set_nonblock(master, 1i32)
         if tty_in >= 0i32 {
-            has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty) == 1i32
+            has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, preserve_oflag) == 0i32
         }
         if tty_out >= 0i32 {
             let ra = [0u16; 1]
@@ -834,13 +841,13 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
         let revs = [0i16; 4]
         let _ = AgentSys.ra_poll(fds, evs, mut revs, 4u64, if behind { 1000i32 } else { -1i32 })
         if behind && tty_in >= 0i32 {
-            has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty) == 1i32
+            has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, preserve_oflag) == 0i32
         }
         if revs[1] != 0i16 {
             let sig = AgentSys.ra_signalfd_read_sig(sigfd)
             if sig == SIGWINCH || sig == SIGCONT {
                 if sig == SIGCONT && master >= 0i32 && tty_in >= 0i32 {
-                    has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty) == 1i32
+                    has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, preserve_oflag) == 0i32
                 }
                 if master >= 0i32 && tty_out >= 0i32 {
                     let ra = [0u16; 1]
@@ -862,9 +869,15 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
             } else if n == 0i64 {
                 out_code = (128i32 + SIGHUP).to_u8()
                 break
+            } else {
+                let err = AgentSys.ra_errno()
+                if err != EAGAIN && err != EINTR {
+                    out_code = (128i32 + SIGHUP).to_u8()
+                    break
+                }
             }
         }
-        if master >= 0i32 && (revs[3] & POLLIN) != 0i16 {
+        if master >= 0i32 && (revs[3] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
             let obuf = [0u8; 16384]
             let n = AgentSys.ra_read(master, mut obuf, 16384u64)
             if n > 0i64 && tty_out >= 0i32 {
@@ -875,6 +888,15 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
             } else if n == 0i64 {
                 let _ = AgentSys.ra_close(master)
                 master = -1i32
+            } else if n < 0i64 {
+                let err = AgentSys.ra_errno()
+                if err == EIO {
+                    let _ = AgentSys.ra_close(master)
+                    master = -1i32
+                } else if err != EAGAIN && err != EINTR {
+                    let _ = AgentSys.ra_close(master)
+                    master = -1i32
+                }
             }
         }
         if master >= 0i32 && typed_buf.len() > 0u64 {
@@ -885,6 +907,14 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
                 let nb = std.bytes.Bytes.with_capacity(rest.len())
                 nb.push_bytes(rest)
                 typed_buf = move nb
+            } else if wn < 0i64 {
+                let err = AgentSys.ra_errno()
+                if err == EIO {
+                    let _ = AgentSys.ra_close(master)
+                    master = -1i32
+                } else if err != EAGAIN && err != EINTR {
+                    typed_buf = std.bytes.Bytes.with_capacity(64u64)
+                }
             }
         }
         if revs[0] != 0i16 {

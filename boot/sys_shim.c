@@ -506,39 +506,143 @@ static char **rb_unpack_argv(const uint8_t *args_buf, uint64_t args_len, uint64_
     return argv;
 }
 
-/* Captures stdout/stderr using execvp. Returns exit code, -1 spawn err, -2 timeout. */
+static int g_kmsg_fd = -1;
+
+int32_t rb_kmsg_write(const uint8_t *buf, uint64_t len) {
+    if (g_kmsg_fd < 0) {
+        g_kmsg_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+        if (g_kmsg_fd < 0) return -1;
+    }
+    size_t off = 0;
+    while (off < (size_t)len) {
+        ssize_t n = write(g_kmsg_fd, buf + off, (size_t)len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+void rb_kmsg_close(void) {
+    if (g_kmsg_fd >= 0) {
+        close(g_kmsg_fd);
+        g_kmsg_fd = -1;
+    }
+}
+
+static int32_t rb_decode_wait_status(int st) {
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return -1;
+}
+
+static void rb_send_exec_err(int fd, int err) {
+    ssize_t ignored = write(fd, &err, sizeof(err));
+    (void)ignored;
+}
+
+static int rb_recv_exec_err(int fd, int *out_err) {
+    int child_err = 0;
+    ssize_t rn;
+    do {
+        rn = read(fd, &child_err, sizeof(child_err));
+    } while (rn < 0 && errno == EINTR);
+    if (rn == (ssize_t)sizeof(child_err)) {
+        *out_err = child_err;
+        return 1;
+    }
+    return 0;
+}
+
+static void rb_buf_append(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, size_t n) {
+    if (n == 0) return;
+    if (*len + n > *cap) {
+        uint64_t new_cap = *cap == 0 ? 4096ULL : *cap * 2ULL;
+        while (new_cap < *len + n) new_cap *= 2ULL;
+        uint8_t *nb = (uint8_t *)realloc(*buf, (size_t)new_cap);
+        if (!nb) return;
+        *buf = nb;
+        *cap = new_cap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+}
+
+struct rb_cmd_capture {
+    uint8_t *out_buf;
+    uint64_t out_len;
+    uint8_t *err_buf;
+    uint64_t err_len;
+};
+
+/*
+ * Captures stdout/stderr using execvp into dynamically grown heap buffers.
+ * Returns exit code (128+sig if signaled), -1 spawn/exec err, -2 timeout.
+ */
 int32_t rb_run_cmd(const char *exe,
                    const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
                    uint64_t timeout_ms,
-                   uint8_t *out_buf, uint64_t out_cap,
-                   uint8_t *err_buf, uint64_t err_cap,
-                   uint64_t *out_len, uint64_t *err_len) {
-    int pout[2], perr[2];
+                   uint64_t *out_handle,
+                   uint64_t *out_lens2) {
+    out_handle[0] = 0;
+    out_lens2[0] = 0;
+    out_lens2[1] = 0;
+    int pout[2], perr[2], epipe[2];
     if (pipe2(pout, O_CLOEXEC) != 0) return -1;
     if (pipe2(perr, O_CLOEXEC) != 0) { close(pout[0]); close(pout[1]); return -1; }
+    if (pipe2(epipe, O_CLOEXEC) != 0) {
+        close(pout[0]); close(pout[1]);
+        close(perr[0]); close(perr[1]);
+        return -1;
+    }
     pid_t pid = fork();
     if (pid < 0) {
-        close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        close(pout[0]); close(pout[1]);
+        close(perr[0]); close(perr[1]);
+        close(epipe[0]); close(epipe[1]);
         return -1;
     }
     if (pid == 0) {
-        int devnull = open("/dev/null", O_RDONLY);
+        close(pout[0]);
+        close(perr[0]);
+        close(epipe[0]);
+        int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (devnull >= 0) { dup2(devnull, 0); if (devnull > 2) close(devnull); }
         dup2(pout[1], 1);
         dup2(perr[1], 2);
-        close(pout[0]); close(pout[1]);
-        close(perr[0]); close(perr[1]);
+        if (pout[1] > 2) close(pout[1]);
+        if (perr[1] > 2) close(perr[1]);
         char **argv = rb_unpack_argv(args_buf, args_len, args_n);
-        if (!argv) _exit(127);
+        if (!argv) {
+            rb_send_exec_err(epipe[1], ENOMEM);
+            _exit(127);
+        }
         execvp(exe, argv);
+        rb_send_exec_err(epipe[1], errno);
         _exit(127);
     }
     close(pout[1]);
     close(perr[1]);
+    close(epipe[1]);
+    int child_err = 0;
+    int exec_failed = rb_recv_exec_err(epipe[0], &child_err);
+    close(epipe[0]);
+    if (exec_failed) {
+        close(pout[0]);
+        close(perr[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        errno = child_err;
+        return -1;
+    }
     int out_r = pout[0], err_r = perr[0];
     fcntl(out_r, F_SETFL, O_NONBLOCK);
     fcntl(err_r, F_SETFL, O_NONBLOCK);
-    uint64_t o_len = 0, e_len = 0;
+    uint8_t *o_buf = NULL, *e_buf = NULL;
+    uint64_t o_len = 0, o_cap = 0, e_len = 0, e_cap = 0;
     uint64_t deadline = rb_mono_ms() + timeout_ms;
     int timed_out = 0, exited = 0, status = 0;
     while (out_r >= 0 || err_r >= 0 || !exited) {
@@ -568,13 +672,7 @@ int32_t rb_run_cmd(const char *exe,
             for (;;) {
                 ssize_t n = read(out_r, tmp, sizeof(tmp));
                 if (n > 0) {
-                    uint64_t copy = (uint64_t)n;
-                    if (o_len < out_cap) {
-                        uint64_t space = out_cap - o_len;
-                        if (copy > space) copy = space;
-                        memcpy(out_buf + o_len, tmp, (size_t)copy);
-                        o_len += copy;
-                    }
+                    rb_buf_append(&o_buf, &o_len, &o_cap, tmp, (size_t)n);
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -588,13 +686,7 @@ int32_t rb_run_cmd(const char *exe,
             for (;;) {
                 ssize_t n = read(err_r, tmp, sizeof(tmp));
                 if (n > 0) {
-                    uint64_t copy = (uint64_t)n;
-                    if (e_len < err_cap) {
-                        uint64_t space = err_cap - e_len;
-                        if (copy > space) copy = space;
-                        memcpy(err_buf + e_len, tmp, (size_t)copy);
-                        e_len += copy;
-                    }
+                    rb_buf_append(&e_buf, &e_len, &e_cap, tmp, (size_t)n);
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -607,17 +699,51 @@ int32_t rb_run_cmd(const char *exe,
     if (out_r >= 0) close(out_r);
     if (err_r >= 0) close(err_r);
     if (!exited) waitpid(pid, &status, 0);
-    *out_len = o_len;
-    *err_len = e_len;
-    if (timed_out) return -2;
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return 128 + WTERMSIG(status);
+    if (timed_out) {
+        free(o_buf);
+        free(e_buf);
+        return -2;
+    }
+    struct rb_cmd_capture *cap = (struct rb_cmd_capture *)malloc(sizeof(struct rb_cmd_capture));
+    if (!cap) {
+        free(o_buf);
+        free(e_buf);
+        errno = ENOMEM;
+        return -1;
+    }
+    cap->out_buf = o_buf;
+    cap->out_len = o_len;
+    cap->err_buf = e_buf;
+    cap->err_len = e_len;
+    out_handle[0] = (uint64_t)(uintptr_t)cap;
+    out_lens2[0] = o_len;
+    out_lens2[1] = e_len;
+    return rb_decode_wait_status(status);
+}
+
+void rb_cmd_copy_and_free(uint64_t handle,
+                          uint8_t *out_dst, uint64_t out_cap,
+                          uint8_t *err_dst, uint64_t err_cap) {
+    struct rb_cmd_capture *cap = (struct rb_cmd_capture *)(uintptr_t)handle;
+    if (!cap) return;
+    if (cap->out_buf && out_cap > 0) {
+        size_t n = (size_t)(cap->out_len < out_cap ? cap->out_len : out_cap);
+        memcpy(out_dst, cap->out_buf, n);
+    }
+    if (cap->err_buf && err_cap > 0) {
+        size_t n = (size_t)(cap->err_len < err_cap ? cap->err_len : err_cap);
+        memcpy(err_dst, cap->err_buf, n);
+    }
+    free(cap->out_buf);
+    free(cap->err_buf);
+    free(cap);
 }
 
 /*
  * Run command with optional stdin file, null/inherit stdio, DM_DISABLE_UDEV=1,
- * and optional timeout_ms (0 = wait forever). If timeout expires, sends SIGTERM,
- * waits 5s (returning 124 if exited), then SIGKILL (returning 137).
+ * and optional timeout_ms (0 = wait forever). Uses an O_CLOEXEC exec-error pipe
+ * so missing/non-exec binaries return -1 instead of exit 127. If timeout expires,
+ * sends SIGTERM, waits 5s (returning 124 if exited), then SIGKILL (returning 137).
  */
 int32_t rb_run_status(const char *exe,
                       const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
@@ -625,20 +751,31 @@ int32_t rb_run_status(const char *exe,
                       int32_t null_out,
                       int32_t disable_udev,
                       uint64_t timeout_ms) {
+    int epipe[2];
+    if (pipe2(epipe, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        int saved = errno;
+        close(epipe[0]); close(epipe[1]);
+        errno = saved;
+        return -1;
+    }
     if (pid == 0) {
+        close(epipe[0]);
         if (stdin_path && stdin_path[0] != '\0') {
-            int in_fd = open(stdin_path, O_RDONLY);
-            if (in_fd < 0) _exit(127);
+            int in_fd = open(stdin_path, O_RDONLY | O_CLOEXEC);
+            if (in_fd < 0) {
+                rb_send_exec_err(epipe[1], errno);
+                _exit(127);
+            }
             dup2(in_fd, 0);
             if (in_fd > 2) close(in_fd);
         } else {
-            int devnull = open("/dev/null", O_RDONLY);
+            int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
             if (devnull >= 0) { dup2(devnull, 0); if (devnull > 2) close(devnull); }
         }
         if (null_out) {
-            int devnull = open("/dev/null", O_WRONLY);
+            int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
             if (devnull >= 0) {
                 dup2(devnull, 1);
                 dup2(devnull, 2);
@@ -649,22 +786,35 @@ int32_t rb_run_status(const char *exe,
             setenv("DM_DISABLE_UDEV", "1", 1);
         }
         char **argv = rb_unpack_argv(args_buf, args_len, args_n);
-        if (!argv) _exit(127);
+        if (!argv) {
+            rb_send_exec_err(epipe[1], ENOMEM);
+            _exit(127);
+        }
         execv(exe, argv);
+        rb_send_exec_err(epipe[1], errno);
         _exit(127);
     }
+    close(epipe[1]);
+    int child_err = 0;
+    int exec_failed = rb_recv_exec_err(epipe[0], &child_err);
+    close(epipe[0]);
     int status = 0;
+    if (exec_failed) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        errno = child_err;
+        return -1;
+    }
     if (timeout_ms == 0) {
         while (waitpid(pid, &status, 0) < 0) {
             if (errno != EINTR) return -1;
         }
-        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        return rb_decode_wait_status(status);
     }
     uint64_t deadline = rb_mono_ms() + timeout_ms;
     uint32_t backoff = 5;
     for (;;) {
         pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (r == pid) return rb_decode_wait_status(status);
         if (r < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -696,26 +846,44 @@ int32_t rb_run_status(const char *exe,
 }
 
 int32_t rb_spawn_cryptsetup_tty(const char *dev, const char *name, int32_t tty_fd) {
+    int epipe[2];
+    if (pipe2(epipe, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        int saved = errno;
+        close(epipe[0]); close(epipe[1]);
+        errno = saved;
+        return -1;
+    }
     if (pid == 0) {
+        close(epipe[0]);
         dup2(tty_fd, 0);
         dup2(tty_fd, 1);
         dup2(tty_fd, 2);
         if (tty_fd > 2) close(tty_fd);
         setenv("DM_DISABLE_UDEV", "1", 1);
-        char *argv[6] = {
+        char *argv[7] = {
             (char *)"/usr/sbin/cryptsetup",
             (char *)"open",
             (char *)"--tries",
             (char *)"1",
             (char *)dev,
-            (char *)name
+            (char *)name,
+            NULL
         };
-        /* argv must be NULL-terminated */
-        char *argv7[7] = { argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], NULL };
-        execv("/usr/sbin/cryptsetup", argv7);
+        execv("/usr/sbin/cryptsetup", argv);
+        rb_send_exec_err(epipe[1], errno);
         _exit(127);
+    }
+    close(epipe[1]);
+    int child_err = 0;
+    int exec_failed = rb_recv_exec_err(epipe[0], &child_err);
+    close(epipe[0]);
+    if (exec_failed) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        errno = child_err;
+        return -1;
     }
     return (int32_t)pid;
 }
@@ -724,7 +892,7 @@ int32_t rb_wait_any_nohang(int32_t *out_status) {
     int st = 0;
     pid_t r = waitpid(-1, &st, WNOHANG);
     if (r > 0) {
-        out_status[0] = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        out_status[0] = rb_decode_wait_status(st);
         return (int32_t)r;
     }
     return r == 0 ? 0 : -1;
@@ -734,21 +902,40 @@ int32_t rb_waitpid_nohang(int32_t pid, int32_t *out_status) {
     int st = 0;
     pid_t r = waitpid((pid_t)pid, &st, WNOHANG);
     if (r > 0) {
-        out_status[0] = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        out_status[0] = rb_decode_wait_status(st);
         return (int32_t)r;
     }
     return r == 0 ? 0 : -1;
 }
 
 int32_t rb_spawn_e2fsck(const char *dev) {
+    int epipe[2];
+    if (pipe2(epipe, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        int saved = errno;
+        close(epipe[0]); close(epipe[1]);
+        errno = saved;
+        return -1;
+    }
     if (pid == 0) {
-        int devnull = open("/dev/null", O_RDONLY);
+        close(epipe[0]);
+        int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (devnull >= 0) { dup2(devnull, 0); if (devnull > 2) close(devnull); }
         char *argv[4] = { (char *)"/usr/sbin/e2fsck", (char *)"-p", (char *)dev, NULL };
         execv("/usr/sbin/e2fsck", argv);
+        rb_send_exec_err(epipe[1], errno);
         _exit(127);
+    }
+    close(epipe[1]);
+    int child_err = 0;
+    int exec_failed = rb_recv_exec_err(epipe[0], &child_err);
+    close(epipe[0]);
+    if (exec_failed) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        errno = child_err;
+        return -1;
     }
     return (int32_t)pid;
 }
@@ -758,7 +945,7 @@ int32_t rb_waitpid_block(int32_t pid) {
     while (waitpid((pid_t)pid, &st, 0) < 0) {
         if (errno != EINTR) return -1;
     }
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return rb_decode_wait_status(st);
 }
 
 int32_t rb_execve_init(const char *init_path, const char *strip_prefix) {

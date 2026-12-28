@@ -15,8 +15,10 @@ const TMPFS_MAGIC: u64 = 0x01021994u64
 const FSCK_NOTE_AFTER_MS: u64 = 5000u64
 
 fn env_str(key: str, default: str) -> str needs { std.sys.Env } {
-    let v = std.sys.Env.var(key) ?? ""
-    if v.is_empty() { default.clone() } else { v }
+    match std.sys.Env.var(key) {
+        .Some(v) => v,
+        .None => default.clone(),
+    }
 }
 
 fn env_u64(key: str, default: u64) -> u64 needs { std.sys.Env } {
@@ -141,18 +143,12 @@ fn write_fd_all(fd: i32, data: [u8]) needs { BootSys } {
     }
 }
 
-fn kmsg_write(text: str) needs { BootSys, std.sys.Stdio, std.mem.Arena } {
+fn kmsg_write(text: str) needs { BootSys, std.sys.Stdio } {
     let line = "initramfs: $text\n"
     let bytes = std.bytes.of_str(line)
-    if cstr_of("/dev/kmsg") is .Some(c_kmsg) {
-        let fd = BootSys.rb_open(c_kmsg, O_WRONLY | O_CLOEXEC, 0u32)
-        if fd >= 0i32 {
-            write_fd_all(fd, bytes.view_of())
-            let _ = BootSys.rb_close(fd)
-            return
-        }
+    if BootSys.rb_kmsg_write(bytes.view_of(), bytes.len()) != 0i32 {
+        print_out(line)
     }
-    print_out(line)
 }
 
 fn say_con(text: str) needs { BootSys, std.sys.Stdio, std.mem.Arena } {
@@ -473,8 +469,12 @@ fn scan_block_devices(need_fs: bool) -> Vec<DevInfo> needs { BootSys, std.sys.Fs
         let dm_exists = path_exists(dm_path)
         let dev_path = if dm_exists {
             let trimmed = (std.sys.Fs.read_text(dm_path) catch { _ => "" }).trim()
-            let mapper = "/dev/mapper/$trimmed"
-            if path_exists(mapper) { mapper } else { "/dev/$name" }
+            if !trimmed.is_empty() {
+                let mapper = "/dev/mapper/$trimmed"
+                if path_exists(mapper) { mapper } else { "/dev/$name" }
+            } else {
+                "/dev/$name"
+            }
         } else {
             "/dev/${replace_all(name, "!", "/")}"
         }
@@ -569,7 +569,11 @@ fn run_e2fsck(dev_path: str, limit_secs: Option<u64>) -> i32 needs { BootSys, st
     match limit_secs {
         .Some(secs) => {
             let rc = run_status_cmd("/usr/sbin/e2fsck", ["-p", dev_path.clone()], "", false, false, secs * 1000u64)
-            if rc == -1i32 { kmsg_write("WARNING: e2fsck did not start") }
+            if rc == -1i32 {
+                kmsg_write("WARNING: e2fsck did not start")
+            } else if rc > 128i32 && rc != 137i32 {
+                kmsg_write("WARNING: e2fsck terminated by signal ${rc - 128i32}")
+            }
             rc
         },
         .None => {
@@ -584,15 +588,30 @@ fn run_e2fsck(dev_path: str, limit_secs: Option<u64>) -> i32 needs { BootSys, st
             let backoff = 5u32
             loop {
                 let r = BootSys.rb_waitpid_nohang(pid, mut st)
-                if r == pid { return st[0] }
-                if r < 0i32 { return -1i32 }
+                if r == pid {
+                    let rc = st[0]
+                    if rc > 128i32 {
+                        kmsg_write("WARNING: e2fsck terminated by signal ${rc - 128i32}")
+                    }
+                    return rc
+                }
+                if r < 0i32 {
+                    kmsg_write("WARNING: waiting for e2fsck failed")
+                    return -1i32
+                }
                 if BootSys.rb_now_ms() >= deadline { break }
                 BootSys.rb_sleep_ms(backoff)
                 let next = backoff * 2u32
                 backoff = if next > 50u32 { 50u32 } else { next }
             }
             say_con("Checking the filesystem of $dev_path. This may take long: do not switch the computer off.")
-            BootSys.rb_waitpid_block(pid)
+            let rc = BootSys.rb_waitpid_block(pid)
+            if rc == -1i32 {
+                kmsg_write("WARNING: waiting for e2fsck failed")
+            } else if rc > 128i32 {
+                kmsg_write("WARNING: e2fsck terminated by signal ${rc - 128i32}")
+            }
+            rc
         },
     }
 }
@@ -654,6 +673,12 @@ fn open_luks_prompt(cfg: InitConfig, dev: str, name: str, label: str, initial_la
 
     let prompts: Vec<ConsolePrompt> = []
     let asking = 0u64
+    let opened_by: Option<str> = .None
+    let refused = false
+    let gave_up = false
+    let fault = false
+    let st: [i32; 1] = [0i32]
+
     for con in consoles {
         let .Some(c_tty) = cstr_of("/dev/$con") else { continue }
         let fd = BootSys.rb_open_noctty(c_tty)
@@ -663,19 +688,20 @@ fn open_luks_prompt(cfg: InitConfig, dev: str, name: str, label: str, initial_la
         let pid = prompt_and_spawn(p, dev, name, initial_layout)
         if pid < 0i32 {
             tty_writeln(fd, "cryptsetup did not start")
+            tty_writeln(fd, "$label was not unlocked.")
+            fault = true
+            gave_up = true
+            if con == "tty0" || con == main_con {
+                refused = true
+            }
             p.done = true
         } else {
             p.pid = pid
             asking += 1u64
         }
         prompts.push(p)
+        if refused { break }
     }
-
-    let opened_by: Option<str> = .None
-    let refused = false
-    let gave_up = false
-    let fault = false
-    let st: [i32; 1] = [0i32]
 
     while asking > 0u64 && opened_by is .None && !refused {
         let reaped = BootSys.rb_wait_any_nohang(mut st)
@@ -705,6 +731,11 @@ fn open_luks_prompt(cfg: InitConfig, dev: str, name: str, label: str, initial_la
             } else {
                 fault = true
                 tty_writeln(prompts[pi].tty_fd, "cryptsetup could not open $dev (exit $rc).")
+                tty_writeln(prompts[pi].tty_fd, "$label was not unlocked.")
+                gave_up = true
+                if is_tty0 || prompts[pi].con == main_con {
+                    refused = true
+                }
             }
             prompts[pi].done = true
             asking -= 1u64
@@ -731,7 +762,12 @@ fn open_luks_prompt(cfg: InitConfig, dev: str, name: str, label: str, initial_la
         let pid = prompt_and_spawn(prompts[pi], dev, name, initial_layout)
         if pid < 0i32 {
             tty_writeln(prompts[pi].tty_fd, "cryptsetup did not start")
+            tty_writeln(prompts[pi].tty_fd, "$label was not unlocked.")
             fault = true
+            gave_up = true
+            if is_tty0 || prompts[pi].con == main_con {
+                refused = true
+            }
             prompts[pi].done = true
             asking -= 1u64
         } else {

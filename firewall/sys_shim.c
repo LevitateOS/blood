@@ -214,7 +214,7 @@ int32_t rf_fcntl_getlk_pid(const char *path) {
 }
 
 int32_t rf_fcntl_setlk_open(const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     struct flock fl;
     memset(&fl, 0, sizeof(fl));
@@ -362,7 +362,52 @@ int32_t rf_netlink_lock_table(const char *table_name) {
     return fd;
 }
 
-int32_t rf_netlink_v6only_dump(uint8_t *out_proto, uint16_t *out_port, uint64_t *out_inode, uint64_t cap) {
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} rf_buf_t;
+
+static int rf_buf_append(rf_buf_t *b, const uint8_t *src, size_t n) {
+    if (n == 0) return 0;
+    if (b->len + n > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 8192;
+        while (ncap < b->len + n) ncap *= 2;
+        uint8_t *nd = (uint8_t *)realloc(b->data, ncap);
+        if (!nd) return -1;
+        b->data = nd;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 0;
+}
+
+static uint64_t rf_buf_pack_handle(rf_buf_t *b) {
+    if (!b->data || b->len == 0) {
+        free(b->data);
+        b->data = NULL;
+        b->len = 0;
+        b->cap = 0;
+        return 0;
+    }
+    uint64_t h = (uint64_t)(uintptr_t)b->data;
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    return h;
+}
+
+void rf_buf_copy_free(uint64_t handle, uint8_t *dst, uint64_t len) {
+    if (handle == 0) return;
+    uint8_t *src = (uint8_t *)(uintptr_t)handle;
+    if (dst && len > 0) memcpy(dst, src, (size_t)len);
+    free(src);
+}
+
+int32_t rf_netlink_v6only_dyn(uint64_t *out_handle, uint64_t *out_count) {
+    *out_handle = 0;
+    *out_count = 0;
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
     if (fd < 0) return 0;
     struct timeval tv;
@@ -370,6 +415,7 @@ int32_t rf_netlink_v6only_dump(uint8_t *out_proto, uint16_t *out_port, uint64_t 
     tv.tv_usec = 0;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+    rf_buf_t out = { NULL, 0, 0 };
     uint64_t count = 0;
     const uint8_t protos[2] = { IPPROTO_TCP, IPPROTO_UDP };
     const uint8_t states[2] = { 0x0a, 0x07 };
@@ -423,12 +469,17 @@ int32_t rf_netlink_v6only_dump(uint8_t *out_proto, uint16_t *out_port, uint64_t 
                     memcpy(&atype, msg + aoff + 2, 2);
                     if (alen < 4 || alen > mlen - aoff) break;
                     if (atype == INET_DIAG_SKV6ONLY && alen >= 5 && msg[aoff + 4] != 0) {
-                        if (count < cap) {
-                            out_proto[count] = protos[p];
-                            out_port[count] = port;
-                            out_inode[count] = (uint64_t)inode;
-                            count++;
+                        uint8_t rec[16];
+                        memset(rec, 0, sizeof(rec));
+                        rec[0] = protos[p];
+                        memcpy(rec + 2, &port, 2);
+                        uint64_t ino64 = (uint64_t)inode;
+                        memcpy(rec + 8, &ino64, 8);
+                        if (rf_buf_append(&out, rec, sizeof(rec)) != 0) {
+                            done = 1;
+                            break;
                         }
+                        count++;
                     }
                     size_t astep = (alen + 3U) & ~3U;
                     aoff += astep < mlen - aoff ? astep : mlen - aoff;
@@ -437,14 +488,18 @@ int32_t rf_netlink_v6only_dump(uint8_t *out_proto, uint16_t *out_port, uint64_t 
         }
     }
     close(fd);
+    *out_handle = rf_buf_pack_handle(&out);
+    *out_count = count;
     return (int32_t)count;
 }
 
 /* Packs records: [name_len:u8][name][family:u8 (4 or 16)][addr_bytes (4 or 16)] */
-int32_t rf_getifaddrs_pack(uint8_t *buf, uint64_t cap) {
+int32_t rf_getifaddrs_dyn(uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0;
+    *out_len = 0;
     struct ifaddrs *first = NULL;
     if (getifaddrs(&first) != 0) return -1;
-    uint64_t off = 0;
+    rf_buf_t out = { NULL, 0, 0 };
     for (struct ifaddrs *e = first; e != NULL; e = e->ifa_next) {
         if (!e->ifa_addr || !e->ifa_name) continue;
         int fam = e->ifa_addr->sa_family;
@@ -461,45 +516,54 @@ int32_t rf_getifaddrs_pack(uint8_t *buf, uint64_t cap) {
         }
         size_t nlen = strlen(e->ifa_name);
         if (nlen > 255) continue;
-        uint64_t need = 1 + nlen + 1 + alen;
-        if (off + need > cap) break;
-        buf[off++] = (uint8_t)nlen;
-        memcpy(buf + off, e->ifa_name, nlen);
-        off += nlen;
-        buf[off++] = alen;
-        memcpy(buf + off, aptr, alen);
-        off += alen;
+        uint8_t nl = (uint8_t)nlen;
+        if (rf_buf_append(&out, &nl, 1) != 0 ||
+            rf_buf_append(&out, (const uint8_t *)e->ifa_name, nlen) != 0 ||
+            rf_buf_append(&out, &alen, 1) != 0 ||
+            rf_buf_append(&out, (const uint8_t *)aptr, alen) != 0) {
+            free(out.data);
+            freeifaddrs(first);
+            errno = ENOMEM;
+            return -1;
+        }
     }
     freeifaddrs(first);
-    return (int32_t)off;
+    *out_len = (uint64_t)out.len;
+    *out_handle = rf_buf_pack_handle(&out);
+    return 0;
 }
 
 /* Packs NUL-terminated interface names. */
-int32_t rf_if_nameindex_pack(uint8_t *buf, uint64_t cap) {
+int32_t rf_if_nameindex_dyn(uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0;
+    *out_len = 0;
     struct if_nameindex *list = if_nameindex();
     if (!list) return -1;
-    uint64_t off = 0;
+    rf_buf_t out = { NULL, 0, 0 };
     for (struct if_nameindex *at = list; at->if_name != NULL; at++) {
         size_t nlen = strlen(at->if_name);
-        if (off + nlen + 1 > cap) break;
-        memcpy(buf + off, at->if_name, nlen + 1);
-        off += nlen + 1;
+        if (rf_buf_append(&out, (const uint8_t *)at->if_name, nlen + 1) != 0) {
+            free(out.data);
+            if_freenameindex(list);
+            errno = ENOMEM;
+            return -1;
+        }
     }
     if_freenameindex(list);
-    return (int32_t)off;
+    *out_len = (uint64_t)out.len;
+    *out_handle = rf_buf_pack_handle(&out);
+    return 0;
 }
 
 static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
                         const uint8_t *stdin_buf, uint64_t stdin_len,
                         uint64_t timeout_ms,
-                        uint8_t *out_buf, uint64_t out_cap,
-                        uint8_t *err_buf, uint64_t err_cap,
-                        uint64_t *out_len, uint64_t *err_len) {
+                        rf_buf_t *out_b, rf_buf_t *err_b) {
     fcntl(in_w, F_SETFL, O_NONBLOCK);
     fcntl(out_r, F_SETFL, O_NONBLOCK);
     fcntl(err_r, F_SETFL, O_NONBLOCK);
 
-    uint64_t in_off = 0, o_len = 0, e_len = 0;
+    uint64_t in_off = 0;
     if (stdin_len == 0) {
         close(in_w);
         in_w = -1;
@@ -541,6 +605,7 @@ static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
             while (in_off < stdin_len) {
                 ssize_t n = write(in_w, stdin_buf + in_off, (size_t)(stdin_len - in_off));
                 if (n > 0) { in_off += (uint64_t)n; }
+                else if (n < 0 && errno == EINTR) { continue; }
                 else if (n < 0 && errno == EAGAIN) { break; }
                 else { in_off = stdin_len; break; }
             }
@@ -551,13 +616,7 @@ static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
             for (;;) {
                 ssize_t n = read(out_r, tmp, sizeof(tmp));
                 if (n > 0) {
-                    uint64_t copy = (uint64_t)n;
-                    if (o_len < out_cap) {
-                        uint64_t space = out_cap - o_len;
-                        if (copy > space) copy = space;
-                        memcpy(out_buf + o_len, tmp, (size_t)copy);
-                        o_len += copy;
-                    }
+                    if (out_b) (void)rf_buf_append(out_b, tmp, (size_t)n);
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -571,13 +630,7 @@ static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
             for (;;) {
                 ssize_t n = read(err_r, tmp, sizeof(tmp));
                 if (n > 0) {
-                    uint64_t copy = (uint64_t)n;
-                    if (e_len < err_cap) {
-                        uint64_t space = err_cap - e_len;
-                        if (copy > space) copy = space;
-                        memcpy(err_buf + e_len, tmp, (size_t)copy);
-                        e_len += copy;
-                    }
+                    if (err_b) (void)rf_buf_append(err_b, tmp, (size_t)n);
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -591,20 +644,16 @@ static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
     if (out_r >= 0) close(out_r);
     if (err_r >= 0) close(err_r);
     if (!exited) { waitpid(pid, &status, 0); }
-    *out_len = o_len;
-    *err_len = e_len;
     if (timed_out) return -2;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 128 + WTERMSIG(status);
 }
 
-int32_t rf_run_cmd(const char *exe,
-                   const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
-                   const uint8_t *stdin_buf, uint64_t stdin_len,
-                   uint64_t timeout_ms,
-                   uint8_t *out_buf, uint64_t out_cap,
-                   uint8_t *err_buf, uint64_t err_cap,
-                   uint64_t *out_len, uint64_t *err_len) {
+static int32_t run_cmd_buf(const char *exe,
+                           const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                           const uint8_t *stdin_buf, uint64_t stdin_len,
+                           uint64_t timeout_ms,
+                           rf_buf_t *out_b, rf_buf_t *err_b) {
     int pin[2], pout[2], perr[2];
     if (pipe2(pin, O_CLOEXEC) != 0) return -1;
     if (pipe2(pout, O_CLOEXEC) != 0) { close(pin[0]); close(pin[1]); return -1; }
@@ -644,22 +693,45 @@ int32_t rf_run_cmd(const char *exe,
     close(perr[1]);
     return run_child_io(pid, pin[1], pout[0], perr[0],
                         stdin_buf, stdin_len, timeout_ms,
-                        out_buf, out_cap, err_buf, err_cap, out_len, err_len);
+                        out_b, err_b);
+}
+
+int32_t rf_run_cmd_dyn(const char *exe,
+                       const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+                       const uint8_t *stdin_buf, uint64_t stdin_len,
+                       uint64_t timeout_ms,
+                       uint64_t *out_handle, uint64_t *out_len,
+                       uint64_t *err_handle, uint64_t *err_len) {
+    rf_buf_t out_b = { NULL, 0, 0 };
+    rf_buf_t err_b = { NULL, 0, 0 };
+    int32_t rc = run_cmd_buf(exe, args_buf, args_len, args_n,
+                             stdin_buf, stdin_len, timeout_ms,
+                             &out_b, &err_b);
+    *out_len = (uint64_t)out_b.len;
+    *out_handle = rf_buf_pack_handle(&out_b);
+    *err_len = (uint64_t)err_b.len;
+    *err_handle = rf_buf_pack_handle(&err_b);
+    return rc;
 }
 
 /*
  * Forks a helper process, calls unshare(CLONE_NEWNET) once in that child,
  * runs `nft -f -` with rules_buf on stdin, then runs `nft -j list ruleset`
  * in the same network namespace and returns its stdout/stderr.
- * Return: 0 on ok, -3 if unshare failed (errno in *err_len? no, returns -(1000+errno)),
- * -2 timeout, >0 nft exit code.
+ * Return: 0 on ok, -(1000+errno) if unshare failed, -2 timeout, >0 nft exit code.
  */
-int32_t rf_unshare_nft_expected(const char *nft_exe,
-                                const uint8_t *rules_buf, uint64_t rules_len,
-                                uint64_t timeout_ms,
-                                uint8_t *out_buf, uint64_t out_cap,
-                                uint8_t *err_buf, uint64_t err_cap,
-                                uint64_t *out_len, uint64_t *err_len) {
+int32_t rf_unshare_nft_expected_dyn(const char *nft_exe,
+                                    const uint8_t *rules_buf, uint64_t rules_len,
+                                    uint64_t timeout_ms,
+                                    uint64_t *out_handle, uint64_t *out_len,
+                                    uint64_t *err_handle, uint64_t *err_len) {
+    *out_handle = 0; *out_len = 0;
+    *err_handle = 0; *err_len = 0;
+    size_t nft_len = strlen(nft_exe);
+    if (nft_len + 1 + 3 + 2 > 4096 + 16) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     int pin[2], pout[2], perr[2], pun[2];
     if (pipe2(pin, O_CLOEXEC) != 0) return -1;
     if (pipe2(pout, O_CLOEXEC) != 0) { close(pin[0]); close(pin[1]); return -1; }
@@ -684,19 +756,12 @@ int32_t rf_unshare_nft_expected(const char *nft_exe,
             _exit(200);
         }
         close(pun[1]);
-        uint8_t *in_all = NULL;
-        size_t in_cap = 0, in_len = 0;
+        rf_buf_t in_all = { NULL, 0, 0 };
         uint8_t tmp[8192];
         for (;;) {
             ssize_t n = read(pin[0], tmp, sizeof(tmp));
             if (n > 0) {
-                if (in_len + (size_t)n > in_cap) {
-                    in_cap = (in_len + (size_t)n) * 2 + 1024;
-                    in_all = (uint8_t *)realloc(in_all, in_cap);
-                    if (!in_all) _exit(127);
-                }
-                memcpy(in_all + in_len, tmp, (size_t)n);
-                in_len += (size_t)n;
+                if (rf_buf_append(&in_all, tmp, (size_t)n) != 0) _exit(127);
             } else if (n < 0 && errno == EINTR) {
                 continue;
             } else {
@@ -706,24 +771,35 @@ int32_t rf_unshare_nft_expected(const char *nft_exe,
         close(pin[0]);
 
         /* Step 1: nft -f - */
-        uint8_t dummy[1];
-        uint64_t dummy_len = 0;
-        uint64_t err1_len = 0;
-        uint8_t err1[4096];
-        char a1[16];
+        uint8_t dummy[1] = { 0 };
+        rf_buf_t err1 = { NULL, 0, 0 };
+        char a1[4096 + 16];
         size_t a1l = 0;
-        strcpy(a1 + a1l, nft_exe); a1l += strlen(nft_exe) + 1;
-        strcpy(a1 + a1l, "-f"); a1l += 3;
-        strcpy(a1 + a1l, "-"); a1l += 2;
-        int rc1 = rf_run_cmd(nft_exe, (const uint8_t *)a1, a1l, 3,
-                             in_all ? in_all : dummy, in_len, timeout_ms,
-                             dummy, 0, err1, sizeof(err1), &dummy_len, &err1_len);
-        free(in_all);
+        if (nft_len + 1 + 3 + 2 > sizeof(a1)) {
+            free(in_all.data);
+            close(pout[1]); close(perr[1]);
+            _exit(127);
+        }
+        memcpy(a1 + a1l, nft_exe, nft_len + 1); a1l += nft_len + 1;
+        memcpy(a1 + a1l, "-f", 3); a1l += 3;
+        memcpy(a1 + a1l, "-", 2); a1l += 2;
+        int rc1 = run_cmd_buf(nft_exe, (const uint8_t *)a1, a1l, 3,
+                              in_all.data ? in_all.data : dummy, in_all.len, timeout_ms,
+                              NULL, &err1);
+        free(in_all.data);
         if (rc1 != 0) {
-            if (err1_len > 0) (void)write(perr[1], err1, (size_t)err1_len);
+            size_t eoff = 0;
+            while (eoff < err1.len) {
+                ssize_t w = write(perr[1], err1.data + eoff, err1.len - eoff);
+                if (w > 0) eoff += (size_t)w;
+                else if (w < 0 && errno == EINTR) continue;
+                else break;
+            }
+            free(err1.data);
             close(pout[1]); close(perr[1]);
             _exit(rc1 > 0 ? rc1 : 125);
         }
+        free(err1.data);
 
         /* Step 2: nft -j list ruleset */
         dup2(pout[1], 1);
@@ -742,11 +818,16 @@ int32_t rf_unshare_nft_expected(const char *nft_exe,
     if (ug == (ssize_t)sizeof(unshare_err) && unshare_err != 0) {
         close(pin[1]); close(pout[0]); close(perr[0]);
         waitpid(pid, NULL, 0);
-        *out_len = 0;
-        *err_len = 0;
         return -(1000 + unshare_err);
     }
-    return run_child_io(pid, pin[1], pout[0], perr[0],
-                        rules_buf, rules_len, timeout_ms,
-                        out_buf, out_cap, err_buf, err_cap, out_len, err_len);
+    rf_buf_t out_b = { NULL, 0, 0 };
+    rf_buf_t err_b = { NULL, 0, 0 };
+    int32_t rc = run_child_io(pid, pin[1], pout[0], perr[0],
+                              rules_buf, rules_len, timeout_ms,
+                              &out_b, &err_b);
+    *out_len = (uint64_t)out_b.len;
+    *out_handle = rf_buf_pack_handle(&out_b);
+    *err_len = (uint64_t)err_b.len;
+    *err_handle = rf_buf_pack_handle(&err_b);
+    return rc;
 }

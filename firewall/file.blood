@@ -69,7 +69,10 @@ pub fn file_read_text(path: str) -> Result<str, Mistake> needs { std.sys.Fs, Fir
         },
     }
     let text = std.text.from_utf8(bytes.clone()) catch {
-        _ => return .Err(Mistake { line: .Some(1u64), what: "The text is not UTF-8." }),
+        _ => {
+            let off = utf8_first_invalid(bytes.view_of())
+            return .Err(Mistake { line: .Some(line_at_bytes(bytes.view_of(), off)), what: "The text is not UTF-8." })
+        },
     }
     .Ok(text)
 }
@@ -546,7 +549,185 @@ fn format_opening_block(o: Opening) -> str {
     s
 }
 
+fn format_opening_inline(o: Opening) -> str {
+    let from_toml = match o.from {
+        .Anywhere => "\"anywhere\"".clone(),
+        .Private => "\"private\"".clone(),
+        .Multicast => "\"multicast\"".clone(),
+        .Addresses(blocks) => {
+            let parts: Vec<str> = []
+            for b in blocks { parts.push(json_quote_str(block_text(b))) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+    }
+    let parts: Vec<str> = [
+        "port = ${json_quote_str(port_text(o.port))}",
+        "from = $from_toml",
+        "why = ${json_quote_str(o.why)}",
+    ]
+    if o.by is .Some(b) { parts.push("by = ${json_quote_str(b)}") }
+    if o.since is .Some(d) { parts.push("since = ${json_quote_str(d)}") }
+    "{ ${std.text.join(parts, ", ")} }"
+}
+
+fn find_open_inline_array_span(s: str) -> Option<(u64, u64, Vec<(u64, u64)>)> {
+    // Returns (array_open_bracket_idx, array_close_bracket_idx, [(elem_start, elem_end), ...])
+    let n = s.len()
+    let i = 0u64
+    let line = 1u64
+    while i < n {
+        while i < n {
+            let c = s.byte(i)
+            if c == 32u8 || c == 9u8 || c == 13u8 { i += 1u64 }
+            else if c == 10u8 { line += 1u64; i += 1u64 }
+            else if c == 35u8 { while i < n && s.byte(i) != 10u8 { i += 1u64 } }
+            else { break }
+        }
+        if i >= n { return .None }
+        if s.byte(i) == 91u8 { return .None }
+        let (k, ni) = match parse_key(s, i, line) { .Ok(t) => t, .Err(_) => return .None }
+        ni = skip_ws_and_comment(s, ni)
+        if ni >= n || s.byte(ni) != 61u8 { return .None }
+        if k != "open" { return .None }
+        let vi = ni + 1u64
+        while vi < n && (s.byte(vi) == 32u8 || s.byte(vi) == 9u8) { vi += 1u64 }
+        if vi >= n || s.byte(vi) != 91u8 { return .None }
+        let open_pos = vi
+        let elems: Vec<(u64, u64)> = []
+        let j = vi + 1u64
+        loop {
+            while j < n {
+                let c = s.byte(j)
+                if c == 32u8 || c == 9u8 || c == 13u8 { j += 1u64 }
+                else if c == 10u8 { line += 1u64; j += 1u64 }
+                else if c == 35u8 { while j < n && s.byte(j) != 10u8 { j += 1u64 } }
+                else { break }
+            }
+            if j >= n { return .None }
+            if s.byte(j) == 93u8 { return .Some((open_pos, j, move elems)) }
+            if s.byte(j) != 123u8 { return .None }
+            let es = j
+            let depth = 0i32
+            let in_q: u8 = 0u8
+            let esc = false
+            while j < n {
+                let c = s.byte(j)
+                if in_q != 0u8 {
+                    if esc { esc = false }
+                    else if in_q == 34u8 && c == 92u8 { esc = true }
+                    else if c == in_q { in_q = 0u8 }
+                } else {
+                    if c == 34u8 || c == 39u8 { in_q = c }
+                    else if c == 123u8 { depth += 1i32 }
+                    else if c == 125u8 {
+                        depth -= 1i32
+                        if depth == 0i32 { j += 1u64; break }
+                    } else if c == 10u8 { line += 1u64 }
+                }
+                j += 1u64
+            }
+            elems.push((es, j))
+            while j < n {
+                let c = s.byte(j)
+                if c == 32u8 || c == 9u8 || c == 13u8 { j += 1u64 }
+                else if c == 10u8 { line += 1u64; j += 1u64 }
+                else if c == 35u8 { while j < n && s.byte(j) != 10u8 { j += 1u64 } }
+                else { break }
+            }
+            if j < n && s.byte(j) == 44u8 { j += 1u64; continue }
+            if j < n && s.byte(j) == 93u8 { return .Some((open_pos, j, move elems)) }
+            return .None
+        }
+    }
+    .None
+}
+
+fn find_open_key_start(s: str, open_pos: u64) -> u64 {
+    let k = open_pos
+    while k > 0u64 && s.byte(k - 1u64) != 10u8 { k -= 1u64 }
+    k
+}
+
+fn is_open_aot_header(raw_line: str) -> bool {
+    let t = raw_line.trim()
+    if !t.starts_with("[[") { return false }
+    let i = 2u64
+    while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) { i += 1u64 }
+    let k_start = i
+    if i < t.len() && (t.byte(i) == 34u8 || t.byte(i) == 39u8) {
+        let q = t.byte(i)
+        i += 1u64
+        k_start = i
+        while i < t.len() && t.byte(i) != q { i += 1u64 }
+        if i >= t.len() { return false }
+        let k = t[k_start..i]
+        if k != "open" { return false }
+        i += 1u64
+    } else {
+        while i < t.len() && is_bare_key_char(t.byte(i)) { i += 1u64 }
+        if t[k_start..i] != "open" { return false }
+    }
+    while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) { i += 1u64 }
+    if i + 1u64 >= t.len() || t.byte(i) != 93u8 || t.byte(i + 1u64) != 93u8 { return false }
+    i += 2u64
+    while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) { i += 1u64 }
+    i >= t.len() || t.byte(i) == 35u8
+}
+
+fn split_comment_above(lines: Vec<str>) -> (Vec<str>, Vec<str>) {
+    // Splits preceding lines of a [[open]] entry into (kept_prefix_lines, own_comment_lines).
+    // The last empty/whitespace-only line separates unrelated comments from this entry's own comment.
+    let last_blank: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() {
+            last_blank = .Some(i)
+        }
+    }
+    let split_at = match last_blank {
+        .Some(bi) => bi + 1u64,
+        .None => 0u64,
+    }
+    let kept: Vec<str> = []
+    let own: Vec<str> = []
+    for i in 0..lines.len() {
+        if i < split_at { kept.push(lines[i].clone()) }
+        else { own.push(lines[i].clone()) }
+    }
+    (move kept, move own)
+}
+
+fn join_comment_sections(first: str, second: str) -> str {
+    if first.is_empty() { return second.clone() }
+    if second.trim().is_empty() && second.starts_with("\n") { return "$first$second" }
+    let s2 = trim_start_char(second, 10u8)
+    "$first\n$s2"
+}
+
+fn render_inline_open(entries_raw: Vec<str>) -> str {
+    if entries_raw.is_empty() { return "[]".clone() }
+    "[${std.text.join(entries_raw, ", ")}]"
+}
+
 pub fn file_with(text: str, opening: Opening) -> Result<str, Mistake> {
+    if find_open_inline_array_span(text) is .Some((open_pos, close_pos, elems)) {
+        if elems.is_empty() {
+            // Match upstream: an empty `open = []` is replaced with `[[open]]`.
+            let line_start = find_open_key_start(text, open_pos)
+            let line_end = close_pos + 1u64
+            while line_end < text.len() && text.byte(line_end) != 10u8 { line_end += 1u64 }
+            if line_end < text.len() && text.byte(line_end) == 10u8 { line_end += 1u64 }
+            let before = text[0..line_start].trim_end().clone()
+            let after = text[line_end..text.len()].clone()
+            let block = format_opening_block(opening)
+            if before.is_empty() { return .Ok("$block$after") }
+            return .Ok("$before\n\n$block$after")
+        }
+        let items: Vec<str> = []
+        for sp in elems { items.push(text[sp.0..sp.1].clone()) }
+        items.push(format_opening_inline(opening))
+        let replaced = render_inline_open(items)
+        return .Ok("${text[0..open_pos]}$replaced${text[close_pos + 1u64..text.len()]}")
+    }
     let block = format_opening_block(opening)
     if text.trim().is_empty() {
         if text.is_empty() { return .Ok(block) }
@@ -558,52 +739,93 @@ pub fn file_with(text: str, opening: Opening) -> Result<str, Mistake> {
 
 pub fn file_without(text: str, gone_indices: Vec<u64>) -> Result<str, Mistake> {
     if gone_indices.is_empty() { return .Ok(text.clone()) }
-    // Split text into header + [[open]] sections, preserving unrelated comments.
+    if find_open_inline_array_span(text) is .Some((open_pos, close_pos, elems)) {
+        let kept_items: Vec<str> = []
+        for idx in 0..elems.len() {
+            let drop_it = false
+            for gi in gone_indices { if gi == idx { drop_it = true; break } }
+            if !drop_it {
+                kept_items.push(text[elems[idx].0..elems[idx].1].clone())
+            }
+        }
+        let replaced = render_inline_open(kept_items)
+        return .Ok("${text[0..open_pos]}$replaced${text[close_pos + 1u64..text.len()]}")
+    }
+    // Split text into [[open]] entries, tracking comment lines above each entry.
     let lines = split_by(text, 10u8)
-    // Drop trailing empty element if text ends with '\n'
     let had_trailing_nl = text.ends_with("\n")
     if had_trailing_nl && !lines.is_empty() {
         let _ = lines.pop() catch { _ => "".clone() }
     }
-    let header: Vec<str> = []
-    let blocks: Vec<Vec<str>> = []
-    let cur: Vec<str> = []
-    let in_blocks = false
-    for ln in lines {
-        if ln.trim() == "[[open]]" {
-            if in_blocks {
-                blocks.push(move cur)
-                cur = []
-            } else {
-                in_blocks = true
-            }
-            cur.push(ln.clone())
-        } else if in_blocks {
-            cur.push(ln.clone())
-        } else {
-            header.push(ln.clone())
+    let header_idx: Vec<u64> = []
+    for i in 0..lines.len() {
+        if is_open_aot_header(lines[i]) { header_idx.push(i) }
+    }
+    if header_idx.is_empty() { return .Ok(text.clone()) }
+    // For each entry i, split lines strictly after previous entry's last content line up to header_idx[i]
+    // into (above_prefix, entry_body). Wait: trailing blank/comment lines at end of entry i belong to entry i+1's `above`!
+    let entry_count = header_idx.len()
+    let body_end: Vec<u64> = []
+    for i in 0..entry_count {
+        let limit = if i + 1u64 < entry_count { header_idx[i + 1u64] } else { lines.len() }
+        // Walk backwards over blank lines and pure comment lines to find end of entry's own key/value lines.
+        let end_l = limit
+        while end_l > header_idx[i] + 1u64 {
+            let lt = lines[end_l - 1u64].trim()
+            if lt.is_empty() || lt.starts_with("#") { end_l -= 1u64 }
+            else { break }
         }
+        body_end.push(end_l)
     }
-    if in_blocks {
-        blocks.push(move cur)
-    }
-    let out: Vec<str> = []
-    for h in header { out.push(h.clone()) }
-    for idx in 0..blocks.len() {
+    let kept_comment = ""
+    let out_parts: Vec<str> = []
+    let kept_any = false
+    for i in 0..entry_count {
+        let above_start = if i == 0u64 { 0u64 } else { body_end[i - 1u64] }
+        let above_lines: Vec<str> = []
+        for k in above_start..header_idx[i] { above_lines.push(lines[k].clone()) }
+        let above_str = if above_lines.is_empty() { "".clone() } else { "${std.text.join(above_lines, "\n")}\n" }
         let drop_it = false
-        for gi in gone_indices {
-            if gi == idx { drop_it = true; break }
+        for gi in gone_indices { if gi == i { drop_it = true; break } }
+        if drop_it {
+            // Keep everything before the last blank line (belongs to file / unrelated),
+            // drop comments immediately above this removed entry (after last blank line).
+            let (keep_lines, _) = split_comment_above(above_lines)
+            while !keep_lines.is_empty() && keep_lines[keep_lines.len() - 1u64].trim().is_empty() {
+                let _ = keep_lines.pop() catch { _ => "".clone() }
+            }
+            if !keep_lines.is_empty() {
+                let piece = "${std.text.join(keep_lines, "\n")}\n"
+                kept_comment = join_comment_sections(kept_comment, piece)
+            }
+            continue
         }
-        if !drop_it {
-            for ln in blocks[idx] { out.push(ln.clone()) }
-        }
+        let body_lines: Vec<str> = []
+        for k in header_idx[i]..body_end[i] { body_lines.push(lines[k].clone()) }
+        let body_str = std.text.join(body_lines, "\n")
+        let pref = join_comment_sections(kept_comment, above_str)
+        kept_comment = "".clone()
+        out_parts.push("$pref$body_str\n")
+        kept_any = true
     }
-    let joined = std.text.join(out, "\n")
-    if had_trailing_nl && !joined.is_empty() {
-        .Ok("$joined\n")
+    let tail_start = body_end[entry_count - 1u64]
+    let tail_lines: Vec<str> = []
+    for k in tail_start..lines.len() { tail_lines.push(lines[k].clone()) }
+    let tail_str = if tail_lines.is_empty() {
+        "".clone()
+    } else if had_trailing_nl {
+        "${std.text.join(tail_lines, "\n")}\n"
     } else {
-        .Ok(joined)
+        std.text.join(tail_lines, "\n")
     }
+    if !kept_comment.is_empty() {
+        tail_str = join_comment_sections(kept_comment, tail_str)
+    }
+    let res = "${std.text.join(out_parts, "")}$tail_str"
+    if !kept_any && !had_trailing_nl && res.ends_with("\n") && tail_lines.is_empty() {
+        res = res[0..res.len() - 1u64].clone()
+    }
+    .Ok(res)
 }
 
 pub fn file_write(path: str, text: str) -> Result<(), str> needs { FirewallSys, std.mem.Arena } {

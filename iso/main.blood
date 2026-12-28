@@ -8,7 +8,7 @@ const DEFAULT_UKI_STUB: str = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 
 extern service IsoLibc {
     fn link(oldpath: std.ffi.CStr, newpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link"
-    fn getpid() -> i32 = "getpid"
+    fn mkdtemp(@ptr mut template: [u8]) -> u64 = "mkdtemp"
 }
 
 struct UkiSpec {
@@ -21,6 +21,7 @@ struct UkiMenuEntry {
     title: str,
     filename: str,
     path: str,
+    cmdline: str,
 }
 
 struct ExtraFile {
@@ -106,22 +107,48 @@ fn rsplit_once(s: str, ch: u8) -> Option<(str, str)> {
 }
 
 fn stage_file(src: str, dst: str) needs { std.sys.Fs, IsoLibc, std.mem.Arena } fails { IsoErr } {
-    let c_src = std.ffi.CStr.from_str(src) catch { _ => {
-        let _ = std.sys.Fs.copy_file(src, dst) catch { e => {
-            fail IsoErr { msg: "copying $src to $dst: ${e.kind}" }
+    // `link` links a symlink itself, so link what it points to.
+    let resolved = std.sys.Fs.resolve(src) catch { e => {
+        fail IsoErr { msg: "resolving $src: ${e.kind}" }
+    } }
+    let c_src = std.ffi.CStr.from_str(resolved) catch { _ => {
+        let _ = std.sys.Fs.copy_file(resolved, dst) catch { e => {
+            fail IsoErr { msg: "copying $resolved to $dst: ${e.kind}" }
         } }
         return
     } }
     let c_dst = std.ffi.CStr.from_str(dst) catch { _ => {
-        let _ = std.sys.Fs.copy_file(src, dst) catch { e => {
-            fail IsoErr { msg: "copying $src to $dst: ${e.kind}" }
+        let _ = std.sys.Fs.copy_file(resolved, dst) catch { e => {
+            fail IsoErr { msg: "copying $resolved to $dst: ${e.kind}" }
         } }
         return
     } }
     let linked = IsoLibc.link(c_src, c_dst) catch { _ => -1i32 }
     if linked == 0i32 { return }
-    let _ = std.sys.Fs.copy_file(src, dst) catch { e => {
-        fail IsoErr { msg: "copying $src to $dst: ${e.kind}" }
+    let _ = std.sys.Fs.copy_file(resolved, dst) catch { e => {
+        fail IsoErr { msg: "copying $resolved to $dst: ${e.kind}" }
+    } }
+}
+
+fn make_temp_dir(out_dir: str) -> str needs { IsoLibc } fails { IsoErr } {
+    let prefix = if out_dir == "/" { "/.iso-XXXXXX" } else { "$out_dir/.iso-XXXXXX" }
+    let plen = prefix.len()
+    if plen >= 4096u64 {
+        fail IsoErr { msg: "work directory path too long: $prefix" }
+    }
+    let buf = [0u8; 4096]
+    for i in 0..plen {
+        buf[i] = prefix.byte(i)
+    }
+    buf[plen] = 0u8
+    let res = IsoLibc.mkdtemp(mut buf)
+    if res == 0u64 {
+        fail IsoErr { msg: "creating a work directory in $out_dir" }
+    }
+    let out = std.bytes.Bytes.with_capacity(plen)
+    out.push_bytes(buf[0..plen])
+    out.to_str() catch { _ => {
+        fail IsoErr { msg: "created work directory in $out_dir has invalid UTF-8 path" }
     } }
 }
 
@@ -182,15 +209,18 @@ fn write_loader_entries(loader_dir: str, entries: Vec<UkiMenuEntry>) needs { std
     } }
     for entry in entries {
         let ep = "$entries_dir/${entry_stem(entry.filename)}.conf"
-        let content = "title ${entry.title}\nlinux /$UKI_EFI_DIR/${entry.filename}\n"
+        let content = "title ${entry.title}\nlinux /$UKI_EFI_DIR/${entry.filename}\noptions ${entry.cmdline}\n"
         std.sys.write_text(ep, content) catch { e => {
             fail IsoErr { msg: "writing loader entry '$ep': ${e.kind}" }
         } }
     }
+    // The default entry gets a safe-graphics companion for a display that
+    // stays black otherwise: the same UKI and command line, plus `nomodeset`.
+    // `options` replaces the UKI's own command line, so it has to be whole.
     if !entries.is_empty() {
         let first = entries[0]
         let sp = "$entries_dir/${entry_stem(first.filename)}-safe.conf"
-        let content = "title ${first.title} (Safe graphics)\nlinux /$UKI_EFI_DIR/${first.filename}\noptions nomodeset\n"
+        let content = "title ${first.title} (Safe graphics)\nlinux /$UKI_EFI_DIR/${first.filename}\noptions ${first.cmdline} nomodeset\n"
         std.sys.write_text(sp, content) catch { e => {
             fail IsoErr { msg: "writing loader entry '$sp': ${e.kind}" }
         } }
@@ -289,7 +319,7 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
         let uc = UkiConfig {
             kernel: kernel.clone(),
             initrd: initrd.clone(),
-            cmdline,
+            cmdline: cmdline.clone(),
             output: output.clone(),
             stub: stub.clone(),
             secure_boot: sb.clone(),
@@ -301,7 +331,7 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
         } }
         children.push_linear(move spawned)
         scratches.push(move scratch)
-        uki_entries.push(UkiMenuEntry { title: uki.name.clone(), filename: uki.filename.clone(), path: output })
+        uki_entries.push(UkiMenuEntry { title: uki.name.clone(), filename: uki.filename.clone(), path: output, cmdline })
     }
 
     if spawn_err is .Some(msg) {
@@ -329,9 +359,15 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
         fail IsoErr { msg }
     }
 
-    let _ = std.sys.Fs.copy_file(config.systemd_boot, "$iso_root/$ISO_EFI_DIR/$EFI_BOOTLOADER") catch { e => {
-        fail IsoErr { msg: "copying systemd-boot: ${e.kind}" }
-    } }
+    let bootloader = "$iso_root/$ISO_EFI_DIR/$EFI_BOOTLOADER"
+    match config.secure_boot {
+        .Some(sign) => sign_efi(config.systemd_boot, bootloader, sign)?,
+        .None => {
+            let _ = std.sys.Fs.copy_file(config.systemd_boot, bootloader) catch { e => {
+                fail IsoErr { msg: "copying systemd-boot: ${e.kind}" }
+            } }
+        },
+    }
 
     let loader_dir = "$iso_root/$LOADER_ENTRIES_DIR"
     std.sys.Fs.make_dir_all(loader_dir) catch { e => {
@@ -349,12 +385,7 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
 fn create_iso(config: IsoConfig, quiet: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, IsoLibc, std.mem.Arena } fails { IsoErr } {
     validate_inputs(config)?
     let out_dir = parent_dir(config.output)
-    let pid = IsoLibc.getpid()
-    let work_dir = if out_dir == "/" { "/.iso-$pid" } else { "$out_dir/.iso-$pid" }
-    std.sys.Fs.remove_tree(work_dir) catch { _ => () }
-    std.sys.Fs.make_dir_all(work_dir) catch { e => {
-        fail IsoErr { msg: "creating work directory $work_dir: ${e.kind}" }
-    } }
+    let work_dir = make_temp_dir(out_dir)?
     defer {
         std.sys.Fs.remove_tree(work_dir) catch { _ => () }
     }
@@ -381,6 +412,12 @@ fn create_iso(config: IsoConfig, quiet: bool) needs { std.sys.Fs, std.sys.Proces
         std.sys.Fs.make_dir_all(dp) catch { e => {
             fail IsoErr { msg: "creating $dp: ${e.kind}" }
         } }
+        // A staged file is a hard link to its input: replace it, never write into it.
+        std.sys.Fs.remove(dst_path) catch { e => {
+            if !(e.kind is .NotFound) {
+                fail IsoErr { msg: "replacing ${ef.dst} in the ISO: ${e.kind}" }
+            }
+        } }
         let _ = std.sys.Fs.copy_file(ef.src, dst_path) catch { e => {
             fail IsoErr { msg: "Failed to copy ${ef.src} to ${ef.dst}: ${e.kind}" }
         } }
@@ -389,6 +426,8 @@ fn create_iso(config: IsoConfig, quiet: bool) needs { std.sys.Fs, std.sys.Proces
     if !quiet { print_out("Creating ISO with xorriso...") }
     let built = "$work_dir/output.iso"
     run_xorriso(iso_root, built, config.label, EFIBOOT_FILENAME)?
+    // No older checksum is left beside the new ISO, also when this stops early.
+    remove_checksum(config.output)?
     std.sys.Fs.rename(built, config.output) catch { e => {
         fail IsoErr { msg: "moving the ISO to ${config.output}: ${e.kind}" }
     } }
@@ -397,8 +436,6 @@ fn create_iso(config: IsoConfig, quiet: bool) needs { std.sys.Fs, std.sys.Proces
         if !quiet { print_out("Generating checksum...") }
         let csum = write_checksum(config.output)?
         if !quiet { print_out("  Wrote: $csum") }
-    } else {
-        remove_checksum(config.output)?
     }
 
     if !quiet {
@@ -434,7 +471,6 @@ Options:
       --secureboot-private-key <KEY>       Sign with this Secure Boot private key
       --secureboot-certificate <CERT>      The X.509 certificate the Secure Boot signature names
       --no-checksum                        Skip checksum generation
-      --live-payload-layout <LAYOUT>       Layout for live payloads (only iso-files)
       --systemd-boot <SYSTEMD_BOOT>        systemd-boot UEFI binary
       --uki-stub <UKI_STUB>                systemd EFI stub the UKIs are built on
   -q, --quiet                              Quiet mode - only print errors
@@ -478,79 +514,110 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
         } else if arg == "-V" || arg == "--version" {
             print_out("iso $VERSION")
             return 0u8
-        } else if arg == "-k" || arg == "--kernel" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            kernel_opt = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "-i" || arg == "--initrd" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            initrd_opt = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "-r" || arg == "--rootfs" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            rootfs_opt = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "-l" || arg == "--label" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            label_opt = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "-o" || arg == "--output" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            output_opt = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "--build-uki" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            uki_specs.push(move v)
-            continue(i + 2u64)
-        } else if arg == "--extra-file" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            extra_specs.push(move v)
-            continue(i + 2u64)
-        } else if arg == "--overlay-image" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            overlay_opt = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "--os-name" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            os_name = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "--os-id" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            os_id = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "--os-version" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            os_ver = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "--secureboot-private-key" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            sb_key = .Some(move v)
-            continue(i + 2u64)
-        } else if arg == "--secureboot-certificate" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            sb_cert = .Some(move v)
-            continue(i + 2u64)
         } else if arg == "--no-checksum" {
             no_checksum = true
             continue(i + 1u64)
-        } else if arg == "--live-payload-layout" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            if v != "iso-files" {
-                std.sys.Stdio.eprintln("error: invalid value '$v' for '--live-payload-layout <LAYOUT>'")
-                return 2u8
-            }
-            continue(i + 2u64)
-        } else if arg == "--systemd-boot" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            systemd_boot = move v
-            continue(i + 2u64)
-        } else if arg == "--uki-stub" {
-            let v = next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
-            uki_stub = move v
-            continue(i + 2u64)
-        } else if arg == "-q" || arg == "--quiet" {
+        } else if arg == "--quiet" {
             quiet = true
             continue(i + 1u64)
+        } else if arg.starts_with("--") {
+            let eq = split_once(arg, 61u8) // '='
+            let flag = match eq {
+                .Some(pair) => pair.0,
+                .None => arg.clone(),
+            }
+            let is_known_valued = flag == "--kernel"
+                || flag == "--initrd"
+                || flag == "--rootfs"
+                || flag == "--label"
+                || flag == "--output"
+                || flag == "--build-uki"
+                || flag == "--extra-file"
+                || flag == "--overlay-image"
+                || flag == "--os-name"
+                || flag == "--os-id"
+                || flag == "--os-version"
+                || flag == "--secureboot-private-key"
+                || flag == "--secureboot-certificate"
+                || flag == "--systemd-boot"
+                || flag == "--uki-stub"
+            if !is_known_valued {
+                std.sys.Stdio.eprintln("error: unexpected argument '$arg' found")
+                return 2u8
+            }
+            let step = match eq {
+                .Some(_) => 1u64,
+                .None => 2u64,
+            }
+            let get_v = match eq {
+                .Some(pair) => pair.1,
+                .None => next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } },
+            }
+            if flag == "--kernel" {
+                kernel_opt = .Some(move get_v)
+            } else if flag == "--initrd" {
+                initrd_opt = .Some(move get_v)
+            } else if flag == "--rootfs" {
+                rootfs_opt = .Some(move get_v)
+            } else if flag == "--label" {
+                label_opt = .Some(move get_v)
+            } else if flag == "--output" {
+                output_opt = .Some(move get_v)
+            } else if flag == "--build-uki" {
+                uki_specs.push(move get_v)
+            } else if flag == "--extra-file" {
+                extra_specs.push(move get_v)
+            } else if flag == "--overlay-image" {
+                overlay_opt = .Some(move get_v)
+            } else if flag == "--os-name" {
+                os_name = .Some(move get_v)
+            } else if flag == "--os-id" {
+                os_id = .Some(move get_v)
+            } else if flag == "--os-version" {
+                os_ver = .Some(move get_v)
+            } else if flag == "--secureboot-private-key" {
+                sb_key = .Some(move get_v)
+            } else if flag == "--secureboot-certificate" {
+                sb_cert = .Some(move get_v)
+            } else if flag == "--systemd-boot" {
+                systemd_boot = move get_v
+            } else {
+                uki_stub = move get_v
+            }
+            continue(i + step)
+        } else if arg.starts_with("-") && arg.len() > 1u64 {
+            let next_i = i + 1u64
+            loop (j: u64 = 1u64) {
+                if j >= arg.len() { break }
+                let ch = arg.byte(j)
+                if ch == 104u8 { // 'h'
+                    print_out(HELP)
+                    return 0u8
+                } else if ch == 86u8 { // 'V'
+                    print_out("iso $VERSION")
+                    return 0u8
+                } else if ch == 113u8 { // 'q'
+                    quiet = true
+                    continue(j + 1u64)
+                } else if ch == 107u8 || ch == 105u8 || ch == 114u8 || ch == 108u8 || ch == 111u8 { // k, i, r, l, o
+                    let v = if j + 1u64 < arg.len() {
+                        arg[j + 1u64..arg.len()].clone()
+                    } else {
+                        next_i = i + 2u64
+                        next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
+                    }
+                    if ch == 107u8 { kernel_opt = .Some(move v) }
+                    else if ch == 105u8 { initrd_opt = .Some(move v) }
+                    else if ch == 114u8 { rootfs_opt = .Some(move v) }
+                    else if ch == 108u8 { label_opt = .Some(move v) }
+                    else { output_opt = .Some(move v) }
+                    break
+                } else {
+                    std.sys.Stdio.eprintln("error: unexpected argument '$arg' found")
+                    return 2u8
+                }
+            }
+            continue(next_i)
         } else {
             std.sys.Stdio.eprintln("error: unexpected argument '$arg' found")
             return 2u8

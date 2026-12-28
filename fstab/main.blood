@@ -11,6 +11,8 @@ const O_RDONLY: i32 = 0i32
 const O_WRONLY: i32 = 1i32
 const O_CREAT: i32 = 64i32
 const O_EXCL: i32 = 128i32
+const ENOENT: i32 = 2i32
+const EINTR: i32 = 4i32
 const EINVAL: i32 = 22i32
 
 extern service FsLibc {
@@ -88,6 +90,7 @@ fn FstabErr.format_json(e: FstabErr) -> str {
 
 struct Mount {
     target: str,
+    root: str,
     source: str,
     fstype: str,
     options: str,
@@ -113,7 +116,8 @@ struct ExistingEntry {
 fn Entry.to_text(e: Entry) -> str {
     let esc_spec = escape_fstab(e.spec)
     let esc_file = escape_fstab(e.file)
-    "# ${e.origin}\n$esc_spec\t$esc_file\t${e.fstype}\t${e.options}\t0\t${e.pass}\n"
+    let esc_opts = escape_fstab(e.options)
+    "# ${e.origin}\n$esc_spec\t$esc_file\t${e.fstype}\t$esc_opts\t0\t${e.pass}\n"
 }
 
 fn Mount.device(m: Mount) -> Option<str> {
@@ -144,8 +148,8 @@ fn unescape_octal(field: str) -> str {
             let d2 = field.byte(i + 2u64)
             let d3 = field.byte(i + 3u64)
             if d1 >= 48u8 && d1 <= 55u8 && d2 >= 48u8 && d2 <= 55u8 && d3 >= 48u8 && d3 <= 55u8 {
-                let val = (d1 - 48u8) * 64u8 + (d2 - 48u8) * 8u8 + (d3 - 48u8)
-                out.push_byte(val)
+                let val = ((d1 - 48u8).to_u32() * 64u32 + (d2 - 48u8).to_u32() * 8u32 + (d3 - 48u8).to_u32()) & 255u32
+                out.push_byte(val.to_u8())
                 continue(i + 4u64)
             }
         }
@@ -252,11 +256,12 @@ fn parse_mountinfo_line(line: str) -> Option<Mount> {
             }
         }
     }
+    let root = unescape_octal(fields[3])
     let target = unescape_octal(fields[4])
     let fstype = unescape_octal(fields[sep + 1u64])
     let source = unescape_octal(fields[sep + 2u64])
     let options = unescape_octal(std.text.join(opts, ","))
-    .Some(Mount { target, source, fstype, options })
+    .Some(Mount { target, root, source, fstype, options })
 }
 
 fn list_mounts() -> Vec<Mount> needs { std.sys.Fs } fails { FstabErr } {
@@ -381,20 +386,31 @@ fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails { Fst
     .Some(text)
 }
 
-fn backing_partition(device: str) -> str needs { std.sys.Fs } fails { FstabErr } {
+struct BackingInfo {
+    canon: str,
+    backing: str,
+}
+
+fn backing_info(device: str) -> BackingInfo needs { std.sys.Fs } fails { FstabErr } {
     let canon = std.sys.Fs.resolve(device) catch { e => {
         fail FstabErr { code: 27u8, message: "cannot read PARTUUID of '$device' (run as root, or choose another identifier type)", remediation: .Some("'$device': ${e.kind}") }
     } }
     let name = basename(canon)
-    if name.is_empty() { return canon }
+    if name.is_empty() { return BackingInfo { canon: canon.clone(), backing: canon } }
     let uuid_path = "/sys/class/block/$name/dm/uuid"
-    let .Some(uuid) = read_optional_text(uuid_path)? else { return canon }
+    let .Some(uuid) = read_optional_text(uuid_path)? else { return BackingInfo { canon: canon.clone(), backing: canon } }
     if !uuid.trim().starts_with("CRYPT-") {
-        return canon
+        return BackingInfo { canon: canon.clone(), backing: canon }
     }
     let slaves_dir = "/sys/class/block/$name/slaves"
     let entries = std.sys.Fs.list(slaves_dir) catch { e => {
-        if e.kind is .NotFound { return "/dev/" }
+        if e.kind is .NotFound {
+            fail FstabErr {
+                code: 27u8,
+                message: "cannot read PARTUUID of '$device' (run as root, or choose another identifier type)",
+                remediation: .Some("'$device' is a device-mapper device with 0 slaves, not one LUKS container on one partition"),
+            }
+        }
         fail FstabErr { code: 27u8, message: "cannot read PARTUUID of '$device'", remediation: .Some("'$slaves_dir': ${e.kind}") }
     } }
     if entries.len() != 1u64 {
@@ -404,7 +420,64 @@ fn backing_partition(device: str) -> str needs { std.sys.Fs } fails { FstabErr }
             remediation: .Some("'$device' is a device-mapper device with ${entries.len()} slaves, not one LUKS container on one partition"),
         }
     }
-    "/dev/${entries[0].name}"
+    BackingInfo { canon, backing: "/dev/${entries[0].name}" }
+}
+
+fn device_with_tag(tag: str, value: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("blkid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "/dev/null")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "device")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "$tag=$value")
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    match out.status {
+        .Code { code: 0u8 } => {
+            for line in out.stdout.lines() {
+                let t = line.trim()
+                if !t.is_empty() {
+                    return .Some(t.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn split_once(s: str, ch: u8) -> Option<(str, str)> {
+    loop (i: u64 = 0u64) {
+        if i >= s.len() { break .None }
+        if s.byte(i) == ch {
+            break .Some((s[0..i].clone(), s[i + 1u64..s.len()].clone()))
+        }
+        continue(i + 1u64)
+    }
+}
+
+fn trim_quotes(s: str) -> str {
+    let start = loop (i: u64 = 0u64) {
+        if i >= s.len() || s.byte(i) != 34u8 { break i }
+        continue(i + 1u64)
+    }
+    let end = loop (j: u64 = s.len()) {
+        if j <= start || s.byte(j - 1u64) != 34u8 { break j }
+        continue(j - 1u64)
+    }
+    s[start..end].clone()
+}
+
+fn device_of(spec: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let dev_opt: Option<str> = match split_once(spec, 61u8) { // '='
+        .Some(pair) => device_with_tag(pair.0, trim_quotes(pair.1)),
+        .None => {
+            if spec.starts_with("/dev/") { .Some(spec.clone()) } else { .None }
+        },
+    }
+    let .Some(dev) = dev_opt else { return .None }
+    let resolved = std.sys.Fs.resolve(dev) catch { _ => return .None }
+    .Some(resolved)
 }
 
 fn blkid_tag(device: str, tag: str) -> Option<str> needs { std.sys.Process } fails { FstabErr } {
@@ -439,11 +512,9 @@ fn to_ascii_lower(s: str) -> str {
 }
 
 fn identifier(device: str, id_type: IdType) -> str needs { std.sys.Fs, std.sys.Process } fails { FstabErr } {
-    let backing = backing_partition(device)?
-    let canon = std.sys.Fs.resolve(device) catch { _ => device.clone() }
-    if backing != canon {
-        let back_part = backing_partition(backing)?
-        let .Some(uuid) = blkid_tag(back_part, "PARTUUID")? else {
+    let info = backing_info(device)?
+    if info.backing != info.canon {
+        let .Some(uuid) = blkid_tag(info.backing, "PARTUUID")? else {
             fail FstabErr { code: 27u8, message: "cannot read PARTUUID of '$device' (run as root, or choose another identifier type)" }
         }
         return "/dev/mapper/luks-${to_ascii_lower(uuid)}"
@@ -451,8 +522,7 @@ fn identifier(device: str, id_type: IdType) -> str needs { std.sys.Fs, std.sys.P
     let tag = id_type.tag()
     let val_opt: Option<str> = match id_type {
         .Partuuid => {
-            let bp = backing_partition(device)?
-            let t = blkid_tag(bp, "PARTUUID")?
+            let t = blkid_tag(info.backing, "PARTUUID")?
             match t {
                 .Some(v) => Option.Some(to_ascii_lower(v)),
                 .None => Option.None,
@@ -516,21 +586,49 @@ fn resolve_target(arg: str) -> str needs { std.sys.Fs } fails { FstabErr } {
     } }
 }
 
-fn entries_for(root: str, id_type: IdType) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process } fails { FstabErr } {
+struct Generated {
+    entries: Vec<Entry>,
+    warnings: Vec<str>,
+}
+
+fn join_rel(base: str, inside: str) -> str {
+    if inside.is_empty() { return base.clone() }
+    if base == "/" { "/$inside" } else if base.ends_with("/") { "$base$inside" } else { "$base/$inside" }
+}
+
+fn has_option(options: str, needle: str) -> bool {
+    for raw in options.split(",") {
+        if raw == needle { return true }
+    }
+    false
+}
+
+fn entries_for(root: str, id_type: IdType) -> Generated needs { std.sys.Fs, std.sys.Process } fails { FstabErr } {
     let all_mounts = list_mounts()?
     let mounts: Vec<Mount> = []
     for m in move all_mounts {
         if !root_contains(root, m.target) || !m.is_storage() {
             continue
         }
-        // Last mount on a path wins.
-        let kept: Vec<Mount> = []
-        for prev in move mounts {
-            if prev.target != m.target {
-                kept.push(move prev)
+        // A later mount hides everything at or below its path.
+        let write_idx = 0u64
+        for j in 0..mounts.len() {
+            if !root_contains(m.target, mounts[j].target) {
+                if write_idx != j {
+                    mounts[write_idx] = Mount {
+                        target: mounts[j].target.clone(),
+                        root: mounts[j].root.clone(),
+                        source: mounts[j].source.clone(),
+                        fstype: mounts[j].fstype.clone(),
+                        options: mounts[j].options.clone(),
+                    }
+                }
+                write_idx += 1u64
             }
         }
-        mounts = move kept
+        while mounts.len() > write_idx {
+            let _ = mounts.pop() catch { _ => break }
+        }
         mounts.push(move m)
     }
 
@@ -546,8 +644,37 @@ fn entries_for(root: str, id_type: IdType) -> Vec<Entry> needs { std.sys.Fs, std
     }
 
     let entries: Vec<Entry> = []
+    let warnings: Vec<str> = []
     for m in mounts {
         let file = root_relative(root, m.target)
+        // A folder of a partition shown in a second place is a bind mount of
+        // that folder, not the filesystem. btrfs names its subvolume in the
+        // options instead, and a network share its folder in the source.
+        if m.device() is .Some(_) && m.root != "/" && m.fstype != "btrfs" {
+            let top_target: Option<str> = .None
+            for cand in mounts {
+                if cand.source == m.source && cand.root == "/" {
+                    top_target = .Some(cand.target.clone())
+                    break
+                }
+            }
+            let .Some(top_t) = top_target else {
+                warnings.push("$file shows the folder ${m.root} of ${m.source}, which is not mounted in the target as a whole: it gets no entry")
+                continue
+            }
+            let inside = if m.root.starts_with("/") { m.root[1..m.root.len()].clone() } else { m.root.clone() }
+            let bind_source = join_rel(root_relative(root, top_t), inside)
+            let opts = if has_option(m.options, "ro") { "bind,ro".clone() } else { "bind".clone() }
+            entries.push(Entry {
+                origin: m.source.clone(),
+                spec: bind_source,
+                file,
+                fstype: "none",
+                options: opts,
+                pass: 0u8,
+            })
+            continue
+        }
         let pass: u8 = if file == "/" {
             1u8
         } else if boot_fsck_supported(m.fstype) {
@@ -595,12 +722,17 @@ fn entries_for(root: str, id_type: IdType) -> Vec<Entry> needs { std.sys.Fs, std
             message: "no filesystems found under '$root' (make sure target filesystems are mounted)",
         }
     }
-    entries
+    Generated { entries, warnings }
 }
 
-fn describes_same(entry: Entry, line: ExistingEntry) -> bool {
+fn describes_same(entry: Entry, line: ExistingEntry) -> bool needs { std.sys.Fs, std.sys.Process } {
     if entry.file == "none" {
-        line.fstype == "swap" && line.spec == entry.spec
+        if line.fstype != "swap" { return false }
+        if line.spec == entry.spec { return true }
+        if !entry.origin.starts_with("/dev/") { return false }
+        let .Some(line_dev) = device_of(line.spec) else { return false }
+        let .Some(entry_dev) = device_of(entry.origin) else { return false }
+        line_dev == entry_dev
     } else {
         line.file == entry.file
     }
@@ -645,7 +777,10 @@ fn parent_dir(path: str) -> str {
 fn write_all_fd(fd: i32, data: [u8]) needs { FsLibc } fails { std.os.Errno } {
     loop (off: u64 = 0u64) {
         if off >= data.len() { break }
-        let n = FsLibc.write(fd, data[off..data.len()])?
+        let n = FsLibc.write(fd, data[off..data.len()]) catch { e => {
+            if e.code == EINTR { continue(off) }
+            fail e
+        } }
         if n <= 0i64 { fail std.os.Errno { code: 5i32 } }
         continue(off + n.to_u64())
     }
@@ -663,7 +798,12 @@ fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, FsLibc,
     let c_dst = std.ffi.CStr.from_str(path) catch { _ => fail FstabErr { code: 19u8, message: "failed to create '$path'" } }
     let c_parent = std.ffi.CStr.from_str(parent) catch { _ => fail FstabErr { code: 19u8, message: "failed to create '$parent'" } }
 
-    let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
+    let _ = FsLibc.unlink(c_tmp) catch { e => {
+        if e.code != ENOENT {
+            fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
+        }
+        0i32
+    } }
     let fd = FsLibc.open(c_tmp, O_WRONLY | O_CREAT | O_EXCL, mode) catch { e => {
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
     } }
@@ -673,13 +813,20 @@ fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, FsLibc,
         let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
     } }
-    let _ = FsLibc.chmod(c_tmp, mode) catch { _ => 0i32 }
+    let _ = FsLibc.chmod(c_tmp, mode) catch { e => {
+        let _ = FsLibc.close(fd) catch { _ => 0i32 }
+        let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
+        fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
+    } }
     let _ = FsLibc.fsync(fd) catch { e => {
         let _ = FsLibc.close(fd) catch { _ => 0i32 }
         let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
     } }
-    let _ = FsLibc.close(fd) catch { _ => 0i32 }
+    let _ = FsLibc.close(fd) catch { e => {
+        let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
+        fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
+    } }
     let _ = FsLibc.rename(c_tmp, c_dst) catch { e => {
         let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
@@ -687,9 +834,17 @@ fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, FsLibc,
     let rfd = FsLibc.open(c_dst, O_RDONLY, 0u32) catch { e => {
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
     } }
-    let _ = FsLibc.fsync(rfd) catch { _ => 0i32 }
+    let _ = FsLibc.fsync(rfd) catch { e => {
+        let _ = FsLibc.close(rfd) catch { _ => 0i32 }
+        fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
+    } }
     let _ = FsLibc.close(rfd) catch { _ => 0i32 }
-    let dfd = FsLibc.open(c_parent, O_RDONLY, 0u32) catch { _ => -1i32 }
+    let dfd = FsLibc.open(c_parent, O_RDONLY, 0u32) catch { e => {
+        if e.code != EINVAL {
+            fail FstabErr { code: 19u8, message: "failed to create '$parent': ${e.message()}" }
+        }
+        -1i32
+    } }
     if dfd >= 0i32 {
         let _ = FsLibc.fsync(dfd) catch { e => {
             if e.code != EINVAL {
@@ -803,7 +958,9 @@ fn format_report_json(r: ReportResult) -> str {
 
 fn do_report(root_arg: str, id_type: IdType, write_mode: WriteMode) -> ReportResult needs { std.sys.Fs, std.sys.Process, FsLibc, std.mem.Arena } fails { FstabErr } {
     let root = resolve_target(root_arg)?
-    let entries = entries_for(root, id_type)?
+    let gen = entries_for(root, id_type)?
+    let entries = gen.entries
+    let warnings = gen.warnings
     let fstab_path = if root == "/" { "/etc/fstab".clone() } else { "$root/etc/fstab" }
     let existing = read_existing(fstab_path)?
     for i in 0..existing.len() {
@@ -817,7 +974,6 @@ fn do_report(root_arg: str, id_type: IdType, write_mode: WriteMode) -> ReportRes
         existing[i].conflicts = hit
     }
 
-    let warnings: Vec<str> = []
     let has_root = false
     let has_esp = false
     for e in entries {
@@ -835,7 +991,7 @@ fn do_report(root_arg: str, id_type: IdType, write_mode: WriteMode) -> ReportRes
         st => st.kind is .Dir,
     }
     if !etc_is_dir {
-        warnings.push("$root/etc doesn't exist yet: run recstrap $root first")
+        warnings.push("$root/etc doesn't exist yet: run strap $root first")
     }
 
     let written = match write_mode {
@@ -898,32 +1054,63 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
     let replace_flag = false
     let json_flag = false
 
+    let after_dd = false
     for arg in args {
-        if arg == "-h" || arg == "--help" {
+        if !after_dd && arg == "--" {
+            after_dd = true
+        } else if !after_dd && (arg == "-h" || arg == "--help") {
             print_out(HELP)
             return 0u8
-        } else if arg == "-V" || arg == "--version" {
+        } else if !after_dd && (arg == "-V" || arg == "--version") {
             print_out("fstab $VERSION")
             return 0u8
-        } else if arg == "-L" || arg == "--label" {
+        } else if !after_dd && arg == "--label" {
             id_count += 1u64
             id_type = .Label
-        } else if arg == "-U" || arg == "--uuid" {
+        } else if !after_dd && arg == "--uuid" {
             id_count += 1u64
             id_type = .Uuid
-        } else if arg == "-p" || arg == "--partuuid" {
+        } else if !after_dd && arg == "--partuuid" {
             id_count += 1u64
             id_type = .Partuuid
-        } else if arg == "-t" || arg == "--partlabel" {
+        } else if !after_dd && arg == "--partlabel" {
             id_count += 1u64
             id_type = .Partlabel
-        } else if arg == "-w" || arg == "--write" {
+        } else if !after_dd && arg == "--write" {
             write_flag = true
-        } else if arg == "--replace" {
+        } else if !after_dd && arg == "--replace" {
             replace_flag = true
-        } else if arg == "--json" {
+        } else if !after_dd && arg == "--json" {
             json_flag = true
-        } else if arg.starts_with("-") {
+        } else if !after_dd && arg.starts_with("-") && arg.len() > 1u64 && !arg.starts_with("--") {
+            for j in 1..arg.len() {
+                let ch = arg.byte(j)
+                if ch == 104u8 { // 'h'
+                    print_out(HELP)
+                    return 0u8
+                } else if ch == 86u8 { // 'V'
+                    print_out("fstab $VERSION")
+                    return 0u8
+                } else if ch == 76u8 { // 'L'
+                    id_count += 1u64
+                    id_type = .Label
+                } else if ch == 85u8 { // 'U'
+                    id_count += 1u64
+                    id_type = .Uuid
+                } else if ch == 112u8 { // 'p'
+                    id_count += 1u64
+                    id_type = .Partuuid
+                } else if ch == 116u8 { // 't'
+                    id_count += 1u64
+                    id_type = .Partlabel
+                } else if ch == 119u8 { // 'w'
+                    write_flag = true
+                } else {
+                    std.sys.Stdio.eprintln("error: unexpected argument '$arg' found")
+                    return 2u8
+                }
+            }
+        } else if !after_dd && arg.starts_with("-") && arg.len() > 1u64 {
             std.sys.Stdio.eprintln("error: unexpected argument '$arg' found")
             return 2u8
         } else if root_opt is .None {
@@ -975,11 +1162,14 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             std.sys.Stdio.eprintln("fstab: ${e.format_text()}")
             return e.code
         } }
-        let entries = entries_for(root, id_type) catch { e => {
+        let gen = entries_for(root, id_type) catch { e => {
             std.sys.Stdio.eprintln("fstab: ${e.format_text()}")
             return e.code
         } }
-        for e in entries {
+        for w in gen.warnings {
+            std.sys.Stdio.eprintln("fstab: warning: $w")
+        }
+        for e in gen.entries {
             print_out(e.to_text())
         }
     }

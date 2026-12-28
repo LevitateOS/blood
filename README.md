@@ -69,7 +69,7 @@ REAL_KERNEL=/path/to/vmlinuz \
 python3 bench/compare.py
 ```
 
-See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 178/178 parity checklist and Rust vs Blood benchmark results.
+See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 186/186 parity checklist and Rust vs Blood benchmark results.
 
 ## License
 

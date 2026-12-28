@@ -99,9 +99,13 @@ pub fn build_install_initramfs(config: InstallConfig, verbose: bool) needs { std
         for tool in rootfs_tools() {
             install_tool(config.rootfs, tool, scratch)?
         }
-        let has_fast_boot = find_program(config.rootfs, "recinit-boot") catch { _ => "" }
-        if !has_fast_boot.is_empty() {
-            install_tool(config.rootfs, "recinit-boot", scratch)?
+        let fast_boot_src = find_program(config.rootfs, "init-boot") catch {
+            _ => find_program(config.rootfs, "recinit-boot") catch { _ => "" },
+        }
+        if !fast_boot_src.is_empty() {
+            let src_name = path_file_name(fast_boot_src)
+            let use_name = if src_name == "init-boot" || src_name == "recinit-boot" { src_name } else { "init-boot" }
+            install_tool_as(config.rootfs, use_name, "init-boot", scratch)?
         }
         install_keymaps(config.rootfs, scratch, verbose)?
 
@@ -203,13 +207,13 @@ fn find_program(rootfs: str, name: str) -> str needs { std.sys.Fs, InitSys, std.
     fail err("rootfs $rootfs has no $name, which the installed initramfs needs")
 }
 
-fn install_tool(rootfs: str, name: str, root: str) needs { std.sys.Fs, std.sys.Process, InitSys, std.mem.Arena } fails { InitErr } {
-    let file = find_program(rootfs, name)?
+fn install_tool_as(rootfs: str, src_name: str, dst_name: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, InitSys, std.mem.Arena } fails { InitErr } {
+    let file = find_program(rootfs, src_name)?
     if path_file_name(file) == "busybox" {
-        fail err("rootfs $name is a busybox applet; the installed initramfs needs the real $name (util-linux / e2fsprogs)")
+        fail err("rootfs $src_name is a busybox applet; the installed initramfs needs the real $src_name (util-linux / e2fsprogs)")
     }
     let src = path_join(rootfs, file)
-    let dst = path_join(path_join(root, "usr/sbin"), name)
+    let dst = path_join(path_join(root, "usr/sbin"), dst_name)
     copy_file_mode(src, dst, 0o755u32)?
 
     match interpreter(src)? {
@@ -225,11 +229,15 @@ fn install_tool(rootfs: str, name: str, root: str) needs { std.sys.Fs, std.sys.P
     let deps = get_all_dependencies(rootfs, src, [])?
     for lib in deps {
         let .Some(found) = find_library(rootfs, lib, []) else {
-            fail err("$name needs $lib, which rootfs $rootfs does not have")
+            fail err("$src_name needs $lib, which rootfs $rootfs does not have")
         }
         let rel = path_strip_prefix(found, rootfs)
         copy_preserving(rootfs, rel, root)?
     }
+}
+
+fn install_tool(rootfs: str, name: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, InitSys, std.mem.Arena } fails { InitErr } {
+    install_tool_as(rootfs, name, name, root)?
 }
 
 struct RootfsProgram {
@@ -237,7 +245,7 @@ struct RootfsProgram {
     loader: Option<(str, str)>,
 }
 
-fn rootfs_program_find(rootfs: str, name: str) -> RootfsProgram needs { std.sys.Fs, std.sys.Process, InitSys, std.mem.Arena } fails { InitErr } {
+fn rootfs_program_find(rootfs: str, name: str) -> RootfsProgram needs { std.sys.Fs, std.sys.Process, std.sys.Env, InitSys, std.mem.Arena } fails { InitErr } {
     let rel = find_program(rootfs, name)?
     let program = path_join(rootfs, rel)
     let interp_opt = interpreter(program)?
@@ -245,6 +253,7 @@ fn rootfs_program_find(rootfs: str, name: str) -> RootfsProgram needs { std.sys.
         .None => RootfsProgram { program, loader: .None },
         .Some(interp) => {
             let dirs: Vec<str> = []
+            let seen_dirs: std.Set<str> = std.Set.new()
             let deps = get_all_dependencies(rootfs, program, [])?
             for lib in deps {
                 let .Some(found) = find_library(rootfs, lib, []) else {
@@ -252,7 +261,9 @@ fn rootfs_program_find(rootfs: str, name: str) -> RootfsProgram needs { std.sys.
                 }
                 let pdir = path_parent(found)
                 let d = if pdir.is_empty() { rootfs.clone() } else { pdir }
-                let _ = vec_insert_unique_str(mut dirs, d)
+                if seen_dirs.insert(d.clone()) {
+                    dirs.push(d)
+                }
             }
             let rel_interp = match strip_prefix(interp, "/") {
                 .Some(s) => s,
@@ -264,32 +275,12 @@ fn rootfs_program_find(rootfs: str, name: str) -> RootfsProgram needs { std.sys.
     }
 }
 
-fn rootfs_program_run_bytes(prog: RootfsProgram, args: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { InitErr } {
-    match prog.loader {
-        .None => run_cmd_bytes(prog.program, args, .None)?,
-        .Some((loader, dirs)) => {
-            let full_args: Vec<str> = ["--library-path", dirs.clone(), prog.program.clone()]
-            for a in args {
-                full_args.push(a.clone())
-            }
-            run_cmd_bytes(loader, full_args, .None)?
-        },
-    }
-}
-
 struct KeymapEntry {
     name: str,
     path: str,
 }
 
-fn keymap_map_has(entries: Vec<KeymapEntry>, name: str) -> bool {
-    for e in entries {
-        if e.name == name { return true }
-    }
-    false
-}
-
-fn collect_keymaps(dir: str, mut found: Vec<KeymapEntry>) needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+fn collect_keymaps(dir: str, mut seen: std.Map<str, str>) needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
     if !path_is_dir(dir) { return }
     let names = list_names_sorted(dir)?
     for name in names {
@@ -297,7 +288,7 @@ fn collect_keymaps(dir: str, mut found: Vec<KeymapEntry>) needs { std.sys.Fs, In
         let meta = std.sys.Fs.stat(full) catch { e => fail err("reading $dir: ${io_err_msg(e)}") }
         if meta.kind is .Dir {
             if name != "include" {
-                collect_keymaps(full, mut found)?
+                collect_keymaps(full, mut seen)?
             }
         } else {
             let stem_opt: Option<str> = match strip_suffix(name, ".map.gz") {
@@ -306,8 +297,8 @@ fn collect_keymaps(dir: str, mut found: Vec<KeymapEntry>) needs { std.sys.Fs, In
             }
             match stem_opt {
                 .Some(stem) => {
-                    if !keymap_map_has(found, stem) {
-                        found.push(KeymapEntry { name: stem, path: full })
+                    if !std.Map.contains_str(seen, stem) {
+                        std.Map.insert(mut seen, move stem, move full)
                     }
                 },
                 .None => (),
@@ -316,43 +307,185 @@ fn collect_keymaps(dir: str, mut found: Vec<KeymapEntry>) needs { std.sys.Fs, In
     }
 }
 
-fn install_keymaps(rootfs: str, root: str, verbose: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, InitSys, std.mem.Arena } fails { InitErr } {
-    let found: Vec<KeymapEntry> = []
+struct KeymapWorker {
+    idx: u64,
+    name: str,
+    path: str,
+    pid: i32,
+    out_fd: i32,
+    err_fd: i32,
+    stdout: std.bytes.Bytes,
+    stderr: std.bytes.Bytes,
+}
+
+fn spawn_loadkeys(prog: RootfsProgram, km: KeymapEntry, idx: u64) -> KeymapWorker needs { InitSys, std.mem.Arena } fails { InitErr } {
+    let exe: str = ""
+    let argv: Vec<str> = []
+    match prog.loader {
+        .None => {
+            exe = prog.program.clone()
+            argv = [prog.program.clone(), "-q", "-u", "-b", km.path.clone()]
+        },
+        .Some((loader, dirs)) => {
+            exe = loader.clone()
+            argv = [loader.clone(), "--library-path", dirs.clone(), prog.program.clone(), "-q", "-u", "-b", km.path.clone()]
+        },
+    }
+    let .Some(c_exe) = cstr_of(exe) else { fail err("NUL byte in loadkeys path '$exe'") }
+    let packed = pack_strings(argv)
+    let fds: [i32; 2] = [-1i32, -1i32]
+    let pid = InitSys.ri_spawn_capture(c_exe, packed.0.view_of(), packed.0.len(), packed.1, mut fds)
+    if pid < 0i32 {
+        let code = InitSys.ri_errno()
+        fail err("running the rootfs's loadkeys on ${km.path}: ${errno_text(code)}")
+    }
+    KeymapWorker {
+        idx,
+        name: km.name.clone(),
+        path: km.path.clone(),
+        pid,
+        out_fd: fds[0],
+        err_fd: fds[1],
+        stdout: std.bytes.Bytes.with_capacity(4096u64),
+        stderr: std.bytes.Bytes.with_capacity(256u64),
+    }
+}
+
+fn cleanup_keymap_workers(mut workers: Vec<KeymapWorker>) needs { InitSys } {
+    let st: [i32; 1] = [0i32]
+    for i in 0..workers.len() {
+        if workers[i].out_fd >= 0i32 {
+            let _ = InitSys.ri_close(workers[i].out_fd)
+            workers[i].out_fd = -1i32
+        }
+        if workers[i].err_fd >= 0i32 {
+            let _ = InitSys.ri_close(workers[i].err_fd)
+            workers[i].err_fd = -1i32
+        }
+        if workers[i].pid > 0i32 {
+            let _ = InitSys.ri_kill(workers[i].pid, 15i32)
+            let _ = InitSys.ri_waitpid_status(workers[i].pid, 0i32, mut st)
+            workers[i].pid = -1i32
+        }
+    }
+}
+
+fn install_keymaps(rootfs: str, root: str, verbose: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, InitSys, std.mem.Arena } fails { InitErr } {
+    let seen: std.Map<str, str> = std.Map.new()
     for dir in keymap_dirs() {
         let base = path_join(rootfs, dir)
         if path_is_dir(base) {
-            collect_keymaps(path_join(base, "xkb"), mut found)?
-            collect_keymaps(base, mut found)?
+            collect_keymaps(path_join(base, "xkb"), mut seen)?
+            collect_keymaps(base, mut seen)?
         }
     }
-    if found.is_empty() {
+    if std.Map.is_empty(seen) {
         fail err("rootfs $rootfs has no console keymaps (${str_join(keymap_dirs(), ", ")}); the passphrase prompt needs kbd's")
+    }
+
+    let sorted_names = std.Map.keys(seen)
+    sorted_names.sort()
+    let found: Vec<KeymapEntry> = []
+    for name in sorted_names {
+        if std.Map.get_cloned_str(seen, name) is .Some(p) {
+            found.push(KeymapEntry { name: name.clone(), path: p })
+        }
     }
 
     let loadkeys = rootfs_program_find(rootfs, "loadkeys")?
     let out_dir = path_join(root, KMAPS_DIR)
     create_dir_all(out_dir)?
 
-    let left_out: Vec<str> = []
-    for km in found {
-        let output = rootfs_program_run_bytes(loadkeys, ["-q", "-u", "-b", km.path.clone()]) catch {
-            e => fail err("running the rootfs's loadkeys on ${km.path}: ${e.msg}")
+    let n_jobs_raw = InitSys.ri_nproc()
+    let max_jobs: u64 = if n_jobs_raw < 1i32 { 1u64 } else { n_jobs_raw.to_u64() }
+    let bkeymap = std.bytes.of_str("bkeymap")
+    let failed_msgs: Vec<str> = []
+    for _ in 0..found.len() { failed_msgs.push("".clone()) }
+
+    let active: Vec<KeymapWorker> = []
+    let next_idx = 0u64
+    let done_count = 0u64
+    let chunk: [u8; 8192] = [0u8; 8192]
+    let st: [i32; 1] = [0i32]
+
+    while done_count < found.len() {
+        while active.len() < max_jobs && next_idx < found.len() {
+            let w = spawn_loadkeys(loadkeys, found[next_idx], next_idx) catch { e => {
+                cleanup_keymap_workers(mut active)
+                fail e
+            } }
+            active.push(move w)
+            next_idx += 1u64
         }
-        let bkeymap = std.bytes.of_str("bkeymap")
-        if exit_is_success(output.status) && bytes_starts_with(output.stdout.view_of(), bkeymap.view_of()) {
-            let dst = path_join(out_dir, "${km.name}.bmap")
-            write_file_mode(dst, output.stdout.view_of(), 0o644u32) catch {
-                e => fail err("writing the console keymap ${km.name}: ${e.msg}")
+
+        let poll_fds: Vec<i32> = []
+        for i in 0..active.len() {
+            if active[i].out_fd >= 0i32 { poll_fds.push(active[i].out_fd) }
+            if active[i].err_fd >= 0i32 { poll_fds.push(active[i].err_fd) }
+        }
+        if !poll_fds.is_empty() {
+            let _ = InitSys.ri_poll_fds(poll_fds.view_of(), poll_fds.len(), 200i32)
+        }
+
+        let wi = 0u64
+        while wi < active.len() {
+            if active[wi].out_fd >= 0i32 {
+                loop {
+                    let n = InitSys.ri_read_pipe(active[wi].out_fd, mut chunk, 8192u64)
+                    if n > 0i32 {
+                        active[wi].stdout.push_bytes(chunk[0..n.to_u64()])
+                    } else if n == 0i32 || n == -2i32 {
+                        let _ = InitSys.ri_close(active[wi].out_fd)
+                        active[wi].out_fd = -1i32
+                        break
+                    } else {
+                        break
+                    }
+                }
             }
-        } else {
-            let se = replace_all(trim_ascii(vec_to_lossy_str(output.stderr.view_of())), "\n", "; ")
-            left_out.push("console keymap ${km.name} left out: loadkeys cannot compile ${km.path}: $se")
+            if active[wi].err_fd >= 0i32 {
+                loop {
+                    let n = InitSys.ri_read_pipe(active[wi].err_fd, mut chunk, 8192u64)
+                    if n > 0i32 {
+                        active[wi].stderr.push_bytes(chunk[0..n.to_u64()])
+                    } else if n == 0i32 || n == -2i32 {
+                        let _ = InitSys.ri_close(active[wi].err_fd)
+                        active[wi].err_fd = -1i32
+                        break
+                    } else {
+                        break
+                    }
+                }
+            }
+            if active[wi].out_fd < 0i32 && active[wi].err_fd < 0i32 {
+                let w = active.swap_remove(wi) catch { _ => break }
+                let _ = InitSys.ri_waitpid_status(w.pid, 0i32, mut st)
+                let rc = st[0]
+                if rc == 0i32 && bytes_starts_with(w.stdout.view_of(), bkeymap.view_of()) {
+                    let dst = path_join(out_dir, "${w.name}.bmap")
+                    write_file_mode(dst, w.stdout.view_of(), 0o644u32) catch { e => {
+                        cleanup_keymap_workers(mut active)
+                        fail err("writing the console keymap ${w.name}: ${e.msg}")
+                    } }
+                } else {
+                    let se = replace_all(trim_ascii(vec_to_lossy_str(w.stderr.view_of())), "\n", "; ")
+                    failed_msgs[w.idx] = "console keymap ${w.name} left out: loadkeys cannot compile ${w.path}: $se"
+                }
+                done_count += 1u64
+            } else {
+                wi += 1u64
+            }
         }
     }
-    for line in left_out {
-        println_out("  $line")
+
+    let left_out_count = 0u64
+    for line in failed_msgs {
+        if !line.is_empty() {
+            println_out("  $line")
+            left_out_count += 1u64
+        }
     }
-    let count = found.len() - left_out.len()
+    let count = found.len() - left_out_count
     if !path_is_file(path_join(out_dir, "us.bmap")) {
         fail err("no US console keymap came out of rootfs $rootfs; the passphrase prompt needs it")
     }

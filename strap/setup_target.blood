@@ -250,8 +250,8 @@ pub fn TargetInfo.to_json_val(t: TargetInfo) -> JVal {
     ])
 }
 
-fn read_default_set() -> Vec<str> needs { std.sys.Fs } fails { StrapErr } {
-    let list_path = path_join(DEFAULT_SET_DIR, "list")
+fn read_default_set() -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
+    let list_path = path_join(resolve_setup_tree(DEFAULT_SET_DIR, DEFAULT_SET_DIR_FALLBACK), "list")
     let text = std.sys.Fs.read_text(list_path) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { return [] }
@@ -419,9 +419,8 @@ fn is_tzif(path: str) -> bool needs { StrapSys, std.mem.Arena } {
     n == 4i64 && magic[0] == 84u8 && magic[1] == 90u8 && magic[2] == 105u8 && magic[3] == 102u8
 }
 
-fn collect_zones(dir: str, prefix: str, out: Vec<str>) -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } {
-    let acc = out.clone()
-    let entries = std.sys.Fs.list(dir) catch { _ => return acc }
+fn collect_zones(dir: str, prefix: str, mut acc: Vec<str>) needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
     for ent in entries {
         let name = ent.name.clone()
         if prefix.is_empty() && (name == "posix" || name == "right" || name == "posixrules" || name == "localtime" || name == "Factory") {
@@ -437,7 +436,7 @@ fn collect_zones(dir: str, prefix: str, out: Vec<str>) -> Vec<str> needs { std.s
             if l_rc == 0i32 {
                 if ls_opt is .Some(ls) {
                     if !ls.is_symlink() {
-                        acc = collect_zones(p, rel, acc)
+                        collect_zones(p, rel, mut acc)
                     }
                 }
             }
@@ -445,14 +444,13 @@ fn collect_zones(dir: str, prefix: str, out: Vec<str>) -> Vec<str> needs { std.s
             acc.push(rel)
         }
     }
-    acc
 }
 
 pub fn list_timezones(root: Root) -> Vec<TimezoneChoice> needs { std.sys.Fs, StrapSys, std.mem.Arena } {
     let names: Vec<str> = []
     let base_opt: Option<str> = .Some(root.resolve(ZONEINFO_DIR) catch { _ => "" })
     if base_opt is .Some(base) && !base.is_empty() {
-        names = collect_zones(base, "", names)
+        collect_zones(base, "", mut names)
     }
     names = str_vec_dedup_sorted(mut names)
     let out: Vec<TimezoneChoice> = []
@@ -521,9 +519,8 @@ pub fn has_keymap(root: Root, init: InitSystem, wanted: str) -> bool needs { std
     false
 }
 
-fn collect_keymaps_rec(dir: str, out: Vec<str>) -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } {
-    let acc = out.clone()
-    let entries = std.sys.Fs.list(dir) catch { _ => return acc }
+fn collect_keymaps_rec(dir: str, mut acc: Vec<str>) needs { std.sys.Fs, StrapSys, std.mem.Arena } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
     for ent in entries {
         let p = path_join(dir, ent.name)
         let (ls_opt, rc) = sys_lstat(p)
@@ -531,20 +528,19 @@ fn collect_keymaps_rec(dir: str, out: Vec<str>) -> Vec<str> needs { std.sys.Fs, 
         let .Some(ls) = ls_opt else { continue }
         if ls.is_dir() {
             if ent.name != "include" {
-                acc = collect_keymaps_rec(p, acc)
+                collect_keymaps_rec(p, mut acc)
             }
         } else if keymap_stem(ent.name) is .Some(stem) {
             acc.push(stem)
         }
     }
-    acc
 }
 
 pub fn list_keymaps(root: Root, init: InitSystem) -> Vec<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } {
     let names: Vec<str> = []
     for dir in keymap_dirs(init) {
         let base = root.resolve(dir) catch { _ => continue }
-        names = collect_keymaps_rec(base, names)
+        collect_keymaps_rec(base, mut names)
     }
     str_vec_dedup_sorted(mut names)
 }
@@ -644,16 +640,20 @@ fn archive_locales(root: Root) -> Vec<str> needs { StrapSys, std.mem.Arena } {
         let _ = StrapSys.rs_close(fd)
         return []
     }
+    let got_tbl = [0u64; 1]
+    let tbl_slot = StrapSys.rs_pread_alloc(fd, table_off, table_len, mut got_tbl)
+    if tbl_slot < 0i32 || got_tbl[0] != table_len {
+        if tbl_slot >= 0i32 { StrapSys.rs_buf_free(tbl_slot) }
+        let _ = StrapSys.rs_close(fd)
+        return []
+    }
+    let tbl_bytes = read_dyn_buf_bytes(tbl_slot, got_tbl[0])
+    let tbl = tbl_bytes.view_of()
     let offsets: Vec<u64> = []
     let min_off = U64_MAX
     let max_off = 0u64
-    let slot_buf = [0u8; 12]
     for slot in 0..table_size {
-        if StrapSys.rs_pread(fd, mut slot_buf, 12u64, table_off + slot * 12u64) != 12i64 {
-            let _ = StrapSys.rs_close(fd)
-            return []
-        }
-        let name_at = u32_le_at(slot_buf[0..12], 4u64).to_u64()
+        let name_at = u32_le_at(tbl, slot * 12u64 + 4u64).to_u64()
         if name_at == 0u64 || name_at >= file_len { continue }
         offsets.push(name_at)
         if name_at < min_off { min_off = name_at }
@@ -663,32 +663,41 @@ fn archive_locales(root: Root) -> Vec<str> needs { StrapSys, std.mem.Arena } {
         let _ = StrapSys.rs_close(fd)
         return []
     }
-    let end_off = if max_off + LOCALE_NAME_MAX < file_len { max_off + LOCALE_NAME_MAX } else { file_len }
+    let end_off = if file_len - max_off > LOCALE_NAME_MAX { max_off + LOCALE_NAME_MAX } else { file_len }
     let span = end_off - min_off
-    if span > max_tbl {
+    if span == 0u64 || span > max_tbl {
         let _ = StrapSys.rs_close(fd)
         return []
     }
+    let got_str = [0u64; 1]
+    let str_slot = StrapSys.rs_pread_alloc(fd, min_off, span, mut got_str)
+    let _ = StrapSys.rs_close(fd)
+    if str_slot < 0i32 || got_str[0] == 0u64 {
+        if str_slot >= 0i32 { StrapSys.rs_buf_free(str_slot) }
+        return []
+    }
+    let str_bytes = read_dyn_buf_bytes(str_slot, got_str[0])
+    let strs = str_bytes.view_of()
+    let strs_len = strs.len()
     let out: Vec<str> = []
-    let name_buf = [0u8; 256]
     for name_at in offsets {
-        let max_len = if file_len - name_at < LOCALE_NAME_MAX { file_len - name_at } else { LOCALE_NAME_MAX }
-        let got = StrapSys.rs_pread(fd, mut name_buf, max_len, name_at)
-        if got <= 0i64 { continue }
-        let limit = got.to_u64()
+        if name_at < min_off { continue }
+        let rel = name_at - min_off
+        if rel >= strs_len { continue }
+        let rem = strs_len - rel
+        let max_len = if rem < LOCALE_NAME_MAX { rem } else { LOCALE_NAME_MAX }
         let end = loop (k: u64 = 0u64) {
-            if k >= limit { break limit }
-            if name_buf[k] == 0u8 { break k }
+            if k >= max_len { break max_len }
+            if strs[rel + k] == 0u8 { break k }
             continue(k + 1u64)
         }
-        if end == limit { continue }
-        let name = std.text.from_utf8_slice(name_buf[0..end]) catch { _ => continue }
+        if end == max_len { continue }
+        let name = std.text.from_utf8_slice(strs[rel..(rel + end)]) catch { _ => continue }
         if !is_locale_name(name) { continue }
         if utf8_locale(name) is .Some(norm) {
             out.push(norm)
         }
     }
-    let _ = StrapSys.rs_close(fd)
     out
 }
 
@@ -741,42 +750,30 @@ pub fn target_account_names(root: Root, file: str) -> Vec<str> needs { std.sys.F
     tr_account_names(text)
 }
 
-fn svc_find_or_insert(svcs: Vec<ServiceChoice>, name: str) -> Vec<ServiceChoice> {
-    let out = svcs.clone()
-    for i in 0..out.len() {
-        if out[i].name == name {
-            return out
+fn svc_find_or_insert(mut svcs: Vec<ServiceChoice>, name: str) {
+    for i in 0..svcs.len() {
+        if svcs[i].name == name {
+            return
         }
     }
-    out.push(ServiceChoice { name: name.clone(), enabled_in: [] })
-    out
+    svcs.push(ServiceChoice { name: name.clone(), enabled_in: [] })
 }
 
-fn svc_add_enabled(svcs: Vec<ServiceChoice>, name: str, where_s: str) -> Vec<ServiceChoice> {
-    let out = svcs.clone()
-    for i in 0..out.len() {
-        if out[i].name == name {
-            out[i].enabled_in.push(where_s.clone())
+fn svc_add_enabled(mut svcs: Vec<ServiceChoice>, name: str, where_s: str) {
+    for i in 0..svcs.len() {
+        if svcs[i].name == name {
+            svcs[i].enabled_in.push(where_s.clone())
             break
         }
     }
-    out
 }
 
-fn sort_services(svcs: Vec<ServiceChoice>) -> Vec<ServiceChoice> {
-    let out = svcs.clone()
-    let n = out.len()
-    if n <= 1u64 { return out }
-    for i in 0..n {
-        for j in (i + 1u64)..n {
-            if out[j].name < out[i].name {
-                let tmp = out[i].clone()
-                out[i] = out[j].clone()
-                out[j] = tmp
-            }
-        }
+fn sort_services(mut svcs: Vec<ServiceChoice>) {
+    svcs.sort_by { a, b =>
+        if a.name < b.name { .Less }
+        else if a.name > b.name { .Greater }
+        else { .Equal }
     }
-    out
 }
 
 pub fn list_services(root: Root, init: InitSystem) -> Vec<ServiceChoice> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
@@ -794,7 +791,7 @@ pub fn list_services(root: Root, init: InitSystem) -> Vec<ServiceChoice> needs {
                         if line.trim() == "[Install]" { has_install = true; break }
                     }
                     if has_install {
-                        svcs = svc_find_or_insert(svcs, name)
+                        svc_find_or_insert(mut svcs, name)
                     }
                 }
             }
@@ -805,7 +802,7 @@ pub fn list_services(root: Root, init: InitSystem) -> Vec<ServiceChoice> needs {
                         .Some(n) => n,
                         .None => unit.clone(),
                     }
-                    svcs = svc_add_enabled(svcs, name, target_name)
+                    svc_add_enabled(mut svcs, name, target_name)
                 }
             }
             let (dm_link, dm_rc) = sys_readlink(path_join(root.path, "etc/systemd/system/display-manager.service"))
@@ -822,7 +819,7 @@ pub fn list_services(root: Root, init: InitSystem) -> Vec<ServiceChoice> needs {
                         } else {
                             "graphical.target".clone()
                         }
-                        svcs = svc_add_enabled(svcs, dm_name, def_tgt)
+                        svc_add_enabled(mut svcs, dm_name, def_tgt)
                     }
                 }
             }
@@ -830,17 +827,18 @@ pub fn list_services(root: Root, init: InitSystem) -> Vec<ServiceChoice> needs {
         .Openrc => {
             for name in root.list("etc/init.d")? {
                 if root.is_file("etc/init.d/$name") && !name.starts_with(".") && name != "functions.sh" {
-                    svcs = svc_find_or_insert(svcs, name)
+                    svc_find_or_insert(mut svcs, name)
                 }
             }
             for level in root.list("etc/runlevels")? {
                 for name in root.list("etc/runlevels/$level")? {
-                    svcs = svc_add_enabled(svcs, name, level)
+                    svc_add_enabled(mut svcs, name, level)
                 }
             }
         },
     }
-    sort_services(svcs)
+    sort_services(mut svcs)
+    svcs
 }
 
 fn is_openrc_internal(name: str) -> bool {

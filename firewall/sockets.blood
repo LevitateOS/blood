@@ -64,24 +64,72 @@ fn address_of_proc_hex(text: str) -> Option<std.sys.IpAddr> {
 }
 
 fn v6only_set() -> Vec<(bool, u16, u64)> needs { FirewallSys } {
-    let protos = [0u8; 4096]
-    let ports = [0u16; 4096]
-    let inodes = [0u64; 4096]
-    let n = FirewallSys.rf_netlink_v6only_dump(mut protos, mut ports, mut inodes, 4096u64)
+    let h = [0u64; 1]
+    let cnt = [0u64; 1]
+    let _ = FirewallSys.rf_netlink_v6only_dyn(mut h, mut cnt)
+    let count = cnt[0]
+    let buf = take_dyn_bytes(h[0], count * 16u64)
+    let view = buf.view_of()
     let out: Vec<(bool, u16, u64)> = []
-    if n > 0i32 {
-        for i in 0..n.to_u64() {
-            out.push((protos[i] == 6u8, ports[i], inodes[i]))
+    if buf.len() >= count * 16u64 {
+        for i in 0..count {
+            let off = i * 16u64
+            let proto = view[off]
+            let port = read_u16_le(view, off + 2u64)
+            let inode = read_u64_le(view, off + 8u64)
+            out.push((proto == 6u8, port, inode))
         }
     }
     out
 }
 
-fn proc_socket_names(wanted_inodes: Vec<u64>) -> Vec<(u64, u32, str)> needs { std.sys.Fs } {
-    let found: Vec<(u64, u32, str)> = []
-    if wanted_inodes.is_empty() { return found }
+fn sorted_u64_contains(xs: Vec<u64>, target: u64) -> bool {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target { return true }
+        if v < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+fn sorted_u64_dedup(mut xs: Vec<u64>) -> Vec<u64> {
+    xs.sort()
+    let out: Vec<u64> = []
+    for x in xs {
+        if out.is_empty() || out[out.len() - 1u64] != x {
+            out.push(x)
+        }
+    }
+    out
+}
+
+fn find_inode_idx(xs: Vec<(u64, u32, str)>, target: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid].0
+        if v == target { return .Some(mid) }
+        if v < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+fn proc_socket_names(wanted_raw: Vec<u64>) -> Vec<(u64, u32, str)> needs { std.sys.Fs } {
+    if wanted_raw.is_empty() { return [] }
+    let wanted_mut = wanted_raw.clone()
+    let wanted = sorted_u64_dedup(mut wanted_mut)
+    let found_pid: Vec<u32> = []
+    let found_name: Vec<str> = []
+    for _ in 0..wanted.len() {
+        found_pid.push(0u32)
+        found_name.push("".clone())
+    }
     let pids: Vec<u64> = []
-    let entries = std.sys.Fs.list("/proc") catch { _ => return found }
+    let entries = std.sys.Fs.list("/proc") catch { _ => return [] }
     for e in entries {
         if is_ascii_digits(e.name) {
             let p = std.num.parse_u64(e.name) catch { _ => continue }
@@ -97,26 +145,30 @@ fn proc_socket_names(wanted_inodes: Vec<u64>) -> Vec<(u64, u32, str)> needs { st
             let .Some(rest) = strip_prefix(target, "socket:[") else { continue }
             let .Some(inum_s) = strip_suffix(rest, "]") else { continue }
             let inode = std.num.parse_u64(inum_s) catch { _ => continue }
-            let wanted = false
-            for wi in wanted_inodes { if wi == inode { wanted = true; break } }
-            if !wanted { continue }
-            let existing_idx: Option<u64> = .None
-            for i in 0..found.len() {
-                if found[i].0 == inode { existing_idx = .Some(i); break }
+            let lo = 0u64
+            let hi = wanted.len()
+            let hit: Option<u64> = .None
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let v = wanted[mid]
+                if v == inode { hit = .Some(mid); break }
+                if v < inode { lo = mid + 1u64 } else { hi = mid }
             }
-            if existing_idx is .Some(ei) {
-                if found[ei].1 != 1u32 { continue }
-            }
+            let .Some(wi) = hit else { continue }
+            if found_pid[wi] != 0u32 && found_pid[wi] != 1u32 { continue }
             let comm_raw = std.sys.Fs.read_text("/proc/$pid/comm") catch { _ => "" }
             let nm = clean(comm_raw.trim())
-            let final_nm = if nm.is_empty() { UNKNOWN_PROG.clone() } else { nm }
-            match existing_idx {
-                .Some(ei) => found[ei] = (inode, pid, final_nm),
-                .None => found.push((inode, pid, final_nm)),
-            }
+            found_pid[wi] = pid
+            found_name[wi] = if nm.is_empty() { UNKNOWN_PROG.clone() } else { nm }
         }
     }
-    found
+    let out: Vec<(u64, u32, str)> = []
+    for i in 0..wanted.len() {
+        if found_pid[i] != 0u32 {
+            out.push((wanted[i], found_pid[i], found_name[i].clone()))
+        }
+    }
+    out
 }
 
 fn activated_services() -> Vec<(u16, str)> needs { std.sys.Fs, FirewallSys, std.mem.Arena } {
@@ -183,9 +235,9 @@ pub fn get_listeners() -> Vec<Listener> needs { std.sys.Fs, FirewallSys, std.mem
         let prog = if inode == 0u64 {
             "the kernel".clone()
         } else {
-            let found_name: Option<(u32, str)> = .None
-            for n in names {
-                if n.0 == inode { found_name = .Some((n.1, n.2.clone())); break }
+            let found_name: Option<(u32, str)> = match find_inode_idx(names, inode) {
+                .Some(ni) => .Some((names[ni].1, names[ni].2.clone())),
+                .None => .None,
             }
             match found_name {
                 .None => UNKNOWN_PROG.clone(),
@@ -209,28 +261,31 @@ pub fn get_listeners() -> Vec<Listener> needs { std.sys.Fs, FirewallSys, std.mem
 
 pub fn own_addresses() -> Vec<(str, std.sys.IpAddr)> needs { FirewallSys } {
     let out: Vec<(str, std.sys.IpAddr)> = []
-    let buf = [0u8; 32768]
-    let n = FirewallSys.rf_getifaddrs_pack(mut buf, 32768u64)
-    if n <= 0i32 { return out }
-    let total = n.to_u64()
+    let h = [0u64; 1]
+    let n = [0u64; 1]
+    let rc = FirewallSys.rf_getifaddrs_dyn(mut h, mut n)
+    let buf = take_dyn_bytes(h[0], n[0])
+    if rc != 0i32 || buf.is_empty() { return out }
+    let view = buf.view_of()
+    let total = view.len()
     let off = 0u64
     while off < total {
-        let nlen = buf[off].to_u64()
+        let nlen = view[off].to_u64()
         off += 1u64
         if off + nlen + 1u64 > total { break }
-        let name = std.text.from_utf8_slice(buf[off..off + nlen]) catch { _ => "" }
+        let name = std.text.from_utf8_slice(view[off..off + nlen]) catch { _ => "" }
         off += nlen
-        let alen = buf[off].to_u64()
+        let alen = view[off].to_u64()
         off += 1u64
         if off + alen > total { break }
         if alen == 4u64 {
-            let ip = ipv4_from_octets(buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64])
+            let ip = ipv4_from_octets(view[off], view[off + 1u64], view[off + 2u64], view[off + 3u64])
             out.push((name, ip))
         } else if alen == 16u64 {
             let hi = 0u64
             let lo = 0u64
-            for i in 0..8u64 { hi = (hi << 8u64) | buf[off + i].to_u64() }
-            for i in 8..16u64 { lo = (lo << 8u64) | buf[off + i].to_u64() }
+            for i in 0..8u64 { hi = (hi << 8u64) | view[off + i].to_u64() }
+            for i in 8..16u64 { lo = (lo << 8u64) | view[off + i].to_u64() }
             out.push((name, .V6(std.sys.Ipv6Addr { hi, lo })))
         }
         off += alen

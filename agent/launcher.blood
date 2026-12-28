@@ -241,11 +241,16 @@ fn ask_in_window(client_fd: i32, caller: CallerInfo, req: WireRequest) -> Result
     let (eb, en) = pack_strings([])
     let .Some(root_cs) = cstr_of("/") else { return .Err("bad cwd") }
     let empty_g: Vec<u32> = []
+    let null_fd = match cstr_of("/dev/null") {
+        .Some(nc) => AgentSys.ra_open(nc, O_RDWR | O_CLOEXEC, 0u32),
+        .None => -1i32,
+    }
     let pid = AgentSys.ra_spawn_packed(
         pk_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
-        -1i32, -1i32, 2i32, -1i32, AgentSys.ra_getpid(), SIGTERM, 0u32,
+        null_fd, null_fd, 2i32, -1i32, AgentSys.ra_getpid(), SIGTERM, 0u32,
         -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, root_cs,
     )
+    if null_fd >= 0i32 { let _ = AgentSys.ra_close(null_fd) }
     if pid < 0i32 {
         return .Err("It was not started: polkit could not be asked for your password (${errno_text(AgentSys.ra_errno())}). Start it from a terminal.")
     }
@@ -394,11 +399,14 @@ fn launcher_answer(client_fd: i32, own_unit: str) -> (u8, Vec<u8>) needs { std.s
         return (FRAME_REFUSED, std.bytes.of_str("bad cwd"))
     }
     let empty_g: Vec<u32> = []
+    let pdeath_parent = if prep.log_fd >= 0i32 { AgentSys.ra_getpid() } else { 0i32 }
+    let pdeath_sig = if prep.log_fd >= 0i32 { SIGTERM } else { 0i32 }
     let child_pid = AgentSys.ra_spawn_packed(
         exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
-        prep.stdio[0], prep.stdio[1], prep.stdio[2], -1i32, 0i32, 0i32, 0u32,
+        prep.stdio[0], prep.stdio[1], prep.stdio[2], prep.log_fd, pdeath_parent, pdeath_sig, 0u32,
         -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs,
     )
+    if prep.log_fd >= 0i32 { let _ = AgentSys.ra_close(prep.log_fd) }
     for fd in prep.stdio { let _ = AgentSys.ra_close(fd) }
     let run_ok = false
     if child_pid >= 0i32 {
@@ -407,12 +415,16 @@ fn launcher_answer(client_fd: i32, own_unit: str) -> (u8, Vec<u8>) needs { std.s
         let child_pidfd = AgentSys.ra_pidfd_open(child_pid)
         let stop_sent = false
         loop {
-            let fds = [child_pidfd, client_fd]
+            let fds = [child_pidfd, if stop_sent { -1i32 } else { client_fd }]
             let evs = [POLLIN, POLLIN]
             let revs = [0i16; 2]
-            let _ = AgentSys.ra_poll(fds, evs, mut revs, 2u64, 1000i32)
+            let _ = AgentSys.ra_poll(fds, evs, mut revs, 2u64, if child_pidfd >= 0i32 { -1i32 } else { 50i32 })
             if revs[0] != 0i16 { break }
-            if revs[1] != 0i16 || stop_sent {
+            if child_pidfd < 0i32 {
+                let nst = [0i32; 1]
+                if AgentSys.ra_waitpid_nohang(child_pid, mut nst) == child_pid { break }
+            }
+            if !stop_sent && revs[1] != 0i16 {
                 stop_sent = true
                 if has_systemd() {
                     let _ = systemctl(["--quiet", "stop", prep.unit.clone()], 5000u64)

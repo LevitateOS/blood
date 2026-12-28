@@ -471,6 +471,13 @@ def run_firewall_parity(work, record, eq_cli):
         eb, _ = make_firewall_env(f"{work}/fw-bad-{tag}-b", bad_txt, "FIREWALL", "firewall.toml")
         eq_env(f"firewall state --json (bad: {tag})", ["state", "--json"], er, eb, as_json=True)
 
+    inline_arr = 'open = [\n  { port = "8080/tcp", from = "private", why = "Web" },\n]\n'
+    empty_arr = 'open = []\n'
+    env_inline_r, _ = make_firewall_env(f"{work}/fw-inline-r", inline_arr, "RECFIREWALL", "recfirewall.toml")
+    env_inline_b, _ = make_firewall_env(f"{work}/fw-inline-b", inline_arr, "FIREWALL", "firewall.toml")
+    env_earr_r, _ = make_firewall_env(f"{work}/fw-earr-r", empty_arr, "RECFIREWALL", "recfirewall.toml")
+    env_earr_b, _ = make_firewall_env(f"{work}/fw-earr-b", empty_arr, "FIREWALL", "firewall.toml")
+
     # change --preview & --preview --json
     change_cases = [
         ("open 8096 private", ["change", "open", "8096/tcp", "--from", "private", "--why", "Jellyfin", "--preview"], env_ship_r, env_ship_b),
@@ -479,6 +486,8 @@ def run_firewall_parity(work, record, eq_cli):
         ("close 22 (SSH warning)", ["change", "close", "22/tcp", "--preview"], env_ship_r, env_ship_b),
         ("close 6005 (part_of_opening)", ["change", "close", "6005/tcp", "--preview"], env_rich_r, env_rich_b),
         ("close 9999 (unchanged)", ["change", "close", "9999/tcp", "--preview"], env_ship_r, env_ship_b),
+        ("close inline array 8080", ["change", "close", "8080/tcp", "--preview"], env_inline_r, env_inline_b),
+        ("open empty array 8096", ["change", "open", "8096/tcp", "--from", "private", "--why", "Jellyfin", "--preview"], env_earr_r, env_earr_b),
         ("change (no action)", ["change"], env_ship_r, env_ship_b),
         ("change bogus", ["change", "bogus"], env_ship_r, env_ship_b),
         ("change open (no port)", ["change", "open"], env_ship_r, env_ship_b),
@@ -686,6 +695,20 @@ def run_part_parity(work, record, eq_cli):
             ok = r.returncode == b.returncode and norm(r.stdout) == b.stdout and norm(r.stderr) == b.stderr
             record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
 
+    # Regression: --layout - stdin (>4 KiB payload & multi-chunk pipe)
+    big_layout = (" " * 5000) + '{"new_table":true,"actions":[]}\n'
+    for ltag, payload in [("part --layout - (>4KiB)", big_layout.encode()), ("part --layout - (valid)", b'{"new_table":true,"actions":[]}\n')]:
+        lr = subprocess.run([rp_r, "plan", "--disk", "/dev/definitely-no-such-disk-xyz", "--layout", "-", "--json"], input=payload, capture_output=True)
+        lb = subprocess.run([rp_b, "plan", "--disk", "/dev/definitely-no-such-disk-xyz", "--layout", "-", "--json"], input=payload, capture_output=True)
+        try:
+            jr = json.loads(norm(lr.stderr.decode()))
+            jb = json.loads(lb.stderr.decode())
+            ok = lr.returncode == lb.returncode and jr.get("code") == jb.get("code")
+        except Exception:
+            ok = False
+            jr, jb = lr.stderr, lb.stderr
+        record(ok, ltag, "" if ok else f"rust=({lr.returncode},{jr}) blood=({lb.returncode},{jb})")
+
 
 def run_boot_parity(work, record, eq_cli):
     rb_r, rb_b = os.path.join(RUST_DIR, "recboot"), os.path.join(BLOOD_DIR, "boot")
@@ -742,6 +765,8 @@ def run_strap_parity(work, record, eq_cli):
         ("setup inspect /etc/passwd --json", se_r, se_b, ["inspect", "--root", "/etc/passwd", "--json"], norm_e, True),
         ("setup plan missing --json", se_r, se_b, ["plan", "--root", missing, "--json"], norm_e, True),
         ("setup apply missing --json", se_r, se_b, ["apply", "--root", missing, "--json"], norm_e, True),
+        ("setup help", se_r, se_b, ["help"], norm_e, False),
+        ("chroot missing with --", ch_r, ch_b, [missing, "--", "true"], norm_c, False),
     ]:
         r = subprocess.run([r_bin, *args], capture_output=True, text=True)
         b = subprocess.run([b_bin, *args], capture_output=True, text=True)
@@ -906,6 +931,8 @@ def run_parity(work, selected):
                 b'{"execute":"guest-exec"}\n',
                 b'not json\n',
                 b'{"foo":1}\n',
+                b'\xff\xfe invalid utf8\n',
+                b'{"execute":"guest-ping"} trailing\n',
             ]
             replies = []
             for req in reqs:
@@ -1063,7 +1090,10 @@ def run_parity(work, selected):
             for rel in ["loader.conf", "entries/blood-live.conf", "entries/blood-live-safe.conf", "entries/blood-emergency.conf"]:
                 if open(f"{ext_r}/loader/{rel}").read() != open(f"{ext_b}/loader/{rel}").read():
                     same_loader = False
-            record(same_loader, "reciso loader.conf & entries/*.conf byte-identical")
+            safe_conf = open(f"{ext_b}/loader/entries/blood-live-safe.conf").read()
+            has_live_dir = any("EFI/live" in e for e in lb)
+            record(same_loader and has_live_dir and "root=LABEL=" in safe_conf and "nomodeset" in safe_conf,
+                   "reciso loader.conf & entries/*.conf byte-identical (EFI/live + safe cmdline)")
 
             # --no-checksum removes stale .sha512
             rb_nc = subprocess.run([ri_b, *iso_args_common, "--no-checksum", "-o", iso_b], capture_output=True, text=True)

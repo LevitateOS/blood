@@ -36,6 +36,7 @@ pub fn look_systemd_properties(uid: u32) -> Result<Vec<str>, str> needs { std.sy
         "SystemCallFilter=~@keyring io_uring_setup io_uring_enter io_uring_register",
         "SystemCallErrorNumber=EPERM",
         "RestrictNetworkInterfaces=~lo",
+        "IPAddressDeny=multicast",
         "ProtectKernelTunables=yes",
         "ProtectKernelModules=yes",
         "ProtectKernelLogs=yes",
@@ -104,8 +105,19 @@ pub fn look_check(home: str, other_opt: Option<i32>) -> Result<(), str> needs { 
     if AgentSys.ra_socket_unix_test() != EAFNOSUPPORT {
         return .Err("it could reach other programs through a socket")
     }
-    if other_opt is .None && AgentSys.ra_udp_loopback_blocked() == 0i32 {
+    if other_opt is .None && (AgentSys.ra_udp_loopback_blocked() == 0i32 || AgentSys.ra_udp6_loopback_blocked() == 0i32) {
         return .Err("it could reach this computer's own network services")
+    }
+    let mcast_blocked = if has_systemd() {
+        match cstr_of("239.255.255.250") {
+            .Some(mc) => AgentSys.ra_udp_v4_blocked(mc, 9u16) != 0i32,
+            .None => false,
+        }
+    } else {
+        true
+    }
+    if AgentSys.ra_socketpair_dgram_blocked() == 0i32 || AgentSys.ra_broadcast_blocked() == 0i32 || !mcast_blocked {
+        return .Err("it could send to other programs by a pair of sockets or to the whole network")
     }
 
     if cstr_of(home) is .Some(ch) {
@@ -123,37 +135,69 @@ pub fn look_check(home: str, other_opt: Option<i32>) -> Result<(), str> needs { 
     .Ok(())
 }
 
-/// Replace refreshToken/refresh_token/refresh JSON string values with "" using a simple scanner.
-fn strip_refresh_tokens(src: str) -> str {
-    let out = src.clone()
-    for key in ["\"refreshToken\"", "\"refresh_token\"", "\"refresh\""] {
-        loop (pos: u64 = 0u64) {
-            let found = out.find_from(key, pos) catch { _ => break }
-            let after_key = found + key.len()
-            let i = after_key
-            while i < out.len() && (out.byte(i) == 32u8 || out.byte(i) == 9u8 || out.byte(i) == 10u8 || out.byte(i) == 13u8) {
-                i += 1u64
-            }
-            if i >= out.len() || out.byte(i) != 58u8 { continue(after_key) } // ':'
-            i += 1u64
-            while i < out.len() && (out.byte(i) == 32u8 || out.byte(i) == 9u8 || out.byte(i) == 10u8 || out.byte(i) == 13u8) {
-                i += 1u64
-            }
-            if i >= out.len() || out.byte(i) != 34u8 { continue(after_key) } // '"'
-            let val_start = i + 1u64
-            let j = val_start
-            while j < out.len() {
-                let b = out.byte(j)
-                if b == 92u8 { j += 2u64; continue } // '\\'
-                if b == 34u8 { break }
-                j += 1u64
-            }
-            if j >= out.len() { break }
-            out = "${out[0..val_start]}${out[j..out.len()]}"
-            continue(val_start + 1u64)
-        }
+/// Empties refreshToken/refresh_token/refresh string values via JSON AST traversal.
+fn strip_refresh_tokens_json(src: str) -> Result<str, str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(src).view_of())
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    if !emit_stripped_json(c, mut out) {
+        return .Err("invalid JSON")
     }
-    out
+    let res = out.to_str() catch { _ => return .Err("invalid UTF-8") }
+    .Ok(res)
+}
+
+fn emit_stripped_json(c: std.json.Cursor, mut out: std.bytes.Bytes) -> bool {
+    let kind = c.kind() catch { _ => return false }
+    match kind {
+        .Null => { out.push_str("null"); true },
+        .Bool => {
+            let b = c.as_bool() catch { _ => return false }
+            out.push_str(if b { "true" } else { "false" })
+            true
+        },
+        .Number => {
+            let r = c.raw() catch { _ => return false }
+            out.push_bytes(r)
+            true
+        },
+        .Str => {
+            let s = c.as_str() catch { _ => return false }
+            std.json.push_str(mut out, s)
+            true
+        },
+        .Array => {
+            out.push_byte(91u8)
+            loop (i: u64 = 0u64) {
+                let el = c.index(i) catch { _ => break }
+                if i > 0u64 { out.push_byte(44u8) }
+                if !emit_stripped_json(el, mut out) { return false }
+                continue(i + 1u64)
+            }
+            out.push_byte(93u8)
+            true
+        },
+        .Object => {
+            out.push_byte(123u8)
+            let cur = c
+            let first = true
+            loop {
+                let f_opt = cur.next_field() catch { _ => break }
+                let .Some(f) = f_opt else { break }
+                if !first { out.push_byte(44u8) }
+                first = false
+                let k = std.text.from_utf8_slice(f.key_raw) catch { _ => return false }
+                std.json.push_str(mut out, k)
+                out.push_byte(58u8)
+                if k == "refreshToken" || k == "refresh_token" || k == "refresh" {
+                    out.push_str("\"\"")
+                } else {
+                    if !emit_stripped_json(f.value, mut out) { return false }
+                }
+            }
+            out.push_byte(125u8)
+            true
+        },
+    }
 }
 
 pub fn look_private_copy(home: str, copy: CopySpec) -> Result<str, str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
@@ -166,7 +210,7 @@ pub fn look_private_copy(home: str, copy: CopySpec) -> Result<str, str> needs { 
             if err == ENOENT { continue }
             return .Err("~/${pair.0}: ${errno_text(err)}")
         }
-        if AgentSys.ra_stat_follow_is_file(cf) != 1i32 {
+        if AgentSys.ra_fstat_is_file(fd) != 1i32 {
             let _ = AgentSys.ra_close(fd)
             return .Err("~/${pair.0} is no file")
         }
@@ -177,9 +221,10 @@ pub fn look_private_copy(home: str, copy: CopySpec) -> Result<str, str> needs { 
         }
         let data_to_write = if pair.1 == copy.sign_in {
             let text = std.text.from_utf8(raw) catch { _ => return .Err("~/${pair.0} is not the JSON it should be") }
-            let c = std.json.Cursor.new(std.bytes.of_str(text).view_of())
-            let _ = c.kind() catch { _ => return .Err("~/${pair.0} is not the JSON it should be") }
-            std.bytes.of_str(strip_refresh_tokens(text))
+            match strip_refresh_tokens_json(text) {
+                .Ok(stripped) => std.bytes.of_str(stripped),
+                .Err(_) => return .Err("~/${pair.0} is not the JSON it should be"),
+            }
         } else {
             raw
         }

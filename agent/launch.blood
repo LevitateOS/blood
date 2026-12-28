@@ -54,10 +54,11 @@ fn next_number() -> Result<u64, str> needs { AgentSys, std.mem.Arena } {
     }
     let next = last + 1u64
     let out = std.bytes.of_str("$next")
-    let _ = AgentSys.ra_close(fd)
-    if !write_file_mode(COUNTER_PATH, out.view_of(), 0o600u32) {
+    if AgentSys.ra_ftruncate_zero_seek(fd) < 0i32 || !write_all_fd(fd, out.view_of()) {
+        let _ = AgentSys.ra_close(fd)
         return .Err("counter write failed")
     }
+    let _ = AgentSys.ra_close(fd)
     .Ok(next)
 }
 
@@ -190,7 +191,7 @@ pub fn build_start_command(
     longest_secs: Option<u64>,
     end_path: str,
     known_agent: str,
-) -> Result<(str, Vec<str>), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+) -> Result<(str, Vec<str>, i32), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
     if has_systemd() {
         let args: Vec<str> = [
             "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no",
@@ -240,7 +241,7 @@ pub fn build_start_command(
             args.push("--look")
             args.push(known_agent.clone())
         }
-        .Ok(("/usr/bin/systemd-run", args))
+        .Ok(("/usr/bin/systemd-run", args, -1i32))
     } else {
         if create_new_empty(end_path) is .Err(e) {
             return .Err(launch_because_msg("The launcher could not hand the request over", e))
@@ -249,15 +250,19 @@ pub fn build_start_command(
             .Some(s) => "$s",
             .None => "0",
         }
+        let log_fd = AgentSys.ra_dup_cloexec(2i32)
+        if log_fd < 0i32 {
+            return .Err(launch_because_msg("The launcher could not keep its log open", errno_text(AgentSys.ra_errno())))
+        }
         let may_s = if may is .Fix { "fix" } else { "look" }
-        let args: Vec<str> = ["--unit", unit.clone(), "$uid", may_s, end_path.clone(), lim, "--", START.clone()]
+        let args: Vec<str> = ["--unit", unit.clone(), "$uid", may_s, end_path.clone(), lim, "$log_fd", START.clone()]
         if may is .Fix {
             args.push(unit.clone())
         } else {
             args.push("--look")
             args.push(known_agent.clone())
         }
-        .Ok((LAUNCHER, args))
+        .Ok((LAUNCHER, args, log_fd))
     }
 }
 
@@ -267,6 +272,7 @@ pub struct LaunchPrepared {
     pub terminal: Option<TerminalPair>,
     pub cmd_exe: str,
     pub cmd_args: Vec<str>,
+    pub log_fd: i32,
     pub stdio: Vec<i32>,
     pub pipe_fd: i32,
     pub rest_len: u64,
@@ -345,8 +351,8 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
         .Some(a) => a.name.clone(),
         .None => "".clone(),
     }
-    let (cmd_exe, cmd_args) = match build_start_command(order.uid, order.may, unit, order.own_unit, order.longest_secs, end_path, known) {
-        .Ok(pair) => pair,
+    let (cmd_exe, cmd_args, log_fd) = match build_start_command(order.uid, order.may, unit, order.own_unit, order.longest_secs, end_path, known) {
+        .Ok(triple) => triple,
         .Err(e) => {
             let _ = AgentSys.ra_close(pipe_fd)
             return .Err(e)
@@ -360,6 +366,7 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
             .Some(tp) if use_term => {
                 let d = AgentSys.ra_dup_cloexec(tp.slave)
                 if d < 0i32 {
+                    if log_fd >= 0i32 { let _ = AgentSys.ra_close(log_fd) }
                     let _ = AgentSys.ra_close(pipe_fd)
                     return .Err(launch_because_msg("The launcher could not use the terminal", errno_text(AgentSys.ra_errno())))
                 }
@@ -367,6 +374,7 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
             },
             _ => {
                 if si >= streams.len() {
+                    if log_fd >= 0i32 { let _ = AgentSys.ra_close(log_fd) }
                     let _ = AgentSys.ra_close(pipe_fd)
                     return .Err("The program would have no standard streams.")
                 }
@@ -393,6 +401,7 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
     let now = AgentSys.ra_now_secs()
     let rec_line = "{\"time\":$now,\"boot\":${json_quote_str(boot)},\"uid\":${order.uid},\"n\":$number,\"unit\":${json_quote_str(unit)},\"program\":${json_quote_str(program)}$path_field,\"arguments\":$arguments,\"folder\":${json_quote_str(folder)},\"changed\":${changed_json.to_str() catch { _ => "[]" }},${order.by_json_fields}}"
     if record_write_line(rec_line) is .Err(e) {
+        if log_fd >= 0i32 { let _ = AgentSys.ra_close(log_fd) }
         let _ = AgentSys.ra_close(pipe_fd)
         return .Err(launch_because_msg("The start could not be written to /var/lib/agent/marks, so nothing was started. An administrator can make room, or make the folder again with `${folders_again()}`", e))
     }
@@ -402,6 +411,7 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
         terminal: term,
         cmd_exe,
         cmd_args,
+        log_fd,
         stdio,
         pipe_fd,
         rest_len,
