@@ -1,0 +1,3223 @@
+/// Non-blocking single-threaded poll() HTTP/HTTPS server for recweb
+/// (ported from tools/recweb/src/server/mod.rs, router.rs, signin.rs, sockets.rs).
+namespace web
+
+const SESSION_TTL_MS: u64 = 43200000u64 // 12 hours
+const ADMIN_IDLE_MS: u64 = 900000u64     // 15 minutes
+const HEADER_TIME_MS: u64 = 15000u64
+const REQUEST_TIME_MS: u64 = 30000u64
+const REPLY_TIME_MS: u64 = 120000u64
+const STREAM_WRITE_MS: u64 = 60000u64
+const SIGNIN_SLOW_MS: u64 = 4000u64
+const HOUSEKEEP_MS: u64 = 5000u64
+const SSE_KEEPALIVE_MS: u64 = 15000u64
+const MOST_OPEN: u64 = 256u64
+const MOST_OPEN_EACH: u64 = 64u64
+const SIGNIN_AT_ONCE: u64 = 32u64
+const SIGNIN_AT_ONCE_EACH: u64 = 4u64
+const MAX_KEEPALIVE_REQUESTS: u64 = 128u64
+
+const CS_TLS_DETECT: i32 = 0i32
+const CS_TLS_ACCEPT: i32 = 1i32
+const CS_READ_REQ: i32 = 2i32
+const CS_WAIT_JOB: i32 = 3i32
+const CS_WAIT_SIGNIN: i32 = 4i32
+const CS_WRITE_REPLY: i32 = 5i32
+const CS_SSE: i32 = 6i32
+const CS_WS: i32 = 7i32
+const CS_CLOSED: i32 = 8i32
+
+struct PendingAsk {
+    ask_id: u64,
+    conn_id: u64,
+    tag: str,
+}
+
+struct SessionEntry {
+    id: u64,
+    token: str,
+    user: str,
+    uid: u32,
+    pid: i32,
+    in_fd: i32,
+    out_fd: i32,
+    err_fd: i32,
+    in_q: Vec<u8>,
+    out_buf: Vec<u8>,
+    alive: bool,
+    started_ms: u64,
+    has_admin: bool,
+    admin_ms: u64,
+    asking_conn_id: u64,
+    ui: UiState,
+    asks: Vec<PendingAsk>,
+    // Active streams mapped by watch_id / term_id -> conn_id.
+    watches: Vec<(u64, u64)>,
+    terms: Vec<(u64, u64)>,
+}
+
+struct PendingJob {
+    kind: str,
+    phase: i32,
+    inflight: u64,
+    results: Vec<(str, bool, JVal, Failure)>,
+    req: HttpRequest,
+    partial: bool,
+    set_cookie: bool,
+    allow_ka: bool,
+    session_id: u64,
+    extra_s: str,
+    extra_s2: str,
+    extra_s3: str,
+    extra_b: bool,
+    admin_oob: bool,
+    admin_retry_target: str,
+    admin_clear_veil: bool,
+    ids: Vec<str>,
+    run_idx: u64,
+    run_lines_buf: Vec<(str, Vec<OutputLine>, Option<RunEnd>)>,
+    watch_id: u64,
+}
+
+struct SignInProc {
+    active: bool,
+    waiting_slow: bool,
+    peer_key: str,
+    peer_disp: str,
+    user: str,
+    password: str,
+    started_ms: u64,
+    deadline_ms: u64,
+    refuse_at_ms: u64,
+    pid: i32,
+    in_fd: i32,
+    out_fd: i32,
+    err_fd: i32,
+    in_q: Vec<u8>,
+    out_buf: Vec<u8>,
+    err_pending: str,
+    err_scan: str,
+    said: Vec<str>,
+    asked: bool,
+    refuse_fail: Failure,
+    refuse_log: str,
+    refuse_known: bool,
+    is_htmx: bool,
+    old_session_id: u64,
+    req: HttpRequest,
+    allow_ka: bool,
+}
+
+struct Conn {
+    id: u64,
+    fd: i32,
+    ssl: u64,
+    tls_want_write: bool,
+    tls_want_read_on_write: bool,
+    peer_key: str,
+    peer_disp: str,
+    state: i32,
+    in_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    opened_ms: u64,
+    deadline_ms: u64,
+    ka_count: u64,
+    close_after_write: bool,
+    plain_redirect: bool,
+    job: PendingJob,
+    signin: SignInProc,
+    // SSE state
+    sse_session_id: u64,
+    sse_watch_id: u64,
+    sse_run_id: str,
+    sse_op: str,
+    sse_stoppable: bool,
+    sse_record: JVal,
+    sse_rvs: RunViewState,
+    sse_raw: Vec<OutputLine>,
+    sse_last_stop: str,
+    sse_last_tx_ms: u64,
+    // WS state
+    ws_session_id: u64,
+    ws_term_id: u64,
+    ws_parser: WsParser,
+    ws_written: u64,
+    ws_closing: bool,
+}
+
+fn empty_req() -> HttpRequest {
+    HttpRequest { method: "GET", target: "/", path: "/", query: [], headers: [], body: [], keep_alive: false }
+}
+
+fn empty_job() -> PendingJob {
+    PendingJob {
+        kind: "", phase: 0i32, inflight: 0u64, results: [], req: empty_req(),
+        partial: false, set_cookie: false, allow_ka: false, session_id: 0u64,
+        extra_s: "", extra_s2: "", extra_s3: "", extra_b: false,
+        admin_oob: false, admin_retry_target: "", admin_clear_veil: false,
+        ids: [], run_idx: 0u64, run_lines_buf: [], watch_id: 0u64,
+    }
+}
+
+fn empty_signin() -> SignInProc {
+    SignInProc {
+        active: false, waiting_slow: false, peer_key: "", peer_disp: "",
+        user: "", password: "", started_ms: 0u64, deadline_ms: 0u64, refuse_at_ms: 0u64,
+        pid: -1i32, in_fd: -1i32, out_fd: -1i32, err_fd: -1i32,
+        in_q: [], out_buf: [], err_pending: "", err_scan: "", said: [],
+        asked: false, refuse_fail: empty_fail(), refuse_log: "", refuse_known: false,
+        is_htmx: false, old_session_id: 0u64, req: empty_req(), allow_ka: false,
+    }
+}
+
+fn ip_format_canonical(ip16: [u8], is_v6: bool) -> (str, str) {
+    // Returns (display_ip, source_key_with_v6_64).
+    if !is_v6 {
+        let d = "${ip16[0]}.${ip16[1]}.${ip16[2]}.${ip16[3]}"
+        return (d.clone(), d)
+    }
+    let hex_s = hex_encode(ip16[0..16])
+    let pfx = hex_encode(ip16[0..8])
+    (hex_s, "v6:$pfx")
+}
+
+fn valid_signin_name(user: str) -> bool {
+    let n = user.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let b0 = user.byte(0u64)
+    if !(is_ascii_alnum(b0) || b0 == 95u8) { return false }
+    for i in 0..n {
+        let b = user.byte(i)
+        if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8) { return false }
+    }
+    true
+}
+
+fn su_program_path() -> str needs { WebSys } {
+    if path_is_file("/usr/bin/su") { "/usr/bin/su" }
+    else if path_is_file("/bin/su") { "/bin/su" }
+    else if path_is_file("/usr/sbin/su") { "/usr/sbin/su" }
+    else { "su" }
+}
+
+fn sh_quote_word(word: str) -> str {
+    "'${word.replace("'", "'\\''")}'"
+}
+
+fn su_strip_prompt(line: str) -> str {
+    let t = line.trim()
+    match strip_prefix(t, "Password:") { .Some(r) => r.trim(), .None => t }
+}
+
+fn su_refusal(said: Vec<str>, exit_code: i32, has_code: bool, no_pw: bool) -> (Failure, str, bool) {
+    if no_pw {
+        return (failure_new(.BadPassword, "The account name and password do not match."), "no password set", true)
+    }
+    let all = std.text.join(said, "\n")
+    let last = ""
+    let i = said.len()
+    while i > 0u64 {
+        i -= 1u64
+        let w = su_strip_prompt(said[i])
+        if !w.is_empty() { last = w; break }
+    }
+    if all.contains("does not exist") || all.contains("No passwd entry") || all.contains("Unknown id")
+        || all.contains("unknown user") || all.contains("User not known")
+    {
+        return (failure_new(.BadPassword, "The account name and password do not match."), "unknown account", false)
+    }
+    if all.contains("required to change") || all.contains("password expired") {
+        return (failure_new(.NotAllowed, "This account must change its password before it can sign in here. Change it over SSH, then try again."), "password expired", true)
+    }
+    if all.contains("Authentication failure") || all.contains("incorrect password") || all.contains("Login incorrect") {
+        return (failure_new(.BadPassword, "The account name and password do not match."), "wrong password", true)
+    }
+    if all.contains("restricted shell") {
+        return (failure_new(.NotAllowed, "This account's shell does not let it sign in here."), "shell refuses", true)
+    }
+    if !last.is_empty() {
+        return (failure_new(.NotAllowed, last), "refused", true)
+    }
+    let suffix = if has_code { " (su ended with $exit_code)" } else { "" }
+    (failure_new(.NotAllowed, "The system did not let that account sign in$suffix."), "refused", false)
+}
+
+fn systemd_listener() -> Option<(i32, u16, bool)> needs { WebSys } {
+    let fds_s = env_var("LISTEN_FDS") ?? ""
+    let pid_s = env_var("LISTEN_PID") ?? ""
+    env_unset("LISTEN_FDS")
+    env_unset("LISTEN_PID")
+    env_unset("LISTEN_FDNAMES")
+    if fds_s.is_empty() { return .None }
+    let count = std.num.parse_i64(fds_s) catch { _ => return .None }
+    if count < 1i64 { return .None }
+    if !pid_s.is_empty() {
+        let lp = std.num.parse_i64(pid_s) catch { _ => -1i64 }
+        if lp != WebSys.rw_getpid().to_i64() { return .None }
+    }
+    let fd = 3i32
+    while fd < 3i32 + count.to_i32() {
+        let _ = WebSys.rw_set_cloexec(fd, 1i32)
+        fd += 1i32
+    }
+    let _ = WebSys.rw_set_nonblock(3i32, 1i32)
+    let ip16 = [0u8; 16]
+    let port_a = [0u16; 1]
+    let v6_a = [0i32; 1]
+    let lo_a = [0i32; 1]
+    if WebSys.rw_tcp_fd_info(3i32, mut ip16, mut port_a, mut v6_a, mut lo_a) < 0i32 {
+        return .None
+    }
+    .Some((3i32, port_a[0], lo_a[0] != 0i32))
+}
+
+fn spawn_helper_link(prog: str, args: Vec<str>, env_vars: Vec<str>) -> Result<(i32, i32, i32, i32), str> needs { WebSys } {
+    let in_p = [0i32; 2]
+    let out_p = [0i32; 2]
+    let err_p = [0i32; 2]
+    if WebSys.rw_pipe_cloexec(mut in_p) < 0i32 { return .Err("pipe failed") }
+    if WebSys.rw_pipe_cloexec(mut out_p) < 0i32 {
+        let _ = WebSys.rw_close(in_p[0]); let _ = WebSys.rw_close(in_p[1]); return .Err("pipe failed")
+    }
+    if WebSys.rw_pipe_cloexec(mut err_p) < 0i32 {
+        let _ = WebSys.rw_close(in_p[0]); let _ = WebSys.rw_close(in_p[1])
+        let _ = WebSys.rw_close(out_p[0]); let _ = WebSys.rw_close(out_p[1]); return .Err("pipe failed")
+    }
+    let argv_all: Vec<str> = [prog.clone()]
+    for a in args { argv_all.push(a.clone()) }
+    let (ap_buf, ap_n) = pack_strings(argv_all)
+    let (ep_buf, ep_n) = pack_strings(env_vars)
+    let pid = -1i32
+    provide { std.mem.Arena } {
+        if cstr_of(prog) is .Some(cp) {
+            if cstr_of("/") is .Some(cd) {
+                pid = WebSys.rw_spawn_packed(
+                    cp, ap_buf.view_of(), ap_buf.len(), ap_n,
+                    ep_buf.view_of(), ep_buf.len(), ep_n, 0i32,
+                    cd,
+                    in_p[0], out_p[1], err_p[1],
+                    1i32, 0i32, 0i32,
+                )
+            }
+        }
+    }
+    let _ = WebSys.rw_close(in_p[0])
+    let _ = WebSys.rw_close(out_p[1])
+    let _ = WebSys.rw_close(err_p[1])
+    if pid <= 0i32 {
+        let _ = WebSys.rw_close(in_p[1]); let _ = WebSys.rw_close(out_p[0]); let _ = WebSys.rw_close(err_p[0])
+        return .Err("Could not start $prog: ${errno_text(WebSys.rw_errno())}")
+    }
+    let _ = WebSys.rw_set_nonblock(in_p[1], 1i32)
+    let _ = WebSys.rw_set_nonblock(out_p[0], 1i32)
+    let _ = WebSys.rw_set_nonblock(err_p[0], 1i32)
+    .Ok((pid, in_p[1], out_p[0], err_p[0]))
+}
+
+fn close_session_entry(mut s: SessionEntry) needs { WebSys } {
+    s.alive = false
+    if s.in_fd >= 0i32 { let _ = WebSys.rw_close(s.in_fd); s.in_fd = -1i32 }
+    if s.out_fd >= 0i32 { let _ = WebSys.rw_close(s.out_fd); s.out_fd = -1i32 }
+    if s.err_fd >= 0i32 { let _ = WebSys.rw_close(s.err_fd); s.err_fd = -1i32 }
+    if s.pid > 0i32 {
+        let st = [0i32; 1]
+        if WebSys.rw_waitpid(s.pid, 1i32, mut st) == 0i32 {
+            let _ = WebSys.rw_kill(s.pid, SIGTERM)
+        }
+        s.pid = -1i32
+    }
+}
+
+fn close_conn(mut c: Conn) needs { WebSys } {
+    if c.ssl != 0u64 {
+        let _ = WebSys.rw_tls_shutdown(c.ssl)
+        WebSys.rw_tls_free(c.ssl)
+        c.ssl = 0u64
+    }
+    if c.fd >= 0i32 {
+        let _ = WebSys.rw_close(c.fd)
+        c.fd = -1i32
+    }
+    if c.signin.in_fd >= 0i32 { let _ = WebSys.rw_close(c.signin.in_fd); c.signin.in_fd = -1i32 }
+    if c.signin.out_fd >= 0i32 { let _ = WebSys.rw_close(c.signin.out_fd); c.signin.out_fd = -1i32 }
+    if c.signin.err_fd >= 0i32 { let _ = WebSys.rw_close(c.signin.err_fd); c.signin.err_fd = -1i32 }
+    if c.signin.pid > 0i32 {
+        let st = [0i32; 1]
+        if WebSys.rw_waitpid(c.signin.pid, 1i32, mut st) == 0i32 {
+            let _ = WebSys.rw_kill(c.signin.pid, SIGKILL)
+        }
+        c.signin.pid = -1i32
+    }
+    c.state = CS_CLOSED
+}
+
+fn conn_send_reply(mut c: Conn, reply: HttpReply, no_store: bool, keep_alive: bool) needs { WebSys } {
+    let bytes = reply_to_bytes(reply, no_store, keep_alive)
+    c.out_buf = bytes
+    c.close_after_write = !keep_alive
+    c.deadline_ms = WebSys.rw_now_mono_ms() + REPLY_TIME_MS
+    c.state = CS_WRITE_REPLY
+}
+
+fn conn_read_data(mut c: Conn, mut tmp: [u8]) -> i64 needs { WebSys } {
+    if c.ssl != 0u64 {
+        let n = WebSys.rw_tls_read(c.ssl, mut tmp, tmp.len())
+        if n == -3i64 { c.tls_want_write = true; return -2i64 }
+        c.tls_want_write = false
+        n
+    } else {
+        WebSys.rw_read_nb(c.fd, mut tmp, tmp.len())
+    }
+}
+
+fn conn_flush_out(mut c: Conn) -> i32 needs { WebSys } {
+    // Returns 1 all sent, 0 want more, -1 error.
+    while !c.out_buf.is_empty() {
+        let w = if c.ssl != 0u64 {
+            WebSys.rw_tls_write(c.ssl, c.out_buf.view_of(), c.out_buf.len())
+        } else {
+            WebSys.rw_write_nb(c.fd, c.out_buf.view_of(), c.out_buf.len())
+        }
+        if w > 0i64 {
+            c.tls_want_read_on_write = false
+            bytes_consume(mut c.out_buf, w.to_u64())
+        } else if w == -2i64 {
+            c.tls_want_read_on_write = c.ssl != 0u64
+            return 0i32
+        } else if w == -3i64 {
+            c.tls_want_read_on_write = false
+            return 0i32
+        } else {
+            return -1i32
+        }
+    }
+    1i32
+}
+
+fn find_session_idx_by_token(sessions: Vec<SessionEntry>, token: str) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].token == token && sessions[i].alive { return .Some(i) }
+    }
+    .None
+}
+
+fn find_session_idx_by_id(sessions: Vec<SessionEntry>, sid: u64) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].id == sid && sessions[i].alive { return .Some(i) }
+    }
+    .None
+}
+
+fn find_conn_idx_by_id(conns: Vec<Conn>, cid: u64) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].id == cid && conns[i].state != CS_CLOSED { return .Some(i) }
+    }
+    .None
+}
+
+fn session_queue_ask(
+    mut sessions: Vec<SessionEntry>,
+    sid: u64,
+    cid: u64,
+    tag: str,
+    op: str,
+    args: JVal,
+    mut next_num: u64,
+) -> Option<u64> needs { WebSys } {
+    let .Some(si) = find_session_idx_by_id(sessions, sid) else { return .None }
+    let s = sessions[si].clone()
+    let id = next_num; next_num += 1u64
+    let line = "${jval_compact(ask_to_json(Ask { id, op: op.clone(), args: args.clone() }))}\n"
+    let bs = std.bytes.of_str(line)
+    bytes_append(mut s.in_q, bs.view_of())
+    s.asks.push(PendingAsk { ask_id: id, conn_id: cid, tag: tag.clone() })
+    let _ = flush_queue_fd(s.in_fd, mut s.in_q)
+    sessions[si] = s
+    .Some(id)
+}
+
+fn session_tell(mut sessions: Vec<SessionEntry>, sid: u64, op: str, args: JVal, mut next_num: u64) needs { WebSys } {
+    let .Some(si) = find_session_idx_by_id(sessions, sid) else { return }
+    let s = sessions[si].clone()
+    let id = next_num; next_num += 1u64
+    let line = "${jval_compact(ask_to_json(Ask { id, op: op.clone(), args: args.clone() }))}\n"
+    let bs = std.bytes.of_str(line)
+    bytes_append(mut s.in_q, bs.view_of())
+    let _ = flush_queue_fd(s.in_fd, mut s.in_q)
+    sessions[si] = s
+}
+
+fn job_ask(
+    mut sessions: Vec<SessionEntry>,
+    sid: u64,
+    cid: u64,
+    mut job: PendingJob,
+    tag: str,
+    op: str,
+    args: JVal,
+    mut next_num: u64,
+) needs { WebSys } {
+    match session_queue_ask(mut sessions, sid, cid, tag, op, args, mut next_num) {
+        .Some(_) => { job.inflight += 1u64 },
+        .None => { job.results.push((tag.clone(), false, .Null, failure_new(.Gone, "That session has ended. Sign in again."))) },
+    }
+}
+
+fn finalize_job_reply(mut c: Conn, move reply: HttpReply, secure: bool, mut sessions: Vec<SessionEntry>) needs { WebSys } {
+    if c.job.set_cookie {
+        if find_session_idx_by_id(sessions, c.job.session_id) is .Some(si) {
+            reply = reply_header(move reply, "Set-Cookie", make_cookie(secure, c.job.req, sessions[si].token))
+        }
+    }
+    if c.job.admin_oob {
+        let admin_on = match find_session_idx_by_id(sessions, c.job.session_id) {
+            .Some(si) => sessions[si].has_admin,
+            .None => false,
+        }
+        let oob = "${render_access_btn(admin_on, true)}${render_limited_notice(admin_on, true)}${if c.job.admin_clear_veil { "<div id=\"veil\" class=\"veil\" hx-swap-oob=\"outerHTML\"></div>" } else { "" }}"
+        let body_s = from_utf8_lossy_slice(reply.body.view_of())
+        let nb = std.bytes.of_str("$body_s$oob")
+        reply.body = move nb
+        if !c.job.admin_retry_target.is_empty() {
+            reply = reply_header(move reply_header(move reply, "HX-Retarget", c.job.admin_retry_target), "HX-Reswap", "innerHTML")
+        }
+    }
+    let ka = c.job.allow_ka && c.ka_count + 1u64 < MAX_KEEPALIVE_REQUESTS
+    conn_send_reply(mut c, reply, true, ka)
+}
+
+fn run_said_get(entries: Vec<(str, Vec<JVal>)>, id: str) -> Option<Vec<JVal>> {
+    for p in entries {
+        if p.0 == id { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+fn run_said_put(mut entries: Vec<(str, Vec<JVal>)>, id: str, events: Vec<JVal>) -> Vec<(str, Vec<JVal>)> {
+    for i in 0..entries.len() {
+        if entries[i].0 == id {
+            entries[i] = (id.clone(), events.clone())
+            return entries.clone()
+        }
+    }
+    entries.push((id.clone(), events.clone()))
+    entries.clone()
+}
+
+fn run_said_events(lines: Vec<OutputLine>) -> Vec<JVal> {
+    let out: Vec<JVal> = []
+    for ol in lines {
+        if ol is .Event { event, .. } {
+            let ev = jval_get_str(event, "event") ?? ""
+            if ev == "done" || ev == "failed" || ev == "hidden_settings" {
+                out.push(event.clone())
+            }
+        }
+    }
+    out
+}
+
+fn run_lines_find(buf: Vec<(str, Vec<OutputLine>, Option<RunEnd>)>, id: str) -> Option<(Vec<OutputLine>, Option<RunEnd>)> {
+    for p in buf {
+        if p.0 == id { return .Some((p.1.clone(), p.2.clone())) }
+    }
+    .None
+}
+
+fn job_start_follow_run(
+    mut c: Conn,
+    mut j: PendingJob,
+    sid: u64,
+    rid: str,
+    mut sessions: Vec<SessionEntry>,
+    mut next_num: u64,
+) -> bool needs { WebSys } {
+    let wid = next_num; next_num += 1u64
+    let idx = j.run_lines_buf.len()
+    j.run_lines_buf.push((rid.clone(), [], .None))
+    j.run_idx = idx
+    j.watch_id = wid
+    j.phase = 2i32
+    if find_session_idx_by_id(sessions, sid) is .Some(si) {
+        let s = sessions[si].clone()
+        s.watches.push((wid, c.id))
+        sessions[si] = s
+    }
+    job_ask(mut sessions, sid, c.id, mut j, "rf_$wid", "run.follow", .Obj([("id", jval_str(rid)), ("from", jval_u64(0u64)), ("watch", jval_u64(wid))]), mut next_num)
+    if j.inflight == 0u64 {
+        if find_session_idx_by_id(sessions, sid) is .Some(si) {
+            let s = sessions[si].clone(); let kw: Vec<(u64, u64)> = []
+            for wp in s.watches { if wp.0 != wid { kw.push(wp) } }
+            s.watches = kw; sessions[si] = s
+        }
+        j.watch_id = 0u64
+        c.job = j.clone()
+        return false
+    }
+    c.job = j.clone()
+    true
+}
+
+fn advance_recipe_job(
+    mut c: Conn,
+    mut j: PendingJob,
+    k: str,
+    sid: u64,
+    si_opt: Option<u64>,
+    admin_on: bool,
+    user: str,
+    cached_badge: u64,
+    runs_arr: Vec<JVal>,
+    active_r: Vec<JVal>,
+    req: HttpRequest,
+    facts: ServerFacts,
+    secure: bool,
+    dev: bool,
+    mut sessions: Vec<SessionEntry>,
+    mut next_num: u64,
+) -> bool needs { WebSys } {
+    if k == "poll" {
+        let newly_ended = false
+        if si_opt is .Some(si) {
+            let s = sessions[si].clone()
+            for r in runs_arr {
+                let has_end = match jval_get(r, "end") { .Some(e) => jval_is_obj(e), .None => false }
+                if has_end || jval_get_bool(r, "running") == .Some(false) {
+                    if jval_get_str(r, "id") is .Some(rid) {
+                        if !str_vec_contains(s.ui.runs_seen_ended, rid) {
+                            s.ui.runs_seen_ended.push(rid)
+                            newly_ended = true
+                        }
+                    }
+                }
+            }
+            sessions[si] = s
+        }
+        if newly_ended && j.phase == 0i32 {
+            j.phase = 1i32
+            job_ask(mut sessions, sid, c.id, mut j, "me", "recipe.installed", jval_place_obj("me"), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "upd_me", "recipe.updates", jval_place_obj("me"), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "everyone", "recipe.installed", jval_place_obj("everyone"), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "upd_ev", "recipe.updates", jval_place_obj("everyone"), mut next_num)
+            c.job = j.clone()
+            if j.inflight > 0u64 { return true }
+        }
+        let out = "${render_running_btn(active_r, true)}${render_access_btn(admin_on, true)}${render_limited_notice(admin_on, true)}"
+        if newly_ended {
+            let cnt = match read_places_from_results(j.results) { .Ok(rp) => badge_from_places(rp), .Err(_) => cached_badge }
+            if si_opt is .Some(si) {
+                let s = sessions[si].clone(); s.ui.badge_loaded = true; s.ui.badge_count = cnt; sessions[si] = s
+            }
+            out = "$out${render_badge("rail-desktop", cnt, true)}${render_badge("rail-mobile", cnt, true)}"
+        }
+        finalize_job_reply(mut c, move reply_html(200u16, out), secure, mut sessions)
+        return true
+    }
+
+    if k == "browse" || k == "browse_list" {
+        let lr = extract_result(j.results, "list")
+        let pr = read_places_from_results(j.results)
+        let r = match lr {
+            .Err(e) => {
+                if k == "browse_list" { reply_html(status_for(e), html_problem_panel(e, "/browse")) }
+                else { render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/browse", req.target, false, "", "", "", e, req.target) }
+            },
+            .Ok(list) => match pr {
+                .Err(e) => {
+                    if k == "browse_list" { reply_html(status_for(e), html_problem_panel(e, "/browse")) }
+                    else { render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/browse", req.target, false, "", "", "", e, req.target) }
+                },
+                .Ok(read) => {
+                    if k == "browse_list" {
+                        reply_html(200u16, browse_list_render(list, read, req))
+                    } else {
+                        let (h, t, st) = browse_page_render(list, read, req)
+                        render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/browse", req.target, true, h, t, st, empty_fail(), req.target)
+                    }
+                },
+            },
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "installed" || k == "installed_upstream" {
+        if k == "installed_upstream" && j.phase == 0i32 {
+            let lr = extract_result(j.results, "list")
+            let pr = read_places_from_results(j.results)
+            match lr {
+                .Ok(list) => match pr {
+                    .Ok(read) => {
+                        let places = places_from_everyone(read.everyone)
+                        let names: Vec<JVal> = []
+                        for it in words_me_packages(.Some(read.me)) {
+                            if jval_get_str(it, "name") is .Some(n) { names.push(jval_str(words_qualified(list, n))) }
+                        }
+                        for it in places.here {
+                            if jval_get_bool(it, "base") != .Some(true) {
+                                if jval_get_str(it, "name") is .Some(n) { names.push(jval_str(words_qualified(list, n))) }
+                            }
+                        }
+                        for it in places.next {
+                            if jval_get_bool(it, "base") != .Some(true) {
+                                if jval_get_str(it, "name") is .Some(n) { names.push(jval_str(words_qualified(list, n))) }
+                            }
+                        }
+                        j.phase = 1i32
+                        job_ask(mut sessions, sid, c.id, mut j, "upstream", "recipe.upstream", .Obj([("names", .Arr(move names))]), mut next_num)
+                        c.job = j.clone()
+                        if j.inflight > 0u64 { return true }
+                    },
+                    .Err(_) => {},
+                },
+                .Err(_) => {},
+            }
+        }
+        let lr = extract_result(j.results, "list")
+        let pr = read_places_from_results(j.results)
+        let sys_name = match extract_opt(j.results, "about") { .Some(a) => jval_ptr_str(a, "/os/name") ?? "", .None => "" }
+        if k == "installed_upstream" {
+            if extract_opt(j.results, "upstream") is .Some(uv) {
+                let umap: Vec<(str, JVal)> = []
+                for item in jval_ptr_arr(uv, "/upstream") ?? [] {
+                    if jval_get_str(item, "name") is .Some(n) { umap = map_jval_set(mut umap, n, item) }
+                }
+                if si_opt is .Some(si) {
+                    let s = sessions[si].clone(); s.ui.upstream_checked = true; s.ui.upstream_installed = umap; sessions[si] = s
+                }
+            }
+        }
+        let (up_chk, up_map): (bool, Vec<(str, JVal)>) = match si_opt {
+            .Some(si) => (sessions[si].ui.upstream_checked, sessions[si].ui.upstream_installed.clone()),
+            .None => (false, []),
+        }
+        let r = match lr {
+            .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/installed", "", false, "", "", "", e, "/installed"),
+            .Ok(list) => match pr {
+                .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/installed", "", false, "", "", "", e, "/installed"),
+                .Ok(read) => {
+                    let (h, t, st, badge) = installed_page_render(list, read, sys_name, req, up_chk, up_map)
+                    if si_opt is .Some(si) {
+                        let s = sessions[si].clone(); s.ui.badge_loaded = true; s.ui.badge_count = badge; sessions[si] = s
+                    }
+                    let push = if k == "installed_upstream" { "" } else { req.target }
+                    render_page_reply(facts, user, admin_on, active_r, badge, j.partial, "/installed", push, true, h, t, st, empty_fail(), "/installed")
+                },
+            },
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "program" || k == "program_upstream" {
+        let name = j.extra_s.clone()
+        if k == "program_upstream" && j.phase == 0i32 {
+            if extract_result(j.results, "list") is .Ok(list) {
+                let named = words_qualified(list, name)
+                j.phase = 1i32
+                job_ask(mut sessions, sid, c.id, mut j, "upstream", "recipe.upstream", .Obj([("names", .Arr([jval_str(named)]))]), mut next_num)
+                c.job = j.clone()
+                if j.inflight > 0u64 { return true }
+            }
+        }
+        if k == "program_upstream" {
+            if extract_opt(j.results, "upstream") is .Some(uv) {
+                for entry in jval_ptr_arr(uv, "/upstream") ?? [] {
+                    if jval_get_str(entry, "name") == .Some(name.clone()) {
+                        if si_opt is .Some(si) {
+                            let s = sessions[si].clone(); s.ui.recipe_upstream = map_jval_set(mut s.ui.recipe_upstream, name, entry); sessions[si] = s
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        let up_opt: Option<JVal> = match si_opt {
+            .Some(si) => map_jval_get(sessions[si].ui.recipe_upstream, name),
+            .None => .None,
+        }
+        let lr = extract_result(j.results, "list")
+        let pr = read_places_from_results(j.results)
+        let ps = extract_opt(j.results, "state")
+        let active = "/program/$name"
+        let r = match lr {
+            .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, active, "", false, "", "", "", e, active),
+            .Ok(list) => match pr {
+                .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, active, "", false, "", "", "", e, active),
+                .Ok(read) => {
+                    let (h, t, st) = program_page_render(name, list, read, ps, req, up_opt)
+                    render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, active, if k == "program_upstream" { "" } else { req.target }, true, h, t, st, empty_fail(), active)
+                },
+            },
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "program_source" {
+        let name = j.extra_s.clone()
+        if j.phase == 0i32 {
+            match extract_result(j.results, "list") {
+                .Ok(list) => {
+                    let named = words_qualified(list, name)
+                    j.phase = 1i32
+                    job_ask(mut sessions, sid, c.id, mut j, "read", "recipe.read", jval_str_obj([("name", named)]), mut next_num)
+                    c.job = j.clone()
+                    if j.inflight > 0u64 { return true }
+                },
+                .Err(e) => {
+                    finalize_job_reply(mut c, reply_html(status_for(e), html_problem_panel(e, "")), secure, mut sessions)
+                    return true
+                },
+            }
+        }
+        let list = extract_opt(j.results, "list") ?? jval_empty_obj()
+        let rr = extract_result(j.results, "read")
+        finalize_job_reply(mut c, reply_html(200u16, program_source_render(list, name, rr)), secure, mut sessions)
+        return true
+    }
+
+    if k == "sources" {
+        let r = match extract_result(j.results, "list") {
+            .Ok(list) => {
+                let (h, t, st) = sources_page_render(list, req)
+                render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/sources", req.target, true, h, t, st, empty_fail(), req.target)
+            },
+            .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/sources", "", false, "", "", "", e, req.target),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "storage" {
+        let lr = extract_result(j.results, "list")
+        let sr = extract_result(j.results, "storage")
+        let (hm, hmp) = extract_soft(j.results, "hist_me")
+        let (he, hep) = extract_soft(j.results, "hist_ev")
+        let ev_ok = extract_opt(j.results, "everyone").is_some()
+        let r = match lr {
+            .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/storage", "", false, "", "", "", e, "/storage"),
+            .Ok(list) => match sr {
+                .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/storage", "", false, "", "", "", e, "/storage"),
+                .Ok(st_v) => {
+                    let (h, t, st) = storage_page_render(list, st_v, hm, hmp, he, hep, ev_ok)
+                    render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/storage", "/storage", true, h, t, st, empty_fail(), "/storage")
+                },
+            },
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "remove_ask" || k == "cleanup_ask" || k == "source_remove_ask" {
+        let r = match extract_result(j.results, "list") {
+            .Ok(list) => {
+                let h = if k == "remove_ask" { remove_ask_render(admin_on, list, extract_opt(j.results, "everyone"), req) }
+                    else if k == "cleanup_ask" { cleanup_ask_render(list, req) }
+                    else { source_remove_ask_render(admin_on, list, req) }
+                reply_html(200u16, h)
+            },
+            .Err(e) => reply_html(status_for(e), html_problem_panel(e, "")),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    false
+}
+
+fn advance_server_job(
+    mut c: Conn,
+    mut j: PendingJob,
+    k: str,
+    sid: u64,
+    si_opt: Option<u64>,
+    admin_on: bool,
+    user: str,
+    cached_badge: u64,
+    runs_arr: Vec<JVal>,
+    active_r: Vec<JVal>,
+    req: HttpRequest,
+    facts: ServerFacts,
+    secure: bool,
+    dev: bool,
+    mut sessions: Vec<SessionEntry>,
+    mut next_num: u64,
+) -> bool needs { WebSys } {
+    if k == "overview" {
+        let about_res = extract_result(j.results, "about")
+        if j.phase == 0i32 {
+            if about_res is .Ok(a) {
+                if jval_get_u64(a, "roots") == .Some(2u64) {
+                    j.phase = 1i32
+                    job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+                    c.job = j.clone()
+                    if j.inflight > 0u64 { return true }
+                }
+            }
+        }
+        let r = match about_res {
+            .Ok(about) => {
+                let (h, t, st) = overview_render(
+                    about,
+                    extract_opt(j.results, "who"),
+                    extract_opt(j.results, "disks"),
+                    extract_opt(j.results, "network"),
+                    extract_opt(j.results, "release_known"),
+                    extract_opt(j.results, "recab"),
+                    extract_opt(j.results, "upd_me"),
+                    extract_opt(j.results, "upd_ev"),
+                    extract_opt(j.results, "runs"),
+                )
+                render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/overview", "/overview", true, h, t, st, empty_fail(), "/overview")
+            },
+            .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/overview", "", false, "", "", "", e, "/overview"),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "overview_restart_ask" {
+        if j.phase == 0i32 {
+            if extract_opt(j.results, "about") is .Some(a) {
+                if jval_get_u64(a, "roots") == .Some(2u64) {
+                    j.phase = 1i32
+                    job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+                    c.job = j.clone()
+                    if j.inflight > 0u64 { return true }
+                }
+            }
+        }
+        let h = overview_restart_ask_render(admin_on, extract_opt(j.results, "about"), extract_opt(j.results, "recab"), extract_opt(j.results, "who"), extract_opt(j.results, "runs"))
+        finalize_job_reply(mut c, reply_html(200u16, h), secure, mut sessions)
+        return true
+    }
+
+    if k == "services" || k == "services_rows" {
+        let q = (req_query_arg(req, "q") ?? "").trim()
+        let st_f = req_query_arg(req, "state") ?? "all"
+        let r = match extract_result(j.results, "svcs") {
+            .Ok(ans) => {
+                if k == "services_rows" {
+                    reply_html(200u16, render_services_rows(ans, q, st_f))
+                } else {
+                    let h = render_services(ans, q, st_f)
+                    let msg = if j.extra_s.is_empty() { "Read at ${html_clock_hm(WebSys.rw_now_unix_secs())}" } else { j.extra_s }
+                    render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/services", if j.extra_s.is_empty() { req.target } else { "" }, true, h, "Services", msg, empty_fail(), "/services")
+                }
+            },
+            .Err(e) => {
+                if k == "services_rows" { reply_html(status_for(e), html_problem_panel(e, "/services")) }
+                else { render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/services", "", false, "", "", "", e, "/services") }
+            },
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "services_do" {
+        if j.phase == 0i32 {
+            match extract_result(j.results, "do") {
+                .Ok(_) => {
+                    j.extra_s = "Action sent for ${j.extra_s2}."
+                },
+                .Err(e) if e.kind == .NeedsAdmin => {
+                    finalize_job_reply(mut c, needs_admin_reply(user, "POST", req.path, "", from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                    return true
+                },
+                .Err(e) => {
+                    if e.kind == .NeedsAdmin && e.command.is_none() {
+                        if si_opt is .Some(si) { let s = sessions[si].clone(); s.has_admin = false; sessions[si] = s }
+                    }
+                    j.extra_s = refusal_text(e)
+                },
+            }
+            let sargs = jval_empty_obj()
+            if services_port_asked(req) is .Some(p) { sargs = .Obj([("port_used", jval_u64(p.to_u64()))]) }
+            j.kind = "services"
+            j.phase = 1i32
+            j.partial = true
+            job_ask(mut sessions, sid, c.id, mut j, "svcs", "services.list", sargs, mut next_num)
+            c.job = j.clone()
+            if j.inflight > 0u64 { return true }
+            return false
+        }
+    }
+
+    if k == "logs" || k == "logs_area" || k == "logs_older" || k == "logs_poll" {
+        let unit = (req_query_arg(req, "unit") ?? "").trim()
+        let pri = req_query_arg(req, "priority") ?? "4"
+        let since = req_query_arg(req, "since") ?? "yesterday"
+        let text = (req_query_arg(req, "text") ?? "").trim()
+        let after = req_query_arg(req, "after") ?? ""
+        let r = match extract_result(j.results, "logs") {
+            .Ok(ans) => {
+                if k == "logs" {
+                    render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/logs", req.target, true, render_logs(ans, unit, pri, since, text), "Logs", "Read at ${html_clock_hm(WebSys.rw_now_unix_secs())}", empty_fail(), req.target)
+                } else if k == "logs_area" {
+                    reply_html(200u16, render_logs_area(ans, unit, pri, since, text))
+                } else if k == "logs_older" {
+                    reply_html(200u16, render_logs_older(ans, unit, pri, since, text))
+                } else {
+                    reply_html(200u16, render_logs_poll(ans, unit, pri, since, text, after))
+                }
+            },
+            .Err(e) => {
+                if k == "logs" { render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/logs", "", false, "", "", "", e, req.target) }
+                else if k == "logs_area" { reply_html(status_for(e), html_problem_panel(e, "/logs")) }
+                else { reply_html(status_for(e), "<span class=\"ln dim\">${html_esc(refusal_text(e))}</span>") }
+            },
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "disks" {
+        if j.phase == 0i32 {
+            if extract_opt(j.results, "about") is .Some(a) {
+                if jval_get_u64(a, "roots") == .Some(2u64) {
+                    j.phase = 1i32
+                    job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+                    c.job = j.clone()
+                    if j.inflight > 0u64 { return true }
+                }
+            }
+        }
+        let r = match extract_result(j.results, "disks") {
+            .Ok(d) => {
+                let (h, t, st) = render_disks(d, extract_opt(j.results, "about"), extract_opt(j.results, "recab"))
+                render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/disks", "/disks", true, h, t, st, empty_fail(), "/disks")
+            },
+            .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/disks", "", false, "", "", "", e, "/disks"),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "network" {
+        let r = match extract_result(j.results, "network") {
+            .Ok(n) => {
+                let (h, t, st) = render_network(n)
+                render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/network", "/network", true, h, t, st, empty_fail(), "/network")
+            },
+            .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/network", "", false, "", "", "", e, "/network"),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "firewall" {
+        let (h, t, st) = render_firewall(admin_on, extract_result(j.results, "fw"), j.extra_s)
+        finalize_job_reply(mut c, render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/firewall", "/firewall", true, h, t, st, empty_fail(), "/firewall"), secure, mut sessions)
+        return true
+    }
+
+    if k == "firewall_check" {
+        finalize_job_reply(mut c, reply_html(200u16, firewall_check_render(extract_result(j.results, "fw"))), secure, mut sessions)
+        return true
+    }
+
+    if k == "firewall_preview" {
+        let from_v: Option<JVal> = if j.extra_s3.is_empty() { .None } else { jval_parse(j.extra_s3) }
+        let (ok_p, h) = firewall_preview_render(req, secure, j.extra_s, j.extra_s2, from_v, j.admin_retry_target, extract_result(j.results, "fw"))
+        let r = reply_html(200u16, h)
+        if ok_p { r = reply_header(move reply_header(move r, "HX-Retarget", "#slot"), "HX-Reswap", "innerHTML") }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "firewall_change" {
+        if j.phase == 0i32 {
+            match extract_result(j.results, "fw_chg") {
+                .Ok(ans) => {
+                    j.extra_s = jval_get_str(ans, "message") ?? "Done."
+                    j.kind = "firewall"; j.phase = 1i32; j.partial = true
+                    job_ask(mut sessions, sid, c.id, mut j, "fw", "firewall.read", jval_empty_obj(), mut next_num)
+                    c.job = j.clone()
+                    if j.inflight > 0u64 { return true }
+                    return false
+                },
+                .Err(e) if e.kind == .NeedsAdmin => {
+                    finalize_job_reply(mut c, needs_admin_reply(user, "POST", req.path, "", from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                    return true
+                },
+                .Err(e) => {
+                    finalize_job_reply(mut c, reply_html(status_for(e), html_problem_panel(e, "/firewall")), secure, mut sessions)
+                    return true
+                },
+            }
+        }
+    }
+
+    if k == "system_restart" {
+        let r = match extract_result(j.results, "restart") {
+            .Ok(_) => reply_html(200u16, rel_restarting_panel()),
+            .Err(e) if e.kind == .NeedsAdmin => needs_admin_reply(user, "POST", req.path, "", from_utf8_lossy_slice(req.body.view_of()), "#slot"),
+            .Err(e) => reply_html(status_for(e), html_problem_panel(e, if j.extra_s.is_empty() { "/overview" } else { j.extra_s })),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    false
+}
+
+fn advance_roots_job(
+    mut c: Conn,
+    mut j: PendingJob,
+    k: str,
+    sid: u64,
+    si_opt: Option<u64>,
+    admin_on: bool,
+    user: str,
+    cached_badge: u64,
+    runs_arr: Vec<JVal>,
+    active_r: Vec<JVal>,
+    req: HttpRequest,
+    facts: ServerFacts,
+    secure: bool,
+    dev: bool,
+    mut sessions: Vec<SessionEntry>,
+    mut next_num: u64,
+) -> bool needs { WebSys } {
+    if k == "updater" {
+        if j.watch_id != 0u64 {
+            match extract_result(j.results, "rf_${j.watch_id}") {
+                .Ok(_) => { c.job = j.clone(); return true },
+                .Err(_) => { j.watch_id = 0u64 },
+            }
+        }
+        let about_opt = extract_opt(j.results, "about")
+        let runs_opt = extract_opt(j.results, "runs")
+        let evs: Vec<JVal> = []
+        if runs_opt is .Some(lv) {
+            if jval_as_arr(lv) is .Some(arr) {
+                let first_apply: Option<JVal> = .None
+                for r in arr {
+                    if jval_get_str(r, "op") == .Some("release.apply") { first_apply = .Some(r.clone()); break }
+                }
+                if first_apply is .Some(newest) {
+                    let uptime = match about_opt { .Some(a) => jval_get_u64(a, "uptime_secs") ?? 0u64, .None => 0u64 }
+                    let now = WebSys.rw_now_unix_secs()
+                    let booted_at = if uptime > 0u64 && now > uptime { now - uptime } else { 0u64 }
+                    let code = jval_ptr_i64(newest, "/end/code")
+                    let ended = jval_ptr_u64(newest, "/end/ended") ?? 0u64
+                    if code == .Some(0i64) && (booted_at == 0u64 || ended >= booted_at) {
+                        if jval_get_str(newest, "id") is .Some(rid) {
+                            let cached: Option<Vec<JVal>> = match si_opt { .Some(si) => run_said_get(sessions[si].ui.run_said, rid), .None => .None }
+                            if cached is .Some(cv) {
+                                evs = cv
+                            } else if run_lines_find(j.run_lines_buf, rid) is .Some((lines, _)) {
+                                evs = run_said_events(lines)
+                                if si_opt is .Some(si) {
+                                    let s = sessions[si].clone()
+                                    s.ui.run_said = run_said_put(mut s.ui.run_said, rid, evs.clone())
+                                    sessions[si] = s
+                                }
+                            } else if j.phase == 0i32 {
+                                if job_start_follow_run(mut c, mut j, sid, rid, mut sessions, mut next_num) { return true }
+                                j = c.job.clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let r = match extract_result(j.results, "known") {
+            .Ok(known) => match updater_page_render(facts, known, about_opt, runs_opt, evs) {
+                .Ok((h, t, st)) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/updater", "/updater", true, h, t, st, empty_fail(), "/updater"),
+                .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/updater", "", false, "", "", "", e, "/updater"),
+            },
+            .Err(e) => render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/updater", "", false, "", "", "", e, "/updater"),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "updater_check" {
+        let h = updater_check_render(extract_opt(j.results, "known"), extract_result(j.results, "check"))
+        finalize_job_reply(mut c, reply_html(200u16, h), secure, mut sessions)
+        return true
+    }
+
+    if k == "updater_apply_ask" {
+        let h = updater_apply_ask_render(admin_on, req, extract_opt(j.results, "known"))
+        finalize_job_reply(mut c, reply_html(200u16, h), secure, mut sessions)
+        return true
+    }
+
+    if k == "updater_restart_ask" {
+        let h = updater_restart_ask_render(admin_on, extract_opt(j.results, "who"), extract_opt(j.results, "runs"))
+        finalize_job_reply(mut c, reply_html(200u16, h), secure, mut sessions)
+        return true
+    }
+
+    if k == "roots" || k == "roots_action" {
+        if k == "roots_action" && j.phase == 0i32 {
+            match extract_result(j.results, "act") {
+                .Ok(ans) => {
+                    if j.extra_s == "look" {
+                        if read_recab_status(jval_get(ans, "status")) is .Ok(rs) {
+                            if si_opt is .Some(si) {
+                                let s = sessions[si].clone(); s.ui.recab_full = []
+                                if jval_get_bool(rs, "by_hand_checked") == .Some(true) {
+                                    for one in jval_ptr_arr(ans, "/changes") ?? [] {
+                                        s.ui.recab_full = map_jval_set(mut s.ui.recab_full, rel_change_key(one), one)
+                                    }
+                                }
+                                sessions[si] = s
+                            }
+                        }
+                    } else if j.extra_s == "compare" {
+                        if si_opt is .Some(si) {
+                            let s = sessions[si].clone(); s.ui.has_recab_compared = true
+                            s.ui.recab_compared = jval_ptr_arr(ans, "/hidden_settings") ?? []
+                            sessions[si] = s
+                        }
+                    } else if j.extra_s == "toggle" {
+                        if read_recab_status(jval_get(ans, "status")) is .Ok(rs) {
+                            if si_opt is .Some(si) {
+                                let s = sessions[si].clone(); s.ui.recab_full = []
+                                if jval_get_bool(rs, "by_hand_checked") == .Some(true) {
+                                    for one in jval_ptr_arr(ans, "/changes") ?? [] {
+                                        s.ui.recab_full = map_jval_set(mut s.ui.recab_full, rel_change_key(one), one)
+                                    }
+                                }
+                                s.ui.recab_open.push(j.extra_s2.clone())
+                                sessions[si] = s
+                            }
+                        }
+                    }
+                    j.kind = "roots"; j.phase = 1i32; j.partial = true
+                    job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+                    job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+                    job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+                    job_ask(mut sessions, sid, c.id, mut j, "about", "system.about", jval_empty_obj(), mut next_num)
+                    c.job = j.clone()
+                    if j.inflight > 0u64 { return true }
+                    return false
+                },
+                .Err(e) if e.kind == .NeedsAdmin => {
+                    finalize_job_reply(mut c, needs_admin_reply(user, "POST", req.path, "", from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                    return true
+                },
+                .Err(e) => {
+                    finalize_job_reply(mut c, reply_html(status_for(e), recab_failure_page(j.extra_s3, e, "")), secure, mut sessions)
+                    return true
+                },
+            }
+        }
+        let ui_st = match si_opt { .Some(si) => sessions[si].ui, .None => ui_state_new() }
+        let known_opt = extract_opt(j.results, "known")
+        let known_prob: Option<Failure> = match extract_result(j.results, "known") { .Ok(_) => .None, .Err(e) => .Some(e) }
+        let going: Option<JVal> = .None
+        for r in runs_arr {
+            let op_s = jval_get_str(r, "op") ?? ""
+            let no_end = match jval_get(r, "end") { .Some(.Null) | .None => true, _ => false }
+            if (op_s == "recab.copy" || op_s == "recab.update") && jval_get_bool(r, "running") == .Some(true) && no_end {
+                going = .Some(r.clone()); break
+            }
+        }
+        if going.is_some() {
+            if si_opt is .Some(si) { let s = sessions[si].clone(); s.ui.has_recab_compared = false; s.ui.recab_compared = []; sessions[si] = s }
+        }
+        let status_res = extract_result(j.results, "recab")
+        if req_query_arg(req, "ask") == .Some("release") && status_res is .Ok(rs_raw) {
+            if read_recab_status(.Some(rs_raw.clone())) is .Ok(rs) {
+                let ver = req_query_arg(req, "version") ?? ""
+                let reinst = req_query_arg(req, "reinstall") == .Some("1")
+                if roots_needs_direct_release(rs) {
+                    let h = roots_ask_release_direct(admin_on, rs, known_opt, ver, reinst)
+                    finalize_job_reply(mut c, render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/roots", "", true, h, "A and B", "", empty_fail(), "/roots"), secure, mut sessions)
+                    return true
+                }
+            }
+        }
+        if j.watch_id != 0u64 {
+            match extract_result(j.results, "rf_${j.watch_id}") {
+                .Ok(_) => { c.job = j.clone(); return true },
+                .Err(_) => { j.watch_id = 0u64 },
+            }
+        }
+        let hidden_ev: Option<JVal> = .None
+        let updated_ev = false
+        let has_menu = false
+        let menu_ver = ""
+        let menu_words = ""
+        let about_opt = extract_opt(j.results, "about")
+        let uptime = match about_opt { .Some(a) => jval_get_u64(a, "uptime_secs") ?? 0u64, .None => 0u64 }
+        let now_u = WebSys.rw_now_unix_secs()
+        let booted_at = if uptime > 0u64 && now_u > uptime { now_u - uptime } else { 0u64 }
+        let newest_upd: Option<JVal> = .None
+        for r in runs_arr {
+            if jval_get_str(r, "op") == .Some("recab.update") && jval_ptr_i64(r, "/end/code") == .Some(0i64) {
+                newest_upd = .Some(r.clone()); break
+            }
+        }
+        if newest_upd is .Some(upd) {
+            let ended = jval_ptr_u64(upd, "/end/ended") ?? 0u64
+            if booted_at == 0u64 || ended >= booted_at {
+                if jval_get_str(upd, "id") is .Some(rid) {
+                    let evs_opt: Option<Vec<JVal>> = match si_opt { .Some(si) => run_said_get(sessions[si].ui.run_said, rid), .None => .None }
+                    if evs_opt.is_none() {
+                        if run_lines_find(j.run_lines_buf, rid) is .Some((lines, _)) {
+                            let evs = run_said_events(lines)
+                            if si_opt is .Some(si) {
+                                let s = sessions[si].clone()
+                                s.ui.run_said = run_said_put(mut s.ui.run_said, rid, evs.clone())
+                                sessions[si] = s
+                            }
+                            evs_opt = .Some(evs)
+                        } else if j.phase < 2i32 {
+                            if job_start_follow_run(mut c, mut j, sid, rid, mut sessions, mut next_num) { return true }
+                            j = c.job.clone()
+                        }
+                    }
+                    if evs_opt is .Some(evs) {
+                        for e in evs {
+                            let kind = jval_get_str(e, "event") ?? ""
+                            if kind == "hidden_settings" { hidden_ev = .Some(e.clone()) }
+                            else if kind == "done" {
+                                updated_ev = jval_get_bool(e, "up_to_date") != .Some(true)
+                                if jval_get_str(e, "next_boot") == .Some("choose-in-menu") {
+                                    has_menu = true
+                                    menu_ver = jval_get_str(e, "version") ?? ""
+                                    let w = rel_without_commands(jval_get_str(e, "menu") ?? "")
+                                    menu_words = if w.is_empty() { "It was not picked for the next start. Restart, and choose it in the boot menu." } else { w }
+                                } else {
+                                    has_menu = false; menu_ver = ""; menu_words = ""
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (h, t, st) = roots_page_render(admin_on, ui_st, status_res, known_opt, known_prob, going, hidden_ev, updated_ev, has_menu, menu_ver, menu_words)
+        finalize_job_reply(mut c, render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, "/roots", if k == "roots" { req.target } else { "/roots" }, true, h, t, st, empty_fail(), "/roots"), secure, mut sessions)
+        return true
+    }
+
+    if k == "roots_check" {
+        finalize_job_reply(mut c, reply_html(200u16, roots_check_render(extract_opt(j.results, "known"), extract_opt(j.results, "recab"), extract_result(j.results, "check"))), secure, mut sessions)
+        return true
+    }
+
+    if k == "roots_warn" {
+        let r = match extract_result(j.results, "recab") {
+            .Ok(raw) => match roots_warn_older_render(raw) { .Ok(h) => reply_html(200u16, h), .Err(e) => reply_html(status_for(e), recab_failure_page("A and B could not be read", e, "")) },
+            .Err(e) => reply_html(status_for(e), recab_failure_page("A and B could not be read", e, "")),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "roots_keep_ask" {
+        let r = match extract_result(j.results, "recab") {
+            .Ok(raw) => match roots_keep_ask_render(admin_on, raw) { .Ok(h) => reply_html(200u16, h), .Err(e) => reply_html(status_for(e), recab_failure_page("A and B could not be read", e, "")) },
+            .Err(e) => reply_html(status_for(e), recab_failure_page("A and B could not be read", e, "")),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "roots_restart_ask" {
+        let r = match extract_result(j.results, "recab") {
+            .Ok(raw) => match roots_restart_ask_render(admin_on, req, raw, extract_opt(j.results, "who"), extract_opt(j.results, "runs")) {
+                .Ok(h) => reply_html(200u16, h),
+                .Err(e) => reply_html(status_for(e), recab_failure_page("A and B could not be read", e, "")),
+            },
+            .Err(e) => reply_html(status_for(e), recab_failure_page("A and B could not be read", e, "")),
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    if k == "roots_restart" {
+        if j.phase == 0i32 && j.extra_b {
+            match extract_result(j.results, "boot_other") {
+                .Ok(_) => (),
+                .Err(e) if e.kind == .NeedsAdmin => {
+                    finalize_job_reply(mut c, needs_admin_reply(user, "POST", req.path, "", from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                    return true
+                },
+                .Err(e) => {
+                    let older = j.extra_s == "1"
+                    let offers = if rel_refused_for_health(e.code, e.text) {
+                        "<button class=\"b\" type=\"button\" hx-get=\"/roots/restart-ask?pick=1&amp;unchecked=1${if older { "&amp;older=1" } else { "" }}\" hx-target=\"#slot\">Start it anyway…</button>${form_button("/roots/copy-start", "Copy booted to other", false, false, [], "#slot")}"
+                    } else { "" }
+                    finalize_job_reply(mut c, reply_html(status_for(e), recab_failure_page("The other root was not started", e, offers)), secure, mut sessions)
+                    return true
+                },
+            }
+            j.phase = 1i32; j.extra_s = "/roots"; j.kind = "system_restart"
+            job_ask(mut sessions, sid, c.id, mut j, "restart", "system.restart", jval_empty_obj(), mut next_num)
+            c.job = j.clone()
+            if j.inflight > 0u64 { return true }
+            return false
+        }
+    }
+
+    if k == "roots_copy_start" || k == "roots_release_ask" {
+        let s_res = extract_result(j.results, "recab")
+        let s_ok: Result<JVal, Failure> = match s_res { .Ok(v) => read_recab_status(.Some(v)), .Err(e) => .Err(e) }
+        match s_ok {
+            .Err(e) if e.kind == .NeedsAdmin => {
+                finalize_job_reply(mut c, needs_admin_reply(user, req.method, req.path, req.target, from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                return true
+            },
+            .Err(e) => {
+                finalize_job_reply(mut c, reply_html(status_for(e), recab_failure_page("The copy is not possible", e, "")), secure, mut sessions)
+                return true
+            },
+            .Ok(s_val) => {
+                let is_rel = k == "roots_release_ask"
+                if !is_rel && rel_copy_unfinished(s_val) {
+                    j.kind = "start_run"; j.extra_s = "recab.copy"; j.phase = 0i32
+                    job_ask(mut sessions, sid, c.id, mut j, "start", "recab.copy", jval_empty_obj(), mut next_num)
+                    c.job = j.clone()
+                    if j.inflight > 0u64 { return true }
+                }
+                if is_rel && roots_needs_direct_release(s_val) {
+                    let h = roots_ask_release_direct(admin_on, s_val, extract_opt(j.results, "known"), j.extra_s, j.extra_b)
+                    finalize_job_reply(mut c, reply_html(200u16, h), secure, mut sessions)
+                    return true
+                }
+                if j.phase == 0i32 {
+                    j.phase = 1i32
+                    job_ask(mut sessions, sid, c.id, mut j, "plan", "recab.copy-plan", jval_empty_obj(), mut next_num)
+                    c.job = j.clone()
+                    if j.inflight > 0u64 { return true }
+                }
+                match extract_result(j.results, "plan") {
+                    .Err(e) if e.kind == .NeedsAdmin => {
+                        finalize_job_reply(mut c, needs_admin_reply(user, req.method, req.path, req.target, from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                        return true
+                    },
+                    .Err(e) => {
+                        finalize_job_reply(mut c, reply_html(status_for(e), recab_failure_page("The copy is not possible", e, "")), secure, mut sessions)
+                        return true
+                    },
+                    .Ok(ans) => match roots_build_plan_from_answer(ans, s_val, is_rel, j.extra_s, j.extra_b) {
+                        .Err(e) => {
+                            finalize_job_reply(mut c, reply_html(status_for(e), recab_failure_page("The copy is not possible", e, "")), secure, mut sessions)
+                            return true
+                        },
+                        .Ok((plan, noted)) => {
+                            if si_opt is .Some(si) {
+                                let s = sessions[si].clone()
+                                s.ui.recab_copy_noted = noted
+                                s.ui.has_recab_plan = true
+                                s.ui.recab_plan = plan.clone()
+                                sessions[si] = s
+                            }
+                            if plan.clashes.is_empty() {
+                                if is_rel {
+                                    finalize_job_reply(mut c, reply_html(200u16, roots_ask_release_direct(admin_on, s_val, extract_opt(j.results, "known"), j.extra_s, j.extra_b)), secure, mut sessions)
+                                } else {
+                                    j.kind = "start_run"; j.extra_s = "recab.copy"; j.phase = 0i32
+                                    job_ask(mut sessions, sid, c.id, mut j, "start", "recab.copy", jval_empty_obj(), mut next_num)
+                                    c.job = j.clone()
+                                }
+                                return true
+                            }
+                            finalize_job_reply(mut c, reply_html(200u16, roots_render_copy_choice(s_val, extract_opt(j.results, "known"), plan)), secure, mut sessions)
+                            return true
+                        },
+                    },
+                }
+            },
+        }
+    }
+
+    if k == "roots_copy_plan" {
+        let form = parse_form(req.body.view_of())
+        let plan_opt: Option<CopyPlanState> = match si_opt {
+            .Some(si) => {
+                let s = sessions[si].clone()
+                if !s.ui.has_recab_plan { .None } else {
+                    let p = s.ui.recab_plan.clone()
+                    if kv_get(form, "pick_id") is .Some(pid) {
+                        if kv_get(form, "pick_letter") is .Some(pl) {
+                            p.picks = kv_set(mut p.picks, pid, pl)
+                        }
+                    }
+                    if kv_get(form, "toggle_id") is .Some(tid) {
+                        if str_vec_contains(p.open, tid) {
+                            let ko: Vec<str> = []
+                            for o in p.open { if o != tid { ko.push(o.clone()) } }
+                            p.open = ko
+                        } else {
+                            p.open.push(tid)
+                        }
+                    }
+                    s.ui.recab_plan = p.clone()
+                    sessions[si] = s
+                    .Some(p)
+                }
+            },
+            .None => .None,
+        }
+        let r = match plan_opt {
+            .None => reply_html(410u16, recab_failure_page("The copy is not possible", failure_new(.Gone, "That copy plan is no longer open. Try again."), "")),
+            .Some(plan) => match extract_result(j.results, "recab") {
+                .Err(e) => reply_html(status_for(e), recab_failure_page("The copy is not possible", e, "")),
+                .Ok(raw) => match read_recab_status(.Some(raw)) {
+                    .Ok(s_val) => reply_html(200u16, roots_render_copy_choice(s_val, extract_opt(j.results, "known"), plan)),
+                    .Err(e) => reply_html(status_for(e), recab_failure_page("The copy is not possible", e, "")),
+                },
+            },
+        }
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return true
+    }
+
+    false
+}
+
+fn advance_run_admin_job(
+    mut c: Conn,
+    mut j: PendingJob,
+    k: str,
+    sid: u64,
+    si_opt: Option<u64>,
+    admin_on: bool,
+    user: str,
+    cached_badge: u64,
+    runs_arr: Vec<JVal>,
+    active_r: Vec<JVal>,
+    req: HttpRequest,
+    facts: ServerFacts,
+    secure: bool,
+    dev: bool,
+    mut sessions: Vec<SessionEntry>,
+    mut next_num: u64,
+) -> bool needs { WebSys } {
+    if k == "start_run" {
+        match extract_result(j.results, "start") {
+            .Ok(v) => {
+                if jval_get_str(v, "run") is .Some(run_id) {
+                    if req_is_htmx(req) {
+                        j.kind = "run_page"; j.ids = [run_id.clone()]; j.partial = true; j.phase = 0i32
+                        j.req.target = "/run/$run_id"; j.results = []
+                        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+                        c.job = j.clone()
+                        return true
+                    }
+                    finalize_job_reply(mut c, reply_redirect(303u16, "/run/$run_id"), secure, mut sessions)
+                    return true
+                }
+                finalize_job_reply(mut c, reply_html(200u16, html_say("Done.", "")), secure, mut sessions)
+                return true
+            },
+            .Err(e) if e.kind == .NeedsAdmin => {
+                finalize_job_reply(mut c, needs_admin_reply(user, "POST", req.path, "", from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                return true
+            },
+            .Err(e) => {
+                let panel = if j.extra_s.starts_with("recab.") { recab_failure_page("It did not start", e, "") }
+                    else { html_problem_panel(e, "") }
+                finalize_job_reply(mut c, reply_html(status_for(e), panel), secure, mut sessions)
+                return true
+            },
+        }
+    }
+
+    if k == "update_all" {
+        let ids: Vec<str> = []
+        for r in j.results {
+            if !r.1 {
+                if r.3.kind == .NeedsAdmin {
+                    finalize_job_reply(mut c, needs_admin_reply(user, "POST", req.path, "", from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                    return true
+                }
+                finalize_job_reply(mut c, reply_html(status_for(r.3), html_problem_panel(r.3, "/installed")), secure, mut sessions)
+                return true
+            }
+            if jval_get_str(r.2, "run") is .Some(rid) { ids.push(rid) }
+        }
+        if ids.is_empty() {
+            finalize_job_reply(mut c, reply_html(200u16, html_say("Nothing to update.", "")), secure, mut sessions)
+            return true
+        }
+        let joined = std.text.join(ids, ",")
+        if req_is_htmx(req) {
+            j.kind = "run_page"; j.ids = ids; j.partial = true; j.phase = 0i32
+            j.req.target = "/run/$joined"; j.results = []
+            job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+            c.job = j.clone()
+            return true
+        }
+        finalize_job_reply(mut c, reply_redirect(303u16, "/run/$joined"), secure, mut sessions)
+        return true
+    }
+
+    if k == "run_stop" {
+        for r in j.results {
+            if !r.1 {
+                if r.3.kind == .NeedsAdmin {
+                    finalize_job_reply(mut c, needs_admin_reply(user, "POST", req.path, "", from_utf8_lossy_slice(req.body.view_of()), "#slot"), secure, mut sessions)
+                    return true
+                }
+                finalize_job_reply(mut c, reply_html(status_for(r.3), "<button class=\"b\" type=\"button\">Stop</button><span class=\"dim\">${html_esc(refusal_text(r.3))}</span>"), secure, mut sessions)
+                return true
+            }
+        }
+        finalize_job_reply(mut c, reply_html(200u16, "<button class=\"b\" type=\"button\" disabled>Stopping…</button>"), secure, mut sessions)
+        return true
+    }
+
+    if k == "run_page" || k == "run_block" {
+        if j.watch_id != 0u64 {
+            match extract_result(j.results, "rf_${j.watch_id}") {
+                .Ok(_) => { c.job = j.clone(); return true },
+                .Err(_) => { j.watch_id = 0u64 },
+            }
+        }
+        // Fetch output.jsonl lines for every finished run via run.follow before rendering.
+        for id in j.ids.clone() {
+            let found_rec: Option<JVal> = .None
+            for rec in runs_arr {
+                if jval_get_str(rec, "id") == .Some(id.clone()) { found_rec = .Some(rec.clone()); break }
+            }
+            if found_rec is .Some(rec) {
+                let is_done = match jval_get(rec, "end") { .Some(e) => jval_is_obj(e), .None => false }
+                    || jval_get_bool(rec, "running") == .Some(false)
+                if is_done && run_lines_find(j.run_lines_buf, id).is_none() {
+                    if job_start_follow_run(mut c, mut j, sid, id.clone(), mut sessions, mut next_num) { return true }
+                    j = c.job.clone()
+                }
+            }
+        }
+        let several = j.ids.len() > 1u64
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        if k == "run_page" { out.push_str("<div class=\"stack\">") }
+        if k == "run_page" && several {
+            let any_going = false
+            for id in j.ids {
+                for rec in runs_arr {
+                    if jval_get_str(rec, "id") == .Some(id.clone()) {
+                        let no_end = match jval_get(rec, "end") { .Some(.Null) | .None => true, _ => false }
+                        if no_end && jval_get_bool(rec, "running") != .Some(false) { any_going = true }
+                    }
+                }
+            }
+            let stop_all = if any_going {
+                "<div class=\"side\"><button class=\"b\" type=\"button\" hx-post=\"/runs/${html_esc(std.text.join(j.ids, ","))}/stop\" hx-target=\"this\" hx-swap=\"outerHTML\">Stop</button><span class=\"dim\">Stopping keeps what is already fetched and built.</span></div>"
+            } else { "" }
+            out.push_str("<div class=\"row\" style=\"gap:16px;justify-content:space-between\"><div><h1>${j.ids.len()} changes at once</h1><p class=\"dim\">They run side by side. Stop ends all of them that still go.</p></div>$stop_all</div>")
+        }
+        let active_nav = "/installed"
+        let title = "Run"
+        let live_sse = 0u64
+        let first_done = true
+        for id in j.ids {
+            let found_rec: Option<JVal> = .None
+            for rec in runs_arr {
+                if jval_get_str(rec, "id") == .Some(id.clone()) { found_rec = .Some(rec.clone()); break }
+            }
+            let .Some(rec) = found_rec else {
+                out.push_str(html_panel("This run is not on the server any more", "plain", html_say("The server keeps the newest 50 runs. How this one ended is not known.", "")))
+                continue
+            }
+            if first_done {
+                active_nav = words_back_of(jval_get_str(rec, "op") ?? "")
+                title = html_unqualified(jval_get_str(rec, "title") ?? "Run")
+                first_done = false
+            }
+            let is_done = match jval_get(rec, "end") { .Some(e) => jval_is_obj(e), .None => false }
+                || jval_get_bool(rec, "running") == .Some(false)
+            if is_done {
+                let (lines, buf_end): (Vec<OutputLine>, Option<RunEnd>) = match run_lines_find(j.run_lines_buf, id) {
+                    .Some(pair) => pair,
+                    .None => ([], .None),
+                }
+                let end = match jval_get(rec, "end") {
+                    .Some(ev) => match run_end_from_json(ev) {
+                        .Some(re) => re,
+                        .None => match buf_end {
+                            .Some(be) => be,
+                            .None => RunEnd { code: .None, signal: .None, ended: WebSys.rw_now_unix_secs(), answer: .None },
+                        },
+                    },
+                    .None => match buf_end {
+                        .Some(be) => be,
+                        .None => RunEnd { code: .None, signal: .None, ended: WebSys.rw_now_unix_secs(), answer: .None },
+                    },
+                }
+                let noted = match si_opt { .Some(si) => sessions[si].ui.recab_copy_noted, .None => copy_noted_empty() }
+                out.push_str(render_finished_run(id, rec, lines, end, several, .None, .None, noted))
+            } else {
+                let use_sse = k == "run_page" && live_sse < 4u64
+                if use_sse { live_sse += 1u64 }
+                out.push_str(render_live_run(id, rec, several, use_sse))
+            }
+        }
+        if k == "run_page" {
+            out.push_str("</div>")
+            finalize_job_reply(mut c, render_page_reply(facts, user, admin_on, active_r, cached_badge, j.partial, active_nav, req.target, true, out.to_str() catch { _ => "" }, title, "", empty_fail(), req.target), secure, mut sessions)
+        } else {
+            finalize_job_reply(mut c, reply_html(200u16, out.to_str() catch { _ => "" }), secure, mut sessions)
+        }
+        return true
+    }
+
+    if k == "admin_on" {
+        if si_opt is .Some(si) {
+            let s = sessions[si].clone()
+            if s.asking_conn_id == c.id { s.asking_conn_id = 0u64 }
+            sessions[si] = s
+        }
+        let form = parse_form(req.body.view_of())
+        let r_method = kv_get(form, "retry_method") ?? ""
+        let r_path = kv_get(form, "retry_path") ?? ""
+        let r_query = kv_get(form, "retry_query") ?? ""
+        let r_body = kv_get(form, "retry_body") ?? ""
+        let r_target = kv_get(form, "retry_target") ?? "#slot"
+        let retry_opt: Option<RetryAction> = if !r_path.is_empty() && safe_relative_path(r_path).is_some() {
+            .Some(RetryAction { method: r_method, path: r_path, query: r_query, body: r_body, target: r_target })
+        } else { .None }
+        match extract_result(j.results, "adm") {
+            .Err(f) => {
+                let modal = admin_ask_modal(user, f.text, retry_opt)
+                finalize_job_reply(mut c, reply_html(status_for(f), modal), secure, mut sessions)
+                return true
+            },
+            .Ok(_) => {
+                if si_opt is .Some(si) {
+                    let s = sessions[si].clone()
+                    s.has_admin = true
+                    s.admin_ms = WebSys.rw_now_mono_ms()
+                    sessions[si] = s
+                }
+                if retry_opt is .Some(ra) {
+                    if ra.path != "/admin" && ra.path != "/sign-in" && ra.path != "/sign-out" {
+                        let (cp, qs) = match split_once(ra.path, 63u8) { .Some((a, b)) => (a, b), .None => (ra.path.clone(), ra.query.clone()) }
+                        let syn_body = std.bytes.of_str(ra.body)
+                        let syn = HttpRequest {
+                            method: if eq_ignore_case(ra.method, "POST") { "POST" } else { "GET" },
+                            target: if qs.is_empty() { cp.clone() } else { "$cp?$qs" },
+                            path: cp,
+                            query: parse_query_map(qs),
+                            headers: kv_set(mut req.headers.clone(), "hx-request", "true"),
+                            body: move syn_body,
+                            keep_alive: req.keep_alive,
+                        }
+                        c.job = empty_job()
+                        c.job.admin_oob = true
+                        c.job.admin_clear_veil = true
+                        c.job.admin_retry_target = if ra.target.is_empty() { "#slot" } else { ra.target }
+                        dispatch_signed_in_conn(mut c, syn, true, false, j.allow_ka, sid, facts, secure, dev, mut sessions, mut next_num)
+                        return true
+                    }
+                }
+                let oob = "${render_access_btn(true, true)}${render_limited_notice(true, true)}"
+                if req_header(req, "hx-current-url") is .Some(cur_raw) {
+                    let rel = match split_once(cur_raw, 58u8) {
+                        .Some((_, after)) => if after.starts_with("//") {
+                            let rest = str_slice(after, 2u64, after.len())
+                            match split_once(rest, 47u8) {
+                                .Some((_, tail)) => "/$tail",
+                                .None => "/",
+                            }
+                        } else { cur_raw.clone() },
+                        .None => cur_raw.clone(),
+                    }
+                    let rel_no_hash = match split_once(rel, 35u8) { .Some((h, _)) => h, .None => rel }
+                    if safe_relative_path(rel_no_hash) is .Some(safe) {
+                        let (cp, qs) = match split_once(safe, 63u8) { .Some((a, b)) => (a, b), .None => (safe.clone(), "") }
+                        if cp != "/terminal" && cp != "/sign-in" && cp != "/sign-out" && cp != "/admin" && !cp.starts_with("/run/") {
+                            let syn = HttpRequest {
+                                method: "GET",
+                                target: safe.clone(),
+                                path: cp,
+                                query: parse_query_map(qs),
+                                headers: kv_set(mut req.headers.clone(), "hx-request", "true"),
+                                body: [],
+                                keep_alive: req.keep_alive,
+                            }
+                            c.job = empty_job()
+                            c.job.admin_oob = true
+                            c.job.admin_clear_veil = true
+                            c.job.admin_retry_target = "#slot"
+                            dispatch_signed_in_conn(mut c, syn, true, false, j.allow_ka, sid, facts, secure, dev, mut sessions, mut next_num)
+                            return true
+                        }
+                    }
+                }
+                finalize_job_reply(mut c, reply_html(200u16, "$oob<div id=\"veil\" class=\"veil\" hx-swap-oob=\"outerHTML\"></div>"), secure, mut sessions)
+                return true
+            },
+        }
+    }
+
+    if k == "admin_off" {
+        if si_opt is .Some(si) {
+            let s = sessions[si].clone(); s.has_admin = false; sessions[si] = s
+        }
+        finalize_job_reply(mut c, reply_html(200u16, "${render_access_btn(false, true)}${render_limited_notice(false, true)}"), secure, mut sessions)
+        return true
+    }
+
+    if k == "sse_start" {
+        let rid = j.extra_s.clone()
+        let from = j.watch_id
+        let record: JVal = .Obj([("id", jval_str(rid.clone()))])
+        for r in runs_arr {
+            if jval_get_str(r, "id") == .Some(rid.clone()) { record = r.clone(); break }
+        }
+        let op = jval_get_str(record, "op") ?? ""
+        let stoppable = jval_get_bool(record, "stoppable") != .Some(false)
+        if j.phase == 0i32 {
+            let wid = next_num; next_num += 1u64
+            c.sse_watch_id = wid
+            c.sse_session_id = sid
+            c.sse_run_id = rid.clone()
+            c.sse_op = op.clone()
+            c.sse_stoppable = stoppable
+            c.sse_record = record
+            c.sse_rvs = run_view_state_new()
+            c.sse_raw = []
+            c.sse_last_stop = rvs_render_stop_box(c.sse_rvs, rid.clone(), op.clone(), stoppable)
+            j.phase = 1i32
+            job_ask(mut sessions, sid, c.id, mut j, "follow", "run.follow", .Obj([("id", jval_str(rid.clone())), ("from", jval_u64(from)), ("watch", jval_u64(wid))]), mut next_num)
+            c.job = j.clone()
+            if j.inflight > 0u64 { return true }
+        }
+        match extract_result(j.results, "follow") {
+            .Ok(_) => {
+                if si_opt is .Some(si) {
+                    let s = sessions[si].clone(); s.watches.push((c.sse_watch_id, c.id)); sessions[si] = s
+                }
+                c.out_buf = sse_response_headers()
+                c.sse_last_tx_ms = WebSys.rw_now_mono_ms()
+                c.deadline_ms = WebSys.rw_now_mono_ms() + STREAM_WRITE_MS
+                c.state = CS_SSE
+                let _ = conn_flush_out(mut c)
+            },
+            .Err(f) => {
+                let hdr = sse_response_headers()
+                let ev = format_sse_html("done", html_problem_panel(f, ""))
+                let merged = std.bytes.Bytes.with_capacity(hdr.len() + ev.len())
+                merged.push_bytes(hdr.view_of())
+                merged.push_bytes(ev.view_of())
+                c.out_buf = std.bytes.Bytes.into_vec(move merged)
+                c.close_after_write = true
+                c.state = CS_WRITE_REPLY
+            },
+        }
+        return true
+    }
+
+    if k == "ws_open" {
+        match extract_result(j.results, "open") {
+            .Ok(ans) => {
+                let tid = jval_get_u64(ans, "term") ?? 0u64
+                if tid == 0u64 {
+                    bytes_append(mut c.out_buf, ws_text_frame("{\"end\":-1,\"text\":\"The helper named no terminal.\"}").view_of())
+                    bytes_append(mut c.out_buf, ws_close_frame(WS_CLOSE_NORMAL).view_of())
+                    c.close_after_write = true
+                    c.state = CS_WRITE_REPLY
+                    return true
+                }
+                if si_opt is .Some(si) {
+                    let s = sessions[si].clone(); s.terms.push((tid, c.id)); sessions[si] = s
+                }
+                c.ws_session_id = sid
+                c.ws_term_id = tid
+                c.ws_parser = ws_parser_new()
+                c.ws_written = 0u64
+                c.ws_closing = false
+                c.state = CS_WS
+            },
+            .Err(f) => {
+                let msg = jval_compact(.Obj([("end", jval_i64(-1i64)), ("text", jval_str(f.text))]))
+                bytes_append(mut c.out_buf, ws_text_frame(msg).view_of())
+                bytes_append(mut c.out_buf, ws_close_frame(WS_CLOSE_NORMAL).view_of())
+                c.close_after_write = true
+                c.state = CS_WRITE_REPLY
+            },
+        }
+        return true
+    }
+    false
+}
+
+fn advance_job(
+    mut c: Conn,
+    facts: ServerFacts,
+    secure: bool,
+    dev: bool,
+    mut sessions: Vec<SessionEntry>,
+    mut next_num: u64,
+) needs { WebSys } {
+    let steps = 0i32
+    while steps < 4i32 {
+        steps += 1i32
+        let j = c.job.clone()
+        let old_k = j.kind.clone()
+        let sid = j.session_id
+        let si_opt = find_session_idx_by_id(sessions, sid)
+        let admin_on = match si_opt { .Some(si) => sessions[si].has_admin, .None => false }
+        let user = match si_opt { .Some(si) => sessions[si].user.clone(), .None => "" }
+        let cached_badge = match si_opt {
+            .Some(si) => if sessions[si].ui.badge_loaded { sessions[si].ui.badge_count } else { 0u64 },
+            .None => 0u64,
+        }
+        let runs_arr = list_runs_arr(j.results, "runs")
+        let active_r = filter_active_runs(runs_arr)
+        let req = j.req.clone()
+        let k = j.kind.clone()
+        if advance_recipe_job(mut c, mut j, k.clone(), sid, si_opt, admin_on, user.clone(), cached_badge, runs_arr.clone(), active_r.clone(), req.clone(), facts, secure, dev, mut sessions, mut next_num) { return }
+        if c.job.kind != old_k { continue }
+        if advance_server_job(mut c, mut j, k.clone(), sid, si_opt, admin_on, user.clone(), cached_badge, runs_arr.clone(), active_r.clone(), req.clone(), facts, secure, dev, mut sessions, mut next_num) { return }
+        if c.job.kind != old_k { continue }
+        if advance_roots_job(mut c, mut j, k.clone(), sid, si_opt, admin_on, user.clone(), cached_badge, runs_arr.clone(), active_r.clone(), req.clone(), facts, secure, dev, mut sessions, mut next_num) { return }
+        if c.job.kind != old_k { continue }
+        if advance_run_admin_job(mut c, mut j, k, sid, si_opt, admin_on, user, cached_badge, runs_arr, active_r, req, facts, secure, dev, mut sessions, mut next_num) { return }
+        if c.job.kind != old_k { continue }
+        finalize_job_reply(mut c, reply_html(404u16, "Not found"), secure, mut sessions)
+        return
+    }
+    finalize_job_reply(mut c, reply_html(500u16, "Internal loop"), secure, mut sessions)
+}
+
+
+fn dispatch_signed_in_conn(
+    mut c: Conn,
+    req: HttpRequest,
+    partial: bool,
+    set_cookie: bool,
+    allow_ka: bool,
+    sid: u64,
+    facts: ServerFacts,
+    secure: bool,
+    dev: bool,
+    mut sessions: Vec<SessionEntry>,
+    mut next_num: u64,
+) needs { WebSys } {
+    let m = req.method
+    let p = req.path
+    let j = c.job
+    j.req = req.clone()
+    j.partial = partial
+    j.set_cookie = set_cookie
+    j.allow_ka = allow_ka
+    j.session_id = sid
+    j.phase = 0i32
+    j.inflight = 0u64
+    j.results = []
+
+    let si_opt = find_session_idx_by_id(sessions, sid)
+    let admin_on = match si_opt { .Some(si) => sessions[si].has_admin, .None => false }
+    let user = match si_opt { .Some(si) => sessions[si].user, .None => "" }
+    let cached_badge = match si_opt {
+        .Some(si) => if sessions[si].ui.badge_loaded { sessions[si].ui.badge_count } else { 0u64 },
+        .None => 0u64,
+    }
+
+    // Immediate zero-IPC routes.
+    if m == "POST" && p == "/sign-out" {
+        if dev {
+            c.job = j
+            finalize_job_reply(mut c, move reply_header(move reply_html(200u16, ""), "HX-Redirect", "/installed"), secure, mut sessions)
+            return
+        }
+        if si_opt is .Some(si) {
+            let s = sessions[si].clone()
+            close_session_entry(mut s)
+            sessions[si] = s
+        }
+        let r = reply_header(move reply_header(move reply_html(200u16, ""), "Set-Cookie", make_clear_cookie(secure, req)), "HX-Redirect", "/sign-in")
+        c.job = j
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return
+    }
+    if m == "GET" && p == "/ui/empty" { c.job = j; finalize_job_reply(mut c, reply_html(200u16, ""), secure, mut sessions); return }
+    if m == "GET" && p == "/ui/admin-ask" { c.job = j; finalize_job_reply(mut c, reply_html(200u16, admin_ask_modal(user, "", .None)), secure, mut sessions); return }
+    if m == "GET" && p == "/ui/admin-off" { c.job = j; finalize_job_reply(mut c, reply_html(200u16, admin_off_modal()), secure, mut sessions); return }
+    if m == "GET" && p == "/services/ask" { c.job = j; finalize_job_reply(mut c, reply_html(200u16, service_ask_render(req)), secure, mut sessions); return }
+    if m == "GET" && p == "/logs/follow" { c.job = j; finalize_job_reply(mut c, reply_html(200u16, logs_follow_render(req)), secure, mut sessions); return }
+    if m == "GET" && p == "/firewall/open-form" { c.job = j; finalize_job_reply(mut c, reply_html(200u16, firewall_open_form_render(req)), secure, mut sessions); return }
+    if m == "GET" && p == "/roots/reset-ask" { c.job = j; finalize_job_reply(mut c, reply_html(200u16, roots_reset_ask_render(admin_on, req)), secure, mut sessions); return }
+    if m == "GET" && p == "/roots/restore-ask" { c.job = j; finalize_job_reply(mut c, reply_html(200u16, roots_restore_ask_render(admin_on, req)), secure, mut sessions); return }
+    if m == "GET" && p == "/terminal" {
+        let (h, t, st) = terminal_render(user)
+        c.job = j
+        finalize_job_reply(mut c, render_page_reply(facts, user, admin_on, [], cached_badge, partial, "/terminal", "/terminal", true, h, t, st, empty_fail(), "/terminal"), secure, mut sessions)
+        return
+    }
+
+    // Async helper-backed routes.
+    if m == "GET" && p == "/ui/poll" {
+        j.kind = "poll"
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/admin" {
+        if si_opt is .Some(si) {
+            let s = sessions[si].clone()
+            if s.asking_conn_id != 0u64 {
+                c.job = j
+                finalize_job_reply(mut c, reply_html(403u16, admin_ask_modal(user, "A password is already being tried. Try again in a moment.", .None)), secure, mut sessions)
+                return
+            }
+            s.asking_conn_id = c.id
+            sessions[si] = s
+        }
+        let form = parse_form(req.body.view_of())
+        let pw = kv_get(form, "password") ?? ""
+        j.kind = "admin_on"
+        job_ask(mut sessions, sid, c.id, mut j, "adm", "admin.on", jval_str_obj([("password", pw)]), mut next_num)
+    } else if m == "POST" && p == "/admin/off" {
+        j.kind = "admin_off"
+        job_ask(mut sessions, sid, c.id, mut j, "off", "admin.off", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && (p == "/" || p == "/installed") {
+        j.kind = "installed"
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "me", "recipe.installed", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_me", "recipe.updates", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "everyone", "recipe.installed", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_ev", "recipe.updates", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "hist_ev", "recipe.history", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "about", "system.about", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/installed/upstream" {
+        j.kind = "installed_upstream"
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "me", "recipe.installed", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_me", "recipe.updates", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "everyone", "recipe.installed", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_ev", "recipe.updates", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "hist_ev", "recipe.history", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "about", "system.about", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && (p == "/browse" || p == "/browse/list") {
+        j.kind = if p == "/browse" { "browse" } else { "browse_list" }
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "me", "recipe.installed", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_me", "recipe.updates", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "everyone", "recipe.installed", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_ev", "recipe.updates", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "hist_ev", "recipe.history", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p.starts_with("/program/") {
+        let rest = str_slice(p, 9u64, p.len())
+        if strip_suffix(rest, "/source") is .Some(nm) {
+            j.kind = "program_source"; j.extra_s = nm
+            job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+        } else {
+            j.kind = "program"; j.extra_s = rest.clone()
+            job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "me", "recipe.installed", jval_place_obj("me"), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "upd_me", "recipe.updates", jval_place_obj("me"), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "everyone", "recipe.installed", jval_place_obj("everyone"), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "upd_ev", "recipe.updates", jval_place_obj("everyone"), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "hist_ev", "recipe.history", jval_place_obj("everyone"), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "state", "recipe.state", jval_str_obj([("name", rest)]), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+        }
+    } else if m == "POST" && p.starts_with("/program/") && p.ends_with("/upstream") {
+        let nm = str_slice(p, 9u64, p.len() - 9u64)
+        j.kind = "program_upstream"; j.extra_s = nm.clone()
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "me", "recipe.installed", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_me", "recipe.updates", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "everyone", "recipe.installed", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_ev", "recipe.updates", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "hist_ev", "recipe.history", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "state", "recipe.state", jval_str_obj([("name", nm)]), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/sources" {
+        j.kind = "sources"
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/sources/remove-ask" {
+        j.kind = "source_remove_ask"
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/storage" {
+        j.kind = "storage"
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "storage", "recipe.storage", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "hist_me", "recipe.history", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "hist_ev", "recipe.history", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "everyone", "recipe.installed", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/recipe/remove-ask" {
+        j.kind = "remove_ask"
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "everyone", "recipe.installed", jval_place_obj("everyone"), mut next_num)
+    } else if m == "GET" && p == "/recipe/cleanup-ask" {
+        j.kind = "cleanup_ask"
+        job_ask(mut sessions, sid, c.id, mut j, "list", "recipe.list", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/sources/refresh" {
+        let form = parse_form(req.body.view_of())
+        let args = match kv_get(form, "source") { .Some(s) if !s.is_empty() => jval_str_obj([("source", s)]), _ => jval_empty_obj() }
+        j.kind = "start_run"; j.extra_s = "recipe.refresh"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.refresh", args, mut next_num)
+    } else if m == "POST" && p == "/sources/add" {
+        let form = parse_form(req.body.view_of())
+        let addr = (kv_get(form, "address") ?? "").trim()
+        let fold = (kv_get(form, "folder") ?? "").trim()
+        let args = if !addr.is_empty() { jval_str_obj([("address", addr)]) }
+            else if !fold.is_empty() { jval_str_obj([("folder", fold)]) }
+            else {
+                c.job = j
+                finalize_job_reply(mut c, reply_html(400u16, html_problem_panel(failure_new(.BadRequest, "Enter a repository address or folder path."), "")), secure, mut sessions)
+                return
+            }
+        j.kind = "start_run"; j.extra_s = "recipe.source-add"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.source-add", args, mut next_num)
+    } else if m == "POST" && p == "/sources/remove" {
+        let form = parse_form(req.body.view_of())
+        j.kind = "start_run"; j.extra_s = "recipe.source-remove"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.source-remove", jval_str_obj([("name", kv_get(form, "name") ?? "")]), mut next_num)
+    } else if m == "POST" && p == "/recipe/install" {
+        let form = parse_form(req.body.view_of())
+        let pl = kv_get(form, "place") ?? "me"
+        let nm = kv_get(form, "name") ?? ""
+        let fs: Vec<(str, JVal)> = [("place", jval_str(pl)), ("name", jval_str(nm))]
+        if pl == "me" {
+            if kv_get(form, "keep") is .Some(kv) { fs.push(("keep", jval_bool(kv == "1" || kv == "true" || kv == "on"))) }
+        }
+        j.kind = "start_run"; j.extra_s = "recipe.install"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.install", .Obj(move fs), mut next_num)
+    } else if m == "POST" && p == "/recipe/update" {
+        let form = parse_form(req.body.view_of())
+        let pl = kv_get(form, "place") ?? "me"
+        let nm = kv_get(form, "name") ?? ""
+        let fs: Vec<(str, JVal)> = [("place", jval_str(pl)), ("names", .Arr([jval_str(nm)]))]
+        if pl == "me" {
+            if kv_get(form, "keep") is .Some(kv) { fs.push(("keep", jval_bool(kv == "1" || kv == "true" || kv == "on"))) }
+        }
+        j.kind = "start_run"; j.extra_s = "recipe.update"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.update", .Obj(move fs), mut next_num)
+    } else if m == "POST" && p == "/recipe/update-all" {
+        let multi = parse_form_multi(req.body.view_of())
+        j.kind = "update_all"
+        let pls: Vec<str> = ["everyone", "me"]
+        for pl in pls {
+            let names = form_multi_get(multi, pl)
+            if names.is_empty() { continue }
+            let nvs: Vec<JVal> = []
+            for n in names { nvs.push(jval_str(n)) }
+            job_ask(mut sessions, sid, c.id, mut j, pl, "recipe.update", .Obj([("place", jval_str(pl)), ("names", .Arr(move nvs))]), mut next_num)
+        }
+        if j.inflight == 0u64 {
+            c.job = j
+            finalize_job_reply(mut c, reply_html(200u16, html_say("Nothing to update.", "")), secure, mut sessions)
+            return
+        }
+    } else if m == "POST" && p == "/recipe/remove" {
+        let form = parse_form(req.body.view_of())
+        let fs: Vec<(str, JVal)> = [("place", jval_str(kv_get(form, "place") ?? "me")), ("name", jval_str(kv_get(form, "name") ?? ""))]
+        if kv_get(form, "only_program") == .Some("1") { fs.push(("only_program", jval_bool(true))) }
+        j.kind = "start_run"; j.extra_s = "recipe.remove"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.remove", .Obj(move fs), mut next_num)
+    } else if m == "POST" && p == "/recipe/step" {
+        let form = parse_form(req.body.view_of())
+        let step = kv_get(form, "step") ?? "download"
+        let op = if step == "build" { "recipe.build" } else { "recipe.download" }
+        let fs: Vec<(str, JVal)> = [("name", jval_str(kv_get(form, "name") ?? ""))]
+        if step == "build" {
+            if kv_get(form, "keep") is .Some(kv) { fs.push(("keep", jval_bool(kv == "1" || kv == "true" || kv == "on"))) }
+        }
+        j.kind = "start_run"; j.extra_s = op.clone()
+        job_ask(mut sessions, sid, c.id, mut j, "start", op, .Obj(move fs), mut next_num)
+    } else if m == "POST" && p == "/recipe/cleanup" {
+        let form = parse_form(req.body.view_of())
+        let fs: Vec<(str, JVal)> = []
+        if kv_get(form, "name") is .Some(n) { if !n.is_empty() { fs.push(("name", jval_str(n))) } }
+        if kv_get(form, "what") is .Some(w) { if !w.is_empty() { fs.push(("what", jval_str(w))) } }
+        j.kind = "start_run"; j.extra_s = "recipe.cleanup"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.cleanup", .Obj(move fs), mut next_num)
+    } else if m == "POST" && p == "/recipe/cleanup-logs" {
+        j.kind = "start_run"; j.extra_s = "recipe.cleanup-logs"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.cleanup-logs", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/recipe/remove-image" {
+        j.kind = "start_run"; j.extra_s = "recipe.remove-image"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "recipe.remove-image", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/roots" && facts.roots != 1u8 {
+        j.kind = "roots"
+        job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "about", "system.about", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/check" {
+        j.kind = "roots_check"
+        job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "check", "release.check", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/look" {
+        j.kind = "roots_action"; j.extra_s = "look"; j.extra_s3 = "Could not look at A and B"
+        job_ask(mut sessions, sid, c.id, mut j, "act", "recab.changes", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/compare" {
+        j.kind = "roots_action"; j.extra_s = "compare"; j.extra_s3 = "A and B were not compared"
+        job_ask(mut sessions, sid, c.id, mut j, "act", "recab.compare", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/toggle-files" {
+        let form = parse_form(req.body.view_of())
+        let key = kv_get(form, "key") ?? ""
+        let need_fetch = false
+        if si_opt is .Some(si) {
+            let s = sessions[si].clone()
+            if str_vec_contains(s.ui.recab_open, key) {
+                let ko: Vec<str> = []
+                for o in s.ui.recab_open { if o != key { ko.push(o.clone()) } }
+                s.ui.recab_open = ko
+            } else {
+                let has_p = match map_jval_get(s.ui.recab_full, key) {
+                    .Some(one) => !rel_file_lines(one).is_empty(),
+                    .None => false,
+                }
+                if has_p { s.ui.recab_open.push(key.clone()) } else { need_fetch = true }
+            }
+            sessions[si] = s
+        }
+        if need_fetch {
+            j.kind = "roots_action"; j.extra_s = "toggle"; j.extra_s2 = key; j.extra_s3 = "Could not look at A and B"
+            job_ask(mut sessions, sid, c.id, mut j, "act", "recab.changes", jval_empty_obj(), mut next_num)
+        } else {
+            j.kind = "roots"; j.partial = true
+            job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+            job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+        }
+    } else if m == "GET" && p == "/roots/warn" {
+        j.kind = "roots_warn"
+        job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/roots/keep-ask" {
+        j.kind = "roots_keep_ask"
+        job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/keep" {
+        j.kind = "roots_action"; j.extra_s = "keep"; j.extra_s3 = "The booted root was not kept"
+        job_ask(mut sessions, sid, c.id, mut j, "act", "recab.keep", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/boot-other" {
+        let form = parse_form(req.body.view_of())
+        let fs: Vec<(str, JVal)> = []
+        if kv_get(form, "cancel") == .Some("1") { fs.push(("cancel", jval_bool(true))) }
+        if kv_get(form, "older") == .Some("1") { fs.push(("older", jval_bool(true))) }
+        if kv_get(form, "unchecked") == .Some("1") { fs.push(("unchecked", jval_bool(true))) }
+        j.kind = "roots_action"; j.extra_s = "boot-other"; j.extra_s3 = "It stopped"
+        job_ask(mut sessions, sid, c.id, mut j, "act", "recab.boot-other", .Obj(move fs), mut next_num)
+    } else if m == "GET" && p == "/roots/restart-ask" {
+        j.kind = "roots_restart_ask"
+        job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "who", "system.who", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/restart" {
+        let form = parse_form(req.body.view_of())
+        let pick = kv_get(form, "pick") == .Some("1")
+        if pick {
+            let fs: Vec<(str, JVal)> = []
+            if kv_get(form, "older") == .Some("1") { fs.push(("older", jval_bool(true))) }
+            if kv_get(form, "unchecked") == .Some("1") { fs.push(("unchecked", jval_bool(true))) }
+            j.kind = "roots_restart"; j.extra_b = true; j.extra_s = kv_get(form, "older") ?? "0"
+            job_ask(mut sessions, sid, c.id, mut j, "boot_other", "recab.boot-other", .Obj(move fs), mut next_num)
+        } else {
+            j.kind = "system_restart"; j.extra_s = "/roots"
+            job_ask(mut sessions, sid, c.id, mut j, "restart", "system.restart", jval_empty_obj(), mut next_num)
+        }
+    } else if m == "GET" && p == "/roots/release-ask" {
+        j.kind = "roots_release_ask"
+        j.extra_s = req_query_arg(req, "version") ?? ""
+        j.extra_b = req_query_arg(req, "reinstall") == .Some("1")
+        job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/copy-start" {
+        j.kind = "roots_copy_start"
+        job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/roots/copy-plan" {
+        j.kind = "roots_copy_plan"
+        job_ask(mut sessions, sid, c.id, mut j, "recab", "recab.status", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && (p == "/roots/copy" || p == "/roots/update") {
+        let multi = parse_form_multi(req.body.view_of())
+        let fs: Vec<(str, JVal)> = []
+        if p == "/roots/update" {
+            let rv = form_multi_get(multi, "reinstall")
+            if !rv.is_empty() && rv[0] == "1" { fs.push(("reinstall", jval_bool(true))) }
+        }
+        let ta = form_multi_get(multi, "take_a")
+        if !ta.is_empty() { let arr: Vec<JVal> = []; for x in ta { arr.push(jval_str(x)) }; fs.push(("take_a", .Arr(move arr))) }
+        let tb = form_multi_get(multi, "take_b")
+        if !tb.is_empty() { let arr: Vec<JVal> = []; for x in tb { arr.push(jval_str(x)) }; fs.push(("take_b", .Arr(move arr))) }
+        if si_opt is .Some(si) { let s = sessions[si].clone(); s.ui.has_recab_compared = false; s.ui.recab_compared = []; sessions[si] = s }
+        let op = if p == "/roots/update" { "recab.update" } else { "recab.copy" }
+        j.kind = "start_run"; j.extra_s = op.clone()
+        job_ask(mut sessions, sid, c.id, mut j, "start", op, .Obj(move fs), mut next_num)
+    } else if m == "POST" && p == "/roots/settings-reset" {
+        let form = parse_form(req.body.view_of())
+        j.kind = "roots_action"; j.extra_s = "reset"; j.extra_s3 = "The setting was not changed"
+        job_ask(mut sessions, sid, c.id, mut j, "act", "recab.settings-reset", jval_str_obj([("path", kv_get(form, "path") ?? "")]), mut next_num)
+    } else if m == "POST" && p == "/roots/settings-restore" {
+        let form = parse_form(req.body.view_of())
+        j.kind = "roots_action"; j.extra_s = "restore"; j.extra_s3 = "The settings were not brought back"
+        job_ask(mut sessions, sid, c.id, mut j, "act", "recab.settings-restore", jval_str_obj([("name", kv_get(form, "name") ?? "")]), mut next_num)
+    } else if m == "GET" && (p == "/updater" || (p == "/roots" && facts.roots == 1u8)) {
+        j.kind = "updater"
+        job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "about", "system.about", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/updater/check" {
+        j.kind = "updater_check"
+        job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "check", "release.check", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/updater/apply-ask" {
+        j.kind = "updater_apply_ask"
+        job_ask(mut sessions, sid, c.id, mut j, "known", "release.known", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/updater/apply" {
+        j.kind = "start_run"; j.extra_s = "release.apply"
+        job_ask(mut sessions, sid, c.id, mut j, "start", "release.apply", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/updater/restart-ask" {
+        j.kind = "updater_restart_ask"
+        job_ask(mut sessions, sid, c.id, mut j, "who", "system.who", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/overview" {
+        j.kind = "overview"
+        job_ask(mut sessions, sid, c.id, mut j, "about", "system.about", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "who", "system.who", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "disks", "disks.read", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "network", "network.read", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "release_known", "release.known", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_me", "recipe.updates", jval_place_obj("me"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "upd_ev", "recipe.updates", jval_place_obj("everyone"), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/overview/restart-ask" {
+        j.kind = "overview_restart_ask"
+        job_ask(mut sessions, sid, c.id, mut j, "about", "system.about", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "who", "system.who", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/system/restart" {
+        j.kind = "system_restart"; j.extra_s = "/overview"
+        job_ask(mut sessions, sid, c.id, mut j, "restart", "system.restart", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && (p == "/services" || p == "/services/rows") {
+        let sargs = match services_port_asked(req) { .Some(pt) => JVal.Obj([("port_used", jval_u64(pt.to_u64()))]), .None => jval_empty_obj() }
+        j.kind = if p == "/services" { "services" } else { "services_rows" }
+        job_ask(mut sessions, sid, c.id, mut j, "svcs", "services.list", sargs, mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p == "/services/do" {
+        let form = parse_form(req.body.view_of())
+        let unit = kv_get(form, "unit") ?? ""
+        let act = kv_get(form, "action") ?? ""
+        j.kind = "services_do"; j.extra_s2 = unit.clone()
+        job_ask(mut sessions, sid, c.id, mut j, "do", "services.do", jval_str_obj([("action", act), ("unit", unit.clone())]), mut next_num)
+    } else if m == "GET" && (p == "/logs" || p == "/logs/area" || p == "/logs/older" || p == "/logs/poll") {
+        let unit = (req_query_arg(req, "unit") ?? "").trim()
+        let pri = req_query_arg(req, "priority") ?? "4"
+        let since = req_query_arg(req, "since") ?? "yesterday"
+        let text = (req_query_arg(req, "text") ?? "").trim()
+        let extra: Vec<(str, str)> = []
+        if p == "/logs/older" { extra.push(("before", req_query_arg(req, "before") ?? "")) }
+        else if p == "/logs/poll" {
+            if req_query_arg(req, "after") is .Some(a) { if !a.is_empty() { extra.push(("after", a)) } }
+        }
+        j.kind = match p { "/logs" => "logs", "/logs/area" => "logs_area", "/logs/older" => "logs_older", _ => "logs_poll" }
+        job_ask(mut sessions, sid, c.id, mut j, "logs", "logs.read", logs_args_json(unit, pri, since, text, extra), mut next_num)
+        if p == "/logs" { job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num) }
+    } else if m == "GET" && p == "/disks" {
+        j.kind = "disks"
+        job_ask(mut sessions, sid, c.id, mut j, "disks", "disks.read", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "about", "system.about", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/network" {
+        j.kind = "network"
+        job_ask(mut sessions, sid, c.id, mut j, "network", "network.read", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/firewall" {
+        j.kind = "firewall"
+        job_ask(mut sessions, sid, c.id, mut j, "fw", "firewall.read", jval_empty_obj(), mut next_num)
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p == "/firewall/check" {
+        let fs: Vec<(str, JVal)> = []
+        if req_query_arg(req, "port") is .Some(pt) { if !pt.trim().is_empty() { fs.push(("port", jval_str(pt.trim()))) } }
+        if req_query_arg(req, "from") is .Some(fr) { if !fr.trim().is_empty() { fs.push(("from", jval_str(fr.trim()))) } }
+        j.kind = "firewall_check"
+        job_ask(mut sessions, sid, c.id, mut j, "fw", "firewall.check", .Obj(move fs), mut next_num)
+    } else if m == "POST" && p == "/firewall/preview" {
+        let form = parse_form(req.body.view_of())
+        let act = kv_get(form, "action") ?? "open"
+        let port = (kv_get(form, "port") ?? "").trim()
+        let why = (kv_get(form, "why") ?? "").trim()
+        let fs: Vec<(str, JVal)> = [("action", jval_str(act)), ("port", jval_str(port))]
+        let from_json = ""
+        match kv_get(form, "from") {
+            .Some("list") => {
+                let raw_a = kv_get(form, "addresses") ?? ""
+                let arr: Vec<JVal> = []
+                for tok in split_ws(raw_a.replace(",", " ")) {
+                    if !tok.is_empty() { arr.push(jval_str(tok)) }
+                }
+                let fv: JVal = .Arr(move arr)
+                from_json = jval_compact(fv)
+                fs.push(("from", fv))
+            },
+            .Some(other) if !other.is_empty() => {
+                let fv = jval_str(other)
+                from_json = jval_compact(fv)
+                fs.push(("from", fv))
+            },
+            _ => (),
+        }
+        if !why.is_empty() { fs.push(("why", jval_str(why))) }
+        j.kind = "firewall_preview"; j.extra_s = act; j.extra_s2 = port; j.extra_s3 = from_json; j.admin_retry_target = why
+        job_ask(mut sessions, sid, c.id, mut j, "fw", "firewall.preview", .Obj(move fs), mut next_num)
+    } else if m == "POST" && p == "/firewall/change" {
+        let form = parse_form(req.body.view_of())
+        let fs: Vec<(str, JVal)> = [("action", jval_str(kv_get(form, "action") ?? "open")), ("port", jval_str(kv_get(form, "port") ?? ""))]
+        if kv_get(form, "from_json") is .Some(fj) {
+            if !fj.is_empty() { if jval_parse(fj) is .Some(fv) { fs.push(("from", fv)) } }
+        }
+        if kv_get(form, "why") is .Some(w) { if !w.is_empty() { fs.push(("why", jval_str(w))) } }
+        j.kind = "firewall_change"
+        job_ask(mut sessions, sid, c.id, mut j, "fw_chg", "firewall.change", .Obj(move fs), mut next_num)
+    } else if m == "GET" && p.starts_with("/run/") {
+        let raw = str_slice(p, 5u64, p.len())
+        let ids: Vec<str> = []
+        for s in split_by(raw, 44u8) { if run_valid_id(s.trim()) { ids.push(s.trim()) } }
+        if ids.is_empty() {
+            c.job = j
+            finalize_job_reply(mut c, render_page_reply(facts, user, admin_on, [], cached_badge, partial, "/installed", req.target, false, "", "", "", failure_new(.BadRequest, "No run was named."), req.target), secure, mut sessions)
+            return
+        }
+        j.kind = "run_page"; j.ids = ids
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "GET" && p.starts_with("/runs/") && p.ends_with("/block") {
+        let id = str_slice(p, 6u64, p.len() - 6u64)
+        j.kind = "run_block"; j.ids = [id]
+        job_ask(mut sessions, sid, c.id, mut j, "runs", "runs.list", jval_empty_obj(), mut next_num)
+    } else if m == "POST" && p.starts_with("/runs/") && p.ends_with("/stop") {
+        let raw = str_slice(p, 6u64, p.len() - 5u64)
+        j.kind = "run_stop"
+        for id in split_by(raw, 44u8) {
+            if !id.is_empty() {
+                let ids = id.clone()
+                job_ask(mut sessions, sid, c.id, mut j, "stop_$ids", "run.stop", jval_str_obj([("id", ids.clone())]), mut next_num)
+            }
+        }
+        if j.inflight == 0u64 {
+            c.job = j
+            finalize_job_reply(mut c, reply_html(200u16, "<button class=\"b\" type=\"button\" disabled>Stopping…</button>"), secure, mut sessions)
+            return
+        }
+    } else {
+        c.job = j
+        let err = failure_new(.Gone, "There is no page called $p.")
+        let r = render_page_reply(facts, user, admin_on, [], cached_badge, partial, "/installed", "", false, "", "", "", err, "/installed")
+        r.status = 404u16
+        finalize_job_reply(mut c, r, secure, mut sessions)
+        return
+    }
+
+    c.job = j
+    c.state = CS_WAIT_JOB
+    if c.job.inflight == 0u64 {
+        advance_job(mut c, facts, secure, dev, mut sessions, mut next_num)
+    }
+}
+
+fn start_dev_session(exe: str, mut sessions: Vec<SessionEntry>, mut next_id: u64) -> Result<u64, str> needs { WebSys } {
+    let uid = euid()
+    let user = match user_info(uid) {
+        .Some(i) if !i.name.is_empty() => i.name,
+        _ => "$uid",
+    }
+    let env_vars: Vec<str> = []
+    for kv in read_environ() { env_vars.push("${kv.0}=${kv.1}") }
+    let (pid, in_fd, out_fd, err_fd) = spawn_helper_link(exe, ["session", "--dev"], env_vars)?
+    // Wait synchronously up to 10s for initial hello on startup.
+    let buf: Vec<u8> = []
+    let tmp = [0u8; 4096]
+    let deadline = WebSys.rw_now_mono_ms() + 10000u64
+    let hello_opt: Option<Hello> = .None
+    while WebSys.rw_now_mono_ms() < deadline && hello_opt.is_none() {
+        let pfd = [out_fd]
+        let pev = [POLLIN]
+        let rev = [0i16]
+        let _ = WebSys.rw_poll(pfd[0..1], pev[0..1], mut rev, 1u64, 50i32)
+        let n = WebSys.rw_read_nb(out_fd, mut tmp, 4096u64)
+        if n > 0i64 {
+            bytes_append(mut buf, tmp[0..n.to_u64()])
+            if extract_line(mut buf) is .Some(line) {
+                if jval_parse(line) is .Some(jv) {
+                    hello_opt = hello_from_json(jv)
+                }
+            }
+        } else if n == 0i64 || n == -1i64 {
+            break
+        }
+    }
+    let .Some(h) = hello_opt else {
+        let _ = WebSys.rw_close(in_fd); let _ = WebSys.rw_close(out_fd); let _ = WebSys.rw_close(err_fd)
+        let _ = WebSys.rw_kill(pid, SIGKILL)
+        return .Err("recweb session --dev did not start")
+    }
+    if h.user != user || h.uid != uid {
+        let _ = WebSys.rw_close(in_fd); let _ = WebSys.rw_close(out_fd); let _ = WebSys.rw_close(err_fd)
+        let _ = WebSys.rw_kill(pid, SIGKILL)
+        return .Err("recweb session --dev did not run as $user")
+    }
+    let tok = random_hex(32u64)?
+    let sid = next_id; next_id += 1u64
+    sessions.push(SessionEntry {
+        id: sid, token: tok, user, uid, pid, in_fd, out_fd, err_fd,
+        in_q: [], out_buf: buf, alive: true, started_ms: WebSys.rw_now_mono_ms(),
+        has_admin: false, admin_ms: 0u64, asking_conn_id: 0u64,
+        ui: ui_state_new(), asks: [], watches: [], terms: [],
+    })
+    .Ok(sid)
+}
+
+pub fn server_serve(bind: str, idle_exit_secs: u64, dev: bool) -> Result<(), str> needs { WebSys } {
+    if euid() == 0u32 {
+        return .Err("recweb must not run as root, with or without --dev: the service runs as the recweb account, and the helpers it starts go up from there")
+    }
+    let exe = find_program()?
+    let (lfd, local_port, is_loopback) = match systemd_listener() {
+        .Some(tup) => tup,
+        .None => {
+            let port_a = [0u16; 1]
+            let v6_a = [0i32; 1]
+            let lo_a = [0i32; 1]
+            let fd = -1i32
+            provide { std.mem.Arena } {
+                let .Some(cb) = cstr_of(bind) else { return .Err("cannot listen on $bind: invalid address") }
+                fd = WebSys.rw_tcp_listen(cb, mut port_a, mut v6_a, mut lo_a)
+            }
+            if fd < 0i32 { return .Err("cannot listen on $bind: ${errno_text(WebSys.rw_errno())}") }
+            (fd, port_a[0], lo_a[0] != 0i32)
+        },
+    }
+    if dev && !is_loopback {
+        let _ = WebSys.rw_close(lfd)
+        return .Err("--dev answers only on loopback, not on $bind")
+    }
+    let secure = !dev && !is_loopback
+    let tls_ctx = if secure {
+        match tls_server_config(TLS_STATE_DIR) {
+            .Ok(ctx) => ctx,
+            .Err(e) => { let _ = WebSys.rw_close(lfd); return .Err(e) },
+        }
+    } else { 0u64 }
+
+    let facts = read_server_facts(dev)
+    let sessions: Vec<SessionEntry> = []
+    let conns: Vec<Conn> = []
+    let next_id = 1u64
+    let next_num = 1u64
+    let last_seen_ms = WebSys.rw_now_mono_ms()
+    let last_housekeep_ms = last_seen_ms
+
+    if dev {
+        let sid = start_dev_session(exe, mut sessions, mut next_id)?
+        let tok = sessions[0].token
+        println_out("recweb --dev: open http://127.0.0.1:$local_port/?token=$tok")
+    } else {
+        eprintln_err("recweb listening on $bind${if secure { " (HTTPS)" } else { " (HTTP, loopback only)" }}")
+    }
+
+    let tmp = [0u8; 8192]
+    while true {
+        let now_ms = WebSys.rw_now_mono_ms()
+        let pfds: Vec<i32> = [lfd]
+        let pevs: Vec<i16> = [POLLIN]
+        let ptags: Vec<i32> = [0i32] // 0=listen, 1000+si*4+{0:in,1:out}, 10000+ci*4+{0:sock,1:si_out,2:si_err,3:si_in}
+
+        for si in 0..sessions.len() {
+            let s = sessions[si]
+            if !s.alive { continue }
+            if !s.in_q.is_empty() && s.in_fd >= 0i32 {
+                pfds.push(s.in_fd); pevs.push(POLLOUT); ptags.push(1000i32 + si.to_i32() * 4i32)
+            }
+            if s.out_fd >= 0i32 {
+                pfds.push(s.out_fd); pevs.push(POLLIN); ptags.push(1000i32 + si.to_i32() * 4i32 + 1i32)
+            }
+        }
+        for ci in 0..conns.len() {
+            let c = conns[ci].clone()
+            if c.state == CS_CLOSED { continue }
+            let base = 10000i32 + ci.to_i32() * 4i32
+            if c.state == CS_WAIT_SIGNIN {
+                if c.signin.out_fd >= 0i32 { pfds.push(c.signin.out_fd); pevs.push(POLLIN); ptags.push(base + 1i32) }
+                if c.signin.err_fd >= 0i32 { pfds.push(c.signin.err_fd); pevs.push(POLLIN); ptags.push(base + 2i32) }
+                if c.signin.in_fd >= 0i32 && !c.signin.in_q.is_empty() { pfds.push(c.signin.in_fd); pevs.push(POLLOUT); ptags.push(base + 3i32) }
+            } else if c.state != CS_WAIT_JOB {
+                let ev: i16 = 0i16
+                if c.state == CS_TLS_DETECT || c.state == CS_READ_REQ || c.state == CS_WS { ev = ev | POLLIN }
+                if c.state == CS_TLS_ACCEPT { ev = ev | (if c.tls_want_write { POLLOUT } else { POLLIN }) }
+                if (c.state == CS_WRITE_REPLY || c.state == CS_SSE || c.state == CS_WS) && !c.out_buf.is_empty() {
+                    ev = ev | (if c.tls_want_read_on_write { POLLIN } else { POLLOUT })
+                }
+                if ev != 0i16 && c.fd >= 0i32 {
+                    pfds.push(c.fd); pevs.push(ev); ptags.push(base)
+                }
+            }
+        }
+        let revs = std.Vec.filled(pfds.len(), 0i16)
+        let _ = WebSys.rw_poll(pfds.view_of(), pevs.view_of(), mut revs, pfds.len(), 50i32)
+        now_ms = WebSys.rw_now_mono_ms()
+
+        for pi in 0..pfds.len() {
+            let rev = revs[pi]
+            if rev == 0i16 { continue }
+            let tag = ptags[pi]
+            if tag == 0i32 {
+                // Accept loop.
+                while true {
+                    let ip16 = [0u8; 16]
+                    let v6a = [0i32; 1]
+                    let cfd = WebSys.rw_tcp_accept(lfd, mut ip16, mut v6a)
+                    if cfd < 0i32 { break }
+                    let (disp, key) = ip_format_canonical(ip16, v6a[0] != 0i32)
+                    let total_open = 0u64
+                    let each_open = 0u64
+                    for oc in conns {
+                        if oc.state != CS_CLOSED {
+                            total_open += 1u64
+                            if oc.peer_key == key { each_open += 1u64 }
+                        }
+                    }
+                    if total_open >= MOST_OPEN || each_open >= MOST_OPEN_EACH {
+                        let _ = WebSys.rw_close(cfd)
+                        continue
+                    }
+                    let cid = next_id; next_id += 1u64
+                    conns.push(Conn {
+                        id: cid, fd: cfd, ssl: 0u64, tls_want_write: false, tls_want_read_on_write: false,
+                        peer_key: key, peer_disp: disp,
+                        state: if secure { CS_TLS_DETECT } else { CS_READ_REQ },
+                        in_buf: [], out_buf: [], opened_ms: now_ms, deadline_ms: now_ms + HEADER_TIME_MS,
+                        ka_count: 0u64, close_after_write: false, plain_redirect: false,
+                        job: empty_job(), signin: empty_signin(),
+                        sse_session_id: 0u64, sse_watch_id: 0u64, sse_run_id: "", sse_op: "",
+                        sse_stoppable: true, sse_record: jval_empty_obj(), sse_rvs: run_view_state_new(),
+                        sse_raw: [], sse_last_stop: "", sse_last_tx_ms: now_ms,
+                        ws_session_id: 0u64, ws_term_id: 0u64, ws_parser: ws_parser_new(),
+                        ws_written: 0u64, ws_closing: false,
+                    })
+                }
+            } else if tag >= 1000i32 && tag < 10000i32 {
+                let si = ((tag - 1000i32) / 4i32).to_u64()
+                let sub = (tag - 1000i32) % 4i32
+                if si < sessions.len() && sessions[si].alive {
+                    let s = sessions[si].clone()
+                    if sub == 0i32 {
+                        if !flush_queue_fd(s.in_fd, mut s.in_q) { close_session_entry(mut s) }
+                        sessions[si] = s
+                    } else if sub == 1i32 {
+                        let n = WebSys.rw_read_nb(s.out_fd, mut tmp, 8192u64)
+                        if n > 0i64 {
+                            bytes_append(mut s.out_buf, tmp[0..n.to_u64()])
+                            sessions[si] = s
+                            while extract_line(mut sessions[si].out_buf) is .Some(line) {
+                                let .Some(jv) = jval_parse(line) else { continue }
+                                if jval_get_u64(jv, "id") is .Some(rid) {
+                                    let target_cid = 0u64
+                                    let target_tag = ""
+                                    let keep_a: Vec<PendingAsk> = []
+                                    let sx = sessions[si].clone()
+                                    for a in sx.asks {
+                                        if a.ask_id == rid { target_cid = a.conn_id; target_tag = a.tag.clone() }
+                                        else { keep_a.push(a.clone()) }
+                                    }
+                                    sx.asks = keep_a
+                                    sessions[si] = sx
+                                    if target_cid > 0u64 {
+                                        if find_conn_idx_by_id(conns, target_cid) is .Some(ci) {
+                                            let c = conns[ci].clone()
+                                            if jval_get(jv, "ok") is .Some(ok_v) {
+                                                c.job.results.push((target_tag, true, ok_v, empty_fail()))
+                                            } else if jval_get(jv, "error") is .Some(err_v) {
+                                                let f = failure_from_json(err_v) ?? failure_new(.Failed, "Helper error")
+                                                c.job.results.push((target_tag, false, .Null, f))
+                                            }
+                                            if c.job.inflight > 0u64 { c.job.inflight -= 1u64 }
+                                            conns[ci] = c.clone()
+                                            if c.job.inflight == 0u64 && c.state == CS_WAIT_JOB {
+                                                let cx = conns[ci].clone()
+                                                advance_job(mut cx, facts, secure, dev, mut sessions, mut next_num)
+                                                conns[ci] = cx
+                                            }
+                                        }
+                                    }
+                                } else if jval_get_u64(jv, "watch") is .Some(wid) {
+                                    let target_cid = 0u64
+                                    for wp in sessions[si].watches { if wp.0 == wid { target_cid = wp.1; break } }
+                                    if find_conn_idx_by_id(conns, target_cid) is .Some(ci) {
+                                        let c = conns[ci].clone()
+                                        if c.state == CS_WAIT_JOB {
+                                            if jval_get(jv, "lines") is .Some(lv) {
+                                                if c.job.run_idx < c.job.run_lines_buf.len() {
+                                                    let entry = c.job.run_lines_buf[c.job.run_idx].clone()
+                                                    for ol_v in jval_as_arr(lv) ?? [] {
+                                                        if output_line_from_json(ol_v) is .Some(ol) {
+                                                            entry.1.push(ol)
+                                                        }
+                                                    }
+                                                    c.job.run_lines_buf[c.job.run_idx] = entry
+                                                }
+                                                conns[ci] = c
+                                            } else if jval_get(jv, "end") is .Some(ev) {
+                                                if c.job.run_idx < c.job.run_lines_buf.len() {
+                                                    let entry = c.job.run_lines_buf[c.job.run_idx].clone()
+                                                    entry.2 = run_end_from_json(ev)
+                                                    c.job.run_lines_buf[c.job.run_idx] = entry
+                                                }
+                                                let sid_w = c.job.session_id
+                                                c.job.watch_id = 0u64
+                                                session_tell(mut sessions, sid_w, "run.unfollow", .Obj([("watch", jval_u64(wid))]), mut next_num)
+                                                let sx = sessions[si].clone(); let kw: Vec<(u64, u64)> = []
+                                                for wp in sx.watches { if wp.0 != wid { kw.push(wp) } }
+                                                sx.watches = kw; sessions[si] = sx
+                                                advance_job(mut c, facts, secure, dev, mut sessions, mut next_num)
+                                                conns[ci] = c
+                                            }
+                                            continue
+                                        }
+                                        if jval_get(jv, "lines") is .Some(lv) {
+                                            let new_lines = ""
+                                            for ol_v in jval_as_arr(lv) ?? [] {
+                                                if output_line_from_json(ol_v) is .Some(ol) {
+                                                    c.sse_raw.push(ol.clone())
+                                                    if rvs_apply_line(mut c.sse_rvs, c.sse_op, ol) is .Some(txt) {
+                                                        new_lines = "$new_lines<span class=\"ln\">${html_esc(txt)}</span>"
+                                                    }
+                                                }
+                                            }
+                                            if !new_lines.is_empty() { bytes_append(mut c.out_buf, format_sse_html("line", new_lines).view_of()) }
+                                            let steps = rvs_render_steps(c.sse_rvs, c.sse_op, false, false)
+                                            bytes_append(mut c.out_buf, format_sse_html("steps", steps).view_of())
+                                            let sb = rvs_render_stop_box(c.sse_rvs, c.sse_run_id, c.sse_op, c.sse_stoppable)
+                                            if sb != c.sse_last_stop {
+                                                bytes_append(mut c.out_buf, format_sse_html("stop", sb).view_of())
+                                                c.sse_last_stop = sb
+                                            }
+                                            c.sse_last_tx_ms = now_ms
+                                            let _ = conn_flush_out(mut c)
+                                        } else if jval_get(jv, "end") is .Some(ev) {
+                                            let end = run_end_from_json(ev) ?? RunEnd { code: .None, signal: .None, ended: WebSys.rw_now_unix_secs(), answer: .None }
+                                            let noted = sessions[si].ui.recab_copy_noted
+                                            let fin = render_finished_run(c.sse_run_id, c.sse_record, c.sse_raw, end, false, .None, .None, noted)
+                                            bytes_append(mut c.out_buf, format_sse_html("done", fin).view_of())
+                                            c.close_after_write = true
+                                            c.state = CS_WRITE_REPLY
+                                            session_tell(mut sessions, c.sse_session_id, "run.unfollow", .Obj([("watch", jval_u64(wid))]), mut next_num)
+                                            let sx = sessions[si].clone(); let kw: Vec<(u64, u64)> = []
+                                            for wp in sx.watches { if wp.0 != wid { kw.push(wp) } }
+                                            sx.watches = kw; sessions[si] = sx
+                                        }
+                                        conns[ci] = c
+                                    }
+                                } else if jval_get_u64(jv, "term") is .Some(tid) {
+                                    let target_cid = 0u64
+                                    for tp in sessions[si].terms { if tp.0 == tid { target_cid = tp.1; break } }
+                                    if find_conn_idx_by_id(conns, target_cid) is .Some(ci) {
+                                        let c = conns[ci].clone()
+                                        if jval_get_str(jv, "data") is .Some(d_b64) {
+                                            if base64_decode(d_b64) is .Some(bs) {
+                                                bytes_append(mut c.out_buf, ws_frame_encode(WS_OP_BIN, bs.view_of()).view_of())
+                                                c.ws_written += bs.len()
+                                                if c.ws_written >= WS_ACK_BYTES {
+                                                    session_tell(mut sessions, c.ws_session_id, "term.ack", .Obj([("term", jval_u64(tid)), ("bytes", jval_u64(c.ws_written))]), mut next_num)
+                                                    c.ws_written = 0u64
+                                                }
+                                            }
+                                        } else if jval_get_bool(jv, "busy") is .Some(b) {
+                                            let msg = jval_compact(.Obj([("busy", jval_bool(b))]))
+                                            bytes_append(mut c.out_buf, ws_text_frame(msg).view_of())
+                                        } else if jval_get_i64(jv, "end") is .Some(ec) {
+                                            let msg = jval_compact(.Obj([("end", jval_i64(ec))]))
+                                            bytes_append(mut c.out_buf, ws_text_frame(msg).view_of())
+                                            bytes_append(mut c.out_buf, ws_close_frame(WS_CLOSE_NORMAL).view_of())
+                                            c.close_after_write = true
+                                            c.state = CS_WRITE_REPLY
+                                        }
+                                        let _ = conn_flush_out(mut c)
+                                        conns[ci] = c
+                                    }
+                                }
+                            }
+                        } else if n == 0i64 || n == -1i64 {
+                            close_session_entry(mut s)
+                            sessions[si] = s
+                        }
+                    }
+                }
+            } else if tag >= 10000i32 {
+                let ci = ((tag - 10000i32) / 4i32).to_u64()
+                let sub = (tag - 10000i32) % 4i32
+                if ci >= conns.len() || conns[ci].state == CS_CLOSED { continue }
+                let c = conns[ci].clone()
+                if sub == 0i32 {
+                    if c.state == CS_TLS_DETECT {
+                        let pb = WebSys.rw_tcp_peek_byte(c.fd)
+                        if pb == -2i32 { continue }
+                        if pb < 0i32 { close_conn(mut c); conns[ci] = c; continue }
+                        if pb == 0x16i32 {
+                            let ssl = WebSys.rw_tls_new(tls_ctx, c.fd)
+                            if ssl == 0u64 { close_conn(mut c); conns[ci] = c; continue }
+                            c.ssl = ssl
+                            c.state = CS_TLS_ACCEPT
+                        } else {
+                            c.plain_redirect = true
+                            c.state = CS_READ_REQ
+                        }
+                        conns[ci] = c.clone()
+                    }
+                    if c.state == CS_TLS_ACCEPT {
+                        let r = WebSys.rw_tls_accept(c.ssl)
+                        if r == 1i32 { c.tls_want_write = false; c.state = CS_READ_REQ }
+                        else if r == -2i32 { c.tls_want_write = false }
+                        else if r == -3i32 { c.tls_want_write = true }
+                        else { close_conn(mut c) }
+                        conns[ci] = c
+                        continue
+                    }
+                    if c.state == CS_READ_REQ {
+                        let n = conn_read_data(mut c, mut tmp)
+                        if n > 0i64 {
+                            bytes_append(mut c.in_buf, tmp[0..n.to_u64()])
+                            if http_headers_complete(c.in_buf.view_of()) {
+                                c.deadline_ms = c.opened_ms + REQUEST_TIME_MS
+                            }
+                        } else if n == -2i64 { conns[ci] = c; continue }
+                        else if n == -1i64 { close_conn(mut c); conns[ci] = c; continue }
+                        let eof = n == 0i64
+                        match http_try_parse(c.in_buf.view_of(), eof) {
+                            .NeedMore => { if eof { close_conn(mut c) } },
+                            .Eof => close_conn(mut c),
+                            .Bad(msg) => {
+                                let r = if c.plain_redirect { reply_text(400u16, "This port answers HTTPS only.\n") }
+                                    else { reply_text(400u16, "Bad request: $msg\n") }
+                                conn_send_reply(mut c, r, false, false)
+                            },
+                            .Ok { req, consumed } => {
+                                bytes_consume(mut c.in_buf, consumed)
+                                if c.plain_redirect {
+                                    conn_send_reply(mut c, reply_redirect(308u16, "https://${host_for_redirect(req, local_port)}${req.target}"), false, false)
+                                } else {
+                                    let allow_ka = req.keep_alive && c.ka_count + 1u64 < MAX_KEEPALIVE_REQUESTS
+                                    if !secure && !host_answers(req) {
+                                        conn_send_reply(mut c, reply_html(403u16, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Forbidden</title></head><body><p>This page answers only as localhost, 127.0.0.1 or [::1].</p></body></html>"), true, false)
+                                        conns[ci] = c; continue
+                                    }
+                                    if (req.method == "POST" || req_is_websocket(req)) && !same_origin(req, secure) {
+                                        conn_send_reply(mut c, reply_html(403u16, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Forbidden</title></head><body><p>That request did not come from this page.</p></body></html>"), true, false)
+                                        conns[ci] = c; continue
+                                    }
+                                    // Lookup session cookie (or --dev ?token=).
+                                    let found_si: Option<u64> = match req_cookie(req, cookie_name_of(req)) {
+                                        .Some(tok) => find_session_idx_by_token(sessions, tok),
+                                        .None => .None,
+                                    }
+                                    let set_cookie = false
+                                    if found_si.is_none() && dev {
+                                        if req_query_arg(req, "token") is .Some(tok) {
+                                            if find_session_idx_by_token(sessions, tok) is .Some(si) {
+                                                found_si = .Some(si); set_cookie = true
+                                            }
+                                        }
+                                    }
+                                    if found_si is .Some(si) {
+                                        let s = sessions[si].clone()
+                                        let by_person = req_header(req, "x-recweb-auto") != .Some("1") && !req.path.ends_with("/events")
+                                        if s.has_admin && now_ms > s.admin_ms + ADMIN_IDLE_MS {
+                                            s.has_admin = false
+                                            sessions[si] = s.clone()
+                                            session_tell(mut sessions, s.id, "admin.off", jval_empty_obj(), mut next_num)
+                                        } else if by_person && s.has_admin {
+                                            s.admin_ms = now_ms
+                                            sessions[si] = s
+                                        }
+                                    }
+                                    // Static assets.
+                                    if asset_find(req.path) is .Some(asset) {
+                                        if req.method != "GET" {
+                                            conn_send_reply(mut c, reply_header(move reply_text(405u16, "Method not allowed.\n"), "Allow", "GET"), false, false)
+                                        } else {
+                                            let inm = req_header(req, "if-none-match") ?? ""
+                                            let matched = false
+                                            for tok in split_by(inm, 44u8) { if tok.trim() == asset.etag { matched = true; break } }
+                                            let r = if matched {
+                                                reply_header(move reply_new(304u16, asset.content_type, move []), "ETag", asset.etag)
+                                            } else {
+                                                reply_header(move reply_new(200u16, asset.content_type, move asset_bytes(asset)), "ETag", asset.etag)
+                                            }
+                                            if set_cookie {
+                                                if found_si is .Some(si) { r = reply_header(move r, "Set-Cookie", make_cookie(secure, req, sessions[si].token)) }
+                                            }
+                                            conn_send_reply(mut c, r, false, allow_ka)
+                                        }
+                                        conns[ci] = c; continue
+                                    }
+                                    if req.path == "/ui/ping" {
+                                        if req.method != "GET" { conn_send_reply(mut c, reply_header(reply_text(405u16, "Method not allowed.\n"), "Allow", "GET"), true, false) }
+                                        else { conn_send_reply(mut c, reply_text(if found_si.is_some() { 200u16 } else { 401u16 }, ""), true, allow_ka) }
+                                        conns[ci] = c; continue
+                                    }
+                                    if req.path == "/sign-in" {
+                                        if req.method == "GET" {
+                                            let r = if found_si.is_some() { reply_redirect(302u16, "/installed") } else { reply_html(200u16, sign_in_document(facts, "")) }
+                                            conn_send_reply(mut c, r, true, allow_ka)
+                                        } else if req.method == "POST" {
+                                            let form = parse_form(req.body.view_of())
+                                            let user = (kv_get(form, "user") ?? "").trim()
+                                            let pw = kv_get(form, "password") ?? ""
+                                            let limit_key = if valid_signin_name(user) { user } else { "?" }
+                                            let tot = 0u64; let here = 0u64; let dup = false
+                                            for oc in conns {
+                                                if oc.state == CS_WAIT_SIGNIN {
+                                                    tot += 1u64
+                                                    if oc.signin.peer_key == c.peer_key {
+                                                        here += 1u64
+                                                        if oc.signin.user == limit_key { dup = true }
+                                                    }
+                                                }
+                                            }
+                                            let old_sid = match found_si { .Some(si) => sessions[si].id, .None => 0u64 }
+                                            let sip = empty_signin()
+                                            sip.active = true; sip.peer_key = c.peer_key.clone(); sip.peer_disp = c.peer_disp.clone()
+                                            sip.started_ms = now_ms; sip.is_htmx = req_is_htmx(req)
+                                            sip.old_session_id = old_sid; sip.req = req.clone(); sip.allow_ka = allow_ka
+                                            if tot >= SIGNIN_AT_ONCE || here >= SIGNIN_AT_ONCE_EACH || dup {
+                                                sip.waiting_slow = true; sip.refuse_at_ms = now_ms + SIGNIN_SLOW_MS
+                                                sip.refuse_fail = failure_new(.NotAllowed, "A sign-in for that account is already being tried from your address, or too many are being tried at once. Try again in a moment.")
+                                                sip.refuse_log = "already being tried"; sip.refuse_known = false; sip.user = "?"
+                                                c.signin = sip; c.state = CS_WAIT_SIGNIN
+                                            } else if user == "root" {
+                                                sip.waiting_slow = true; sip.refuse_at_ms = now_ms + SIGNIN_SLOW_MS
+                                                sip.refuse_fail = failure_new(.NotAllowed, "Sign in as yourself, then turn on administrator access.")
+                                                sip.refuse_log = "root refused"; sip.refuse_known = true; sip.user = user
+                                                c.signin = sip; c.state = CS_WAIT_SIGNIN
+                                            } else if !valid_signin_name(user) || !one_password(pw) {
+                                                sip.waiting_slow = true; sip.refuse_at_ms = now_ms + SIGNIN_SLOW_MS
+                                                sip.refuse_fail = failure_new(.BadPassword, "The account name and password do not match.")
+                                                sip.refuse_log = if !valid_signin_name(user) { "unreadable account name" } else { "unreadable password" }
+                                                sip.refuse_known = false; sip.user = "?"
+                                                c.signin = sip; c.state = CS_WAIT_SIGNIN
+                                            } else {
+                                                let su = su_program_path()
+                                                let sh_cmd = "exec ${sh_quote_word(exe)} session"
+                                                let su_args: Vec<str> = ["-s", "/bin/sh", "-c", sh_cmd, "--", user.clone()]
+                                                let env_v: Vec<str> = ["LC_ALL=C"]
+                                                match spawn_helper_link(su, su_args, env_v) {
+                                                    .Ok((spid, sin_fd, sout_fd, serr_fd)) => {
+                                                        sip.user = user; sip.password = pw; sip.pid = spid
+                                                        sip.in_fd = sin_fd; sip.out_fd = sout_fd; sip.err_fd = serr_fd
+                                                        sip.deadline_ms = now_ms + 30000u64
+                                                        c.signin = sip; c.state = CS_WAIT_SIGNIN
+                                                    },
+                                                    .Err(e) => {
+                                                        sip.waiting_slow = true; sip.refuse_at_ms = now_ms + SIGNIN_SLOW_MS
+                                                        sip.refuse_fail = failure_new(.Failed, e)
+                                                        sip.refuse_log = "could not start su"; sip.refuse_known = false; sip.user = "?"
+                                                        c.signin = sip; c.state = CS_WAIT_SIGNIN
+                                                    },
+                                                }
+                                            }
+                                        } else {
+                                            conn_send_reply(mut c, reply_header(reply_text(405u16, "Method not allowed.\n"), "Allow", "GET, POST"), true, false)
+                                        }
+                                        conns[ci] = c; continue
+                                    }
+                                    // All remaining routes require a session.
+                                    let .Some(si) = found_si else {
+                                        let r = if dev {
+                                            reply_html(403u16, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>recweb</title></head><body><p>Open the address recweb printed when it started.</p></body></html>")
+                                        } else if req_is_htmx(req) {
+                                            reply_header(reply_html(401u16, ""), "HX-Redirect", "/sign-in")
+                                        } else {
+                                            reply_redirect(302u16, "/sign-in")
+                                        }
+                                        conn_send_reply(mut c, r, true, false)
+                                        conns[ci] = c; continue
+                                    }
+                                    let sid = sessions[si].id
+                                    if req.path == "/terminal/ws" {
+                                        if req.method != "GET" { conn_send_reply(mut c, reply_header(reply_text(405u16, "Method not allowed.\n"), "Allow", "GET"), true, false) }
+                                        else if !req_is_websocket(req) { conn_send_reply(mut c, reply_text(400u16, "The terminal is a WebSocket.\n"), true, false) }
+                                        else if req_header(req, "sec-websocket-version") != .Some("13") { conn_send_reply(mut c, reply_text(400u16, "This page speaks WebSocket version 13.\n"), true, false) }
+                                        else {
+                                            match req_header(req, "sec-websocket-key") {
+                                                .Some(wk) if !wk.trim().is_empty() => {
+                                                    c.out_buf = ws_handshake_bytes(wk.trim())
+                                                    let _ = conn_flush_out(mut c)
+                                                    c.job = empty_job(); c.job.kind = "ws_open"; c.job.session_id = sid
+                                                    job_ask(mut sessions, sid, c.id, mut c.job, "open", "term.open", .Obj([("cols", jval_u64(80u64)), ("rows", jval_u64(24u64))]), mut next_num)
+                                                    c.state = CS_WAIT_JOB
+                                                },
+                                                _ => conn_send_reply(mut c, reply_text(400u16, "This is not a WebSocket handshake.\n"), true, false),
+                                            }
+                                        }
+                                        conns[ci] = c; continue
+                                    }
+                                    if run_events_id(req.path) is .Some(rid) {
+                                        if req.method != "GET" { conn_send_reply(mut c, reply_header(reply_text(405u16, "GET only.\n"), "Allow", "GET"), true, false) }
+                                        else {
+                                            let from = std.num.parse_u64(req_query_arg(req, "from") ?? "0") catch { _ => 0u64 }
+                                            c.job = empty_job(); c.job.kind = "sse_start"; c.job.extra_s = rid; c.job.watch_id = from; c.job.session_id = sid
+                                            job_ask(mut sessions, sid, c.id, mut c.job, "runs", "runs.list", jval_empty_obj(), mut next_num)
+                                            c.state = CS_WAIT_JOB
+                                        }
+                                        conns[ci] = c; continue
+                                    }
+                                    let partial = req_is_htmx(req) && !req_is_hx_history_restore(req)
+                                    dispatch_signed_in_conn(mut c, req, partial, set_cookie, allow_ka, sid, facts, secure, dev, mut sessions, mut next_num)
+                                }
+                            },
+                        }
+                        conns[ci] = c
+                    } else if c.state == CS_WRITE_REPLY || c.state == CS_SSE {
+                        if !c.out_buf.is_empty() {
+                            let fr = conn_flush_out(mut c)
+                            if fr < 0i32 { close_conn(mut c) }
+                            else if fr == 1i32 && c.state == CS_WRITE_REPLY {
+                                if c.close_after_write {
+                                    close_conn(mut c)
+                                } else {
+                                    c.ka_count += 1u64
+                                    c.opened_ms = now_ms
+                                    c.deadline_ms = now_ms + HEADER_TIME_MS
+                                    c.state = CS_READ_REQ
+                                }
+                            }
+                            conns[ci] = c
+                        }
+                    } else if c.state == CS_WS {
+                        if (rev & POLLOUT) != 0i16 && !c.out_buf.is_empty() {
+                            if conn_flush_out(mut c) < 0i32 { close_conn(mut c); conns[ci] = c; continue }
+                        }
+                        if (rev & POLLIN) != 0i16 {
+                            let n = conn_read_data(mut c, mut tmp)
+                            if n > 0i64 {
+                                bytes_append(mut c.ws_parser.buf, tmp[0..n.to_u64()])
+                                while true {
+                                    match ws_parser_next(mut c.ws_parser) {
+                                        .NeedMore => break,
+                                        .Err(code) => {
+                                            bytes_append(mut c.out_buf, ws_close_frame(code).view_of())
+                                            c.close_after_write = true; c.state = CS_WRITE_REPLY; break
+                                        },
+                                        .Msg { opcode, payload } => {
+                                            if opcode == WS_OP_TEXT {
+                                                if jval_parse_bytes(payload.view_of()) is .Some(sz) {
+                                                    if jval_get_u64(sz, "cols") is .Some(cols) {
+                                                        if jval_get_u64(sz, "rows") is .Some(rows) {
+                                                            session_tell(mut sessions, c.ws_session_id, "term.size", .Obj([("term", jval_u64(c.ws_term_id)), ("cols", jval_u64(cols)), ("rows", jval_u64(rows))]), mut next_num)
+                                                        }
+                                                    }
+                                                }
+                                            } else if opcode == WS_OP_BIN {
+                                                session_tell(mut sessions, c.ws_session_id, "term.write", .Obj([("term", jval_u64(c.ws_term_id)), ("data", jval_str(base64_encode(payload.view_of())))]), mut next_num)
+                                            } else if opcode == WS_OP_PING {
+                                                bytes_append(mut c.out_buf, ws_frame_encode(WS_OP_PONG, payload.view_of()).view_of())
+                                                let _ = conn_flush_out(mut c)
+                                            } else if opcode == WS_OP_CLOSE {
+                                                bytes_append(mut c.out_buf, ws_close_frame(WS_CLOSE_NORMAL).view_of())
+                                                c.close_after_write = true; c.state = CS_WRITE_REPLY; break
+                                            }
+                                        },
+                                    }
+                                }
+                            } else if n == 0i64 || n == -1i64 {
+                                if c.ws_term_id > 0u64 {
+                                    session_tell(mut sessions, c.ws_session_id, "term.close", .Obj([("term", jval_u64(c.ws_term_id))]), mut next_num)
+                                }
+                                close_conn(mut c)
+                            }
+                        }
+                        conns[ci] = c
+                    }
+                } else if c.state == CS_WAIT_SIGNIN {
+                    let sip = c.signin.clone()
+                    if sub == 3i32 && sip.in_fd >= 0i32 {
+                        let _ = flush_queue_fd(sip.in_fd, mut sip.in_q)
+                    } else if sub == 2i32 && sip.err_fd >= 0i32 {
+                        let n = WebSys.rw_read_nb(sip.err_fd, mut tmp, 4096u64)
+                        if n > 0i64 {
+                            let txt = from_utf8_lossy_slice(tmp[0..n.to_u64()])
+                            sip.err_pending = "${sip.err_pending}$txt"
+                            while split_once(sip.err_pending, 10u8) is .Some((ln, rest)) {
+                                sip.err_pending = rest
+                                let tr = ln.trim()
+                                if !tr.is_empty() { sip.said.push(tr) }
+                            }
+                            sip.err_scan = "${sip.err_scan}$txt"
+                            if !sip.asked && str_find_substr(sip.err_scan, "Password: ").is_some() {
+                                sip.asked = true
+                                sip.deadline_ms = now_ms + 30000u64
+                                let pw_b = std.bytes.of_str("${sip.password}\n")
+                                bytes_append(mut sip.in_q, pw_b.view_of())
+                                sip.password = ""
+                                let _ = flush_queue_fd(sip.in_fd, mut sip.in_q)
+                            }
+                        } else if n == 0i64 || n == -1i64 {
+                            if !sip.err_pending.trim().is_empty() { sip.said.push(sip.err_pending.trim()); sip.err_pending = "" }
+                            let _ = WebSys.rw_close(sip.err_fd); sip.err_fd = -1i32
+                        }
+                    } else if sub == 1i32 && sip.out_fd >= 0i32 {
+                        let n = WebSys.rw_read_nb(sip.out_fd, mut tmp, 4096u64)
+                        if n > 0i64 {
+                            bytes_append(mut sip.out_buf, tmp[0..n.to_u64()])
+                            if extract_line(mut sip.out_buf) is .Some(line) {
+                                if jval_parse(line) is .Some(jv) {
+                                    if hello_from_json(jv) is .Some(h) {
+                                        if !sip.asked {
+                                            let (f, rl, kn) = su_refusal(sip.said, 0i32, false, true)
+                                            sip.refuse_fail = f; sip.refuse_log = rl; sip.refuse_known = kn
+                                            sip.waiting_slow = true; sip.refuse_at_ms = sip.started_ms + SIGNIN_SLOW_MS
+                                            if sip.in_fd >= 0i32 { let _ = WebSys.rw_close(sip.in_fd); sip.in_fd = -1i32 }
+                                        } else if h.hello != HELLO_VERSION || h.uid == 0u32 || h.root || h.user != sip.user {
+                                            sip.refuse_fail = failure_new(.NotAllowed, "The sign-in did not become that account, so it was ended.")
+                                            sip.refuse_log = "the helper did not run as that account"; sip.refuse_known = true
+                                            sip.waiting_slow = true; sip.refuse_at_ms = sip.started_ms + SIGNIN_SLOW_MS
+                                            if sip.in_fd >= 0i32 { let _ = WebSys.rw_close(sip.in_fd); sip.in_fd = -1i32 }
+                                        } else {
+                                            // Success! Register session.
+                                            let tok = match random_hex(32u64) { .Ok(t) => t, .Err(_) => "" }
+                                            if tok.is_empty() {
+                                                sip.refuse_fail = failure_new(.Failed, "A session could not be made.")
+                                                sip.waiting_slow = true; sip.refuse_at_ms = now_ms
+                                            } else {
+                                                if sip.old_session_id > 0u64 {
+                                                    if find_session_idx_by_id(sessions, sip.old_session_id) is .Some(osi) {
+                                                        let os = sessions[osi].clone(); close_session_entry(mut os); sessions[osi] = os
+                                                    }
+                                                }
+                                                let nsid = next_id; next_id += 1u64
+                                                sessions.push(SessionEntry {
+                                                    id: nsid, token: tok.clone(), user: sip.user.clone(), uid: h.uid,
+                                                    pid: sip.pid, in_fd: sip.in_fd, out_fd: sip.out_fd, err_fd: sip.err_fd,
+                                                    in_q: sip.in_q, out_buf: sip.out_buf, alive: true, started_ms: now_ms,
+                                                    has_admin: false, admin_ms: 0u64, asking_conn_id: 0u64,
+                                                    ui: ui_state_new(), asks: [], watches: [], terms: [],
+                                                })
+                                                eprintln_err("recweb sign-in: address=${sip.peer_disp} account=${sip.user} result=ok")
+                                                sip.pid = -1i32; sip.in_fd = -1i32; sip.out_fd = -1i32; sip.err_fd = -1i32
+                                                sip.active = false
+                                                let cookie = make_cookie(secure, sip.req, tok)
+                                                let r = if sip.is_htmx {
+                                                    reply_header(reply_header(reply_html(200u16, ""), "Set-Cookie", cookie), "HX-Redirect", "/installed")
+                                                } else {
+                                                    reply_header(reply_redirect(303u16, "/installed"), "Set-Cookie", cookie)
+                                                }
+                                                c.signin = empty_signin()
+                                                conn_send_reply(mut c, r, true, sip.allow_ka)
+                                                conns[ci] = c; continue
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if n == 0i64 || n == -1i64 {
+                            let st = [0i32; 1]
+                            let wp = if sip.pid > 0i32 { WebSys.rw_waitpid(sip.pid, 1i32, mut st) } else { 0i32 }
+                            let ec = if wp > 0i32 { WebSys.rw_wait_exit_code(st[0]) } else { -1i32 }
+                            let (f, rl, kn) = su_refusal(sip.said, ec, wp > 0i32, false)
+                            sip.refuse_fail = f; sip.refuse_log = rl; sip.refuse_known = kn
+                            sip.waiting_slow = true; sip.refuse_at_ms = sip.started_ms + SIGNIN_SLOW_MS
+                            let _ = WebSys.rw_close(sip.out_fd); sip.out_fd = -1i32
+                            if sip.in_fd >= 0i32 { let _ = WebSys.rw_close(sip.in_fd); sip.in_fd = -1i32 }
+                        }
+                    }
+                    c.signin = sip
+                    conns[ci] = c
+                }
+            }
+        }
+
+        // Tick sign-in slow-refusal timers & connection deadlines.
+        for ci in 0..conns.len() {
+            let c = conns[ci].clone()
+            if c.state == CS_CLOSED { continue }
+            if c.state == CS_WAIT_SIGNIN {
+                if !c.signin.waiting_slow && now_ms >= c.signin.deadline_ms {
+                    let (f, rl, kn) = su_refusal(c.signin.said, -1i32, false, false)
+                    c.signin.refuse_fail = f; c.signin.refuse_log = rl; c.signin.refuse_known = kn
+                    c.signin.waiting_slow = true; c.signin.refuse_at_ms = c.signin.started_ms + SIGNIN_SLOW_MS
+                }
+                if c.signin.waiting_slow && now_ms >= c.signin.refuse_at_ms {
+                    let f = c.signin.refuse_fail
+                    eprintln_err("recweb sign-in: address=${c.signin.peer_disp} account=${if c.signin.refuse_known { c.signin.user } else { "?" }} result=${c.signin.refuse_log}")
+                    let status = if f.kind == .BadPassword { 401u16 } else { status_for(f) }
+                    let msg = if f.kind == .BadPassword {
+                        "${if f.text.is_empty() { "That password is not right." } else { f.text }} recweb cannot sign in an account that has no password, whose password has expired, or that uses a second factor: use SSH or the server's own console to change that, then try again."
+                    } else if f.text.is_empty() { "Signing in did not work." } else { f.text }
+                    let r = if c.signin.is_htmx {
+                        reply_html(status, "<p id=\"sign-in-error\" class=\"err\" role=\"alert\">${html_esc(msg)}</p>")
+                    } else {
+                        reply_html(status, sign_in_document(facts, msg))
+                    }
+                    let ka = c.signin.allow_ka
+                    if c.signin.in_fd >= 0i32 { let _ = WebSys.rw_close(c.signin.in_fd); c.signin.in_fd = -1i32 }
+                    if c.signin.out_fd >= 0i32 { let _ = WebSys.rw_close(c.signin.out_fd); c.signin.out_fd = -1i32 }
+                    if c.signin.err_fd >= 0i32 { let _ = WebSys.rw_close(c.signin.err_fd); c.signin.err_fd = -1i32 }
+                    if c.signin.pid > 0i32 { let _ = WebSys.rw_kill(c.signin.pid, SIGKILL); c.signin.pid = -1i32 }
+                    c.signin = empty_signin()
+                    conn_send_reply(mut c, r, true, ka)
+                }
+            } else if c.state == CS_SSE {
+                if now_ms >= c.sse_last_tx_ms + SSE_KEEPALIVE_MS {
+                    let ka_b = std.bytes.of_str(": keep-alive\n\n")
+                    bytes_append(mut c.out_buf, ka_b.view_of())
+                    c.sse_last_tx_ms = now_ms
+                    let _ = conn_flush_out(mut c)
+                }
+            } else if c.state != CS_WS && c.state != CS_WAIT_JOB && now_ms >= c.deadline_ms {
+                close_conn(mut c)
+            }
+            conns[ci] = c
+        }
+
+        // Cleanup closed connections & update last_seen.
+        let keep_c: Vec<Conn> = []
+        let dropped_any = false
+        for c in conns {
+            if c.state == CS_CLOSED {
+                dropped_any = true
+                if c.sse_watch_id > 0u64 {
+                    session_tell(mut sessions, c.sse_session_id, "run.unfollow", .Obj([("watch", jval_u64(c.sse_watch_id))]), mut next_num)
+                }
+                if c.ws_term_id > 0u64 {
+                    session_tell(mut sessions, c.ws_session_id, "term.close", .Obj([("term", jval_u64(c.ws_term_id))]), mut next_num)
+                }
+            } else { keep_c.push(c.clone()) }
+        }
+        if dropped_any { last_seen_ms = now_ms }
+        conns = keep_c
+
+        // Housekeeping every 5 seconds.
+        if now_ms >= last_housekeep_ms + HOUSEKEEP_MS {
+            last_housekeep_ms = now_ms
+            let keep_s: Vec<SessionEntry> = []
+            for s in mut sessions {
+                if !s.alive || now_ms > s.started_ms + SESSION_TTL_MS {
+                    if s.alive {
+                        eprintln_err("recweb session: account=${s.user} result=ended after 12 hours")
+                        close_session_entry(mut s)
+                    } else {
+                        eprintln_err("recweb session: account=${s.user} result=its helper ended")
+                    }
+                } else {
+                    if s.has_admin && now_ms > s.admin_ms + ADMIN_IDLE_MS {
+                        s.has_admin = false
+                        let id = next_num; next_num += 1u64
+                        let line = "${jval_compact(ask_to_json(Ask { id, op: "admin.off", args: jval_empty_obj() }))}\n"
+                        let bs = std.bytes.of_str(line)
+                        bytes_append(mut s.in_q, bs.view_of())
+                        let _ = flush_queue_fd(s.in_fd, mut s.in_q)
+                    }
+                    keep_s.push(s.clone())
+                }
+            }
+            sessions = keep_s
+            if idle_exit_secs > 0u64 && conns.is_empty() && sessions.is_empty()
+                && now_ms >= last_seen_ms + idle_exit_secs * 1000u64
+            {
+                eprintln_err("recweb: nothing has asked for $idle_exit_secs seconds; stopping")
+                if tls_ctx != 0u64 { WebSys.rw_tls_ctx_free(tls_ctx) }
+                let _ = WebSys.rw_close(lfd)
+                return .Ok(())
+            }
+        }
+    }
+    .Ok(())
+}

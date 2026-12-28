@@ -1,0 +1,176 @@
+/// RFC 6455 WebSocket handshake, framing, and parser for `/terminal/ws`
+/// (ported from tools/recweb/src/server/sockets.rs).
+namespace web
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_MAX_MESSAGE: u64 = 1048576u64
+pub const WS_ACK_BYTES: u64 = 32768u64
+pub const WS_PUSHES_AT_ONCE: u64 = 64u64
+
+pub const WS_CLOSE_NORMAL: u16 = 1000u16
+pub const WS_CLOSE_PROTOCOL: u16 = 1002u16
+pub const WS_CLOSE_TOO_LARGE: u16 = 1009u16
+
+pub const WS_OP_CONT: u8 = 0u8
+pub const WS_OP_TEXT: u8 = 1u8
+pub const WS_OP_BIN: u8 = 2u8
+pub const WS_OP_CLOSE: u8 = 8u8
+pub const WS_OP_PING: u8 = 9u8
+pub const WS_OP_PONG: u8 = 10u8
+
+pub fn ws_accept_value(key: str) -> str {
+    let combined = "$key$WS_GUID"
+    let bs = std.bytes.of_str(combined)
+    let digest = sha1_bytes(bs.view_of())
+    base64_encode(digest[0..20])
+}
+
+pub fn ws_handshake_bytes(key: str) -> Vec<u8> {
+    let accept = ws_accept_value(key)
+    let s = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    let b = std.bytes.of_str(s)
+    move b
+}
+
+pub fn ws_frame_encode(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let len = payload.len()
+    let out = std.bytes.Bytes.with_capacity(len + 10u64)
+    out.push_byte(0x80u8 | (opcode & 0x0fu8))
+    if len < 126u64 {
+        out.push_byte(len.to_u8())
+    } else if len <= 65535u64 {
+        out.push_byte(126u8)
+        out.push_byte(((len >> 8u64) & 255u64).to_u8())
+        out.push_byte((len & 255u64).to_u8())
+    } else {
+        out.push_byte(127u8)
+        for sh in 0..8u64 {
+            out.push_byte(((len >> ((7u64 - sh) * 8u64)) & 255u64).to_u8())
+        }
+    }
+    if len > 0u64 { out.push_bytes(payload) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ws_text_frame(text: str) -> Vec<u8> {
+    let b = std.bytes.of_str(text)
+    ws_frame_encode(WS_OP_TEXT, b.view_of())
+}
+
+pub fn ws_close_frame(code: u16) -> Vec<u8> {
+    let b = [((code >> 8u16) & 255u16).to_u8(), (code & 255u16).to_u8()]
+    ws_frame_encode(WS_OP_CLOSE, b[0..2])
+}
+
+pub struct WsParser {
+    buf: Vec<u8>,
+    has_partial: bool,
+    partial_kind: u8,
+    partial_data: Vec<u8>,
+}
+
+pub fn ws_parser_new() -> WsParser {
+    WsParser { buf: [], has_partial: false, partial_kind: 0u8, partial_data: [] }
+}
+
+pub enum WsNext {
+    NeedMore,
+    Msg { opcode: u8, payload: Vec<u8> },
+    Err(u16),
+}
+
+enum WsFrame {
+    NeedMore,
+    Ok { last: bool, opcode: u8, payload: Vec<u8> },
+    Err(u16),
+}
+
+fn ws_take_frame(mut p: WsParser) -> WsFrame {
+    let n = p.buf.len()
+    if n < 2u64 { return .NeedMore }
+    let b0 = p.buf[0]
+    let b1 = p.buf[1]
+    let last = (b0 & 0x80u8) != 0u8
+    let reserved = (b0 & 0x70u8) != 0u8
+    let opcode = b0 & 0x0fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let short = b1 & 0x7fu8
+    let known = match opcode {
+        0u8 | 1u8 | 2u8 => true,
+        8u8 | 9u8 | 10u8 => last && short < 126u8,
+        _ => false,
+    }
+    if reserved || !masked || !known { return .Err(WS_CLOSE_PROTOCOL) }
+    let ext: u64 = if short == 126u8 { 2u64 } else if short == 127u8 { 8u64 } else { 0u64 }
+    let head = 2u64 + ext
+    if n < head { return .NeedMore }
+    let length = if ext == 0u64 {
+        short.to_u64()
+    } else {
+        let acc = 0u64
+        for i in 2..head {
+            acc = (acc << 8u64) | p.buf[i].to_u64()
+        }
+        acc
+    }
+    if length > WS_MAX_MESSAGE { return .Err(WS_CLOSE_TOO_LARGE) }
+    let start = head + 4u64
+    let end = start + length
+    if n < end { return .NeedMore }
+    let m0 = p.buf[head]
+    let m1 = p.buf[head + 1u64]
+    let m2 = p.buf[head + 2u64]
+    let m3 = p.buf[head + 3u64]
+    let payload_b = std.bytes.Bytes.with_capacity(length)
+    for i in 0..length {
+        let m = match i & 3u64 {
+            0u64 => m0,
+            1u64 => m1,
+            2u64 => m2,
+            _ => m3,
+        }
+        payload_b.push_byte(p.buf[start + i] ^ m)
+    }
+    let rem = std.bytes.Bytes.with_capacity(n - end)
+    if end < n { rem.push_bytes(p.buf[end..n]) }
+    p.buf = std.bytes.Bytes.into_vec(move rem)
+    .Ok { last, opcode, payload: std.bytes.Bytes.into_vec(move payload_b) }
+}
+
+pub fn ws_parser_next(mut p: WsParser) -> WsNext {
+    while true {
+        match ws_take_frame(mut p) {
+            .NeedMore => return .NeedMore,
+            .Err(code) => return .Err(code),
+            .Ok { last, opcode, payload } => {
+                if opcode >= WS_OP_CLOSE {
+                    return .Msg { opcode, payload }
+                }
+                let kind = 0u8
+                let whole: Vec<u8> = []
+                if !p.has_partial && (opcode == WS_OP_TEXT || opcode == WS_OP_BIN) {
+                    kind = opcode
+                    whole = payload
+                } else if p.has_partial && opcode == WS_OP_CONT {
+                    kind = p.partial_kind
+                    let merged = std.bytes.Bytes.with_capacity(p.partial_data.len() + payload.len())
+                    merged.push_bytes(p.partial_data.view_of())
+                    merged.push_bytes(payload.view_of())
+                    whole = std.bytes.Bytes.into_vec(move merged)
+                    p.has_partial = false
+                    p.partial_data = []
+                } else {
+                    return .Err(WS_CLOSE_PROTOCOL)
+                }
+                if whole.len() > WS_MAX_MESSAGE { return .Err(WS_CLOSE_TOO_LARGE) }
+                if last {
+                    return .Msg { opcode: kind, payload: whole }
+                }
+                p.has_partial = true
+                p.partial_kind = kind
+                p.partial_data = whole
+            },
+        }
+    }
+    .NeedMore
+}

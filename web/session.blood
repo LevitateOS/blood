@@ -1,0 +1,1096 @@
+/// Session helper process: `web session [--root] [--dev]`
+/// Single-threaded non-blocking poll() reactor multiplexing:
+/// - JSON-line Ask/Answer/Pushed over stdin/stdout
+/// - Optional root admin helper (via `sudo -k -S` or `$RECWEB_ADMIN_HELPER`)
+/// - Non-blocking forked workers for local read/run ops (never blocks PTY or logs)
+/// - Active PTY terminals (`openpty` + `spawn_pty` + TermData/TermBusy/TermEnd + backpressure)
+/// - Active `run.follow` tailers (`150ms`, `500` lines per push, WatchEnd)
+/// (ported from tools/recweb/src/session.rs and tools/recweb/src/admin.rs).
+namespace web
+
+const ADMIN_PROMPT: str = "recweb-asks:"
+const PROMPT_TIMEOUT_MS: u64 = 30000u64
+const HELLO_TIMEOUT_MS: u64 = 30000u64
+const END_PATIENCE_MS: u64 = 2000u64
+const UNACKED_BYTES: u64 = 262144u64
+const QUEUED_BYTES: u64 = 4194304u64
+const PASSWORD_BYTES: u64 = 511u64
+const FOLLOW_INTERVAL_MS: u64 = 150u64
+const BUSY_INTERVAL_MS: u64 = 400u64
+const OUTPUT_LINES_PER_PUSH: u64 = 500u64
+
+pub fn one_password(password: str) -> bool {
+    if password.len() > PASSWORD_BYTES { return false }
+    let bs = std.bytes.of_str(password)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 10u8 || b == 13u8 || b == 0u8 { return false }
+    }
+    true
+}
+
+pub fn password_expired(said: str) -> bool {
+    said.contains("required to change your password")
+        || said.contains("password is expired")
+        || said.contains("] Current password:")
+}
+
+fn admin_words(line: str) -> str {
+    let rest = match str_rfind_substr(line, ADMIN_PROMPT) {
+        .Some(pos) => str_slice(line, pos + ADMIN_PROMPT.len(), line.len()),
+        .None => line.clone(),
+    }
+    let after = match strip_prefix(rest, "] Password:") { .Some(r) => r, .None => rest }
+    let trimmed = after.trim()
+    match strip_prefix(trimmed, "sudo: ") { .Some(r) => r.trim(), .None => trimmed }
+}
+
+fn str_rfind_substr(hay: str, needle: str) -> Option<u64> {
+    let h = std.bytes.of_str(hay)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0u64 || n.len() > h.len() { return .None }
+    let i = h.len() - n.len() + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let ok = true
+        for j in 0..n.len() {
+            if h[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+fn session_runs_dirs(root: bool, dev: bool) -> Vec<(str, bool)> needs { WebSys } {
+    let person = person_runs_dir()
+    let rdir = root_runs_dir(dev)
+    if root { [(rdir, true)] }
+    else if rdir == person { [(person, false)] }
+    else { [(person, false), (rdir, true)] }
+}
+
+fn session_locate_run(id: str, root: bool, dev: bool) -> Option<(str, bool)> needs { WebSys } {
+    for d in session_runs_dirs(root, dev) {
+        let p = path_join(d.0, id)
+        if path_is_file(path_join(p, "run.json")) {
+            return .Some((p, d.1))
+        }
+    }
+    .None
+}
+
+fn cutoff_end(dir: str) -> RunEnd needs { WebSys } {
+    let ended = match stat_path(path_join(dir, "output.jsonl")) {
+        .Ok(st) => if st.mtime > 0u64 { st.mtime } else { WebSys.rw_now_unix_secs() },
+        .Err(_) => WebSys.rw_now_unix_secs(),
+    }
+    RunEnd { code: .None, signal: .None, ended, answer: .None }
+}
+
+fn run_state_of(dir: str) -> Option<(bool, Option<RunEnd>)> needs { WebSys } {
+    if !path_is_file(path_join(dir, "run.json")) { return .None }
+    let p = path_join(dir, "run.json")
+    let locked = false
+    provide { std.mem.Arena } {
+        if cstr_of(p) is .Some(cp) {
+            let fd = WebSys.rw_open(cp, O_RDONLY | O_CLOEXEC, 0u32)
+            if fd >= 0i32 {
+                if WebSys.rw_flock_ex_nb(fd) < 0i32 {
+                    locked = true
+                } else {
+                    let _ = WebSys.rw_flock_unlock(fd)
+                }
+                let _ = WebSys.rw_close(fd)
+            }
+        }
+    }
+    let end: Option<RunEnd> = match read_file_text(path_join(dir, "end.json"), 5242880u64) {
+        .Some(txt) => match jval_parse(txt) {
+            .Some(v) => run_end_from_json(v),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    .Some((locked, end))
+}
+
+fn session_runs_list(root: bool, dev: bool) -> JVal needs { WebSys, std.sys.Fs } {
+    let runs: Vec<ListedRun> = []
+    for pair in session_runs_dirs(root, dev) {
+        let entries: Vec<str> = match list_dir_names(pair.0) { .Ok(v) => v, .Err(_) => [] }
+        for nm in entries {
+            let p = path_join(pair.0, nm)
+            let .Some(rec) = run_read_record(p) else { continue }
+            let .Some((running, end_opt)) = run_state_of(p) else { continue }
+            let trimmed_end: Option<RunEnd> = match end_opt {
+                .Some(e) => {
+                    let ans: Option<JVal> = match e.answer {
+                        .Some(a) if jval_get_bool(a, "stopped") == .Some(true) => .Some(.Obj([("stopped", jval_bool(true))])),
+                        _ => .None,
+                    }
+                    .Some(RunEnd { code: e.code, signal: e.signal, ended: e.ended, answer: ans })
+                },
+                .None => .None,
+            }
+            runs.push(ListedRun { record: rec, end: trimmed_end, running })
+        }
+    }
+    // Sort descending by (started, id).
+    let i = 1u64
+    while i < runs.len() {
+        let cur = runs[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = runs[j - 1u64].clone()
+            let newer = cur.record.started > prev.record.started
+                || (cur.record.started == prev.record.started && cur.record.id > prev.record.id)
+            if newer {
+                runs[j] = prev
+                j -= 1u64
+            } else { break }
+        }
+        runs[j] = cur
+        i += 1u64
+    }
+    let out: Vec<JVal> = []
+    for lr in runs { out.push(listed_run_to_json(lr)) }
+    .Arr(move out)
+}
+
+fn session_start_run(exe: str, root: bool, dev: bool, run_user: str, task: RunTask) -> Result<JVal, Failure> needs { WebSys } {
+    let line = "${jval_compact(run_task_to_json(task))}\n"
+    let lbs = std.bytes.of_str(line)
+    let env_vars: Vec<str> = []
+    for kv in read_environ() {
+        if kv.0 != "RECWEB_RUN_ROOT" && kv.0 != "RECWEB_RUN_USER" && kv.0 != "RECWEB_RUNS" {
+            env_vars.push("${kv.0}=${kv.1}")
+        }
+    }
+    env_vars.push("RECWEB_RUN_ROOT=${if root { "1" } else { "0" }}")
+    env_vars.push("RECWEB_RUN_USER=$run_user")
+    if root { env_vars.push("RECWEB_RUNS=${root_runs_dir(dev)}") }
+    let res = run_cmd_full(exe, ["run"], env_vars, false, "/", lbs.view_of(), 30000u64, false)
+    let out = res.stdout_lossy().trim()
+    let parsed = match jval_parse(out) { .Some(v) => v, .None => jval_empty_obj() }
+    if jval_get_str(parsed, "error") is .Some(why) {
+        return .Err(failure_new(.Failed, "The change could not start: $why"))
+    }
+    if jval_get_str(parsed, "run").is_none() {
+        return .Err(failure_new(.Failed, "The change could not start: it did not say what it is called."))
+    }
+    .Ok(parsed)
+}
+
+fn session_execute_local(exe: str, app: AppState, root: bool, dev: bool, run_user: str, name: str, args: JVal) -> Result<JVal, Failure> needs { WebSys, std.sys.Fs } {
+    let .Some(op) = ops_find(name) else { return .Err(ops_unknown(name)) }
+    let surface = default_surface()
+    let ctx = ops_context_new(surface, app, dev, .Browser)
+    let prep = ops_prepare(op, args, ctx)?
+    match prep {
+        .Run(task) => session_start_run(exe, root, dev, run_user, task),
+        .Read(read) => {
+            if read.changes {
+                ops_read_run(read)
+            } else {
+                ops_read_run(read)
+            }
+        },
+    }
+}
+
+struct SessionTerm {
+    id: u64,
+    master_fd: i32,
+    child_pid: i32,
+    in_buf: Vec<u8>,
+    unacked: u64,
+    closed: bool,
+    was_busy: bool,
+    last_busy_ms: u64,
+}
+
+struct SessionWatch {
+    watch: u64,
+    dir: str,
+    from: u64,
+    offset: u64,
+    last_poll_ms: u64,
+}
+
+struct SessionWorker {
+    ask_id: u64,
+    pid: i32,
+    fd: i32,
+    buf: Vec<u8>,
+}
+
+struct AdminProc {
+    active: bool,
+    starting: bool,
+    ask_id: u64,
+    pid: i32,
+    in_fd: i32,
+    out_fd: i32,
+    err_fd: i32,
+    out_buf: Vec<u8>,
+    err_buf: Vec<u8>,
+    err_scan: str,
+    err_pending: str,
+    said: Vec<str>,
+    prompt: str,
+    secret: str,
+    asked: bool,
+    refused: bool,
+    hello_before_prompt: bool,
+    deadline_ms: u64,
+    in_queue: Vec<u8>,
+    fwd_ids: Vec<u64>,
+    root_ok: bool,
+    dev: bool,
+}
+
+fn admin_proc_empty() -> AdminProc {
+    AdminProc {
+        active: false,
+        starting: false,
+        ask_id: 0u64,
+        pid: -1i32,
+        in_fd: -1i32,
+        out_fd: -1i32,
+        err_fd: -1i32,
+        out_buf: [],
+        err_buf: [],
+        err_scan: "",
+        err_pending: "",
+        said: [],
+        prompt: "",
+        secret: "",
+        asked: false,
+        refused: false,
+        hello_before_prompt: true,
+        deadline_ms: 0u64,
+        in_queue: [],
+        fwd_ids: [],
+        root_ok: false,
+        dev: false,
+    }
+}
+
+fn session_write_line(mut out_q: Vec<u8>, line: str) {
+    let b = std.bytes.Bytes.with_capacity(out_q.len() + line.len() + 1u64)
+    if !out_q.is_empty() { b.push_bytes(out_q.view_of()) }
+    b.push_str(line)
+    b.push_byte(10u8)
+    out_q = std.bytes.Bytes.into_vec(move b)
+}
+
+fn bytes_append(mut dst: Vec<u8>, src: [u8]) {
+    if src.len() == 0u64 { return }
+    let b = std.bytes.Bytes.with_capacity(dst.len() + src.len())
+    if !dst.is_empty() { b.push_bytes(dst.view_of()) }
+    b.push_bytes(src)
+    dst = std.bytes.Bytes.into_vec(move b)
+}
+
+fn bytes_consume(mut dst: Vec<u8>, n: u64) {
+    if n == 0u64 { return }
+    if n >= dst.len() { dst = []; return }
+    let rem = std.bytes.Bytes.with_capacity(dst.len() - n)
+    rem.push_bytes(dst[n..dst.len()])
+    dst = std.bytes.Bytes.into_vec(move rem)
+}
+
+fn extract_line(mut buf: Vec<u8>) -> Option<str> {
+    let pos = 0u64
+    let found = false
+    for i in 0..buf.len() {
+        if buf[i] == 10u8 { pos = i; found = true; break }
+    }
+    if !found { return .None }
+    let end = if pos > 0u64 && buf[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
+    let s = from_utf8_lossy_slice(buf[0..end])
+    bytes_consume(mut buf, pos + 1u64)
+    .Some(s)
+}
+
+fn flush_queue_fd(fd: i32, mut q: Vec<u8>) -> bool needs { WebSys } {
+    while !q.is_empty() {
+        let w = WebSys.rw_write_nb(fd, q.view_of(), q.len())
+        if w > 0i64 {
+            bytes_consume(mut q, w.to_u64())
+        } else if w == -2i64 {
+            return true
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn close_admin_proc(mut ap: AdminProc, mut stdout_q: Vec<u8>, err_msg: str) needs { WebSys } {
+    if ap.in_fd >= 0i32 { let _ = WebSys.rw_close(ap.in_fd); ap.in_fd = -1i32 }
+    if ap.out_fd >= 0i32 { let _ = WebSys.rw_close(ap.out_fd); ap.out_fd = -1i32 }
+    if ap.err_fd >= 0i32 { let _ = WebSys.rw_close(ap.err_fd); ap.err_fd = -1i32 }
+    if ap.pid > 0i32 {
+        let st = [0i32; 1]
+        let deadline = WebSys.rw_now_mono_ms() + END_PATIENCE_MS
+        let reaped = false
+        while WebSys.rw_now_mono_ms() < deadline {
+            if WebSys.rw_waitpid(ap.pid, 1i32, mut st) > 0i32 { reaped = true; break }
+            WebSys.rw_sleep_ms(10u32)
+        }
+        if !reaped { let _ = WebSys.rw_kill(ap.pid, SIGKILL) }
+        ap.pid = -1i32
+    }
+    if ap.starting && ap.ask_id > 0u64 {
+        let msg = if err_msg.is_empty() { "The administrator helper gave no answer. Try again." } else { err_msg }
+        session_write_line(mut stdout_q, answer_err_json(ap.ask_id, failure_new(.NotAllowed, msg)))
+    }
+    for fid in ap.fwd_ids {
+        session_write_line(mut stdout_q, answer_err_json(fid, failure_new(.Gone, "That session has ended. Sign in again.")))
+    }
+    ap = admin_proc_empty()
+}
+
+fn admin_refusal_message(ap: AdminProc, asked_again: bool, no_pw: bool) -> Failure {
+    if no_pw {
+        return failure_new(.BadPassword, "The password question did not come. No administrator access was turned on.")
+    }
+    let all = std.text.join(ap.said, "\n")
+    if password_expired(all) {
+        return failure_new(.NotAllowed, "This account must change its password before it can have administrator access. Change it in a terminal with passwd, then try again.")
+    }
+    if asked_again || all.contains("incorrect password attempt") || all.contains("incorrect authentication attempt") {
+        return failure_new(.BadPassword, "That password is not right.")
+    }
+    if all.contains("is not in the sudoers file") || all.contains("may not run sudo")
+        || all.contains("is not allowed to execute") || all.contains("is not allowed to run sudo")
+        || all.contains("I'm afraid I can't do that")
+    {
+        return failure_new(.NotAllowed, "This account is not allowed administrator access. An administrator of this system decides that, in sudo's rules.")
+    }
+    let i = ap.said.len()
+    while i > 0u64 {
+        i -= 1u64
+        let w = admin_words(ap.said[i])
+        if !w.is_empty() {
+            let txt = if ap.dev { w } else { "sudo did not give administrator access. It said: $w" }
+            return failure_new(.NotAllowed, txt)
+        }
+    }
+    failure_new(.NotAllowed, if ap.dev { "The administrator helper could not be started." } else { "sudo did not give administrator access." })
+}
+
+fn spawn_admin_proc(exe: str, dev: bool, user: str, password: str, ask_id: u64) -> Result<AdminProc, Failure> needs { WebSys } {
+    if !one_password(password) {
+        return .Err(failure_new(.BadPassword, "That password is not right."))
+    }
+    let prog = ""
+    let args: Vec<str> = []
+    let prompt = ""
+    let secret = ""
+    let env_vars: Vec<str> = []
+    for kv in read_environ() {
+        if kv.0 != "LC_ALL" && kv.0 != "RECWEB_SESSION_USER" {
+            env_vars.push("${kv.0}=${kv.1}")
+        }
+    }
+    env_vars.push("LC_ALL=C")
+    if dev {
+        let helper = match env_var("RECWEB_ADMIN_HELPER") {
+            .Some(h) if !h.is_empty() => h,
+            _ => "",
+        }
+        if !helper.is_empty() {
+            prog = helper
+            args = [exe.clone(), "session", "--root", "--dev"]
+        } else {
+            prog = exe.clone()
+            args = ["session", "--root", "--dev"]
+        }
+        env_vars.push("RECWEB_SESSION_USER=$user")
+    } else {
+        prog = ops_tool("sudo")
+        if !path_is_file(prog) { prog = "/usr/bin/sudo" }
+        args = ["-k", "-S", "-p", ADMIN_PROMPT, "--", exe.clone(), "session", "--root"]
+        prompt = ADMIN_PROMPT
+        secret = password.clone()
+    }
+    let in_p = [0i32; 2]
+    let out_p = [0i32; 2]
+    let err_p = [0i32; 2]
+    if WebSys.rw_pipe_cloexec(mut in_p) < 0i32 { return .Err(failure_new(.NotAllowed, "Could not create pipe")) }
+    if WebSys.rw_pipe_cloexec(mut out_p) < 0i32 {
+        let _ = WebSys.rw_close(in_p[0]); let _ = WebSys.rw_close(in_p[1])
+        return .Err(failure_new(.NotAllowed, "Could not create pipe"))
+    }
+    if WebSys.rw_pipe_cloexec(mut err_p) < 0i32 {
+        let _ = WebSys.rw_close(in_p[0]); let _ = WebSys.rw_close(in_p[1])
+        let _ = WebSys.rw_close(out_p[0]); let _ = WebSys.rw_close(out_p[1])
+        return .Err(failure_new(.NotAllowed, "Could not create pipe"))
+    }
+    let argv_all: Vec<str> = [prog.clone()]
+    for a in args { argv_all.push(a.clone()) }
+    let (ap_buf, ap_n) = pack_strings(argv_all)
+    let (ep_buf, ep_n) = pack_strings(env_vars)
+    let pid = -1i32
+    provide { std.mem.Arena } {
+        if cstr_of(prog) is .Some(cp) {
+            if cstr_of("/") is .Some(cd) {
+                pid = WebSys.rw_spawn_packed(
+                    cp, ap_buf.view_of(), ap_buf.len(), ap_n,
+                    ep_buf.view_of(), ep_buf.len(), ep_n, 0i32,
+                    cd,
+                    in_p[0], out_p[1], err_p[1],
+                    1i32, 0i32, 0i32,
+                )
+            }
+        }
+    }
+    let _ = WebSys.rw_close(in_p[0])
+    let _ = WebSys.rw_close(out_p[1])
+    let _ = WebSys.rw_close(err_p[1])
+    if pid <= 0i32 {
+        let _ = WebSys.rw_close(in_p[1]); let _ = WebSys.rw_close(out_p[0]); let _ = WebSys.rw_close(err_p[0])
+        return .Err(failure_new(.NotAllowed, "Could not start $prog: ${errno_text(WebSys.rw_errno())}"))
+    }
+    let _ = WebSys.rw_set_nonblock(in_p[1], 1i32)
+    let _ = WebSys.rw_set_nonblock(out_p[0], 1i32)
+    let _ = WebSys.rw_set_nonblock(err_p[0], 1i32)
+    .Ok(AdminProc {
+        active: true,
+        starting: true,
+        ask_id,
+        pid,
+        in_fd: in_p[1],
+        out_fd: out_p[0],
+        err_fd: err_p[0],
+        out_buf: [],
+        err_buf: [],
+        err_scan: "",
+        err_pending: "",
+        said: [],
+        prompt,
+        secret,
+        asked: prompt.is_empty(),
+        refused: false,
+        hello_before_prompt: true,
+        deadline_ms: WebSys.rw_now_mono_ms() + PROMPT_TIMEOUT_MS,
+        in_queue: [],
+        fwd_ids: [],
+        root_ok: false,
+        dev,
+    })
+}
+
+fn push_run_lines(mut stdout_q: Vec<u8>, mut w: SessionWatch) needs { WebSys } {
+    let output_path = path_join(w.dir, "output.jsonl")
+    provide { std.mem.Arena } {
+        let .Some(cp) = cstr_of(output_path) else { return }
+        let fd = WebSys.rw_open(cp, O_RDONLY | O_CLOEXEC, 0u32)
+        if fd < 0i32 { return }
+        let _ = WebSys.rw_lseek(fd, w.offset.to_i64(), SEEK_SET)
+        let data_b = std.bytes.Bytes.with_capacity(4096u64)
+        let tmp = [0u8; 8192]
+        while true {
+            let n = WebSys.rw_read(fd, mut tmp, 8192u64)
+            if n <= 0i64 { break }
+            data_b.push_bytes(tmp[0..n.to_u64()])
+            if data_b.len() > 2097152u64 { break }
+        }
+        let _ = WebSys.rw_close(fd)
+        let raw = std.bytes.Bytes.into_vec(move data_b)
+        if raw.is_empty() { return }
+        let pos = 0u64
+        let batch: Vec<OutputLine> = []
+        while pos < raw.len() {
+            let nl = 0u64
+            let found = false
+            let i = pos
+            while i < raw.len() {
+                if raw[i] == 10u8 { nl = i; found = true; break }
+                i += 1u64
+            }
+            if !found { break }
+            let end = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+            let line_s = from_utf8_lossy_slice(raw[pos..end])
+            w.offset += (nl - pos) + 1u64
+            pos = nl + 1u64
+            if jval_parse(line_s) is .Some(jv) {
+                if output_line_from_json(jv) is .Some(ol) {
+                    if output_line_num(ol) >= w.from {
+                        batch.push(ol)
+                    }
+                }
+            }
+            if batch.len() >= OUTPUT_LINES_PER_PUSH {
+                session_write_line(mut stdout_q, pushed_lines_json(w.watch, batch))
+                batch = []
+            }
+        }
+        if !batch.is_empty() {
+            session_write_line(mut stdout_q, pushed_lines_json(w.watch, batch))
+        }
+    }
+}
+
+fn spawn_local_worker(
+    exe: str,
+    app: AppState,
+    root: bool,
+    dev: bool,
+    run_user: str,
+    ask_id: u64,
+    op_name: str,
+    args: JVal,
+) -> Option<SessionWorker> needs { WebSys, std.sys.Fs } {
+    let p = [0i32; 2]
+    if WebSys.rw_pipe_cloexec(mut p) < 0i32 { return .None }
+    let pid = WebSys.rw_fork()
+    if pid < 0i32 {
+        let _ = WebSys.rw_close(p[0]); let _ = WebSys.rw_close(p[1])
+        return .None
+    }
+    if pid == 0i32 {
+        let _ = WebSys.rw_close(p[0])
+        let res = session_execute_local(exe, app, root, dev, run_user, op_name, args)
+        let msg = match res {
+            .Ok(v) => "${answer_ok_json(ask_id, v)}\n",
+            .Err(f) => "${answer_err_json(ask_id, f)}\n",
+        }
+        let bs = std.bytes.of_str(msg)
+        let _ = WebSys.rw_write_all(p[1], bs.view_of(), bs.len())
+        let _ = WebSys.rw_close(p[1])
+        WebSys.rw_exit_raw(0i32)
+    }
+    let _ = WebSys.rw_close(p[1])
+    let _ = WebSys.rw_set_nonblock(p[0], 1i32)
+    .Some(SessionWorker { ask_id, pid, fd: p[0], buf: [] })
+}
+
+fn pty_size_clamp(args: JVal) -> (u16, u16) {
+    let r = jval_get_u64(args, "rows") ?? 24u64
+    let c = jval_get_u64(args, "cols") ?? 80u64
+    if r < 5u64 { r = 5u64 } else if r > 300u64 { r = 300u64 }
+    if c < 20u64 { c = 20u64 } else if c > 500u64 { c = 500u64 }
+    (r.to_u16(), c.to_u16())
+}
+
+pub fn session_enter(root: bool, dev: bool) -> Result<(), str> needs { WebSys, std.sys.Fs } {
+    let uid = euid()
+    if !root && !dev && uid == 0u32 {
+        return .Err("recweb session must not run as root")
+    }
+    if root && !dev && uid != 0u32 {
+        return .Err("root's helper must run as root")
+    }
+    let app = init_app_state(dev)?
+    let exe = app_program(app)
+    let info_opt = user_info(uid)
+    let user = match info_opt { .Some(i) => i.name, .None => "$uid" }
+    let person: Option<str> = if dev { env_var("RECWEB_SESSION_USER") }
+        else if root { env_var("SUDO_USER") }
+        else { .None }
+    let run_user = match person { .Some(p) if !p.is_empty() => p, _ => user.clone() }
+
+    let stdout_q: Vec<u8> = []
+    session_write_line(mut stdout_q, jval_compact(hello_to_json(Hello { hello: HELLO_VERSION, user, uid, root })))
+    let _ = WebSys.rw_set_nonblock(0i32, 1i32)
+    let _ = WebSys.rw_set_nonblock(1i32, 1i32)
+    let _ = flush_queue_fd(1i32, mut stdout_q)
+
+    let stdin_buf: Vec<u8> = []
+    let stdin_eof = false
+    let admin = admin_proc_empty()
+    let terms: Vec<SessionTerm> = []
+    let next_term = 1u64
+    let watches: Vec<SessionWatch> = []
+    let workers: Vec<SessionWorker> = []
+    let tmp = [0u8; 8192]
+
+    while !(stdin_eof && stdout_q.is_empty()) {
+        // Flush stdout first.
+        if !stdout_q.is_empty() {
+            if !flush_queue_fd(1i32, mut stdout_q) { break }
+        }
+        // Check admin handshake timeout.
+        if admin.active && admin.starting && WebSys.rw_now_mono_ms() >= admin.deadline_ms {
+            close_admin_proc(mut admin, mut stdout_q, "The administrator helper gave no answer. Try again.")
+        }
+
+        // Build poll set.
+        let pfds: Vec<i32> = []
+        let pevs: Vec<i16> = []
+        let ptags: Vec<i32> = [] // 0=stdin, 1=stdout, 2=adm_out, 3=adm_err, 4=adm_in, 100+i=worker, 1000+i=term
+        if !stdin_eof { pfds.push(0i32); pevs.push(POLLIN); ptags.push(0i32) }
+        if !stdout_q.is_empty() { pfds.push(1i32); pevs.push(POLLOUT); ptags.push(1i32) }
+        if admin.active {
+            if admin.out_fd >= 0i32 { pfds.push(admin.out_fd); pevs.push(POLLIN); ptags.push(2i32) }
+            if admin.err_fd >= 0i32 { pfds.push(admin.err_fd); pevs.push(POLLIN); ptags.push(3i32) }
+            if admin.in_fd >= 0i32 && !admin.in_queue.is_empty() { pfds.push(admin.in_fd); pevs.push(POLLOUT); ptags.push(4i32) }
+        }
+        for i in 0..workers.len() {
+            pfds.push(workers[i].fd); pevs.push(POLLIN); ptags.push(100i32 + i.to_i32())
+        }
+        for i in 0..terms.len() {
+            let t = terms[i].clone()
+            let ev: i16 = 0i16
+            if !t.closed && t.unacked <= UNACKED_BYTES { ev = ev | POLLIN }
+            if !t.in_buf.is_empty() { ev = ev | POLLOUT }
+            if ev != 0i16 { pfds.push(t.master_fd); pevs.push(ev); ptags.push(1000i32 + i.to_i32()) }
+        }
+        let revs = std.Vec.filled(pfds.len(), 0i16)
+        let timeout_ms: i32 = if !watches.is_empty() || !terms.is_empty() { 50i32 } else { 200i32 }
+        if !pfds.is_empty() {
+            let _ = WebSys.rw_poll(pfds.view_of(), pevs.view_of(), mut revs, pfds.len(), timeout_ms)
+        } else {
+            WebSys.rw_sleep_ms(50u32)
+        }
+
+        // Process ready fds.
+        for pi in 0..pfds.len() {
+            let rev = revs[pi]
+            if rev == 0i16 { continue }
+            let tag = ptags[pi]
+            if tag == 0i32 {
+                let n = WebSys.rw_read_nb(0i32, mut tmp, 8192u64)
+                if n > 0i64 {
+                    bytes_append(mut stdin_buf, tmp[0..n.to_u64()])
+                } else if n == 0i64 || n == -1i64 {
+                    stdin_eof = true
+                }
+            } else if tag == 1i32 {
+                if !flush_queue_fd(1i32, mut stdout_q) { stdin_eof = true; stdout_q = [] }
+            } else if tag == 2i32 && admin.active {
+                let n = WebSys.rw_read_nb(admin.out_fd, mut tmp, 8192u64)
+                if n > 0i64 {
+                    bytes_append(mut admin.out_buf, tmp[0..n.to_u64()])
+                    while extract_line(mut admin.out_buf) is .Some(line) {
+                        if jval_parse(line) is .Some(jv) {
+                            if jval_get(jv, "hello").is_some() && admin.starting {
+                                match hello_from_json(jv) {
+                                    .Some(h) if !admin.asked && !admin.hello_before_prompt => {
+                                        close_admin_proc(mut admin, mut stdout_q, "The password question did not come. No administrator access was turned on.")
+                                        break
+                                    },
+                                    .Some(h) if h.hello != HELLO_VERSION => {
+                                        close_admin_proc(mut admin, mut stdout_q, "The helper speaks version ${h.hello} of this protocol, not $HELLO_VERSION.")
+                                        break
+                                    },
+                                    .Some(h) if !h.root || (!admin.dev && h.uid != 0u32) => {
+                                        close_admin_proc(mut admin, mut stdout_q, "The administrator helper did not run as root, so no change was made.")
+                                        break
+                                    },
+                                    .Some(_) => {
+                                        admin.starting = false
+                                        admin.root_ok = true
+                                        session_write_line(mut stdout_q, answer_ok_json(admin.ask_id, jval_empty_obj()))
+                                        admin.ask_id = 0u64
+                                        admin.secret = ""
+                                    },
+                                    .None => (),
+                                }
+                            } else if jval_get_u64(jv, "id") is .Some(rid) {
+                                // Remove rid from fwd_ids and relay verbatim.
+                                let keep: Vec<u64> = []
+                                for fid in admin.fwd_ids { if fid != rid { keep.push(fid) } }
+                                admin.fwd_ids = keep
+                                session_write_line(mut stdout_q, line)
+                            } else {
+                                // Pushed line (run.follow / term).
+                                session_write_line(mut stdout_q, line)
+                            }
+                        }
+                    }
+                } else if n == 0i64 || n == -1i64 {
+                    if admin.starting {
+                        let f = admin_refusal_message(admin, admin.refused, false)
+                        session_write_line(mut stdout_q, answer_err_json(admin.ask_id, f))
+                        admin.ask_id = 0u64
+                        admin.starting = false
+                    }
+                    close_admin_proc(mut admin, mut stdout_q, "")
+                }
+            } else if tag == 3i32 && admin.active {
+                let n = WebSys.rw_read_nb(admin.err_fd, mut tmp, 8192u64)
+                if n > 0i64 {
+                    let txt = from_utf8_lossy_slice(tmp[0..n.to_u64()])
+                    admin.err_pending = "${admin.err_pending}$txt"
+                    if !admin.refused && password_expired(admin.err_pending) {
+                        admin.refused = true
+                        let f = admin_refusal_message(admin, false, false)
+                        session_write_line(mut stdout_q, answer_err_json(admin.ask_id, f))
+                        admin.ask_id = 0u64; admin.starting = false
+                        close_admin_proc(mut admin, mut stdout_q, "")
+                        continue
+                    }
+                    while split_once(admin.err_pending, 10u8) is .Some((ln, rest)) {
+                        admin.err_pending = rest
+                        let trimmed = ln.trim()
+                        if !trimmed.is_empty() {
+                            admin.said.push(trimmed)
+                            if admin.said.len() > 50u64 {
+                                let k: Vec<str> = []
+                                for sidx in 1..admin.said.len() { k.push(admin.said[sidx].clone()) }
+                                admin.said = k
+                            }
+                        }
+                    }
+                    if !admin.prompt.is_empty() && admin.active && admin.starting {
+                        admin.err_scan = "${admin.err_scan}$txt"
+                        while str_find_substr(admin.err_scan, admin.prompt) is .Some(pos) {
+                            admin.err_scan = str_slice(admin.err_scan, pos + admin.prompt.len(), admin.err_scan.len())
+                            if !admin.asked {
+                                admin.asked = true
+                                admin.deadline_ms = WebSys.rw_now_mono_ms() + HELLO_TIMEOUT_MS
+                                let pw_line = "${admin.secret}\n"
+                                let pbs = std.bytes.of_str(pw_line)
+                                bytes_append(mut admin.in_queue, pbs.view_of())
+                                admin.secret = ""
+                                let _ = flush_queue_fd(admin.in_fd, mut admin.in_queue)
+                            } else if !admin.refused {
+                                admin.refused = true
+                                let f = admin_refusal_message(admin, true, false)
+                                session_write_line(mut stdout_q, answer_err_json(admin.ask_id, f))
+                                admin.ask_id = 0u64; admin.starting = false
+                                close_admin_proc(mut admin, mut stdout_q, "")
+                                break
+                            }
+                        }
+                        if admin.err_scan.len() > admin.prompt.len() {
+                            admin.err_scan = str_slice(admin.err_scan, admin.err_scan.len() - admin.prompt.len(), admin.err_scan.len())
+                        }
+                    }
+                } else if n == 0i64 || n == -1i64 {
+                    if !admin.err_pending.trim().is_empty() {
+                        admin.said.push(admin.err_pending.trim())
+                        admin.err_pending = ""
+                    }
+                    let _ = WebSys.rw_close(admin.err_fd)
+                    admin.err_fd = -1i32
+                }
+            } else if tag == 4i32 && admin.active {
+                if !flush_queue_fd(admin.in_fd, mut admin.in_queue) {
+                    close_admin_proc(mut admin, mut stdout_q, "")
+                }
+            } else if tag >= 100i32 && tag < 1000i32 {
+                let widx = (tag - 100i32).to_u64()
+                if widx < workers.len() {
+                    let w = workers[widx].clone()
+                    let n = WebSys.rw_read_nb(w.fd, mut tmp, 8192u64)
+                    if n > 0i64 {
+                        bytes_append(mut w.buf, tmp[0..n.to_u64()])
+                        workers[widx] = w
+                    } else if n == 0i64 || n == -1i64 {
+                        let _ = WebSys.rw_close(w.fd)
+                        let st = [0i32; 1]
+                        let _ = WebSys.rw_waitpid(w.pid, 0i32, mut st)
+                        let line = from_utf8_lossy_slice(w.buf.view_of()).trim()
+                        if !line.is_empty() {
+                            session_write_line(mut stdout_q, line)
+                        } else {
+                            session_write_line(mut stdout_q, answer_err_json(w.ask_id, failure_new(.Failed, "The helper worker gave no answer.")))
+                        }
+                        w.fd = -1i32
+                        workers[widx] = w
+                    }
+                }
+            } else if tag >= 1000i32 {
+                let tidx = (tag - 1000i32).to_u64()
+                if tidx < terms.len() {
+                    let t = terms[tidx].clone()
+                    if (rev & POLLOUT) != 0i16 && !t.in_buf.is_empty() {
+                        let _ = flush_queue_fd(t.master_fd, mut t.in_buf)
+                    }
+                    if (rev & POLLIN) != 0i16 && !t.closed {
+                        let n = WebSys.rw_read_nb(t.master_fd, mut tmp, 8192u64)
+                        if n > 0i64 {
+                            t.unacked += n.to_u64()
+                            session_write_line(mut stdout_q, pushed_term_data_json(t.id, base64_encode(tmp[0..n.to_u64()])))
+                        } else if n == 0i64 || n == -1i64 {
+                            t.closed = true
+                        }
+                    } else if (rev & (POLLHUP | POLLERR)) != 0i16 {
+                        t.closed = true
+                    }
+                    terms[tidx] = t
+                }
+            }
+        }
+
+        // Prune finished workers.
+        let keep_workers: Vec<SessionWorker> = []
+        for w in workers { if w.fd >= 0i32 { keep_workers.push(w.clone()) } }
+        workers = keep_workers
+
+        // Dispatch incoming Ask lines.
+        while extract_line(mut stdin_buf) is .Some(raw_line) {
+            let text = raw_line.trim()
+            if text.is_empty() { continue }
+            let .Some(jv) = jval_parse(text) else { continue }
+            let .Some(ask) = ask_from_json(jv) else { continue }
+            if ask.op == "admin.on" {
+                let pw = jval_get_str(ask.args, "password") ?? ""
+                if admin.active { close_admin_proc(mut admin, mut stdout_q, "") }
+                match spawn_admin_proc(exe, dev, run_user, pw, ask.id) {
+                    .Ok(ap) => { admin = ap },
+                    .Err(f) => { session_write_line(mut stdout_q, answer_err_json(ask.id, f)) },
+                }
+            } else if ask.op == "admin.off" {
+                if admin.active { close_admin_proc(mut admin, mut stdout_q, "") }
+                session_write_line(mut stdout_q, answer_ok_json(ask.id, jval_empty_obj()))
+            } else if ask.op == "runs.list" {
+                session_write_line(mut stdout_q, answer_ok_json(ask.id, session_runs_list(root, dev)))
+            } else if ask.op == "run.follow" {
+                let rid = jval_get_str(ask.args, "id") ?? ""
+                let wnum = jval_get_u64(ask.args, "watch")
+                let from = jval_get_u64(ask.args, "from") ?? 0u64
+                if !run_valid_id(rid) {
+                    session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.BadRequest, "That is not a run.")))
+                } else if wnum is .Some(wn) {
+                    match session_locate_run(rid, root, dev) {
+                        .Some((dir, _)) => {
+                            watches.push(SessionWatch { watch: wn, dir, from, offset: 0u64, last_poll_ms: 0u64 })
+                            session_write_line(mut stdout_q, answer_ok_json(ask.id, jval_empty_obj()))
+                        },
+                        .None => session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Gone, "That run is not here. It may have been removed."))),
+                    }
+                } else {
+                    session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.BadRequest, "No stream was named.")))
+                }
+            } else if ask.op == "run.unfollow" {
+                let wnum = jval_get_u64(ask.args, "watch") ?? 0u64
+                let kw: Vec<SessionWatch> = []
+                for w in mut watches { if w.watch != wnum { kw.push(w.clone()) } }
+                watches = kw
+                session_write_line(mut stdout_q, answer_ok_json(ask.id, jval_empty_obj()))
+            } else if ask.op == "run.stop" {
+                let rid = jval_get_str(ask.args, "id") ?? ""
+                if !run_valid_id(rid) {
+                    session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.BadRequest, "That is not a run.")))
+                } else {
+                    match session_locate_run(rid, root, dev) {
+                        .None => session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Gone, "That run is not here. It may have been removed."))),
+                        .Some((dir, is_root_run)) => match run_read_record(dir) {
+                            .None => session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Gone, "That run's record cannot be read."))),
+                            .Some(rec) if !rec.stoppable => session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Refused, "This run cannot be stopped once it has started."))),
+                            .Some(_) if is_root_run && !root => {
+                                if admin.active && admin.root_ok {
+                                    let line = "${jval_compact(ask_to_json(ask))}\n"
+                                    let bs = std.bytes.of_str(line)
+                                    bytes_append(mut admin.in_queue, bs.view_of())
+                                    admin.fwd_ids.push(ask.id)
+                                    let _ = flush_queue_fd(admin.in_fd, mut admin.in_queue)
+                                } else {
+                                    session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.NeedsAdmin, "This needs administrator access. Turn it on first.")))
+                                }
+                            },
+                            .Some(_) => {
+                                let ctl = path_join(dir, "control")
+                                let sent = false
+                                provide { std.mem.Arena } {
+                                    if cstr_of(ctl) is .Some(cc) {
+                                        let fd = WebSys.rw_unix_connect(cc)
+                                        if fd >= 0i32 {
+                                            let stop_b = std.bytes.of_str("stop")
+                                            sent = WebSys.rw_write_all(fd, stop_b.view_of(), stop_b.len()) == 0i32
+                                            let _ = WebSys.rw_close(fd)
+                                        }
+                                    }
+                                }
+                                if sent { session_write_line(mut stdout_q, answer_ok_json(ask.id, jval_empty_obj())) }
+                                else { session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Gone, "That run has already ended."))) }
+                            },
+                        },
+                    }
+                }
+            } else if ask.op == "term.open" {
+                let (rows, cols) = pty_size_clamp(ask.args)
+                match user_info(uid) {
+                    .None => session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Failed, "This account is not in the system's own tables."))),
+                    .Some(uinfo) => {
+                        let shell = if uinfo.shell.is_empty() || !path_exists(uinfo.shell) { "/bin/sh" } else { uinfo.shell }
+                        let ma = [0i32; 1]
+                        let sa = [0i32; 1]
+                        if WebSys.rw_openpty(rows, cols, mut ma, mut sa) < 0i32 {
+                            session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Failed, "The terminal could not open: ${errno_text(WebSys.rw_errno())}")))
+                        } else {
+                            let pid = -1i32
+                            provide { std.mem.Arena } {
+                                if cstr_of(shell) is .Some(cs) {
+                                    if cstr_of(uinfo.home) is .Some(ch) {
+                                        pid = WebSys.rw_spawn_pty(cs, ch, ma[0], sa[0])
+                                    }
+                                }
+                            }
+                            if pid <= 0i32 {
+                                let _ = WebSys.rw_close(ma[0]); let _ = WebSys.rw_close(sa[0])
+                                session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Failed, "The shell could not start: ${errno_text(WebSys.rw_errno())}")))
+                            } else {
+                                let tid = next_term; next_term += 1u64
+                                terms.push(SessionTerm {
+                                    id: tid, master_fd: ma[0], child_pid: pid, in_buf: [],
+                                    unacked: 0u64, closed: false, was_busy: false, last_busy_ms: 0u64,
+                                })
+                                session_write_line(mut stdout_q, answer_ok_json(ask.id, .Obj([("term", jval_u64(tid))])))
+                            }
+                        }
+                    },
+                }
+            } else if ask.op == "term.write" {
+                let tid = jval_get_u64(ask.args, "term") ?? 0u64
+                let data_s = jval_get_str(ask.args, "data") ?? ""
+                match base64_decode(data_s) {
+                    .None => session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.BadRequest, "The terminal was sent unreadable bytes."))),
+                    .Some(bytes) => {
+                        let found = false
+                        for i in 0..terms.len() {
+                            if terms[i].id == tid && !terms[i].closed {
+                                let t = terms[i].clone()
+                                if t.in_buf.len() >= QUEUED_BYTES {
+                                    session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Failed, "The program in that terminal is not reading what it is sent.")))
+                                } else {
+                                    bytes_append(mut t.in_buf, bytes.view_of())
+                                    let _ = flush_queue_fd(t.master_fd, mut t.in_buf)
+                                    terms[i] = t
+                                    session_write_line(mut stdout_q, answer_ok_json(ask.id, jval_empty_obj()))
+                                }
+                                found = true
+                                break
+                            }
+                        }
+                        if !found { session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Gone, "That terminal has ended."))) }
+                    },
+                }
+            } else if ask.op == "term.ack" {
+                let tid = jval_get_u64(ask.args, "term") ?? 0u64
+                let ackb = jval_get_u64(ask.args, "bytes") ?? 0u64
+                for i in 0..terms.len() {
+                    if terms[i].id == tid {
+                        let t = terms[i].clone()
+                        t.unacked = if ackb >= t.unacked { 0u64 } else { t.unacked - ackb }
+                        terms[i] = t
+                        break
+                    }
+                }
+                session_write_line(mut stdout_q, answer_ok_json(ask.id, jval_empty_obj()))
+            } else if ask.op == "term.size" {
+                let tid = jval_get_u64(ask.args, "term") ?? 0u64
+                let (rows, cols) = pty_size_clamp(ask.args)
+                let ok_r = false
+                for t in mut terms {
+                    if t.id == tid {
+                        ok_r = WebSys.rw_set_winsize(t.master_fd, rows, cols) == 0i32
+                        break
+                    }
+                }
+                if ok_r { session_write_line(mut stdout_q, answer_ok_json(ask.id, jval_empty_obj())) }
+                else { session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Gone, "That terminal has ended."))) }
+            } else if ask.op == "term.close" {
+                let tid = jval_get_u64(ask.args, "term") ?? 0u64
+                let keep_t: Vec<SessionTerm> = []
+                for t in mut terms {
+                    if t.id == tid {
+                        let _ = WebSys.rw_kill(t.child_pid, SIGKILL)
+                        let _ = WebSys.rw_close(t.master_fd)
+                        let st = [0i32; 1]
+                        let _ = WebSys.rw_waitpid(t.child_pid, 1i32, mut st)
+                    } else { keep_t.push(t.clone()) }
+                }
+                terms = keep_t
+                session_write_line(mut stdout_q, answer_ok_json(ask.id, jval_empty_obj()))
+            } else {
+                // Operation dispatch via ops table.
+                match ops_find(ask.op) {
+                    .None => session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.BadRequest, "There is no operation called ${ask.op}."))),
+                    .Some(op) => {
+                        let everyone = jval_get_str(ask.args, "place") == .Some("everyone")
+                        let route_admin = if root { false } else {
+                            match op.who {
+                                .Person => false,
+                                .Root => true,
+                                .Best => admin.active && admin.root_ok,
+                                .MeOrRoot => everyone,
+                                .MeOrBest => everyone && admin.active && admin.root_ok,
+                            }
+                        }
+                        if route_admin {
+                            if admin.active && admin.root_ok {
+                                let line = "${jval_compact(ask_to_json(ask))}\n"
+                                let bs = std.bytes.of_str(line)
+                                bytes_append(mut admin.in_queue, bs.view_of())
+                                admin.fwd_ids.push(ask.id)
+                                let _ = flush_queue_fd(admin.in_fd, mut admin.in_queue)
+                            } else {
+                                session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.NeedsAdmin, "This needs administrator access. Turn it on first.")))
+                            }
+                        } else {
+                            match spawn_local_worker(exe, app, root, dev, run_user, ask.id, ask.op, ask.args) {
+                                .Some(w) => workers.push(w),
+                                .None => session_write_line(mut stdout_q, answer_err_json(ask.id, failure_new(.Failed, "Could not start operation worker."))),
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        // Tick run followers (every 150ms).
+        let now_ms = WebSys.rw_now_mono_ms()
+        let keep_w: Vec<SessionWatch> = []
+        for w in mut watches {
+            if now_ms >= w.last_poll_ms + FOLLOW_INTERVAL_MS {
+                w.last_poll_ms = now_ms
+                let (running, end_opt): (bool, Option<RunEnd>) = match run_state_of(w.dir) {
+                    .Some(st) => st,
+                    .None => (false, Option.None),
+                }
+                push_run_lines(mut stdout_q, mut w)
+                if !running {
+                    let end = match end_opt { .Some(e) => e, .None => cutoff_end(w.dir) }
+                    session_write_line(mut stdout_q, pushed_watch_end_json(w.watch, end))
+                    continue
+                }
+            }
+            keep_w.push(w.clone())
+        }
+        watches = keep_w
+
+        // Tick terminals (foreground pgrp check every 400ms + waitpid).
+        let keep_t2: Vec<SessionTerm> = []
+        for t in mut terms {
+            if !t.closed && now_ms >= t.last_busy_ms + BUSY_INTERVAL_MS {
+                t.last_busy_ms = now_ms
+                let fg = WebSys.rw_tcgetpgrp(t.master_fd)
+                let busy = fg > 0i32 && fg != t.child_pid
+                if busy != t.was_busy {
+                    t.was_busy = busy
+                    session_write_line(mut stdout_q, pushed_term_busy_json(t.id, busy))
+                }
+            }
+            let st = [0i32; 1]
+            let wp = WebSys.rw_waitpid(t.child_pid, 1i32, mut st)
+            if wp > 0i32 || t.closed {
+                if !t.closed {
+                    t.closed = true
+                }
+                let code = if wp > 0i32 { WebSys.rw_wait_exit_code(st[0]) } else { -1i32 }
+                session_write_line(mut stdout_q, pushed_term_end_json(t.id, code))
+                let _ = WebSys.rw_close(t.master_fd)
+                if wp <= 0i32 { let _ = WebSys.rw_kill(t.child_pid, SIGKILL) }
+            } else {
+                keep_t2.push(t.clone())
+            }
+        }
+        terms = keep_t2
+    }
+
+    // Shutdown cleanly.
+    if admin.active { close_admin_proc(mut admin, mut stdout_q, "") }
+    for t in terms {
+        let _ = WebSys.rw_kill(t.child_pid, SIGKILL)
+        let _ = WebSys.rw_close(t.master_fd)
+    }
+    for w in workers { let _ = WebSys.rw_close(w.fd) }
+    .Ok(())
+}

@@ -1,0 +1,1380 @@
+/// System, release, services, logs, disks, network, and firewall operations
+/// (ported from tools/recmcp/src/ops/system.rs).
+namespace web
+
+pub const RECIPE_TEXT_MOST: u64 = 24576u64 // 24 KiB
+pub const SYSLOG_PAGE: u64 = 200u64
+const SYSLOG_SLACK: u64 = 200u64
+const SYS_LINE_BYTES: u64 = 32768u64
+const SYS_FIREWALL_LIMIT_SECS: u64 = 300u64
+const SYS_UTMP_RECORD: u64 = 384u64
+const SYS_USER_PROCESS: i16 = 7i16
+const SYS_UNVERIFIED: str = "The name before each line is what its sender called itself. This log does not check it: any account of this computer can write a line here under any name."
+const SYS_AT_START_UP: str = "What a service's start script printed while the computer started is in `/var/log/rc.log`: `tail -n 200 /var/log/rc.log` in a shell, without root."
+
+pub struct LogQuery {
+    unit: Option<str>,
+    priority: Option<u16>,
+    since: Option<str>,
+    text: Option<str>,
+    before: Option<str>,
+    after: Option<str>,
+}
+
+pub struct LogLine {
+    cursor: str,
+    at: u64,
+    priority: u8,
+    unit: Option<str>,
+    text: str,
+}
+
+pub struct SystemPrograms {
+    recab: str,
+    recupdate: str,
+    recboot: str,
+    recfirewall: str,
+    reboot: str,
+    ab: bool,
+    recupdate_state: str,
+    release_file: str,
+}
+
+pub fn system_programs_read(ctx: OpContext) -> SystemPrograms needs { WebSys } {
+    let ab = match (ctx.dev, ops_context_named(ctx, "AB")) {
+        (true, .Some("1")) => true,
+        (true, .Some("0")) => false,
+        _ => path_exists("/usr/lib/recab/immutable") || path_exists("/var/lib/recab/installation.json"),
+    }
+    SystemPrograms {
+        recab: ops_context_named(ctx, "RECAB") ?? ops_tool("recab"),
+        recupdate: ops_context_named(ctx, "RECUPDATE") ?? ops_tool("recupdate"),
+        recboot: ops_context_named(ctx, "RECBOOT") ?? ops_tool("recboot"),
+        recfirewall: ops_context_named(ctx, "RECFIREWALL") ?? ops_tool("recfirewall"),
+        reboot: ops_context_named(ctx, "REBOOT") ?? ops_tool("reboot"),
+        ab,
+        recupdate_state: ops_context_named(ctx, "RECUPDATE_STATE") ?? "/var/lib/recupdate",
+        release_file: ops_context_named(ctx, "RELEASE_FILE") ?? "/usr/lib/levitate/release.json",
+    }
+}
+
+pub fn ops_system_all() -> Vec<Op> {
+    let fw_act = Argument { name: "action", kind: .FirewallAction, required: false }
+    let fw_port = Argument { name: "port", kind: .FirewallPort, required: false }
+    let fw_from = Argument { name: "from", kind: .FirewallFrom, required: false }
+    let fw_why = Argument { name: "why", kind: .FirewallWhy, required: false }
+    [
+        Op { name: "recboot.status", arguments: [], who: .Best, answer: .Json, changes: false },
+        Op { name: "release.check", arguments: [], who: .Person, answer: .Json, changes: false },
+        Op { name: "release.known", arguments: [], who: .Person, answer: .Json, changes: false },
+        Op { name: "release.apply", arguments: [
+            Argument { name: "reinstall", kind: .Flag, required: false },
+            Argument { name: "allow_no_unlock", kind: .Flag, required: false },
+        ], who: .Root, answer: .Run { events: .Stdout, stoppable: false }, changes: true },
+        Op { name: "system.about", arguments: [], who: .Person, answer: .Json, changes: false },
+        Op { name: "system.who", arguments: [], who: .Person, answer: .Json, changes: false },
+        Op { name: "system.restart", arguments: [], who: .Root, answer: .Json, changes: true },
+        Op { name: "services.list", arguments: [Argument { name: "port_used", kind: .PortNumber, required: false }], who: .Person, answer: .Json, changes: false },
+        Op { name: "services.states", arguments: [Argument { name: "enabled", kind: .Flag, required: false }], who: .Person, answer: .Json, changes: false },
+        Op { name: "services.do", arguments: [
+            Argument { name: "action", kind: .ServiceAction, required: true },
+            Argument { name: "unit", kind: .Unit, required: true },
+        ], who: .Root, answer: .Json, changes: true },
+        Op { name: "logs.read", arguments: [
+            Argument { name: "unit", kind: .Unit, required: false },
+            Argument { name: "priority", kind: .Priority, required: false },
+            Argument { name: "since", kind: .Since, required: false },
+            Argument { name: "text", kind: .Text, required: false },
+            Argument { name: "before", kind: .Cursor, required: false },
+            Argument { name: "after", kind: .Cursor, required: false },
+        ], who: .Best, answer: .Json, changes: false },
+        Op { name: "disks.read", arguments: [], who: .Person, answer: .Json, changes: false },
+        Op { name: "network.read", arguments: [], who: .Person, answer: .Json, changes: false },
+        Op { name: "firewall.read", arguments: [], who: .Best, answer: .Json, changes: false },
+        Op { name: "firewall.check", arguments: [
+            fw_port.clone(),
+            Argument { name: "from", kind: .FirewallAddress, required: false },
+        ], who: .Best, answer: .Json, changes: false },
+        Op { name: "firewall.preview", arguments: [fw_act.clone(), fw_port.clone(), fw_from.clone(), fw_why.clone()], who: .Person, answer: .Json, changes: false },
+        Op { name: "firewall.change", arguments: [
+            fw_act, fw_port, fw_from, fw_why,
+            Argument { name: "preview", kind: .Flag, required: false },
+        ], who: .Root, answer: .Json, changes: true },
+    ]
+}
+
+pub fn ops_put_recipe_all() -> Vec<Op> {
+    [
+        Op {
+            name: "recipes.put",
+            arguments: [
+                Argument { name: "name", kind: .Source, required: true },
+                Argument { name: "text", kind: .RecipeText, required: true },
+            ],
+            who: .Root,
+            answer: .Json,
+            changes: true,
+        },
+    ]
+}
+
+pub fn sys_recipe_text_fault(text: str) -> Option<str> {
+    if text.len() > RECIPE_TEXT_MOST {
+        return .Some("is longer than 24 KiB")
+    }
+    for i in 0..text.len() {
+        if text.byte(i) == 0u8 { return .Some("holds a NUL byte") }
+    }
+    if !text.contains("RECIPE_API") {
+        return .Some("names no RECIPE_API, which every recipe declares first")
+    }
+    .None
+}
+
+pub fn sys_is_recipe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 97u8 && b <= 122u8) || is_ascii_digit(b) || b == 46u8 || b == 95u8 || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn sys_unit_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 256u64 || text.starts_with("-") { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let ok = is_ascii_alnum(b) || b == 64u8 || b == 46u8 || b == 95u8
+            || b == 58u8 || b == 45u8 || b == 43u8 || b == 92u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn ops_check_recipe_text(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "the recipe's text")) }
+    match sys_recipe_text_fault(t) {
+        .Some(f) => .Err(ops_bad_request("The recipe $f.")),
+        .None => .Ok(jval_str(t)),
+    }
+}
+
+pub fn ops_check_unit(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a unit")) }
+    if !sys_unit_name(t) { return .Err(ops_bad_request("`$t` is not a unit.")) }
+    .Ok(jval_str(t))
+}
+
+pub fn ops_check_fw_action(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "`open` or `close`")) }
+    if t.starts_with("-") || !ops_readable(t, 32u64) { return .Err(ops_wrong(op, arg, "`open` or `close`")) }
+    .Ok(jval_str(t))
+}
+
+pub fn ops_check_fw_port(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a port and its protocol, as `8443/tcp`")) }
+    if t.starts_with("-") || t.len() > 32u64 { return .Err(ops_wrong(op, arg, "a port and its protocol, as `8443/tcp`")) }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !(is_ascii_alnum(b) || b == 47u8 || b == 45u8) { return .Err(ops_wrong(op, arg, "a port and its protocol, as `8443/tcp`")) }
+    }
+    .Ok(jval_str(t))
+}
+
+pub fn ops_check_fw_address(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "one address")) }
+    if t.starts_with("-") || !ops_readable(t, 128u64) { return .Err(ops_wrong(op, arg, "one address")) }
+    .Ok(jval_str(t))
+}
+
+pub fn ops_check_fw_from(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let items: Vec<JVal> = match v {
+        .Arr(xs) => xs,
+        _ => [v.clone()],
+    }
+    let out: Vec<JVal> = []
+    for it in items {
+        let ok = match ops_check_fw_address(op, arg, it) {
+            .Ok(cv) => cv,
+            .Err(_) => return .Err(ops_wrong(op, arg, "a word or a list of addresses")),
+        }
+        out.push(move ok)
+    }
+    .Ok(.Arr(move out))
+}
+
+pub fn ops_check_fw_why(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "one line of at most 1024 bytes")) }
+    if !ops_readable(t, 1024u64) { return .Err(ops_wrong(op, arg, "one line of at most 1024 bytes")) }
+    .Ok(jval_str(t))
+}
+
+pub fn ops_check_port_number(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(n) = jval_as_u64(v) else { return .Err(ops_wrong(op, arg, "a port number")) }
+    if n == 0u64 || n > 65535u64 { return .Err(ops_wrong(op, arg, "a port number")) }
+    .Ok(jval_u64(n))
+}
+
+pub fn ops_check_service_action(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    match jval_as_str(v) {
+        .Some("start") | .Some("stop") | .Some("restart") | .Some("enable") | .Some("disable") => .Ok(v.clone()),
+        _ => .Err(ops_wrong(op, arg, "`start`, `stop`, `restart`, `enable` or `disable`")),
+    }
+}
+
+pub fn ops_check_priority(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(n) = jval_as_u64(v) else { return .Err(ops_wrong(op, arg, "a priority from 0 to 7")) }
+    if n > 7u64 { return .Err(ops_wrong(op, arg, "a priority from 0 to 7")) }
+    .Ok(jval_u64(n))
+}
+
+pub fn ops_check_since(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a time")) }
+    if t.is_empty() || !ops_readable(t, 128u64) { return .Err(ops_bad_request("`$t` is not a time.")) }
+    .Ok(jval_str(t))
+}
+
+pub fn ops_check_cursor(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a cursor")) }
+    let has_ws = false
+    for c in t.chars() { if is_unicode_ws(c) { has_ws = true; break } }
+    if t.starts_with("-") || has_ws || !ops_readable(t, 512u64) { return .Err(ops_bad_request("`$t` is not a cursor.")) }
+    .Ok(jval_str(t))
+}
+
+fn sys_fw_change_args(call: OpCall, preview: bool) -> Vec<str> {
+    let args: Vec<str> = ["change", "--json"]
+    if call_text(call, "action") is .Some(a) { args.push(a) }
+    if call_text(call, "port") is .Some(p) { args.push(p) }
+    let froms = call_texts(call, "from")
+    if !froms.is_empty() { args.push("--from=${std.text.join(froms, ",")}") }
+    if call_text(call, "why") is .Some(w) { args.push("--why=$w") }
+    if preview { args.push("--preview") }
+    args.push("--by=${if call.by == .Agent { "agent" } else { "person" }}")
+    args
+}
+
+pub fn ops_system_build(call: OpCall, ctx: OpContext) -> Result<Prepared, Failure> needs { WebSys } {
+    if call_text(call, "before").is_some() && call_text(call, "after").is_some() {
+        return .Err(ops_bad_request("`logs.read` reads older lines before a cursor, or newer ones after it, not both."))
+    }
+    let progs = system_programs_read(ctx)
+    match call.op.name {
+        "recboot.status" => .Ok(read_one(.Json(.Version(2u64)), [progs.recboot, "status", "--json"], OPS_READ_LIMIT_SECS)),
+        "release.check" => .Ok(read_one(.Json(.Plain(1u64)), [progs.recupdate, "check", "--json"], OPS_READ_LIMIT_SECS)),
+        "release.known" => .Ok(.Read(ReadOp {
+            seconds: OPS_READ_LIMIT_SECS,
+            changes: false,
+            work: .ReleaseKnown { state: progs.recupdate_state, release: progs.release_file },
+        })),
+        "release.apply" => {
+            let cmd: Vec<str> = [progs.recupdate, "apply", "--json"]
+            if call_flag(call, "reinstall") { cmd.push("--reinstall") }
+            if call_flag(call, "allow_no_unlock") { cmd.push("--allow-initramfs-without-unlock") }
+            let title = if call_flag(call, "reinstall") {
+                "Installing the release again into the running system"
+            } else { "Installing the newest release into the running system" }
+            .Ok(.Run(RunTask { op: call.op.name.clone(), args: jval_clone(call.args), title, command: move cmd, events: .Stdout, stoppable: false, by: call.by, shell: .None, confirmed_by: .None }))
+        },
+        "system.about" => .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .SystemAbout { ab: progs.ab } })),
+        "system.who" => .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .SystemWho })),
+        "system.restart" => .Ok(read_one(.Nothing, [progs.reboot], OPS_READ_LIMIT_SECS)),
+        "services.list" => .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .ServicesList { port_used: call_number(call, "port_used") } })),
+        "services.states" => .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .ServiceStates { enabled: call_flag(call, "enabled") } })),
+        "services.do" => {
+            let act = call_text(call, "action") ?? ""
+            let unit = call_text(call, "unit") ?? ""
+            let cmd: Vec<str> = if detect_init() == .Openrc {
+                let .Some(nm) = openrc_name_of(unit) else {
+                    return .Err(ops_bad_request("`$unit` is no name of a service here."))
+                }
+                match act {
+                    "enable" => [ops_tool("rc-update"), "add", nm, "default"],
+                    "disable" => [ops_tool("rc-update"), "del", nm, "default"],
+                    _ => [ops_tool("rc-service"), nm, act],
+                }
+            } else {
+                [ops_tool("systemctl"), act, "--", unit]
+            }
+            .Ok(read_lasting(cmd, OPS_READ_LIMIT_SECS))
+        },
+        "logs.read" => .Ok(.Read(ReadOp {
+            seconds: OPS_READ_LIMIT_SECS,
+            changes: false,
+            work: .LogsRead(LogQuery {
+                unit: call_text(call, "unit"),
+                priority: call_number(call, "priority"),
+                since: call_text(call, "since"),
+                text: call_text(call, "text"),
+                before: call_text(call, "before"),
+                after: call_text(call, "after"),
+            }),
+        })),
+        "disks.read" => .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .DisksRead })),
+        "network.read" => {
+            if firewalld_instead() {
+                .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .NetworkFirewalld }))
+            } else {
+                .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .NetworkRead }))
+            }
+        },
+        "firewall.read" => .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .Recfirewall([progs.recfirewall, "state", "--json"]) })),
+        "firewall.check" => {
+            let cmd: Vec<str> = [progs.recfirewall, "check", "--json"]
+            if call_text(call, "from") is .Some(fr) { cmd.push("--from=$fr") }
+            if call_text(call, "port") is .Some(pt) { cmd.push(pt) }
+            .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .Recfirewall(cmd) }))
+        },
+        "firewall.preview" => {
+            let cmd: Vec<str> = [progs.recfirewall]
+            for a in sys_fw_change_args(call, true) { cmd.push(a.clone()) }
+            .Ok(.Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .Recfirewall(cmd) }))
+        },
+        "firewall.change" => {
+            let cmd: Vec<str> = [progs.recfirewall]
+            for a in sys_fw_change_args(call, call_flag(call, "preview")) { cmd.push(a.clone()) }
+            .Ok(.Read(ReadOp { seconds: SYS_FIREWALL_LIMIT_SECS, changes: false, work: .Recfirewall(cmd) }))
+        },
+        "recipes.put" => {
+            let nm = call_text(call, "name") ?? ""
+            if !sys_is_recipe_name(nm) {
+                return .Err(ops_bad_request("`$nm` is no name for a recipe of the system's own."))
+            }
+            .Ok(read_one(.Nothing, [ctx.exe_path.clone(), "put-recipe", "--", nm, call_text(call, "text") ?? ""], OPS_READ_LIMIT_SECS))
+        },
+        _ => .Err(ops_bad_request("`${call.op.name}` has no system command.")),
+    }
+}
+
+pub fn sys_plain_err(f: Failure, prog: str) -> str {
+    if f.code.is_some() { "`$prog` ended with an error and gave no answer." } else { f.text.clone() }
+}
+
+pub fn sys_shortened(text: str) -> str {
+    if text.len() <= SYS_LINE_BYTES { return text.clone() }
+    let end = text.floor_char_boundary(SYS_LINE_BYTES)
+    "${text[0..end]}…"
+}
+
+// ------------------------------------------------------------ system.about
+
+pub fn sys_failed_units(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if jval_parse(said.trim()) is .Some(jv) {
+        if jval_as_arr(jv) is .Some(items) {
+            for it in items {
+                if jval_get_str(it, "unit") is .Some(u) { out.push(u) }
+            }
+        }
+    }
+    out
+}
+
+pub fn sys_crashed(deadline_ms: u64) -> Result<std.Set<str>, Failure> needs { WebSys } {
+    let out = match ops_exec([ops_tool("rc-status"), OPENRC_CRASHED], deadline_ms) {
+        .Ok(o) => o,
+        .Err((_, f)) => return .Err(f),
+    }
+    let none = out.code == 1i32 && out.signal.is_none() && out.stdout.trim().is_empty() && out.stderr.trim().is_empty()
+    if !exec_out_ok(out) && !none { return .Err(ops_what_it_said(out)) }
+    let set: std.Set<str> = std.Set.new()
+    for w in split_ws(out.stdout) { let _ = std.Set.insert(mut set, w.clone()) }
+    .Ok(move set)
+}
+
+pub fn sys_crashed_now() -> Result<std.Set<str>, Failure> needs { WebSys } {
+    sys_crashed(WebSys.rw_now_boottime_ms() + OPS_READ_LIMIT_SECS * 1000u64)
+}
+
+pub fn sys_failed_on_openrc(crashed: std.Set<str>) -> Vec<(str, str)> needs { WebSys, std.sys.Fs } {
+    let failures = openrc_failures_read(crashed)
+    let out: Vec<(str, str)> = []
+    for nm in openrc_names() {
+        let (act, sub) = openrc_state(nm, failures)
+        if act == "failed" { out.push((nm.clone(), sub.clone())) }
+    }
+    out
+}
+
+fn sys_read_meminfo() -> std.Map<str, u64> needs { WebSys } {
+    let m: std.Map<str, u64> = std.Map.new()
+    let .Some(txt) = read_file_text("/proc/meminfo", 0u64) else { return m }
+    for line in split_by(txt, 10u8) {
+        if split_once(line, 58u8) is .Some((k, rest)) {
+            let ws = split_ws(rest)
+            if !ws.is_empty() {
+                let kb = std.num.parse_u64(ws[0]) catch { _ => continue }
+                std.Map.insert(mut m, k.trim(), kb)
+            }
+        }
+    }
+    m
+}
+
+pub fn sys_compose_about(deadline_ms: u64, ab: bool) -> Result<JVal, Failure> needs { WebSys, std.sys.Fs } {
+    let failed_list: Vec<str> = if detect_init() == .Openrc {
+        let cr = match sys_crashed(deadline_ms) { .Ok(c) => c, .Err(_) => std.Set.new() }
+        let out: Vec<str> = []
+        for p in sys_failed_on_openrc(cr) { out.push(p.0.clone()) }
+        out
+    } else {
+        match ops_exec([ops_tool("systemctl"), "list-units", "--type=service", "--state=failed", "--output=json", "--no-pager"], deadline_ms) {
+            .Ok(o) if exec_out_ok(o) => sys_failed_units(o.stdout),
+            _ => [],
+        }
+    }
+    let failed_j: Vec<JVal> = []
+    for f in failed_list { failed_j.push(jval_str(f)) }
+
+    let host = (read_file_text("/etc/hostname", 4096u64) ?? "").trim()
+    if host.is_empty() { host = (read_file_text("/proc/sys/kernel/hostname", 4096u64) ?? "").trim() }
+
+    let os_id = ""; let os_nm = ""; let os_ver = ""
+    if read_file_text("/etc/os-release", 16384u64) is .Some(osr) {
+        for line in split_by(osr, 10u8) {
+            if split_once(line, 61u8) is .Some((k, v)) {
+                let kt = k.trim()
+                let vt = v.trim()
+                if vt.len() >= 2u64 && ((vt.starts_with("\"") && vt.ends_with("\"")) || (vt.starts_with("'") && vt.ends_with("'"))) {
+                    vt = vt[1..(vt.len() - 1u64)].clone()
+                }
+                if kt == "ID" { os_id = vt }
+                else if kt == "NAME" { os_nm = vt }
+                else if kt == "VERSION" { os_ver = vt }
+                else if kt == "VERSION_ID" && os_ver.is_empty() { os_ver = vt }
+            }
+        }
+    }
+    let kernel = (read_file_text("/proc/sys/kernel/osrelease", 4096u64) ?? "").trim()
+    let uptime: u64 = match read_file_text("/proc/uptime", 4096u64) {
+        .Some(u) => {
+            let ws = split_ws(u)
+            if ws.is_empty() { 0u64 } else {
+                let p0 = match split_once(ws[0], 46u8) { .Some((a, _)) => a, .None => ws[0].clone() }
+                std.num.parse_u64(p0) catch { _ => 0u64 }
+            }
+        },
+        .None => 0u64,
+    }
+    let load: Vec<JVal> = [jval_f64(0.0f64), jval_f64(0.0f64), jval_f64(0.0f64)]
+    if read_file_text("/proc/loadavg", 4096u64) is .Some(la) {
+        let ws = split_ws(la)
+        for i in 0..3u64 {
+            if i < ws.len() {
+                let lv = std.num.parse_f64(ws[i]) catch { _ => 0.0f64 }
+                load[i] = jval_f64(lv)
+            }
+        }
+    }
+    let cpus = 1u64
+    if read_file_text("/proc/cpuinfo", 0u64) is .Some(ci) {
+        let cnt = 0u64
+        for l in split_by(ci, 10u8) { if l.starts_with("processor") { cnt += 1u64 } }
+        if cnt > 0u64 { cpus = cnt }
+    }
+    let mem = sys_read_meminfo()
+    let m_total = (std.Map.get_cloned_str(mem, "MemTotal") ?? 0u64) * 1024u64
+    let m_avail = match std.Map.get_cloned_str(mem, "MemAvailable") {
+        .Some(a) => a * 1024u64,
+        .None => ((std.Map.get_cloned_str(mem, "MemFree") ?? 0u64)
+            + (std.Map.get_cloned_str(mem, "Buffers") ?? 0u64)
+            + (std.Map.get_cloned_str(mem, "Cached") ?? 0u64)) * 1024u64,
+    }
+    let sw_total = (std.Map.get_cloned_str(mem, "SwapTotal") ?? 0u64) * 1024u64
+    let sw_free = (std.Map.get_cloned_str(mem, "SwapFree") ?? 0u64) * 1024u64
+    .Ok(.Obj([
+        ("host", jval_str(host)),
+        ("os", .Obj([("id", jval_str(os_id)), ("name", jval_str(os_nm)), ("version", jval_str(os_ver))])),
+        ("roots", jval_u64(if ab { 2u64 } else { 1u64 })),
+        ("kernel", jval_str(kernel)),
+        ("uptime_secs", jval_u64(uptime)),
+        ("load", .Arr(move load)),
+        ("cpus", jval_u64(cpus)),
+        ("memory", .Obj([("total", jval_u64(m_total)), ("available", jval_u64(m_avail))])),
+        ("swap", .Obj([("total", jval_u64(sw_total)), ("free", jval_u64(sw_free))])),
+        ("failed", .Arr(move failed_j)),
+    ]))
+}
+
+// ------------------------------------------------------------ system.who
+
+fn sys_c_text(bs: [u8]) -> str {
+    let end = bs.len()
+    for i in 0..bs.len() { if bs[i] == 0u8 { end = i; break } }
+    from_utf8_lossy_slice(bs[0..end]).trim()
+}
+
+fn read_i16_le(bs: [u8], off: u64) -> i16 {
+    (bs[off].to_u16() | (bs[off + 1u64].to_u16() << 8u16)).to_i16()
+}
+
+fn read_i32_le(bs: [u8], off: u64) -> i32 {
+    (bs[off].to_u32() | (bs[off + 1u64].to_u32() << 8u32) | (bs[off + 2u64].to_u32() << 16u32) | (bs[off + 3u64].to_u32() << 24u32)).to_i32()
+}
+
+pub fn sys_compose_who() -> Result<JVal, Failure> needs { WebSys, std.sys.Fs } {
+    let entries: Vec<(u64, JVal)> = []
+    let ok = false
+    if detect_init() == .Openrc {
+        if list_dir_names("/run/systemd/sessions") is .Ok(names) {
+            ok = true
+            for nm in names {
+                let .Ok(bs) = ops_read_regular(path_join("/run/systemd/sessions", nm)) else { continue }
+                let txt = from_utf8_lossy(bs)
+                let user = ""; let cls = ""; let st = ""; let tty = ""; let rh = ""; let svc = ""; let rt = 0u64
+                for l in split_by(txt, 10u8) {
+                    if split_once(l, 61u8) is .Some((k, v)) {
+                        if k == "USER" { user = v }
+                        else if k == "CLASS" { cls = v }
+                        else if k == "STATE" { st = v }
+                        else if k == "TTY" { tty = v }
+                        else if k == "REMOTE_HOST" { rh = v }
+                        else if k == "SERVICE" { svc = v }
+                        else if k == "REALTIME" { rt = (std.num.parse_u64(v) catch { _ => 0u64 }) / 1000000u64 }
+                    }
+                }
+                if user.is_empty() || cls != "user" || st == "closing" { continue }
+                let from = if !rh.is_empty() { rh } else if !tty.is_empty() { tty.clone() } else { svc }
+                entries.push((rt, .Obj([
+                    ("user", jval_str(user)),
+                    ("line", jval_str(tty)),
+                    ("from", jval_str(from)),
+                    ("since", jval_u64(rt)),
+                ])))
+            }
+        }
+    } else {
+        let bs_opt: Option<Vec<u8>> = match ops_read_regular("/run/utmp") {
+            .Ok(b) => .Some(b),
+            .Err(_) => match ops_read_regular("/var/run/utmp") {
+                .Ok(b) => .Some(b),
+                .Err(_) => .None,
+            },
+        }
+        if bs_opt is .Some(bs) {
+            ok = true
+            let view = bs.view_of()
+            let off = 0u64
+            while off + SYS_UTMP_RECORD <= view.len() {
+                let rec = view[off..(off + SYS_UTMP_RECORD)]
+                off += SYS_UTMP_RECORD
+                if read_i16_le(rec, 0u64) != SYS_USER_PROCESS { continue }
+                let pid = read_i32_le(rec, 4u64)
+                if pid > 0i32 {
+                    let rc = WebSys.rw_kill(pid, 0i32)
+                    if rc != 0i32 && WebSys.rw_errno() != EPERM { continue }
+                }
+                let line = sys_c_text(rec[8..40])
+                let user = sys_c_text(rec[44..76])
+                let host = sys_c_text(rec[76..332])
+                let secs = read_i32_le(rec, 340u64)
+                if user.is_empty() { continue }
+                let since = if secs > 0i32 { secs.to_u64() } else { 0u64 }
+                let from = if host.is_empty() { line.clone() } else { host }
+                entries.push((since, .Obj([
+                    ("user", jval_str(user)),
+                    ("line", jval_str(line)),
+                    ("from", jval_str(from)),
+                    ("since", jval_u64(since)),
+                ])))
+            }
+        }
+    }
+    if !ok { return .Ok(.Obj([("others", .Null)])) }
+    // sort asc by since
+    for i in 0..entries.len() {
+        let best = i
+        for j in (i + 1u64)..entries.len() {
+            if entries[j].0 < entries[best].0 { best = j }
+        }
+        if best != i {
+            let tmp = entries[i].clone()
+            entries[i] = entries[best].clone()
+            entries[best] = move tmp
+        }
+    }
+    let out: Vec<JVal> = []
+    for e in entries { out.push(jval_clone(e.1)) }
+    .Ok(.Obj([("others", .Arr(move out))]))
+}
+
+// ------------------------------------------------------------ services
+
+fn sys_carries_by_name(unit: str) -> bool needs { WebSys } {
+    unit == "sshd.service" || unit == "ssh.service" || unit == "sshd.socket"
+        || unit == "ssh.socket" || unit == "recweb.service" || unit == "recweb.socket"
+        || unit == "NetworkManager.service" || firewalld_keeps(unit)
+}
+
+fn sys_template_of(unit: str) -> Option<str> {
+    let .Some((nm, rest)) = split_once(unit, 64u8) else { return .None }
+    let .Some((_, kind)) = rsplit_once(rest, 46u8) else { return .None }
+    .Some("$nm@.$kind")
+}
+
+const SYS_NOT_ASKED: str = "not-asked"
+const SYS_MANY_NAMES: u64 = 2000u64
+
+struct UnitFiles {
+    names: std.Set<str>,
+    linked: std.Set<str>,
+}
+
+fn sys_is_service_file(name: str) -> bool {
+    if name.len() >= 256u64 || name.starts_with("@") { return false }
+    let .Some(stem) = strip_suffix(name, ".service") else { return false }
+    if stem.is_empty() { return false }
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        let ok = is_ascii_alnum(b) || b == 64u8 || b == 58u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 92u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn sys_names_in(folder: str) -> Option<Vec<(str, FileStat)>> needs { WebSys, std.sys.Fs } {
+    let names = match list_dir_names(folder) {
+        .Ok(ns) => ns,
+        .Err(_) => {
+            match lstat_path(folder) {
+                .Err(e) if e == ENOENT || e == ENOTDIR => return .Some([]),
+                .Ok(st) => {
+                    if !stat_is_dir(st) { return .Some([]) }
+                    return .None
+                },
+                _ => return .None,
+            }
+        },
+    }
+    let out: Vec<(str, FileStat)> = []
+    for nm in names {
+        let .Ok(st) = lstat_path(path_join(folder, nm)) else { return .None }
+        out.push((nm.clone(), st))
+    }
+    .Some(move out)
+}
+
+fn sys_unit_files_link(mut found: UnitFiles, folder: str, name: str) -> Option<()> needs { WebSys } {
+    let .Ok(behind) = read_link_path(path_join(folder, name)) else { return .None }
+    let target_name = path_file_name(behind)
+    if !target_name.is_empty() {
+        if sys_template_of(target_name) is .Some(tp) {
+            let _ = std.Set.insert(mut found.linked, tp)
+        }
+        let _ = std.Set.insert(mut found.linked, target_name)
+    }
+    if sys_template_of(name) is .Some(tp) {
+        let _ = std.Set.insert(mut found.linked, tp)
+    }
+    let _ = std.Set.insert(mut found.linked, name.clone())
+    .Some(())
+}
+
+fn sys_unit_files_read(deadline_ms: u64, systemctl: str) -> Option<UnitFiles> needs { WebSys, std.sys.Fs } {
+    let .Ok(out) = ops_exec([systemctl.clone(), "show", "--property=UnitPath", "--no-pager"], deadline_ms) else {
+        return .None
+    }
+    if !exec_out_ok(out) { return .None }
+    let .Some(rest) = strip_prefix(out.stdout.trim(), "UnitPath=") else { return .None }
+    let folders = split_by(rest, 32u8)
+    for f in folders {
+        if !f.starts_with("/") || f.contains("\\") { return .None }
+    }
+    let found = UnitFiles { names: std.Set.new(), linked: std.Set.new() }
+    for folder in folders {
+        let .Some(entries) = sys_names_in(folder) else { return .None }
+        for e in entries {
+            let nm = e.0
+            let st = e.1
+            if stat_is_symlink(st) {
+                let .Some(_) = sys_unit_files_link(mut found, folder, nm) else { return .None }
+            } else if stat_is_dir(st) {
+                let sub = path_join(folder, nm)
+                let .Some(sub_entries) = sys_names_in(sub) else { return .None }
+                for se in sub_entries {
+                    if stat_is_symlink(se.1) {
+                        let .Some(_) = sys_unit_files_link(mut found, sub, se.0) else { return .None }
+                    }
+                }
+            }
+            if sys_is_service_file(nm) && (stat_is_file(st) || stat_is_symlink(st)) {
+                let _ = std.Set.insert(mut found.names, nm.clone())
+            }
+        }
+    }
+    .Some(move found)
+}
+
+fn sys_unit_files_of(files: UnitFiles, unit: str) -> Option<str> {
+    if std.Set.contains_str(files.names, unit) { return .Some(unit.clone()) }
+    if sys_template_of(unit) is .Some(tp) {
+        if std.Set.contains_str(files.names, tp) { return .Some(tp) }
+    }
+    .None
+}
+
+fn sys_loaded_units(deadline_ms: u64, systemctl: str) -> Result<Vec<JVal>, Failure> needs { WebSys } {
+    let out = match ops_exec([systemctl.clone(), "list-units", "--type=service", "--all", "--output=json", "--no-pager"], deadline_ms) {
+        .Ok(o) if exec_out_ok(o) => o.stdout,
+        .Ok(o) => return .Err(ops_what_it_said(o)),
+        .Err((_, f)) => return .Err(f),
+    }
+    match jval_parse(out.trim()) {
+        .Some(.Arr(items)) => .Ok(items),
+        _ => .Ok([]),
+    }
+}
+
+fn sys_file_states(deadline_ms: u64, systemctl: str, names: Vec<str>) -> std.Map<str, str> needs { WebSys } {
+    let argv: Vec<str> = [systemctl.clone(), "list-unit-files", "--type=service", "--output=json", "--no-pager", "--"]
+    for n in names { argv.push(n.clone()) }
+    let files: std.Map<str, str> = std.Map.new()
+    if ops_exec(argv, deadline_ms) is .Ok(fo) {
+        if exec_out_ok(fo) {
+            if jval_parse(fo.stdout.trim()) is .Some(.Arr(items)) {
+                for it in items {
+                    let u = jval_get_str(it, "unit_file") ?? (jval_get_str(it, "unit") ?? "")
+                    if !u.is_empty() {
+                        std.Map.insert(mut files, u, jval_get_str(it, "state") ?? "unknown")
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+fn sys_restarts_of(deadline_ms: u64, systemctl: str) -> Vec<(str, u64)> needs { WebSys } {
+    let .Ok(out) = ops_exec([systemctl.clone(), "show", "--property=Id", "--property=NRestarts", "--no-pager", "--", "*.service"], deadline_ms) else {
+        return []
+    }
+    if !exec_out_ok(out) { return [] }
+    let found: Vec<(str, u64)> = []
+    for block in split_by_str(out.stdout, "\n\n") {
+        let id_opt: Option<str> = .None
+        let restarts = 0u64
+        for line in split_by(block, 10u8) {
+            if strip_prefix(line, "Id=") is .Some(v) {
+                id_opt = .Some(v)
+            } else if strip_prefix(line, "NRestarts=") is .Some(v) {
+                restarts = std.num.parse_u64(v.trim()) catch { _ => 0u64 }
+            }
+        }
+        if restarts > 0u64 {
+            if id_opt is .Some(id) {
+                if !id.is_empty() { found.push((id, restarts)) }
+            }
+        }
+    }
+    found
+}
+
+fn sys_descriptions_of(deadline_ms: u64, systemctl: str, units: Vec<str>) -> std.Map<str, str> needs { WebSys } {
+    let found: std.Map<str, str> = std.Map.new()
+    let i = 0u64
+    while i < units.len() {
+        let end = if i + 100u64 < units.len() { i + 100u64 } else { units.len() }
+        let argv: Vec<str> = [systemctl.clone(), "show", "--property=Id", "--property=Description", "--no-pager", "--"]
+        let k = i
+        while k < end {
+            argv.push(units[k].clone())
+            k += 1u64
+        }
+        i = end
+        let .Ok(out) = ops_exec(argv, deadline_ms) else { continue }
+        if !exec_out_ok(out) { continue }
+        let id_opt: Option<str> = .None
+        let desc_opt: Option<str> = .None
+        let lines = split_by(out.stdout, 10u8)
+        lines.push("")
+        for line in lines {
+            if line.is_empty() {
+                if id_opt is .Some(id) {
+                    if desc_opt is .Some(desc) {
+                        std.Map.insert(mut found, id, desc)
+                    }
+                }
+                id_opt = .None
+                desc_opt = .None
+                continue
+            }
+            if strip_prefix(line, "Id=") is .Some(nm) { id_opt = .Some(nm) }
+            else if strip_prefix(line, "Description=") is .Some(tx) { desc_opt = .Some(tx) }
+        }
+    }
+    found
+}
+
+fn sys_listener_group(deadline_ms: u64, port: u16) -> Option<str> needs { WebSys } {
+    let filter = "sport = :$port"
+    let .Ok(out) = ops_exec([ops_tool("ss"), "-H", "-l", "-t", "-n", "-p", filter], deadline_ms) else {
+        return .None
+    }
+    if !exec_out_ok(out) { return .None }
+    let .Some((_, after_pid)) = split_once_str(out.stdout, "pid=") else { return .None }
+    let dlen = 0u64
+    while dlen < after_pid.len() && is_ascii_digit(after_pid.byte(dlen)) { dlen += 1u64 }
+    if dlen == 0u64 { return .None }
+    let pid = after_pid[0..dlen].clone()
+    let .Some(groups) = read_file_text("/proc/$pid/cgroup", 16384u64) else { return .None }
+    for line in split_by(groups, 10u8) {
+        let last = match rsplit_once(line, 47u8) { .Some((_, tail)) => tail, .None => line.clone() }
+        if last.ends_with(".service") && !last.contains("@.") {
+            return .Some(last)
+        }
+    }
+    .None
+}
+
+fn sys_listener_unit(deadline_ms: u64, port: u16) -> Option<str> needs { WebSys } {
+    let suffix = ":$port"
+    let sc = ops_tool("systemctl")
+    if ops_exec([sc, "list-sockets", "--all", "--output=json", "--no-pager"], deadline_ms) is .Ok(out) {
+        if exec_out_ok(out) {
+            if jval_parse(out.stdout.trim()) is .Some(.Arr(sockets)) {
+                for sk in sockets {
+                    let listens = jval_get_str(sk, "listen") ?? ""
+                    if listens.ends_with(suffix) {
+                        if jval_get_str(sk, "activates") is .Some(unit) {
+                            return .Some(unit)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sys_listener_group(deadline_ms, port)
+}
+
+fn sys_service_obj(unit: str, desc: str, active: str, sub: str, enabled: str, carries: bool, restarts: Option<u64>) -> JVal {
+    let fs: Vec<(str, JVal)> = [
+        ("unit", jval_str(unit)),
+        ("description", jval_str(desc)),
+        ("active", jval_str(active)),
+        ("sub", jval_str(sub)),
+        ("enabled", jval_str(enabled)),
+        ("carries_page", jval_bool(carries)),
+    ]
+    if restarts is .Some(r) { fs.push(("restarts", jval_u64(r))) }
+    .Obj(move fs)
+}
+
+pub fn sys_compose_services(deadline_ms: u64, port_used: Option<u16>) -> Result<JVal, Failure> needs { WebSys, std.sys.Fs } {
+    if detect_init() == .Openrc {
+        let cr = match sys_crashed(deadline_ms) { .Ok(c) => c, .Err(_) => std.Set.new() }
+        let failures = openrc_failures_read(cr)
+        let out: Vec<JVal> = []
+        for nm in openrc_names() {
+            let (act, sub) = openrc_state(nm, failures)
+            out.push(sys_service_obj(nm, openrc_description(nm), act, sub, openrc_enabled(nm), sys_carries_by_name("$nm.service"), .None))
+        }
+        return .Ok(.Obj([("available", jval_bool(true)), ("services", .Arr(move out))]))
+    }
+    let sc = ops_tool("systemctl")
+    let listed = match sys_loaded_units(deadline_ms, sc) {
+        .Ok(ls) => ls,
+        .Err(f) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(sys_plain_err(f, "systemctl")))])),
+    }
+    let files = sys_file_states(deadline_ms, sc, [])
+    let listener: Option<str> = match port_used {
+        .Some(p) => sys_listener_unit(deadline_ms, p),
+        .None => .None,
+    }
+    let restarts_map: std.Map<str, u64> = std.Map.new()
+    for rp in sys_restarts_of(deadline_ms, sc) {
+        std.Map.insert(mut restarts_map, rp.0.clone(), rp.1)
+    }
+    let svcs: std.Map<str, JVal> = std.Map.new()
+    for it in listed {
+        let u = jval_get_str(it, "unit") ?? ""
+        if u.is_empty() || u.contains("@.") { continue }
+        let load = jval_get_str(it, "load") ?? ""
+        if load == "not-found" && !std.Map.contains_str(files, u) { continue }
+        let en = match std.Map.get_cloned_str(files, u) {
+            .Some(s) => s,
+            .None => match sys_template_of(u) {
+                .Some(tp) => std.Map.get_cloned_str(files, tp) ?? "unknown",
+                .None => "unknown",
+            },
+        }
+        let carries = sys_carries_by_name(u) || listener == .Some(u.clone())
+        let rst = std.Map.get_cloned_str(restarts_map, u)
+        std.Map.insert(mut svcs, u.clone(), sys_service_obj(
+            u, jval_get_str(it, "description") ?? "", jval_get_str(it, "active") ?? "",
+            jval_get_str(it, "sub") ?? "", en, carries, rst,
+        ))
+    }
+    let missing_desc: Vec<str> = []
+    for u in std.Map.keys(files) {
+        if u.contains("@.") || std.Map.contains_str(svcs, u) { continue }
+        missing_desc.push(u.clone())
+    }
+    let descs = if missing_desc.is_empty() { std.Map.new() } else { sys_descriptions_of(deadline_ms, sc, missing_desc) }
+    for u in missing_desc {
+        let en = std.Map.get_cloned_str(files, u) ?? "unknown"
+        let desc = std.Map.get_cloned_str(descs, u) ?? ""
+        let carries = sys_carries_by_name(u) || listener == .Some(u.clone())
+        let rst = std.Map.get_cloned_str(restarts_map, u)
+        std.Map.insert(mut svcs, u.clone(), sys_service_obj(u, desc, "inactive", "dead", en, carries, rst))
+    }
+    let keys = std.Map.keys(svcs)
+    keys.sort()
+    let arr: Vec<JVal> = []
+    for k in keys {
+        if std.Map.get_cloned_str(svcs, k) is .Some(v) { arr.push(v) }
+    }
+    .Ok(.Obj([("available", jval_bool(true)), ("services", .Arr(move arr))]))
+}
+
+pub fn sys_compose_service_states(deadline_ms: u64, enabled: bool) -> Result<JVal, Failure> needs { WebSys, std.sys.Fs } {
+    if detect_init() == .Openrc {
+        return sys_compose_services(deadline_ms, .None)
+    }
+    let sc = ops_tool("systemctl")
+    let listed = match sys_loaded_units(deadline_ms, sc) {
+        .Ok(ls) => ls,
+        .Err(f) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(sys_plain_err(f, "systemctl")))])),
+    }
+    let .Some(files) = sys_unit_files_read(deadline_ms, sc) else {
+        return sys_compose_services(deadline_ms, .None)
+    }
+    let units: std.Map<str, (str, str, str, str)> = std.Map.new()
+    for it in listed {
+        let u = jval_get_str(it, "unit") ?? ""
+        if u.is_empty() || u.contains("@.") { continue }
+        let file = sys_unit_files_of(files, u)
+        let load = jval_get_str(it, "load") ?? ""
+        if load == "not-found" && !std.Set.contains_str(files.names, u) { continue }
+        if load == "loaded" && file.is_none() {
+            return sys_compose_services(deadline_ms, .None)
+        }
+        std.Map.insert(mut units, u.clone(), (
+            jval_get_str(it, "description") ?? "",
+            jval_get_str(it, "active") ?? "",
+            jval_get_str(it, "sub") ?? "",
+            SYS_NOT_ASKED,
+        ))
+    }
+    for u in files.names.items_view() {
+        if u.contains("@.") || std.Map.contains_str(units, u) { continue }
+        std.Map.insert(mut units, u.clone(), ("", "inactive", "dead", SYS_NOT_ASKED))
+    }
+    if enabled {
+        let asked: std.Map<str, Option<str>> = std.Map.new()
+        let name_set: std.Set<str> = std.Set.new()
+        for u in std.Map.keys(units) {
+            let .Some(info) = std.Map.get_cloned_str(units, u) else { continue }
+            let f_opt = sys_unit_files_of(files, u)
+            let want = if info.1 == "inactive" {
+                match f_opt {
+                    .Some(fnm) => std.Set.contains_str(files.linked, fnm),
+                    .None => false,
+                }
+            } else {
+                info.2 != "exited"
+            }
+            if want {
+                std.Map.insert(mut asked, u.clone(), f_opt.clone())
+                if f_opt is .Some(fnm) { let _ = std.Set.insert(mut name_set, fnm) }
+            }
+        }
+        let names: Vec<str> = []
+        for nm in name_set.items_view() { names.push(nm.clone()) }
+        let states: std.Map<str, str> = if names.is_empty() {
+            std.Map.new()
+        } else if names.len() < SYS_MANY_NAMES {
+            sys_file_states(deadline_ms, sc, names)
+        } else {
+            sys_file_states(deadline_ms, sc, [])
+        }
+        for u in std.Map.keys(asked) {
+            let .Some(info) = std.Map.get_cloned_str(units, u) else { continue }
+            let st = match std.Map.get_cloned_str(asked, u) {
+                .Some(.Some(fnm)) => std.Map.get_cloned_str(states, fnm) ?? "unknown",
+                _ => "unknown",
+            }
+            std.Map.insert(mut units, u.clone(), (info.0.clone(), info.1.clone(), info.2.clone(), st))
+        }
+    }
+    let restarts_map: std.Map<str, u64> = std.Map.new()
+    for rp in sys_restarts_of(deadline_ms, sc) {
+        std.Map.insert(mut restarts_map, rp.0.clone(), rp.1)
+    }
+    let keys = std.Map.keys(units)
+    keys.sort()
+    let arr: Vec<JVal> = []
+    for k in keys {
+        if std.Map.get_cloned_str(units, k) is .Some(info) {
+            let rst = std.Map.get_cloned_str(restarts_map, k)
+            arr.push(sys_service_obj(k, info.0, info.1, info.2, info.3, sys_carries_by_name(k), rst))
+        }
+    }
+    .Ok(.Obj([("available", jval_bool(true)), ("services", .Arr(move arr))]))
+}
+
+// ------------------------------------------------------------ logs.read
+
+fn sys_first_entry(said: str) -> Option<(str, u64)> {
+    for line in split_by(said, 10u8) {
+        let .Some(ev) = jval_parse(line) else { continue }
+        let .Some(cur) = jval_get_str(ev, "__CURSOR") else { continue }
+        let .Some(ts_s) = jval_get_str(ev, "__REALTIME_TIMESTAMP") else { continue }
+        let micros = std.num.parse_u64(ts_s) catch { _ => continue }
+        return .Some((cur, micros))
+    }
+    .None
+}
+
+fn sys_last_entry(deadline_ms: u64) -> Option<(str, u64)> needs { WebSys } {
+    let .Ok(out) = ops_exec([ops_tool("journalctl"), "--output=json", "--no-pager", "--output-fields=PRIORITY", "-n", "1"], deadline_ms) else {
+        return .None
+    }
+    if !exec_out_ok(out) { return .None }
+    sys_first_entry(out.stdout)
+}
+
+fn sys_cursor_moment(deadline_ms: u64, cursor: str) -> Result<u64, Failure> needs { WebSys } {
+    let out = match ops_exec([ops_tool("journalctl"), "--output=json", "--no-pager", "--cursor=$cursor", "-n", "1"], deadline_ms) {
+        .Ok(o) if exec_out_ok(o) => o,
+        .Ok(o) => return .Err(ops_what_it_said(o)),
+        .Err((_, f)) => return .Err(f),
+    }
+    match sys_first_entry(out.stdout) {
+        .Some((_, micros)) => .Ok(micros),
+        .None => .Err(ops_failed("The journal has no entry at that cursor any more.")),
+    }
+}
+
+fn sys_format_micros(micros: u64) -> str {
+    let secs = micros / 1000000u64
+    let frac = micros % 1000000u64
+    let fs = "$frac"
+    while fs.len() < 6u64 { fs = "0$fs" }
+    "@$secs.$fs"
+}
+
+fn sys_literal_regex(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 92u8 || b == 94u8 || b == 36u8 || b == 124u8 || b == 63u8 || b == 42u8
+            || b == 43u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8
+            || b == 123u8 || b == 125u8 || b == 46u8
+        { out.push_byte(92u8) }
+        out.push_byte(b)
+    }
+    out.to_str() catch { _ => text.clone() }
+}
+
+pub fn sys_compose_logs(deadline_ms: u64, q: LogQuery) -> Result<JVal, Failure> needs { WebSys, std.sys.Fs } {
+    if detect_init() == .Openrc {
+        match syslog_read(deadline_ms, q) {
+            .Found(f) => {
+                let note = SYS_UNVERIFIED
+                if f.only_since is .Some(s) {
+                    note = "$note Looking through the log took too long, so what is older than ${grant_moment(s)} was left out. A later `time` helps."
+                }
+                if q.unit.is_some() { note = "$note $SYS_AT_START_UP" }
+                let arr: Vec<JVal> = []
+                for l in f.lines {
+                    let fs: Vec<(str, JVal)> = [
+                        ("cursor", jval_str(l.cursor)),
+                        ("at", jval_u64(l.at)),
+                        ("priority", jval_u64(l.priority.to_u64())),
+                        ("text", jval_str(l.text)),
+                    ]
+                    if l.unit is .Some(u) { fs.push(("unit", jval_str(u))) }
+                    arr.push(.Obj(move fs))
+                }
+                return .Ok(.Obj([
+                    ("available", jval_bool(true)),
+                    ("partial", jval_bool(f.only_since.is_some())),
+                    ("lines", .Arr(move arr)),
+                    ("note", jval_str(note)),
+                ]))
+            },
+            .Unavailable(why) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(why))])),
+            .Failed(f) => return .Err(f),
+        }
+    }
+    let moment_opt: Option<u64> = match q.before {
+        .Some(bf) if q.since != .Some("boot") => .Some(sys_cursor_moment(deadline_ms, bf)?),
+        _ => .None,
+    }
+    let jc = ops_tool("journalctl")
+    let argv: Vec<str> = [jc, "--output=json", "--no-pager", "--all"]
+    if q.unit is .Some(u) { argv.push("--unit=$u") }
+    if q.priority is .Some(p) { argv.push("--priority=$p") }
+    let with_cur = q.after.is_some() || q.before.is_some()
+    if q.since is .Some(s) {
+        if s == "boot" { argv.push("--boot") }
+        else if !with_cur { argv.push("--since=$s") }
+    }
+    if moment_opt is .Some(m) {
+        argv.push("--until=${sys_format_micros(m)}")
+    }
+    if q.text is .Some(tx) { argv.push("--grep=${sys_literal_regex(tx)}") }
+    if q.after is .Some(af) {
+        argv.push("--after-cursor=$af")
+        argv.push("--lines=+$SYSLOG_PAGE")
+    } else {
+        let cnt = SYSLOG_PAGE
+        if q.before is .Some(bf) {
+            argv.push("--cursor=$bf")
+            cnt = SYSLOG_PAGE + 1u64 + SYSLOG_SLACK
+        }
+        argv.push("--reverse"); argv.push("-n"); argv.push("$cnt")
+    }
+    let end_opt: Option<(str, u64)> = if q.before.is_none() { sys_last_entry(deadline_ms) } else { .None }
+    let out = match ops_exec(argv, deadline_ms) {
+        .Ok(o) => o,
+        .Err((true, f)) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(f.text))])),
+        .Err((false, f)) => return .Err(f),
+    }
+    let nothing = out.code == 1i32 && out.signal.is_none() && out.stdout.trim().is_empty() && out.stderr.trim().is_empty()
+    if !exec_out_ok(out) && !nothing {
+        if out.stderr.contains("No journal files were found") {
+            return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(ops_tail(out.stderr) ?? "There is no journal."))]))
+        }
+        return .Err(ops_what_it_said(out))
+    }
+    let lines: Vec<JVal> = []
+    let cursors: Vec<str> = []
+    let moments: Vec<u64> = []
+    for raw_l in split_by(out.stdout, 10u8) {
+        let .Some(ev) = jval_parse(raw_l) else { continue }
+        let .Some(cur) = jval_get_str(ev, "__CURSOR") else { continue }
+        let micros = std.num.parse_u64(jval_get_str(ev, "__REALTIME_TIMESTAMP") ?? "0") catch { _ => 0u64 }
+        let prio = std.num.parse_u64(jval_get_str(ev, "PRIORITY") ?? "6") catch { _ => 6u64 }
+        let msg = match jval_get(ev, "MESSAGE") {
+            .Some(.Str(s)) => s.clone(),
+            .Some(.Arr(items)) => {
+                let b = std.bytes.Bytes.with_capacity(items.len())
+                for it in items { if jval_as_u64(it) is .Some(bv) { b.push_byte(bv.to_u8()) } }
+                from_utf8_lossy_slice(b.view_of())
+            },
+            _ => "",
+        }
+        let unit: Option<str> = match jval_get_str(ev, "_SYSTEMD_UNIT") {
+            .Some(u) => Option.Some(u),
+            .None => jval_get_str(ev, "SYSLOG_IDENTIFIER"),
+        }
+        let fs: Vec<(str, JVal)> = [
+            ("cursor", jval_str(cur)),
+            ("at", jval_u64(micros / 1000000u64)),
+            ("priority", jval_u64(prio)),
+            ("text", jval_str(sys_shortened(msg))),
+        ]
+        if unit is .Some(u) { fs.push(("unit", jval_str(u))) }
+        cursors.push(cur)
+        moments.push(micros)
+        lines.push(.Obj(move fs))
+    }
+    if q.before is .Some(bf) {
+        let drop_to = -1i64
+        for i in 0..cursors.len() { if cursors[i] == bf { drop_to = i.to_i64(); break } }
+        if drop_to >= 0i64 {
+            let kept: Vec<JVal> = []
+            let kept_m: Vec<u64> = []
+            for i in (drop_to.to_u64() + 1u64)..lines.len() {
+                kept.push(jval_clone(lines[i]))
+                kept_m.push(moments[i])
+            }
+            lines = move kept
+            moments = move kept_m
+        } else if moment_opt is .Some(lim) {
+            let kept: Vec<JVal> = []
+            let kept_m: Vec<u64> = []
+            for i in 0..lines.len() {
+                if moments[i] < lim {
+                    kept.push(jval_clone(lines[i]))
+                    kept_m.push(moments[i])
+                }
+            }
+            lines = move kept
+            moments = move kept_m
+        }
+    }
+    let last_moment: Option<u64> = if moments.is_empty() {
+        .None
+    } else if q.after.is_some() {
+        .Some(moments[moments.len() - 1u64])
+    } else {
+        .Some(moments[0])
+    }
+    if q.after.is_none() {
+        let take = if lines.len() > SYSLOG_PAGE { SYSLOG_PAGE } else { lines.len() }
+        let rev: Vec<JVal> = []
+        let i = take
+        while i > 0u64 { i -= 1u64; rev.push(jval_clone(lines[i])) }
+        lines = move rev
+    }
+    let read_to: Option<str> = match end_opt {
+        .Some((end_cur, end_mom)) => {
+            let more = q.after.is_some() && lines.len() == SYSLOG_PAGE
+            if !lines.is_empty() && last_moment is .Some(lm) {
+                if more || lm >= end_mom {
+                    jval_get_str(lines[lines.len() - 1u64], "cursor")
+                } else {
+                    .Some(end_cur)
+                }
+            } else {
+                .Some(end_cur)
+            }
+        },
+        .None => .None,
+    }
+    let partial = ascii_lower(out.stderr).contains("not seeing messages from other users")
+    let resp: Vec<(str, JVal)> = [
+        ("available", jval_bool(true)),
+        ("partial", jval_bool(partial)),
+        ("lines", .Arr(move lines)),
+    ]
+    if read_to is .Some(rt) { resp.push(("read_to", jval_str(rt))) }
+    .Ok(.Obj(move resp))
+}
+
+// ------------------------------------------------------------ disks.read
+
+pub fn sys_compose_disks(deadline_ms: u64) -> Result<JVal, Failure> needs { WebSys } {
+    let disks_j: JVal = jval_empty_arr()
+    let why: Option<str> = .None
+    match ops_exec([ops_tool("lsblk"), "--json", "--bytes"], deadline_ms) {
+        .Ok(o) if exec_out_ok(o) => {
+            if jval_parse(o.stdout.trim()) is .Some(jv) {
+                disks_j = jval_get(jv, "blockdevices") ?? jval_empty_arr()
+            }
+        },
+        .Ok(o) => why = .Some(sys_plain_err(ops_what_it_said(o), "lsblk")),
+        .Err((_, f)) => why = .Some(sys_plain_err(f, "lsblk")),
+    }
+    let mounts: Vec<JVal> = []
+    match ops_exec([ops_tool("df"), "-l", "-B1", "--output=source,fstype,size,used,avail,target"], deadline_ms) {
+        .Ok(o) => {
+            let ls = split_by(o.stdout, 10u8)
+            for idx in 1..ls.len() {
+                let ws = split_ws(ls[idx])
+                if ws.len() < 6u64 { continue }
+                let tgt_parts: Vec<str> = []
+                for k in 5..ws.len() { tgt_parts.push(ws[k].clone()) }
+                let target = std.text.join(tgt_parts, " ")
+                let sz = std.num.parse_u64(ws[2]) catch { _ => 0u64 }
+                let fs: Vec<(str, JVal)> = [
+                    ("source", jval_str(ws[0])),
+                    ("type", jval_str(ws[1])),
+                    ("target", jval_str(target)),
+                    ("size", jval_u64(sz)),
+                ]
+                let used = std.num.parse_u64(ws[3]) catch { _ => U64_MAX }
+                if used != U64_MAX { fs.push(("used", jval_u64(used))) }
+                let free = std.num.parse_u64(ws[4]) catch { _ => U64_MAX }
+                if free != U64_MAX { fs.push(("free", jval_u64(free))) }
+                mounts.push(.Obj(move fs))
+            }
+            if mounts.is_empty() && !exec_out_ok(o) {
+                why = .Some(ops_what_it_said(o).text)
+            }
+        },
+        .Err((_, f)) => if why.is_none() { why = .Some(sys_plain_err(f, "df")) },
+    }
+    let fs: Vec<(str, JVal)> = [
+        ("disks", disks_j),
+        ("mounts", .Arr(move mounts)),
+    ]
+    if why is .Some(w) { fs.push(("why", jval_str(w))) }
+    .Ok(.Obj(move fs))
+}
+
+// ------------------------------------------------------------ network.read
+
+pub fn sys_compose_network(deadline_ms: u64) -> Result<JVal, Failure> needs { WebSys } {
+    let ip = ops_tool("ip")
+    let links: Vec<JVal> = []
+    let why: Option<str> = .None
+    match ops_exec([ip.clone(), "-j", "addr"], deadline_ms) {
+        .Ok(o) if exec_out_ok(o) => {
+            if jval_parse(o.stdout.trim()) is .Some(jv) {
+                if jval_as_arr(jv) is .Some(list) {
+                    for lk in list {
+                        let .Some(nm) = jval_get_str(lk, "ifname") else { continue }
+                        let addrs: Vec<JVal> = []
+                        if jval_get(lk, "addr_info") is .Some(ai) {
+                            if jval_as_arr(ai) is .Some(alist) {
+                                for ad in alist {
+                                    let .Some(loc) = jval_get_str(ad, "local") else { continue }
+                                    match jval_get_u64(ad, "prefixlen") {
+                                        .Some(p) => addrs.push(jval_str("$loc/$p")),
+                                        .None => addrs.push(jval_str(loc)),
+                                    }
+                                }
+                            }
+                        }
+                        let fs: Vec<(str, JVal)> = [
+                            ("name", jval_str(nm)),
+                            ("state", jval_str(jval_get_str(lk, "operstate") ?? "")),
+                            ("addresses", .Arr(move addrs)),
+                        ]
+                        if jval_get_str(lk, "address") is .Some(mac) {
+                            if !mac.is_empty() { fs.push(("mac", jval_str(mac))) }
+                        }
+                        links.push(.Obj(move fs))
+                    }
+                }
+            }
+        },
+        .Ok(o) => why = .Some(sys_plain_err(ops_what_it_said(o), "ip")),
+        .Err((_, f)) => why = .Some(sys_plain_err(f, "ip")),
+    }
+    let gw: Option<str> = .None
+    if ops_exec([ip.clone(), "-j", "route"], deadline_ms) is .Ok(o) {
+        if exec_out_ok(o) {
+            if jval_parse(o.stdout.trim()) is .Some(jv) {
+                if jval_as_arr(jv) is .Some(routes) {
+                    for r in routes {
+                        if jval_get_str(r, "dst") == .Some("default") {
+                            gw = jval_get_str(r, "gateway")
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let fs: Vec<(str, JVal)> = [("links", .Arr(move links))]
+    if gw is .Some(g) { fs.push(("gateway", jval_str(g))) }
+    if why is .Some(w) { fs.push(("links_why", jval_str(w))) }
+    .Ok(.Obj(move fs))
+}
+
+// ------------------------------------------------------------ release.known
+
+fn sys_read_release_obj(path: str) -> Result<Option<JVal>, Failure> needs { WebSys } {
+    let bs = match ops_read_regular(path) {
+        .Ok(b) => b,
+        .Err(prob) => {
+            if !path_exists(path) { return .Ok(.None) }
+            return .Err(ops_failed("The file $path cannot be read: $prob."))
+        },
+    }
+    let .Some(jv) = jval_parse_bytes(bs.view_of()) else {
+        return .Err(ops_failed("The file $path is not JSON this console can read."))
+    }
+    if ops_check_schema(jv, .Plain(1u64), "says") is .Err(prob) {
+        return .Err(ops_failed("The file $path $prob"))
+    }
+    .Ok(.Some(jv))
+}
+
+pub fn sys_compose_known_release(state: str, release: str) -> Result<JVal, Failure> needs { WebSys } {
+    let installed = match sys_read_release_obj(release)? {
+        .Some(v) => v,
+        .None => jval_empty_obj(),
+    }
+    let fs: Vec<(str, JVal)> = [("installed", installed)]
+    if sys_read_release_obj(path_join(state, "available.json"))? is .Some(chk) {
+        fs.push(("check", chk))
+    }
+    .Ok(.Obj(move fs))
+}

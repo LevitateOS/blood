@@ -1,0 +1,236 @@
+/// Route planning, response rendering, and session-cookie / Host / Origin checks
+/// (ported from tools/recweb/src/server/router.rs and tools/recweb/src/ui/mod.rs).
+namespace web
+
+pub const SESSION_COOKIE: str = "recweb_session"
+pub const SESSION_COOKIE_AGE: u64 = 43200u64 // 12h
+
+pub fn status_for(f: Failure) -> u16 {
+    match f.kind {
+        .BadRequest => 400u16,
+        .BadPassword | .NotAllowed | .NeedsAdmin | .AskAgent => 403u16,
+        .Refused => 409u16,
+        .Gone => 410u16,
+        .Failed => 500u16,
+    }
+}
+
+pub fn cookie_name_of(req: HttpRequest) -> str {
+    match req_host(req) {
+        .Some(h) => {
+            let port_s = if h.starts_with("[") {
+                match str_find_substr(h, "]:") {
+                    .Some(i) => str_slice(h, i + 2u64, h.len()),
+                    .None => return SESSION_COOKIE,
+                }
+            } else {
+                match rsplit_once(h, 58u8) { .Some((_, p)) => p, .None => return SESSION_COOKIE }
+            }
+            let p = std.num.parse_u64(port_s) catch { _ => return SESSION_COOKIE }
+            if p <= 65535u64 { "${SESSION_COOKIE}_$p" } else { SESSION_COOKIE }
+        },
+        .None => SESSION_COOKIE,
+    }
+}
+
+pub fn make_cookie(secure: bool, req: HttpRequest, token: str) -> str {
+    "${cookie_name_of(req)}=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$SESSION_COOKIE_AGE${if secure { "; Secure" } else { "" }}"
+}
+
+pub fn make_clear_cookie(secure: bool, req: HttpRequest) -> str {
+    "${cookie_name_of(req)}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${if secure { "; Secure" } else { "" }}"
+}
+
+pub fn host_answers(req: HttpRequest) -> bool {
+    let .Some(host) = req_host(req) else { return false }
+    let name = if host.starts_with("[") {
+        match str_find_substr(host, "]") {
+            .Some(end) => str_slice(host, 0u64, end + 1u64),
+            .None => return false,
+        }
+    } else {
+        match split_once(host, 58u8) { .Some((h, _)) => h, .None => host.clone() }
+    }
+    name == "localhost" || name == "127.0.0.1" || name == "[::1]"
+}
+
+pub fn same_origin(req: HttpRequest, secure: bool) -> bool {
+    let .Some(origin) = req_header(req, "origin") else { return false }
+    let .Some(host) = req_host(req) else { return false }
+    let scheme = if secure { "https://" } else { "http://" }
+    let .Some(auth) = strip_prefix(origin, scheme) else { return false }
+    !auth.is_empty() && eq_ignore_case(auth, host)
+}
+
+pub fn host_for_redirect(req: HttpRequest, local_port: u16) -> str {
+    let fallback = "localhost:$local_port"
+    let .Some(h) = req_host(req) else { return fallback }
+    if h.is_empty() { return fallback }
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        if !(is_ascii_alnum(b) || b == 46u8 || b == 45u8 || b == 58u8 || b == 91u8 || b == 93u8) {
+            return fallback
+        }
+    }
+    if h.contains(":") { h.clone() } else { "$h:$local_port" }
+}
+
+pub fn read_server_facts(dev: bool) -> ServerFacts needs { WebSys } {
+    let release = read_file_text("/etc/os-release", 65536u64) ?? ""
+    let os_id = ""
+    let os_name = ""
+    let os_version = ""
+    let os_ver_id = ""
+    for line in split_by(release, 10u8) {
+        if strip_prefix(line, "ID=") is .Some(v) { os_id = trim_quotes(v) }
+        else if strip_prefix(line, "NAME=") is .Some(v) { os_name = trim_quotes(v) }
+        else if strip_prefix(line, "VERSION_ID=") is .Some(v) { os_ver_id = trim_quotes(v) }
+        else if strip_prefix(line, "VERSION=") is .Some(v) { os_version = trim_quotes(v) }
+    }
+    let look = if os_id.starts_with("levitate") { "levitateos" }
+        else if os_id.starts_with("acorn") { "acornos" }
+        else { "emberos" }
+    let installed_roots: u8 = if path_exists("/usr/lib/recab/immutable") || path_exists("/var/lib/recab/installation.json") { 2u8 } else { 1u8 }
+    let roots: u8 = if dev {
+        match env_var("RECWEB_AB") {
+            .Some("1") => 2u8,
+            .Some("0") => 1u8,
+            _ => installed_roots,
+        }
+    } else { installed_roots }
+    let fw_path = match app_recfirewall_stand_in(dev) {
+        .Some(p) => p,
+        .None => ops_tool("recfirewall"),
+    }
+    ServerFacts {
+        host: hostname_str(),
+        os_name: if os_name.is_empty() { "Linux" } else { os_name },
+        os_version: if !os_ver_id.is_empty() { os_ver_id } else { os_version },
+        look,
+        roots,
+        firewall: path_is_file(fw_path),
+    }
+}
+
+fn trim_quotes(s: str) -> str {
+    let t = s.trim()
+    while t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        t = str_slice(t, 1u64, t.len() - 1u64)
+    }
+    t
+}
+
+pub fn run_events_id(path: str) -> Option<str> {
+    let .Some(rest) = strip_prefix(path, "/runs/") else { return .None }
+    let .Some(id) = strip_suffix(rest, "/events") else { return .None }
+    if run_valid_id(id) { .Some(id) } else { .None }
+}
+
+pub fn needs_admin_reply(user: str, method: str, path: str, query: str, body: str, target: str) -> HttpReply {
+    let modal = admin_ask_modal(user, "", .Some(RetryAction { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone(), target: target.clone() }))
+    reply_header(move reply_header(move reply_html(403u16, modal), "HX-Retarget", "#veil"), "HX-Reswap", "innerHTML")
+}
+
+pub fn render_page_reply(
+    facts: ServerFacts,
+    user: str,
+    admin_on: bool,
+    runs: Vec<JVal>,
+    badge: u64,
+    partial: bool,
+    active_path: str,
+    push_url: str,
+    ok: bool,
+    content: str,
+    title: str,
+    status_text: str,
+    err: Failure,
+    retry_url: str,
+) -> HttpReply {
+    if !ok && err.kind == .NeedsAdmin {
+        return needs_admin_reply(user, "GET", retry_url, "", "", "#slot")
+    }
+    let body_html = if ok { content } else { html_problem_panel(err, retry_url) }
+    let ptitle = if ok { title } else { "Problem" }
+    let pst = if ok { status_text } else { "" }
+    let code = if ok { 200u16 } else { status_for(err) }
+    let opts = ChromeOpts {
+        active_path: active_path.clone(),
+        title: ptitle.clone(),
+        status_text: pst.clone(),
+        show_again: active_path != "/terminal",
+        again_url: retry_url.clone(),
+    }
+    let html = if partial {
+        page_fragment(facts, admin_on, runs, badge, opts, body_html)
+    } else {
+        page_document(facts, user, admin_on, runs, badge, opts, body_html)
+    }
+    let r = reply_html(code, html)
+    if partial && !push_url.is_empty() {
+        r = reply_header(move r, "HX-Push-Url", push_url)
+    }
+    r
+}
+
+pub fn badge_from_places(read: ReadPlaces) -> u64 {
+    let places = places_from_everyone(read.everyone)
+    let marks = marks_of(read, places)
+    marks.me.len() + match marks.everyone { .Some(a) => a.len(), .None => 0u64 }
+}
+
+pub fn extract_result(results: Vec<(str, bool, JVal, Failure)>, tag: str) -> Result<JVal, Failure> {
+    for r in results {
+        if r.0 == tag {
+            return if r.1 { .Ok(r.2.clone()) } else { .Err(r.3.clone()) }
+        }
+    }
+    .Err(failure_new(.Failed, "Missing helper answer for $tag."))
+}
+
+pub fn extract_opt(results: Vec<(str, bool, JVal, Failure)>, tag: str) -> Option<JVal> {
+    match extract_result(results, tag) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+pub fn extract_soft(results: Vec<(str, bool, JVal, Failure)>, tag: str) -> (Option<JVal>, str) {
+    match extract_result(results, tag) {
+        .Ok(v) => (.Some(v), ""),
+        .Err(e) => (.None, refusal_text(e)),
+    }
+}
+
+pub fn read_places_from_results(results: Vec<(str, bool, JVal, Failure)>) -> Result<ReadPlaces, Failure> {
+    let me = extract_result(results, "me")?
+    let updates_me = extract_result(results, "upd_me")?
+    let (everyone, ev_prob) = extract_soft(results, "everyone")
+    let (updates_everyone, uev_prob) = extract_soft(results, "upd_ev")
+    let (history_everyone, _) = extract_soft(results, "hist_ev")
+    .Ok(ReadPlaces {
+        me,
+        updates_me,
+        everyone,
+        everyone_problem: ev_prob,
+        updates_everyone,
+        updates_everyone_problem: uev_prob,
+        history_everyone,
+    })
+}
+
+pub fn list_runs_arr(results: Vec<(str, bool, JVal, Failure)>, tag: str) -> Vec<JVal> {
+    match extract_opt(results, tag) {
+        .Some(v) => jval_as_arr(v) ?? [],
+        .None => [],
+    }
+}
+
+pub fn empty_fail() -> Failure { failure_new(.Failed, "") }
+
+pub fn jval_str_obj(pairs: Vec<(str, str)>) -> JVal {
+    let fs: Vec<(str, JVal)> = []
+    for p in pairs { fs.push((p.0.clone(), jval_str(p.1))) }
+    .Obj(move fs)
+}
+
+pub fn jval_place_obj(place: str) -> JVal {
+    .Obj([("place", jval_str(place))])
+}

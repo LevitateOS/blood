@@ -1,0 +1,895 @@
+/// Persistent runs page (`/run/<ids>`) and live SSE HTML rendering helpers
+/// (ported from tools/recweb/src/ui/runs.rs).
+namespace web
+
+const RUN_MAX_LINES: u64 = 5000u64
+
+fn is_write_run_op(op: str) -> bool {
+    op == "recab.copy" || op == "recab.update" || op == "release.apply"
+}
+
+pub struct RunStep {
+    key: str,
+    label: str,
+    state: str,
+}
+
+pub struct ProgramPlan {
+    name: str,
+    steps: Vec<RunStep>,
+}
+
+pub struct SeqItem {
+    n: u64,
+    of: u64,
+    text: str,
+    state: str,
+}
+
+pub struct RunViewState {
+    programs: Vec<ProgramPlan>,
+    sequence: Vec<SeqItem>,
+    done_bytes: u64,
+    total_bytes: u64,
+    notes: Vec<str>,
+    lines: Vec<str>,
+    hidden: Option<JVal>,
+    done: Option<JVal>,
+    failed: Option<JVal>,
+    failure_reason: str,
+    failure_step: str,
+    failure_recipe: str,
+    log_path: str,
+    event_stoppable: bool,
+    stop_part: str,
+    stop_seconds: u64,
+    version: str,
+}
+
+pub fn run_view_state_new() -> RunViewState {
+    RunViewState {
+        programs: [],
+        sequence: [],
+        done_bytes: 0u64,
+        total_bytes: 0u64,
+        notes: [],
+        lines: [],
+        hidden: .None,
+        done: .None,
+        failed: .None,
+        failure_reason: "",
+        failure_step: "",
+        failure_recipe: "",
+        log_path: "",
+        event_stoppable: true,
+        stop_part: "",
+        stop_seconds: 0u64,
+        version: "",
+    }
+}
+
+fn rvs_prog_idx(mut st: RunViewState, name: str) -> u64 {
+    for i in 0..st.programs.len() {
+        if st.programs[i].name == name { return i }
+    }
+    st.programs.push(ProgramPlan {
+        name: name.clone(),
+        steps: [
+            RunStep { key: "download", label: "Download", state: "wait" },
+            RunStep { key: "build", label: "Build", state: "wait" },
+            RunStep { key: "install", label: "Install", state: "wait" },
+            RunStep { key: "cleanup", label: "Clean up", state: "wait" },
+        ],
+    })
+    st.programs.len() - 1u64
+}
+
+fn rvs_push_line(mut st: RunViewState, line: str) {
+    if st.lines.len() >= RUN_MAX_LINES {
+        let kept: Vec<str> = []
+        for i in 1..st.lines.len() { kept.push(st.lines[i].clone()) }
+        st.lines = kept
+    }
+    st.lines.push(line.clone())
+}
+
+pub fn rvs_apply_event(mut st: RunViewState, op: str, event: JVal) -> Option<str> {
+    if jval_get(event, "event").is_none() && jval_get(event, "message").is_some() {
+        if jval_get_str(event, "message") is .Some(m) {
+            st.failure_reason = strip_ansi(m)
+        }
+        st.failed = .Some(event.clone())
+        return .None
+    }
+    let kind = jval_get_str(event, "event") ?? ""
+    if kind == "plan" {
+        if jval_get(event, "steps") is .Some(sv) {
+            if jval_as_arr(sv) is .Some(steps) {
+                if is_write_run_op(op) {
+                    st.sequence = []
+                    for i in 0..steps.len() {
+                        if jval_as_arr(steps[i]) is .Some(arr) {
+                            let text = if arr.len() > 1u64 { jval_as_str(arr[1]) ?? "" } else { "" }
+                            st.sequence.push(SeqItem { n: i + 1u64, of: 0u64, text, state: "wait" })
+                        }
+                    }
+                } else if jval_get_str(event, "recipe") is .Some(recipe) {
+                    if !is_internal_pkg(recipe) {
+                        let snames = words_list_of(.Some(sv))
+                        let idx = rvs_prog_idx(mut st, recipe)
+                        let prog = st.programs[idx].clone()
+                        for j in 0..prog.steps.len() {
+                            if !str_vec_contains(snames, prog.steps[j].key) {
+                                prog.steps[j].state = "skip"
+                            }
+                        }
+                        st.programs[idx] = prog
+                    }
+                }
+            }
+        }
+        if jval_get(event, "recipes") is .Some(rv) {
+            if jval_as_arr(rv) is .Some(recipes) {
+                for r in recipes {
+                    let nm = jval_get_str(r, "name") ?? ""
+                    if nm.is_empty() || is_internal_pkg(nm) { continue }
+                    let snames = words_list_of(jval_get(r, "steps"))
+                    let idx = rvs_prog_idx(mut st, nm)
+                    let prog = st.programs[idx].clone()
+                    for j in 0..prog.steps.len() {
+                        if !str_vec_contains(snames, prog.steps[j].key) {
+                            prog.steps[j].state = "skip"
+                        }
+                    }
+                    st.programs[idx] = prog
+                }
+            }
+        }
+    } else if kind == "step" {
+        if jval_get_u64(event, "n") is .Some(n) {
+            for i in 0..st.sequence.len() {
+                if st.sequence[i].state == "run" {
+                    let s = st.sequence[i]; s.state = "done"; st.sequence[i] = s
+                }
+            }
+            let of = jval_get_u64(event, "of") ?? 0u64
+            let text = jval_get_str(event, "text") ?? ""
+            st.sequence.push(SeqItem { n, of, text, state: "run" })
+            st.done_bytes = 0u64
+            st.total_bytes = 0u64
+        } else if is_write_run_op(op) {
+            if jval_get_str(event, "step") is .Some(step_text) {
+                let status = match jval_get_str(event, "status") ?? "" {
+                    "done" => "done",
+                    "failed" => "fail",
+                    _ => "run",
+                }
+                let hit = 0u64
+                for i in 0..st.sequence.len() {
+                    let s = st.sequence[i].clone()
+                    if s.text == step_text || "${i + 1u64}" == step_text {
+                        s.state = status.clone()
+                        st.sequence[i] = s.clone()
+                        hit = s.n
+                    }
+                }
+                if hit > 0u64 {
+                    for i in 0..st.sequence.len() {
+                        let s = st.sequence[i].clone()
+                        if s.n < hit { s.state = "done"; st.sequence[i] = s }
+                    }
+                }
+            }
+        } else if jval_get_str(event, "recipe") is .Some(recipe) {
+            if is_internal_pkg(recipe) {
+                if jval_get_str(event, "status") == .Some("running") {
+                    st.notes = ["Rebuilding the root's caches"]
+                }
+            } else {
+                let step_key = jval_get_str(event, "step") ?? ""
+                let sval = match jval_get_str(event, "status") ?? "" {
+                    "running" => "run",
+                    "done" | "already" => "done",
+                    "none" | "skipped" => "skip",
+                    "failed" => "fail",
+                    _ => "wait",
+                }
+                let idx = rvs_prog_idx(mut st, recipe)
+                let prog = st.programs[idx].clone()
+                let found = false
+                for j in 0..prog.steps.len() {
+                    if prog.steps[j].key == step_key {
+                        prog.steps[j].state = sval.clone()
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    prog.steps.push(RunStep { key: step_key.clone(), label: words_step_words(step_key), state: sval.clone() })
+                }
+                st.programs[idx] = prog
+                if sval == "fail" {
+                    st.failure_recipe = recipe.clone()
+                    st.failure_step = step_key.clone()
+                    if st.failure_reason.is_empty() {
+                        if jval_get_str(event, "msg") is .Some(m) { st.failure_reason = strip_ansi(m) }
+                    }
+                } else if sval == "run" {
+                    if jval_get_str(event, "msg") is .Some(m) {
+                        if !m.is_empty() { st.notes = [strip_ansi(m)] }
+                    }
+                }
+            }
+        }
+    } else if kind == "progress" {
+        st.done_bytes = jval_get_u64(event, "done") ?? 0u64
+        st.total_bytes = jval_get_u64(event, "total") ?? 0u64
+        if jval_get_str(event, "what") is .Some(w) {
+            if !w.is_empty() { st.notes = [w] }
+        }
+    } else if kind == "fetch" {
+        st.done_bytes = jval_get_u64(event, "bytes") ?? 0u64
+        st.total_bytes = jval_get_u64(event, "total") ?? 0u64
+        let src = jval_get_str(event, "source") ?? "a file"
+        st.notes = ["Fetching $src"]
+    } else if kind == "note" {
+        if jval_get_str(event, "text") is .Some(t) {
+            if !t.is_empty() {
+                if is_write_run_op(op) { st.notes.push(t) } else { st.notes = [t] }
+            }
+        }
+    } else if kind == "output" {
+        if jval_get_str(event, "line") is .Some(l) {
+            let clean = strip_ansi(l)
+            rvs_push_line(mut st, clean)
+            return .Some(clean)
+        }
+    } else if kind == "not_connected" {
+        let pkg = jval_get_str(event, "package") ?? ""
+        let path = jval_get_str(event, "path") ?? ""
+        let why = jval_get_str(event, "why") ?? ""
+        let line = "$pkg brings $path, which has no effect here: $why."
+        rvs_push_line(mut st, line)
+        return .Some(line)
+    } else if kind == "hidden_settings" {
+        st.hidden = .Some(event.clone())
+    } else if kind == "done" {
+        st.done = .Some(event.clone())
+        if jval_get_str(event, "version") is .Some(v) { st.version = v }
+    } else if kind == "failed" {
+        st.failed = .Some(event.clone())
+        let r = jval_get_str(event, "reason") ?? (jval_get_str(event, "error") ?? (jval_get_str(event, "message") ?? ""))
+        if !r.is_empty() { st.failure_reason = strip_ansi(r) }
+    } else if kind == "stoppable" {
+        st.event_stoppable = jval_get_bool(event, "value") != .Some(false)
+        st.stop_part = jval_get_str(event, "part") ?? ""
+        st.stop_seconds = jval_get_u64(event, "seconds") ?? 0u64
+    }
+    .None
+}
+
+pub fn rvs_apply_line(mut st: RunViewState, op: str, line: OutputLine) -> Option<str> {
+    match line {
+        .Text { text, .. } => {
+            let clean = strip_ansi(text)
+            if clean.trim().is_empty() { return .None }
+            if jval_parse(clean) is .Some(obj) {
+                if jval_is_obj(obj) && (jval_get(obj, "event").is_some() || jval_get(obj, "message").is_some()) {
+                    let _ = rvs_apply_event(mut st, op, obj)
+                    return .None
+                }
+            }
+            if strip_prefix(clean, "Error:") is .Some(rest) {
+                if st.failure_reason.is_empty() { st.failure_reason = rest.trim() }
+            }
+            if str_find_substr(clean, "diagnostics: ") is .Some(idx) {
+                let rest = str_slice(clean, idx + 13u64, clean.len()).trim()
+                if rest.starts_with("/") {
+                    let parts = split_ws(rest)
+                    st.log_path = if parts.is_empty() { rest } else { parts[0].clone() }
+                }
+            }
+            rvs_push_line(mut st, clean)
+            .Some(clean)
+        },
+        .Event { event, .. } => rvs_apply_event(mut st, op, event),
+    }
+}
+
+fn rvs_finish_steps(mut st: RunViewState, ok: bool) {
+    for i in 0..st.programs.len() {
+        let prog = st.programs[i].clone()
+        let last = 0u64
+        let has_last = false
+        for j in 0..prog.steps.len() {
+            if prog.steps[j].state == "run" {
+                prog.steps[j].state = if ok { "done" } else { "fail" }
+            }
+            if prog.steps[j].state != "wait" { last = j; has_last = true }
+        }
+        if has_last {
+            for j in 0..last {
+                if prog.steps[j].state == "wait" { prog.steps[j].state = "skip" }
+            }
+        }
+        st.programs[i] = prog
+    }
+    for i in 0..st.sequence.len() {
+        if st.sequence[i].state == "run" {
+            let s = st.sequence[i].clone()
+            s.state = if ok { "done" } else { "fail" }
+            st.sequence[i] = s
+        }
+    }
+}
+
+fn rvs_progress_fraction(st: RunViewState) -> f64 {
+    if st.total_bytes > 0u64 {
+        let frac = st.done_bytes.to_f64() / st.total_bytes.to_f64()
+        return if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    }
+    let total = 0u64
+    let done = 0u64
+    if !st.programs.is_empty() {
+        for p in st.programs {
+            for s in p.steps {
+                total += 1u64
+                if s.state == "done" || s.state == "skip" { done += 1u64 }
+            }
+        }
+    } else {
+        for s in st.sequence {
+            total += 1u64
+            if s.state == "done" || s.state == "skip" { done += 1u64 }
+        }
+    }
+    if total == 0u64 { 0.0 } else { done.to_f64() / total.to_f64() }
+}
+
+fn rvs_step_locked(st: RunViewState, op: str) -> bool {
+    if op != "recab.update" { return false }
+    for s in st.sequence {
+        if s.state == "run" && s.n >= 4u64 { return true }
+    }
+    false
+}
+
+pub fn rvs_render_steps(st: RunViewState, op: str, ended: bool, ok: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if !st.programs.is_empty() {
+        out.push_str("<div class=\"plan\">")
+        for prog in st.programs {
+            let running = false
+            for s in prog.steps { if s.state == "run" { running = true } }
+            if running { out.push_str("<span><strong>${html_esc(prog.name)}</strong></span>") }
+            else { out.push_str("<span>${html_esc(prog.name)}</span>") }
+            for j in 0..prog.steps.len() {
+                let s = prog.steps[j]
+                out.push_str("<span class=\"s\">${html_step_mark(s.state, j + 1u64)}<span>${html_esc(s.label)}</span></span>")
+            }
+        }
+        out.push_str("</div>")
+    }
+    if !st.sequence.is_empty() {
+        out.push_str("<ol class=\"seq\">")
+        for s in st.sequence {
+            let lbl = if s.of > 0u64 { "Step ${s.n} of ${s.of}: ${s.text}" } else { s.text.clone() }
+            out.push_str("<li>${html_step_mark(s.state, s.n)}<span>${html_esc(lbl)}</span></li>")
+        }
+        out.push_str("</ol>")
+    }
+    let show_bar = (!st.programs.is_empty() || !st.sequence.is_empty() || st.total_bytes > 0u64) && !(ended && !ok)
+    if show_bar && !ended {
+        out.push_str(html_bar(rvs_progress_fraction(st), false))
+        if st.total_bytes > 0u64 {
+            out.push_str("<p class=\"dim\">${html_esc(html_bytes(st.done_bytes))} of ${html_esc(html_bytes(st.total_bytes))}</p>")
+        }
+    }
+    for n in st.notes {
+        out.push_str("<p class=\"dim\">${html_esc(n)}</p>")
+    }
+    if st.hidden is .Some(hv) {
+        if jval_ptr_arr(hv, "/entries") is .Some(entries) {
+            if !entries.is_empty() {
+                let rel = jval_get_str(hv, "version") ?? st.version
+                let head = if entries.len() == 1u64 {
+                    "1 of your settings hides a file release $rel ships:"
+                } else {
+                    "${entries.len()} of your settings hide files release $rel ships:"
+                }
+                out.push_str("<p class=\"dim\">${html_esc(head)}</p>")
+                for e in entries {
+                    let kind = match jval_get_str(e, "kind") ?? "" {
+                        "whiteout" => "you removed it",
+                        "opaque" => "your folder hides the files in it",
+                        _ => "your version hides the shipped one",
+                    }
+                    let p = jval_get_str(e, "path") ?? ""
+                    out.push_str("<p class=\"dim\">${html_esc(p)} ($kind)</p>")
+                }
+                out.push_str("<p class=\"dim\">You can use the original under Settings of both, on the page A and B.</p>")
+            }
+        }
+    }
+    let s = out.to_str() catch { _ => "" }
+    if s.is_empty() { "" } else { "<section class=\"panel\">$s</section>" }
+}
+
+pub fn rvs_render_stop_box(st: RunViewState, id: str, op: str, record_stoppable: bool) -> str {
+    if !record_stoppable {
+        return "<div class=\"side\"><button class=\"b\" type=\"button\" disabled>Stop</button><span class=\"dim\">This update cannot be stopped.</span></div>"
+    }
+    let locked = !st.event_stoppable || rvs_step_locked(st, op)
+    let note = if !st.event_stoppable {
+        if !st.stop_part.is_empty() {
+            "${st.stop_part} cannot be stopped once begun. It takes up to ${st.stop_seconds} s."
+        } else {
+            "This part cannot be stopped once begun."
+        }
+    } else if rvs_step_locked(st, op) {
+        "This step cannot be stopped once begun."
+    } else if is_write_run_op(op) {
+        "It stops after the current step."
+    } else {
+        "Stopping keeps what is already fetched and built."
+    }
+    let dis = if locked { " disabled" } else { "" }
+    "<div class=\"side\"><button class=\"b\" type=\"button\"$dis hx-post=\"/runs/${html_esc(id)}/stop\" hx-target=\"this\" hx-swap=\"outerHTML\">Stop</button><span class=\"dim\">${html_esc(note)}</span></div>"
+}
+
+fn rvs_agent_text(st: RunViewState, id: str, record: JVal, end: Option<RunEnd>) -> str {
+    let parts: Vec<str> = []
+    let title = html_unqualified(jval_get_str(record, "title") ?? (jval_get_str(record, "op") ?? id))
+    parts.push("$title ($id)")
+    if jval_get_str(record, "command") is .Some(cmd) {
+        if !cmd.is_empty() { parts.push("$ $cmd") }
+    }
+    if !st.lines.is_empty() {
+        let start = if st.lines.len() > 2000u64 { st.lines.len() - 2000u64 } else { 0u64 }
+        let chunk: Vec<str> = []
+        for i in start..st.lines.len() { chunk.push(st.lines[i].clone()) }
+        parts.push(std.text.join(chunk, "\n"))
+    }
+    if !st.failure_reason.is_empty() { parts.push(st.failure_reason.clone()) }
+    if end is .Some(e) {
+        if e.signal is .Some(sig) { parts.push("It was ended by signal $sig.") }
+        else if e.code is .Some(code) { parts.push("It ended with exit code $code.") }
+        else { parts.push("It has no end.") }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+fn write_run_verdict(
+    record: JVal,
+    st: RunViewState,
+    end: RunEnd,
+    booted: str,
+    other: str,
+    status: Option<JVal>,
+    noted: CopyNoted,
+) -> str {
+    let op = jval_get_str(record, "op") ?? ""
+    let apply = op == "release.apply"
+    let back_btn = "<a class=\"b\" href=\"${words_back_of(op)}\">Back</a>"
+    let code = end.code
+    let sig = end.signal
+    let failed_class = match st.failed { .Some(f) => jval_get_str(f, "class") ?? "", .None => "" }
+    let failed_code: Option<i64> = match st.failed { .Some(f) => jval_get_i64(f, "code"), .None => Option.None }
+    let done_up_to_date = match st.done { .Some(d) => jval_get_bool(d, "up_to_date") == .Some(true), .None => false }
+    let outcome = if code.is_none() && sig.is_none() { "cut" }
+        else if failed_class == "stopped" || failed_code == .Some(23i64) || code == .Some(23i32) { "stopped" }
+        else if code != .Some(0i32) { "failed" }
+        else if op == "recab.copy" { "done" }
+        else if st.done.is_none() { "failed" }
+        else if done_up_to_date { "up-to-date" }
+        else { "done" }
+    let cut_text = "recweb stopped while this run was going, or the computer stopped. Nothing here says how the command ended."
+    let reason = if !st.failure_reason.is_empty() {
+        st.failure_reason.clone()
+    } else {
+        let found = ""
+        let i = st.lines.len()
+        while i > 0u64 {
+            i -= 1u64
+            if strip_prefix(st.lines[i], "recab: ") is .Some(rest) {
+                found = rest
+                break
+            }
+        }
+        if found.is_empty() { "${if apply { "The command" } else { "recab" }} stopped without saying why." } else { found }
+    }
+
+    if apply {
+        let ver = st.version
+        let running = "The running system was not changed, and the next start still uses it."
+        let title = ""
+        let tone = "plain"
+        let lines: Vec<str> = []
+        let actions = ""
+        if outcome == "done" {
+            title = "Release $ver is installed"
+            tone = "ready"
+            lines = ["Restart the computer to use it. The previous kernel stays as a second boot entry."]
+            let need_r = match st.done { .Some(d) => jval_get_bool(d, "restart_needed") != .Some(false), .None => true }
+            if need_r { actions = "<button class=\"b p\" type=\"button\" hx-get=\"/updater/restart-ask\" hx-target=\"#slot\">Restart now…</button>" }
+        } else if outcome == "up-to-date" {
+            title = "Release $ver is up to date"
+            lines = ["This system already runs release $ver. Nothing was changed."]
+        } else if outcome == "stopped" {
+            title = "The update was stopped"
+            lines = ["The update stopped at the end of a step. Running it again carries on from where it stopped."]
+        } else if outcome == "cut" {
+            title = "This run was cut off"
+            tone = "wrong"
+            lines = [cut_text, "Run the update again to see where it got to: it carries on from where it stopped."]
+        } else {
+            let untouched = code == .Some(21i32) || failed_class == "permission"
+            title = "The update stopped"
+            tone = "wrong"
+            lines = [reason, if untouched { "Nothing was written. $running" } else { "$running Some files of this system may be new and some old. Run the update again to finish it: it carries on from where it stopped. The first screen offers it." }]
+        }
+        let body = ""
+        for l in lines { body = "$body${html_say(l, "")}" }
+        body = "$body<div class=\"row\">$actions$back_btn</div>"
+        return html_panel(title, tone, body)
+    }
+
+    let b_cap = html_cap(booted)
+    let o_cap = html_cap(other)
+    let untouched = "$b_cap, which you are using, was not changed."
+    let half = match status {
+        .Some(s) => match jval_get_str(s, "unfinished") { .Some(u) => !u.is_empty() && u != "recipe", .None => false },
+        .None => false,
+    }
+    let finish_copy = form_button("/roots/copy", "Finish copying", true, false, [], "#slot")
+    let title = ""
+    let tone = "plain"
+    let lines: Vec<str> = []
+    let actions = ""
+    if outcome == "done" && op == "recab.copy" {
+        let kept = match status { .Some(s) => rel_changes_of(s, other).len(), .None => 0u64 }
+        if kept > 0u64 { lines.push("$o_cap kept its own changes.") }
+        if noted.release { lines.push("The release that was waiting in $other was removed. “Check for updates” puts it in again.") }
+        lines.push("The next change goes into $other.")
+        title = "$b_cap is copied to $other"
+        tone = "ready"
+    } else if outcome == "done" {
+        let menu = match st.done { .Some(d) => jval_get_str(d, "next_boot") == .Some("choose-in-menu"), .None => false }
+        let l = if menu {
+            let raw_m = match st.done { .Some(d) => jval_get_str(d, "menu") ?? "", .None => "" }
+            let m = rel_without_commands(raw_m)
+            if m.is_empty() { "It was not picked for the next start. Restart, and choose it in the boot menu." } else { m }
+        } else {
+            "$o_cap is used at the next start, once. ${rel_goes_back_by_itself(other, booted)}"
+        }
+        lines = [l]
+        title = "Release ${st.version} is in $other"
+        tone = "ready"
+        let need_r = match st.done { .Some(d) => jval_get_bool(d, "restart_needed") != .Some(false), .None => true }
+        if need_r { actions = "<button class=\"b p\" type=\"button\" hx-get=\"/roots/restart-ask\" hx-target=\"#slot\">Restart now…</button>" }
+    } else if outcome == "up-to-date" {
+        let url = "/roots?ask=release&reinstall=1&version=${url_encode(st.version)}"
+        title = "Release ${st.version} is up to date"
+        lines = ["This computer already runs it. Nothing was changed, and $other was not touched."]
+        actions = "<a class=\"b\" href=\"${html_esc(url)}\">Reinstall ${html_esc(st.version)}…</a>"
+    } else if outcome == "stopped" || outcome == "cut" {
+        if outcome == "cut" { lines.push(cut_text) }
+        if half { lines.push("$o_cap was not finished. $untouched") }
+        else { lines.push("$untouched Go back to see how $other is.") }
+        title = if outcome == "cut" { "This run was cut off" } else { "It was stopped" }
+        tone = if outcome == "cut" { "wrong" } else { "plain" }
+        if half { actions = finish_copy }
+    } else if op == "recab.copy" && code == .Some(22i32) {
+        let take_key = "take_${ascii_lower_str(booted)}"
+        let left_names: Vec<str> = []
+        let acts = ""
+        for p in noted.programs {
+            let pfx = "${p.1} was not carried over: "
+            let matched = false
+            for ln in split_by(reason, 10u8) { if ln.starts_with(pfx) { matched = true; break } }
+            if matched {
+                left_names.push(p.1.clone())
+                acts = "$acts${form_button("/roots/copy", "Leave out ${p.1}", false, false, [(take_key.clone(), p.0.clone())], "#slot")}"
+            }
+        }
+        let who_s = if left_names.is_empty() { "A program" } else { html_list_words(left_names) }
+        lines = [
+            "$who_s could not be put back into $other, so $other cannot be started yet. Its changes are saved.",
+            untouched,
+            "${if left_names.is_empty() { "" } else { "Leaving it out finishes without it. " }}“Finish copying” tries again. What recab said is under Output.",
+        ]
+        actions = "$acts$finish_copy"
+        title = "The copy stopped"
+        tone = "wrong"
+    } else {
+        let named = if op == "recab.copy" { "The copy" } else { "The update" }
+        let words = if code == .Some(21i32) && reason.contains("--take") {
+            "A and B changed the same thing differently, so nothing was written. Try again to choose which to keep."
+        } else {
+            let clean = rel_without_commands(reason)
+            let tail = if rel_names_command(reason) { " What recab said is under Output." } else { "" }
+            "${if clean.is_empty() { "recab did not go on." } else { html_cap(clean) }}$tail"
+        }
+        title = "$named stopped"
+        tone = "wrong"
+        lines = [words, "$untouched Go back and try again, or copy this for your agent."]
+    }
+    let body = ""
+    for l in lines { body = "$body${html_say(l, "")}" }
+    body = "$body<div class=\"row\">$actions$back_btn</div>"
+    html_panel(title, tone, body)
+}
+
+fn recipe_run_verdict(id: str, record: JVal, st: RunViewState, end: RunEnd) -> str {
+    let op = jval_get_str(record, "op") ?? ""
+    let back_btn = "<a class=\"b\" href=\"${words_back_of(op)}\">Back</a>"
+    let code = end.code
+    let sig = end.signal
+    if code.is_none() && sig.is_none() {
+        return html_panel("This run was cut off", "plain", "<p>It has no end, for example because the machine lost power. How it ended is not known.</p>")
+    }
+    let ans_opt: Option<JVal> = match end.answer {
+        .Some(a) if jval_is_obj(a) => .Some(a.clone()),
+        _ => .None,
+    }
+    let outcomes: Vec<JVal> = match ans_opt {
+        .Some(a) => match jval_ptr_arr(a, "/outcomes") {
+            .Some(arr) => {
+                let kept: Vec<JVal> = []
+                for o in arr { if jval_is_obj(o) { kept.push(o.clone()) } }
+                kept
+            },
+            .None => [],
+        },
+        .None => [],
+    }
+    let op_word = match ans_opt {
+        .Some(a) => jval_get_str(a, "operation") ?? (strip_prefix(op, "recipe.") ?? "update"),
+        .None => strip_prefix(op, "recipe.") ?? "update",
+    }
+    let (done_w, not_w, count_w, all_w, current_w) = match op_word {
+        "install" => ("installed", "did not install", "Installed", "Everything is installed", "already installed"),
+        "remove" => ("removed", "did not remove", "Removed", "Everything is removed", "already removed"),
+        _ => ("updated", "did not update", "Updated", "Everything that could be updated is updated", "already up to date"),
+    }
+    let out_lines = ""
+    let curr: Vec<str> = []
+    for o in outcomes {
+        let nm = jval_get_str(o, "name") ?? (jval_get_str(o, "recipe") ?? "")
+        let ok = jval_get_bool(o, "ok") == .Some(true)
+        let stopped = jval_get_bool(o, "stopped") == .Some(true)
+        let not_rel = jval_get_bool(o, "not_in_release") == .Some(true)
+        let changed = jval_get_bool(o, "changed") != .Some(false)
+        if !ok && !stopped {
+            let err = (jval_get_str(o, "error") ?? "").trim()
+            while err.ends_with(".") { err = str_slice(err, 0u64, err.len() - 1u64) }
+            let ln = if err.is_empty() { "$nm $not_w." } else { "$nm $not_w: $err." }
+            out_lines = "$out_lines<p>${html_esc(ln)}</p>"
+        } else if !ok && stopped {
+            out_lines = "$out_lines<p>${html_esc(nm)} was not reached: the run was stopped.</p>"
+        } else if ok && not_rel {
+            let r = (jval_get_str(o, "reason") ?? "").trim()
+            while r.ends_with(".") { r = str_slice(r, 0u64, r.len() - 1u64) }
+            let ln = if r.is_empty() { "$nm was not changed." } else { "$nm was not changed: $r." }
+            out_lines = "$out_lines<p>${html_esc(ln)}</p>"
+        } else if ok && changed {
+            let v = jval_get_str(o, "version") ?? ""
+            let ln = if v.is_empty() { "$nm was $done_w." } else { "$nm $v was $done_w." }
+            out_lines = "$out_lines<p>${html_esc(ln)}</p>"
+        } else if ok && !changed {
+            curr.push(nm)
+        }
+    }
+    if !curr.is_empty() {
+        out_lines = "$out_lines<p class=\"dim\">${html_esc(html_cap(html_list_words(curr)))} ${if curr.len() == 1u64 { "was" } else { "were" }} $current_w.</p>"
+    }
+
+    let went_where = ""
+    if ans_opt is .Some(a) {
+        if jval_get_str(a, "operation") == .Some("remove") {
+            if jval_get_str(a, "other_root") is .Some(oroot) {
+                if !oroot.is_empty() {
+                    went_where = "<p class=\"dim\">Removed from the other root (${html_esc(oroot)}). It is gone from this system when root ${html_esc(oroot)} is started.</p>"
+                }
+            }
+        } else if jval_get_bool(a, "in_other_root") == .Some(true) {
+            if jval_get_str(a, "other_root") is .Some(oroot) {
+                if !oroot.is_empty() {
+                    let msg = if jval_get_bool(a, "active_now") == .Some(false) {
+                        "Written into the other root ($oroot). It becomes active when root $oroot is started."
+                    } else {
+                        "Written into the other root ($oroot), and active now."
+                    }
+                    went_where = "<p class=\"dim\">${html_esc(msg)}</p>"
+                }
+            }
+        }
+    }
+
+    if code == .Some(0i32) {
+        let body = ""
+        let title = "Done"
+        if outcomes.len() > 1u64 {
+            let ok_n = 0u64
+            for o in outcomes { if jval_get_bool(o, "ok") == .Some(true) { ok_n += 1u64 } }
+            title = if ok_n == outcomes.len() { all_w } else { "$count_w $ok_n of ${outcomes.len()} programs" }
+            body = out_lines
+        } else if outcomes.len() == 1u64 {
+            let one = outcomes[0]
+            if jval_get_bool(one, "ok") == .Some(true) && jval_get_bool(one, "not_in_release") == .Some(true) {
+                title = "Nothing to change"
+                body = out_lines
+            } else {
+                if jval_get_bool(one, "ok") == .Some(true) && jval_get_bool(one, "changed") == .Some(false) {
+                    title = "Already up to date"
+                }
+                let n = jval_get_str(one, "name") ?? (jval_get_str(one, "recipe") ?? "")
+                let v = jval_get_str(one, "version") ?? ""
+                if !v.is_empty() { body = "<p>${html_esc("$n $v".trim())}</p>" }
+            }
+        } else if ans_opt is .Some(a) {
+            if jval_get_str(a, "version") is .Some(v) {
+                if !v.is_empty() {
+                    let n = jval_get_str(a, "name") ?? ""
+                    body = "<p>${html_esc("$n $v".trim())}</p>"
+                }
+            }
+        }
+        body = "$body$went_where"
+        if body.is_empty() { body = "<p>The command finished.</p>" }
+        body = "$body<div class=\"row\">$back_btn</div>"
+        return html_panel(title, "ready", body)
+    }
+
+    let f_class = match st.failed { .Some(f) => jval_get_str(f, "class") ?? "", .None => "" }
+    let f_cat = match st.failed { .Some(f) => jval_get_str(f, "category") ?? "", .None => "" }
+    let ans_stopped = match ans_opt { .Some(a) => jval_get_bool(a, "stopped") == .Some(true), .None => false }
+    if code == .Some(143i32) || sig == .Some(15i32) || f_cat == "cancelled" || f_class == "stopped" || ans_stopped {
+        return html_panel("Stopped", "plain", "<p>What was already fetched and built is kept. A stopped run is not a failed run.</p>$out_lines<div class=\"row\">$back_btn</div>")
+    }
+
+    let title = html_unqualified(jval_get_str(record, "title") ?? "The change")
+    let issue = if !st.failure_step.is_empty() {
+        "$title stopped in the ${ascii_lower_str(words_step_words(st.failure_step))} step."
+    } else {
+        "$title did not finish."
+    }
+    let rows: Vec<(str, str)> = []
+    let speaker = words_own_speaker(op)
+    if !st.failure_reason.is_empty() { rows.push((speaker, html_esc(st.failure_reason))) }
+    else if sig is .Some(s) { rows.push(("It ended", html_esc("It was ended by signal $s."))) }
+    else if code is .Some(c) { rows.push(("It ended", html_esc("It ended with exit code $c."))) }
+    if !st.failure_recipe.is_empty() { rows.push(("The program", html_esc(st.failure_recipe))) }
+    if !st.failure_step.is_empty() { rows.push(("The step", html_esc(words_step_words(st.failure_step)))) }
+    if jval_get_str(record, "command") is .Some(cmd) {
+        if !cmd.is_empty() { rows.push(("The command", "<span class=\"m\">${html_esc(cmd)}</span>")) }
+    }
+    if !st.log_path.is_empty() { rows.push(("The log", "<span class=\"m\">${html_esc(st.log_path)}</span>")) }
+    let copy = rvs_agent_text(st, id, record, .Some(end.clone()))
+    let acts = "<div class=\"row\">$back_btn${html_copy_for_agent(copy)}</div>"
+    if outcomes.len() > 1u64 { acts = "$out_lines$acts" }
+    "<div class=\"stack\">${html_panel("It did not finish", "wrong", html_say(issue, ""))}${html_panel("", "plain", html_facts(rows))}$acts</div>"
+}
+
+fn render_output_block(id: str, cmd: str, lines: Vec<str>, collapsed: bool, live: bool) -> str {
+    let pre_inner = std.bytes.Bytes.with_capacity(256u64)
+    if !cmd.is_empty() && !live {
+        pre_inner.push_str("<span class=\"ln dim\">$ ${html_esc(cmd)}</span>")
+    }
+    for ln in lines {
+        pre_inner.push_str("<span class=\"ln\">${html_esc(ln)}</span>")
+    }
+    let sse_attr = if live { " sse-swap=\"line\" hx-swap=\"beforeend\"" } else { "" }
+    let pre = "<pre id=\"out-${html_esc(id)}\" class=\"code out\" tabindex=\"0\" aria-label=\"Output\"$sse_attr>${pre_inner.to_str() catch { _ => "" }}</pre>"
+    let copy_btn = "<button class=\"b\" type=\"button\" data-copy-from=\"#out-${html_esc(id)}\">Copy for agent</button>"
+    if collapsed && !lines.is_empty() {
+        "<details class=\"out-details\"><summary class=\"b\">Show the output</summary><div class=\"stack\" style=\"margin-top:8px\"><div class=\"row\"><h2>Output</h2><span class=\"sp\"></span>$copy_btn</div>$pre</div></details>"
+    } else {
+        "<div style=\"display:flex;flex-direction:column;gap:8px;min-width:0\"><div class=\"row\"><h2>Output</h2><span class=\"sp\"></span>$copy_btn</div>$pre</div>"
+    }
+}
+
+pub fn render_finished_run(
+    id: str,
+    record: JVal,
+    lines: Vec<OutputLine>,
+    end: RunEnd,
+    several: bool,
+    recab_status: Option<JVal>,
+    about: Option<JVal>,
+    noted: CopyNoted,
+) -> str needs { WebSys } {
+    let op = jval_get_str(record, "op") ?? ""
+    let st = run_view_state_new()
+    for l in lines { let _ = rvs_apply_line(mut st, op, l) }
+    let ok = end.code == .Some(0i32)
+    rvs_finish_steps(mut st, ok)
+    let cmd = jval_get_str(record, "command") ?? ""
+    let title = html_unqualified(jval_get_str(record, "title") ?? (jval_get_str(record, "op") ?? id))
+    let h_tag = if several { "h2" } else { "h1" }
+    let first = if title.is_empty() { "?" } else {
+        let dec = std.text.decode_char(title, 0u64)
+        html_cap(title[0..dec.len].clone())
+    }
+    let verdict = if is_write_run_op(op) {
+        let booted = "the root that ran"
+        let other = "the other root"
+        let st_opt: Option<JVal> = .None
+        if op == "release.apply" {
+            booted = "the running system"
+            other = "the running system"
+        } else {
+            let uptime = match about { .Some(a) => jval_get_u64(a, "uptime_secs") ?? 0u64, .None => 0u64 }
+            let now = WebSys.rw_now_unix_secs()
+            let booted_at = if uptime > 0u64 && now > uptime { now - uptime } else { 0u64 }
+            let started = jval_get_u64(record, "started") ?? 0u64
+            let rs_ok = read_recab_status(recab_status)
+            if rs_ok is .Ok(rs) {
+                if started >= booted_at {
+                    booted = jval_get_str(rs, "booted") ?? "A"
+                    other = jval_get_str(rs, "other") ?? "B"
+                    st_opt = .Some(rs)
+                }
+            }
+            if st_opt.is_none() {
+                if st.done is .Some(d) {
+                    if jval_get_str(d, "root") is .Some(r) {
+                        if jval_get_str(d, "previous") is .Some(prev) {
+                            booted = prev
+                            other = r
+                        }
+                    }
+                }
+            }
+        }
+        write_run_verdict(record, st, end, booted, other, st_opt, noted)
+    } else {
+        recipe_run_verdict(id, record, st, end)
+    }
+    let steps_html = rvs_render_steps(st, op, true, ok)
+    let collapsed = !is_write_run_op(op) && !ok
+    let out_html = render_output_block(id, cmd, st.lines, collapsed, false)
+    let cmd_p = if cmd.is_empty() { "" } else { "<p class=\"m dim\">${html_esc(cmd)}</p>" }
+    "<section id=\"run-wrap-${html_esc(id)}\" class=\"runblock\"><div class=\"row\" style=\"gap:16px\"><span class=\"tile\" aria-hidden=\"true\">${html_esc(first)}</span><div style=\"flex:1 1 300px;min-width:0\"><$h_tag>${html_esc(title)}</$h_tag>$cmd_p</div></div>$verdict$steps_html$out_html</section>"
+}
+
+pub fn render_live_run(id: str, record: JVal, several: bool, use_sse: bool) -> str {
+    let op = jval_get_str(record, "op") ?? ""
+    let cmd = jval_get_str(record, "command") ?? ""
+    let title = html_unqualified(jval_get_str(record, "title") ?? (jval_get_str(record, "op") ?? id))
+    let h_tag = if several { "h2" } else { "h1" }
+    let first = if title.is_empty() { "?" } else {
+        let dec = std.text.decode_char(title, 0u64)
+        html_cap(title[0..dec.len].clone())
+    }
+    let stoppable = jval_get_bool(record, "stoppable") != .Some(false)
+    let st = run_view_state_new()
+    let stop_box = rvs_render_stop_box(st, id, op, stoppable)
+    let out_html = render_output_block(id, cmd, [], false, use_sse)
+    let cmd_p = if cmd.is_empty() { "" } else { "<p class=\"m dim\">${html_esc(cmd)}</p>" }
+    if use_sse {
+        let ev_url = "/runs/${url_encode(id)}/events?from=0"
+        "<section id=\"run-wrap-${html_esc(id)}\" class=\"runblock\" hx-ext=\"sse\" sse-connect=\"${html_esc(ev_url)}\" sse-close=\"done\" sse-swap=\"done\" hx-swap=\"outerHTML\"><div class=\"row\" style=\"gap:16px\"><span class=\"tile\" aria-hidden=\"true\">${html_esc(first)}</span><div style=\"flex:1 1 300px;min-width:0\"><$h_tag>${html_esc(title)}</$h_tag>$cmd_p</div><div id=\"stop-${html_esc(id)}\" sse-swap=\"stop\" hx-swap=\"innerHTML\">$stop_box</div></div><div id=\"steps-${html_esc(id)}\" sse-swap=\"steps\" hx-swap=\"innerHTML\"></div>$out_html</section>"
+    } else {
+        let poll_url = "/runs/${url_encode(id)}/block"
+        "<section id=\"run-wrap-${html_esc(id)}\" class=\"runblock\" data-poll-visible hx-get=\"${html_esc(poll_url)}\" hx-trigger=\"every 3s\" hx-headers='{\"X-Recweb-Auto\":\"1\"}' hx-target=\"this\" hx-swap=\"outerHTML\"><div class=\"row\" style=\"gap:16px\"><span class=\"tile\" aria-hidden=\"true\">${html_esc(first)}</span><div style=\"flex:1 1 300px;min-width:0\"><$h_tag>${html_esc(title)}</$h_tag>$cmd_p</div>$stop_box</div>$out_html</section>"
+    }
+}
+
+pub fn format_sse_html(event: str, html: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(event.len() + html.len() + 32u64)
+    out.push_str("event: $event\n")
+    for line in split_by(html, 10u8) {
+        out.push_str("data: ")
+        out.push_str(line)
+        out.push_byte(10u8)
+    }
+    out.push_byte(10u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn sse_response_headers() -> Vec<u8> {
+    let s = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nX-Accel-Buffering: no\r\n${http_common_headers(true)}\r\n"
+    let b = std.bytes.of_str(s)
+    move b
+}

@@ -1,0 +1,122 @@
+/// HTTPS certificate management via dynamic OpenSSL 3 loader in sys_shim.c
+/// (ported from tools/recweb/src/server/tls.rs).
+namespace web
+
+pub const TLS_STATE_DIR: str = "/var/lib/recweb"
+const TLS_RENEW_BEFORE_SECS: u64 = 604800u64 // 7 days
+const TLS_MADE_HERE: str = "Made by recweb for this host"
+
+fn is_dns_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 253u64 { return false }
+    for label in split_by(name, 46u8) {
+        let len = label.len()
+        if len < 1u64 || len > 63u64 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..len {
+            let b = label.byte(i)
+            if !(is_ascii_alnum(b) || b == 45u8) { return false }
+        }
+    }
+    true
+}
+
+fn tls_names() -> Result<Vec<str>, str> needs { WebSys } {
+    let host = hostname_str()
+    let names: Vec<str> = []
+    if is_dns_name(host) {
+        names.push(host)
+    } else {
+        eprintln_err("recweb: the host name is no DNS name; the certificate leaves it out")
+    }
+    names.push("localhost")
+    let addrs = host_addresses()?
+    for a in addrs { names.push(a.clone()) }
+    let unique: Vec<str> = []
+    for nm in names {
+        if !str_vec_contains(unique, nm) { unique.push(nm.clone()) }
+    }
+    .Ok(unique)
+}
+
+fn tls_generate(dir: str) -> Result<u64, str> needs { WebSys } {
+    let names = tls_names()?
+    let (packed, count) = pack_strings(names)
+    provide { std.mem.Arena } {
+        let .Some(cd) = cstr_of(dir) else { return .Err("invalid TLS dir") }
+        let .Some(cm) = cstr_of(TLS_MADE_HERE) else { return .Err("invalid marker") }
+        let ctx = WebSys.rw_tls_ctx_generate(cd, packed.view_of(), packed.len(), count, cm)
+        if ctx == 0u64 {
+            return .Err(tls_last_err())
+        }
+        .Ok(ctx)
+    }
+}
+
+fn tls_load(cert_path: str, key_path: str) -> Result<u64, str> needs { WebSys } {
+    provide { std.mem.Arena } {
+        let .Some(cc) = cstr_of(cert_path) else { return .Err("invalid cert path") }
+        let .Some(ck) = cstr_of(key_path) else { return .Err("invalid key path") }
+        let ctx = WebSys.rw_tls_ctx_load(cc, ck)
+        if ctx == 0u64 {
+            return .Err(tls_last_err())
+        }
+        .Ok(ctx)
+    }
+}
+
+pub fn tls_server_config(dir: str) -> Result<u64, str> needs { WebSys } {
+    let cert = path_join(dir, "server.crt")
+    let key = path_join(dir, "server.key")
+    let cert_exists = path_exists(cert)
+    let key_exists = path_exists(key)
+    if !cert_exists && !key_exists {
+        eprintln_err("recweb: no certificate yet; making one for this host")
+        return tls_generate(dir)
+    }
+    let ours = false
+    let not_after = -1i64
+    provide { std.mem.Arena } {
+        if cstr_of(cert) is .Some(cc) {
+            if cstr_of(TLS_MADE_HERE) is .Some(cm) {
+                let o_arr = [0i32; 1]
+                let na_arr = [-1i64; 1]
+                if WebSys.rw_tls_cert_inspect(cc, cm, mut o_arr, mut na_arr) == 0i32 {
+                    ours = o_arr[0] != 0i32
+                    not_after = na_arr[0]
+                }
+            }
+        }
+    }
+    let now = WebSys.rw_now_unix_secs().to_i64()
+    let has_left_renew = not_after < 0i64 || not_after > now + TLS_RENEW_BEFORE_SECS.to_i64()
+    let has_left_zero = not_after < 0i64 || not_after > now
+
+    match tls_load(cert, key) {
+        .Ok(ctx) if ours && !has_left_renew => {
+            eprintln_err("recweb: the certificate has expired or is about to; making a new one")
+            match tls_generate(dir) {
+                .Ok(new_ctx) => {
+                    WebSys.rw_tls_ctx_free(ctx)
+                    .Ok(new_ctx)
+                },
+                .Err(e) => {
+                    eprintln_err("recweb: $e; going on with the old certificate")
+                    .Ok(ctx)
+                },
+            }
+        },
+        .Ok(ctx) => {
+            if !has_left_zero {
+                eprintln_err("recweb: the certificate at $cert has expired. recweb did not make it and goes on using it; replace it")
+            }
+            .Ok(ctx)
+        },
+        .Err(e) if ours => {
+            eprintln_err("recweb: $e; making a new certificate")
+            tls_generate(dir)
+        },
+        .Err(e) => {
+            .Err("the certificate in $dir cannot be used, and recweb did not make it, so it is left as it is. Repair it, or remove server.crt and server.key to have one made: $e")
+        },
+    }
+}

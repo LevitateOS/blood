@@ -1,0 +1,605 @@
+/// BusyBox syslog reader for OpenRC systems (ported from tools/recmcp/src/syslog.rs).
+namespace web
+
+const SYSLOG_PATH: str = "/var/log/messages"
+const SYSLOG_OLDER: u64 = 99u64
+const SYSLOG_PIECE: u64 = 65536u64
+const SYSLOG_LONGEST: u64 = 65536u64
+const SYSLOG_PATIENCE_MS: u64 = 20000u64
+const SYSLOG_SET_BACK: u64 = 172800u64 // 2 days
+const SYSLOG_TWICE: u64 = 10800u64 // 3 hours
+
+pub struct SyslogFound {
+    lines: Vec<LogLine>,
+    only_since: Option<u64>,
+}
+
+struct SyslogSaid {
+    priority: u8,
+    tag: Option<str>,
+    text: str,
+}
+
+fn syslog_month_idx(m: [u8]) -> Option<i32> {
+    if m.len() != 3u64 { return .None }
+    let s = from_utf8_lossy_slice(m)
+    match s {
+        "Jan" => .Some(0i32), "Feb" => .Some(1i32), "Mar" => .Some(2i32),
+        "Apr" => .Some(3i32), "May" => .Some(4i32), "Jun" => .Some(5i32),
+        "Jul" => .Some(6i32), "Aug" => .Some(7i32), "Sep" => .Some(8i32),
+        "Oct" => .Some(9i32), "Nov" => .Some(10i32), "Dec" => .Some(11i32),
+        _ => .None,
+    }
+}
+
+fn syslog_month_name(m: i32) -> str {
+    match m {
+        0 => "Jan", 1 => "Feb", 2 => "Mar", 3 => "Apr",
+        4 => "May", 5 => "Jun", 6 => "Jul", 7 => "Aug",
+        8 => "Sep", 9 => "Oct", 10 => "Nov", _ => "Dec",
+    }
+}
+
+fn syslog_has_stamp(line: [u8]) -> bool {
+    if line.len() < 16u64 { return false }
+    if line[15] != 32u8 || line[3] != 32u8 || line[6] != 32u8 || line[9] != 58u8 || line[12] != 58u8 {
+        return false
+    }
+    if syslog_month_idx(line[0..3]).is_none() { return false }
+    if !(is_ascii_digit(line[4]) || line[4] == 32u8) { return false }
+    is_ascii_digit(line[5]) && is_ascii_digit(line[7]) && is_ascii_digit(line[8])
+        && is_ascii_digit(line[10]) && is_ascii_digit(line[11])
+        && is_ascii_digit(line[13]) && is_ascii_digit(line[14])
+}
+
+fn syslog_importance(kind: str) -> Option<u8> {
+    if strip_prefix(kind, "<") is .Some(after) {
+        let .Some(num_s) = strip_suffix(after, ">") else { return .None }
+        let n = std.num.parse_u64(num_s) catch { _ => return .None }
+        return .Some((n & 7u64).to_u8())
+    }
+    let .Some((_, lvl)) = split_once(kind, 46u8) else { return .None }
+    match lvl {
+        "emerg" | "panic" => .Some(0u8),
+        "alert" => .Some(1u8),
+        "crit" => .Some(2u8),
+        "err" | "error" => .Some(3u8),
+        "warn" | "warning" => .Some(4u8),
+        "notice" => .Some(5u8),
+        "info" => .Some(6u8),
+        "debug" => .Some(7u8),
+        _ => .None,
+    }
+}
+
+fn syslog_parse_said(line: [u8]) -> SyslogSaid {
+    if !syslog_has_stamp(line) {
+        return SyslogSaid { priority: 6u8, tag: .None, text: from_utf8_lossy_slice(line) }
+    }
+    let rest = line[16..line.len()]
+    let s1 = from_utf8_lossy_slice(rest)
+    let .Some((_, after_host)) = split_once(s1, 32u8) else {
+        return SyslogSaid { priority: 6u8, tag: .None, text: s1 }
+    }
+    let .Some((kind, said_raw)) = split_once(after_host, 32u8) else {
+        return SyslogSaid { priority: 6u8, tag: .None, text: s1 }
+    }
+    let .Some(prio) = syslog_importance(kind) else {
+        return SyslogSaid { priority: 6u8, tag: .None, text: s1 }
+    }
+    let tag_opt: Option<str> = .None
+    let text = said_raw.clone()
+    let split_pair: Option<(str, str)> = match split_once_str(said_raw, ": ") {
+        .Some(p) => .Some(p),
+        .None => match strip_suffix(said_raw, ":") {
+            .Some(t) => .Some((t, "")),
+            .None => .None,
+        },
+    }
+    if split_pair is .Some((t, body)) {
+        let has_ws = false
+        for c in t.chars() { if is_unicode_ws(c) { has_ws = true; break } }
+        if !t.is_empty() && !has_ws {
+            let nm = t.clone()
+            if strip_suffix(t, "]") is .Some(no_br) {
+                if rsplit_once(no_br, 91u8) is .Some((pre, pid_s)) {
+                    if !pre.is_empty() && is_ascii_digits(pid_s) {
+                        nm = pre
+                    }
+                }
+            }
+            tag_opt = .Some(chars_take(nm, 128u64))
+            text = body
+        }
+    }
+    SyslogSaid { priority: prio, tag: tag_opt, text }
+}
+
+fn syslog_sender_matches(name: str, programs: std.Set<str>, said: SyslogSaid) -> bool {
+    let .Some(tag) = said.tag else { return false }
+    for p in programs.items_view() {
+        if strip_prefix(tag, p) is .Some(rem) {
+            if rem.is_empty() || rem.starts_with("-") || rem.starts_with("/") || rem.starts_with(".") {
+                return true
+            }
+        }
+    }
+    if strip_prefix(tag, "/etc/init.d/") == .Some(name.clone()) { return true }
+    if tag == "openrc" || tag == "openrc-run" || tag == "rc-service"
+        || tag == "start-stop-daemon" || tag == "supervise-daemon"
+    {
+        let word = std.bytes.Bytes.with_capacity(32u64)
+        let n = said.text.len()
+        let i = 0u64
+        while i <= n {
+            let at_end = i == n
+            let ok = false
+            if !at_end {
+                let dec = std.text.decode_char(said.text, i)
+                let c = dec.c
+                if c < 128u32 && (is_ascii_alnum(c.to_u8()) || c == 95u32 || c == 46u32 || c == 45u32) {
+                    push_utf8_char(mut word, c)
+                    ok = true
+                }
+                i = i + dec.len
+            } else { i += 1u64 }
+            if !ok {
+                let w = trim_end_char(word.to_str() catch { _ => "" }, 46u8)
+                if w == name { return true }
+                word.clear()
+            }
+        }
+    } else if tag == "kernel" {
+        let t = said.text.trim()
+        let body = if t.starts_with("[") {
+            match split_once_str(t, "] ") { .Some((_, r)) => r, .None => t }
+        } else { t }
+        if split_once(body, 58u8) is .Some((prog, _)) {
+            for p in programs.items_view() {
+                if strip_prefix(prog, p) is .Some(rem) {
+                    if rem.is_empty() || rem.starts_with("-") || rem.starts_with("/") || rem.starts_with(".") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn syslog_started_at() -> Option<u64> needs { WebSys } {
+    let .Some(stat) = read_file_text("/proc/stat", 65536u64) else { return .None }
+    for line in split_by(stat, 10u8) {
+        if strip_prefix(line, "btime ") is .Some(v) {
+            let n = std.num.parse_u64(v.trim()) catch { _ => return .None }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+fn syslog_local_parts(secs: u64) -> Option<Vec<i32>> needs { WebSys } {
+    let out = [0i32; 6]
+    if WebSys.rw_localtime_parts(secs, mut out) < 0i32 { return .None }
+    .Some([out[0], out[1], out[2], out[3], out[4], out[5]])
+}
+
+fn syslog_local_ts(year: i32, mon: i32, day: i32, hour: i32, min: i32, sec: i32) -> Option<u64> needs { WebSys } {
+    if day < 1i32 || hour < 0i32 || hour >= 24i32 || min < 0i32 || min >= 60i32 || sec < 0i32 || sec > 60i32 {
+        return .None
+    }
+    let t = WebSys.rw_mktime_local(year, mon, day, hour, min, sec)
+    if t < 0i64 { .None } else { .Some(t.to_u64()) }
+}
+
+fn syslog_stamp_two(bs: [u8], at: u64) -> i32 {
+    let v = 0i32
+    for i in 0..2u64 {
+        let b = bs[at + i]
+        if b != 32u8 { v = v * 10i32 + (b - 48u8).to_i32() }
+    }
+    v
+}
+
+fn syslog_written_as(secs: u64) -> str needs { WebSys } {
+    let .Some(p) = syslog_local_parts(secs) else { return "" }
+    let mon = syslog_month_name(p[1])
+    let day = if p[2] < 10i32 { " ${p[2]}" } else { "${p[2]}" }
+    let hh = if p[3] < 10i32 { "0${p[3]}" } else { "${p[3]}" }
+    let mm = if p[4] < 10i32 { "0${p[4]}" } else { "${p[4]}" }
+    let ss = if p[5] < 10i32 { "0${p[5]}" } else { "${p[5]}" }
+    "$mon $day $hh:$mm:$ss"
+}
+
+fn syslog_stamp_time(line: [u8], after: u64) -> Option<u64> needs { WebSys } {
+    if !syslog_has_stamp(line) { return .None }
+    let .Some(mon) = syslog_month_idx(line[0..3]) else { return .None }
+    let day = syslog_stamp_two(line, 4u64)
+    let hour = syslog_stamp_two(line, 7u64)
+    let min = syslog_stamp_two(line, 10u64)
+    let sec = syslog_stamp_two(line, 13u64)
+    let latest = after + SYSLOG_SET_BACK
+    let .Some(lp) = syslog_local_parts(latest) else { return .None }
+    let yr = lp[0]
+    let k = 0i32
+    while k <= 8i32 {
+        if syslog_local_ts(yr - k, mon, day, hour, min, sec) is .Some(ts) {
+            if ts <= latest { return .Some(ts) }
+        }
+        k += 1i32
+    }
+    .None
+}
+
+struct SyslogPart {
+    fd: i32,
+    inode: u64,
+    left: u64,
+    written: u64,
+}
+
+fn syslog_open_parts() -> Result<Vec<SyslogPart>, str> needs { WebSys } {
+    let parts: Vec<SyslogPart> = []
+    let seen_ino: std.Set<u64> = std.Set.new()
+    for num in 0..(SYSLOG_OLDER + 1u64) {
+        let p = if num == 0u64 { SYSLOG_PATH } else { "$SYSLOG_PATH.${num - 1u64}" }
+        let fd = provide { std.mem.Arena } {
+            match cstr_of(p) {
+                .Some(cs) => WebSys.rw_open(cs, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0u32),
+                .None => -1i32,
+            }
+        }
+        if fd < 0i32 {
+            let e = WebSys.rw_errno()
+            if e == EACCES && num == 0u64 {
+                for pt in parts { let _ = WebSys.rw_close(pt.fd) }
+                return .Err("this account may not read the log of this system. Only its administrators may, which are the accounts in the group `wheel`.")
+            }
+            if e == ENOENT && num == 0u64 { continue }
+            break
+        }
+        let .Ok(st) = fstat_fd(fd) else { let _ = WebSys.rw_close(fd); break }
+        if !stat_is_file(st) { let _ = WebSys.rw_close(fd); break }
+        if std.Set.contains(seen_ino, st.ino) {
+            let _ = WebSys.rw_close(fd)
+            continue
+        }
+        let _ = std.Set.insert(mut seen_ino, st.ino)
+        parts.push(SyslogPart { fd, inode: st.ino, left: st.size, written: st.mtime })
+    }
+    if parts.is_empty() {
+        return .Err("there is no log at $SYSLOG_PATH on this system.")
+    }
+    .Ok(parts)
+}
+
+fn syslog_parse_ago(text: str) -> Option<u64> {
+    let rest = if strip_prefix(text, "-") is .Some(r) { r }
+        else if strip_suffix(text, "ago") is .Some(r) { r }
+        else { return .None }
+    rest = rest.trim()
+    let total = 0u64
+    while !rest.is_empty() {
+        let de = 0u64
+        while de < rest.len() && is_ascii_digit(rest.byte(de)) { de += 1u64 }
+        if de == 0u64 { return .None }
+        let num = std.num.parse_u64(rest[0..de].clone()) catch { _ => return .None }
+        let behind = rest[de..rest.len()].trim()
+        let ue = 0u64
+        while ue < behind.len() && is_ascii_alpha(behind.byte(ue)) { ue += 1u64 }
+        let u = behind[0..ue].clone()
+        let each: u64 = match u {
+            "s" | "sec" | "second" | "seconds" => 1u64,
+            "m" | "min" | "minute" | "minutes" => 60u64,
+            "h" | "hr" | "hour" | "hours" => 3600u64,
+            "d" | "day" | "days" => 86400u64,
+            "w" | "week" | "weeks" => 604800u64,
+            "M" | "month" | "months" => 2629800u64,
+            "y" | "year" | "years" => 31557600u64,
+            _ => return .None,
+        }
+        if num > U64_MAX / each { return .None }
+        total += num * each
+        rest = behind[ue..behind.len()].trim()
+    }
+    if total > 0u64 { .Some(total) } else { .None }
+}
+
+fn syslog_parse_day_hour(text: str) -> Option<u64> needs { WebSys } {
+    if split_once(text, 84u8) is .Some((_, clk)) {
+        if clk.contains("Z") || clk.contains("+") || clk.contains("-") {
+            return tools_rfc3339(text)
+        }
+    }
+    let (day_s, clk_s): (str, str) = match split_once(text, 32u8) {
+        .Some((d, c)) => (d, c.trim()),
+        .None => match split_once(text, 84u8) {
+            .Some((d, c)) => (d, c.trim()),
+            .None => if text.contains(":") { ("", text.clone()) } else { (text.clone(), "00:00") },
+        },
+    }
+    let yr = 0i32; let mon = 0i32; let mday = 0i32
+    if day_s.is_empty() {
+        let .Some(tp) = syslog_local_parts(run_unix_secs()) else { return .None }
+        yr = tp[0]; mon = tp[1]; mday = tp[2]
+    } else {
+        let ps = split_by(day_s, 45u8)
+        if ps.len() != 3u64 { return .None }
+        if !is_ascii_digits(ps[0]) || !is_ascii_digits(ps[1]) || !is_ascii_digits(ps[2]) { return .None }
+        yr = (std.num.parse_u64(ps[0]) catch { _ => return .None }).to_i32()
+        mon = (std.num.parse_u64(ps[1]) catch { _ => return .None }).to_i32() - 1i32
+        mday = (std.num.parse_u64(ps[2]) catch { _ => return .None }).to_i32()
+        if yr < 1970i32 || yr >= 3000i32 { return .None }
+    }
+    let clk_no_frac = match split_once(clk_s, 46u8) { .Some((a, _)) => a, .None => clk_s }
+    let cps = split_by(clk_no_frac, 58u8)
+    if cps.len() == 2u64 {
+        if !is_ascii_digits(cps[0]) || !is_ascii_digits(cps[1]) { return .None }
+        let h = (std.num.parse_u64(cps[0]) catch { _ => return .None }).to_i32()
+        let m = (std.num.parse_u64(cps[1]) catch { _ => return .None }).to_i32()
+        syslog_local_ts(yr, mon, mday, h, m, 0i32)
+    } else if cps.len() == 3u64 {
+        if !is_ascii_digits(cps[0]) || !is_ascii_digits(cps[1]) || !is_ascii_digits(cps[2]) { return .None }
+        let h = (std.num.parse_u64(cps[0]) catch { _ => return .None }).to_i32()
+        let m = (std.num.parse_u64(cps[1]) catch { _ => return .None }).to_i32()
+        let s = (std.num.parse_u64(cps[2]) catch { _ => return .None }).to_i32()
+        syslog_local_ts(yr, mon, mday, h, m, s)
+    } else { .None }
+}
+
+fn syslog_moment(text: str) -> Result<u64, Failure> needs { WebSys } {
+    let t = text.trim()
+    let now = run_unix_secs()
+    let found: Option<u64> = match t {
+        "boot" => syslog_started_at(),
+        "now" => .Some(now),
+        "today" => match syslog_local_parts(now) {
+            .Some(p) => syslog_local_ts(p[0], p[1], p[2], 0i32, 0i32, 0i32),
+            .None => .None,
+        },
+        "yesterday" => match syslog_local_parts(now) {
+            .Some(p) => match syslog_local_ts(p[0], p[1], p[2], 12i32, 0i32, 0i32) {
+                .Some(noon) => if noon >= 86400u64 {
+                    match syslog_local_parts(noon - 86400u64) {
+                        .Some(d) => syslog_local_ts(d[0], d[1], d[2], 0i32, 0i32, 0i32),
+                        .None => .None,
+                    }
+                } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        },
+        _ => if strip_prefix(t, "@") is .Some(sec_s) {
+            let p0 = match split_once(sec_s, 46u8) { .Some((a, _)) => a, .None => sec_s }
+            let v = std.num.parse_u64(p0) catch { _ => return .Err(failure_new(.BadRequest, "`${chars_take(t, 64u64)}` is no time that the log of this system can be read from.")) }
+            .Some(v)
+        } else {
+            match syslog_parse_ago(t) {
+                .Some(secs) => .Some(if now > secs { now - secs } else { 0u64 }),
+                .None => syslog_parse_day_hour(t),
+            }
+        },
+    }
+    match found {
+        .Some(ts) => .Ok(ts),
+        .None => .Err(failure_new(.BadRequest, "`${chars_take(t, 64u64)}` is no time that the log of this system can be read from. Give `boot` for this start of the computer, `-1h`, `yesterday`, `2026-12-15` or `2026-12-15 10:00`. An earlier start of the computer has no word of its own here: give its time.")),
+    }
+}
+
+pub enum SyslogResult {
+    Found(SyslogFound),
+    Unavailable(str),
+    Failed(Failure),
+}
+
+pub fn syslog_read(deadline_ms: u64, query: LogQuery) -> SyslogResult needs { WebSys, std.sys.Fs } {
+    let since: Option<u64> = match query.since {
+        .Some(s) => match syslog_moment(s) {
+            .Ok(ts) => .Some(ts),
+            .Err(f) => return .Failed(f),
+        },
+        .None => .None,
+    }
+    let sender_name = ""
+    let sender_progs: std.Set<str> = std.Set.new()
+    let has_sender = false
+    if query.unit is .Some(u) {
+        has_sender = true
+        sender_name = strip_suffix(u, ".service") ?? u
+        sender_progs = openrc_programs(sender_name)
+        if sender_name == "recab-started" { let _ = std.Set.insert(mut sender_progs, "recab") }
+        let _ = std.Set.insert(mut sender_progs, sender_name.clone())
+    }
+    let has_text = false
+    let wanted = ""
+    let wanted_small = false
+    if query.text is .Some(tx) {
+        has_text = true
+        wanted = tx
+        wanted_small = tx == ascii_lower(tx)
+    }
+    let parts = match syslog_open_parts() {
+        .Ok(ps) => ps,
+        .Err(why) => return .Unavailable(why),
+    }
+    let part_fds: Vec<i32> = []
+    for pt in parts { part_fds.push(pt.fd) }
+    defer {
+        let pi = 0u64
+        while pi < part_fds.len() {
+            let _ = WebSys.rw_close(part_fds[pi])
+            pi += 1u64
+        }
+    }
+
+    let gone_msg = "The log has no line at that cursor any more. Read it without a cursor."
+    let parse_cursor = fn_cursor_parse_dummy()
+    let _ = parse_cursor
+
+    let has_until = false
+    let until_ino = 0u64
+    let until_off = 0u64
+    if query.after is .Some(cur) {
+        let .Some((ino, off, at_s)) = syslog_find_cursor(parts, cur) else {
+            return .Failed(failure_new(.Failed, gone_msg))
+        }
+        has_until = true; until_ino = ino; until_off = off
+        let _ = at_s
+    }
+    let start_idx = 0u64
+    let clock_after = parts[0].written
+    let now_s = run_unix_secs()
+    if now_s < clock_after { clock_after = now_s }
+    if query.before is .Some(cur) {
+        let .Some((ino, off, at_s)) = syslog_find_cursor(parts, cur) else {
+            return .Failed(failure_new(.Failed, gone_msg))
+        }
+        while start_idx < parts.len() && parts[start_idx].inode != ino { start_idx += 1u64 }
+        if start_idx < parts.len() { parts[start_idx].left = off }
+        clock_after = at_s
+    }
+
+    let begun = WebSys.rw_now_boottime_ms()
+    let rev_lines: Vec<LogLine> = []
+    let only_since: Option<u64> = .None
+    let read_buf: Vec<u8> = []
+    let unfinished = true
+    let cur_idx = start_idx
+    let looked = 0u64
+
+    while cur_idx < parts.len() {
+        let part = parts[cur_idx]
+        let view = read_buf.view_of()
+        let nl: i64 = -1i64
+        let ri = view.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            if view[ri] == 10u8 { nl = ri.to_i64(); break }
+        }
+        if nl < 0i64 && part.left > 0u64 {
+            let sz = if part.left < SYSLOG_PIECE { part.left } else { SYSLOG_PIECE }
+            let from = part.left - sz
+            let piece = std.Vec.filled(sz, 0u8)
+            let got = WebSys.rw_pread(part.fd, mut piece, sz, from)
+            if got != sz.to_i64() {
+                cur_idx += 1u64; read_buf = []; unfinished = true
+                if cur_idx < parts.len() && parts[cur_idx].written < clock_after {
+                    clock_after = parts[cur_idx].written
+                }
+                continue
+            }
+            parts[cur_idx].left = from
+            let nb = std.bytes.Bytes.with_capacity(sz + view.len())
+            nb.push_bytes(piece.view_of())
+            nb.push_bytes(view)
+            let full_v = nb.view_of()
+            let cap_len = if full_v.len() > SYSLOG_LONGEST + sz { SYSLOG_LONGEST + sz } else { full_v.len() }
+            let trimmed = std.bytes.Bytes.with_capacity(cap_len)
+            trimmed.push_bytes(full_v[0..cap_len])
+            read_buf = std.bytes.Bytes.into_vec(move trimmed)
+            continue
+        }
+        let from_in_buf: u64 = if nl < 0i64 { 0u64 } else { nl.to_u64() + 1u64 }
+        let line_off = part.left + from_in_buf
+        let line_bytes = view[from_in_buf..view.len()]
+        let is_line = !unfinished && !line_bytes.is_empty()
+        unfinished = false
+        let line_at = if is_line {
+            match syslog_stamp_time(line_bytes, clock_after) {
+                .Some(ts) => { clock_after = ts; ts },
+                .None => clock_after,
+            }
+        } else { 0u64 }
+        let line_copy_b = std.bytes.Bytes.with_capacity(line_bytes.len())
+        line_copy_b.push_bytes(line_bytes)
+        if nl >= 0i64 {
+            let keep_b = std.bytes.Bytes.with_capacity(nl.to_u64())
+            keep_b.push_bytes(view[0..nl.to_u64()])
+            read_buf = std.bytes.Bytes.into_vec(move keep_b)
+        } else {
+            cur_idx += 1u64; read_buf = []; unfinished = true
+            if cur_idx < parts.len() && parts[cur_idx].written < clock_after {
+                clock_after = parts[cur_idx].written
+            }
+        }
+        if !is_line { continue }
+        if has_until && part.inode == until_ino && line_off == until_off { break }
+        looked += 1u64
+        if looked % 1024u64 == 0u64 {
+            let now_ms = WebSys.rw_now_boottime_ms()
+            if now_ms - begun > SYSLOG_PATIENCE_MS || now_ms >= deadline_ms {
+                only_since = .Some(line_at)
+                break
+            }
+        }
+        if since is .Some(s) {
+            if line_at + SYSLOG_TWICE < s { break }
+            if line_at < s { continue }
+        }
+        let said = syslog_parse_said(line_copy_b.view_of())
+        if query.priority is .Some(mp) {
+            if said.priority.to_u16() > mp { continue }
+        }
+        if has_sender && !syslog_sender_matches(sender_name, sender_progs, said) { continue }
+        if has_text {
+            let holds = if wanted_small { ascii_lower(said.text).contains(wanted) } else { said.text.contains(wanted) }
+            if !holds { continue }
+        }
+        rev_lines.push(LogLine {
+            cursor: "${hex_u64(part.inode)}-${hex_u64(line_off)}-${hex_u64(line_at)}",
+            at: line_at,
+            priority: said.priority,
+            unit: said.tag,
+            text: sys_shortened(said.text),
+        })
+        if !has_until && rev_lines.len() >= SYSLOG_PAGE { break }
+        if has_until && rev_lines.len() > SYSLOG_PAGE * 2u64 {
+            // Keep only newest SYSLOG_PAGE entries (those closest to cursor)
+            let trimmed: Vec<LogLine> = []
+            for k in (rev_lines.len() - SYSLOG_PAGE)..rev_lines.len() {
+                trimmed.push(rev_lines[k].clone())
+            }
+            rev_lines = move trimmed
+        }
+    }
+    // Reverse to oldest-first, capped at SYSLOG_PAGE
+    let out: Vec<LogLine> = []
+    let take_n = if rev_lines.len() > SYSLOG_PAGE { SYSLOG_PAGE } else { rev_lines.len() }
+    let idx = take_n
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push(rev_lines[idx].clone())
+    }
+    .Found(SyslogFound { lines: out, only_since })
+}
+
+fn fn_cursor_parse_dummy() -> u8 { 0u8 }
+
+fn syslog_find_cursor(parts: Vec<SyslogPart>, cur: str) -> Option<(u64, u64, u64)> needs { WebSys } {
+    let ps = split_by(cur, 45u8)
+    if ps.len() != 3u64 { return .None }
+    let .Some(ino) = parse_hex_u64(ps[0]) else { return .None }
+    let .Some(off) = parse_hex_u64(ps[1]) else { return .None }
+    let .Some(at_s) = parse_hex_u64(ps[2]) else { return .None }
+    for pt in parts {
+        if pt.inode == ino {
+            let buf = [0u8; 17]
+            if off > 0u64 {
+                if WebSys.rw_pread(pt.fd, mut buf, 17u64, off - 1u64) != 17i64 { return .None }
+            } else {
+                buf[0] = 10u8
+                let tail = [0u8; 16]
+                if WebSys.rw_pread(pt.fd, mut tail, 16u64, 0u64) != 16i64 { return .None }
+                for k in 0..16u64 { buf[1u64 + k] = tail[k] }
+            }
+            if buf[0] != 10u8 { return .None }
+            if syslog_has_stamp(buf[1..17]) {
+                let want = syslog_written_as(at_s)
+                let got = from_utf8_lossy_slice(buf[1..16])
+                if got != want { return .None }
+            }
+            return .Some((ino, off, at_s))
+        }
+    }
+    .None
+}

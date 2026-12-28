@@ -1,0 +1,1041 @@
+/// Server pages: Overview, Services, Logs, Disks, Network, Firewall, Terminal
+/// (ported from tools/recweb/src/ui/server_pages.rs).
+namespace web
+
+fn is_not_filled_fs(ty: str) -> bool {
+    match ty {
+        "tmpfs" | "devtmpfs" | "ramfs" | "overlay" | "squashfs" | "erofs" | "iso9660" | "udf"
+        | "cramfs" | "efivarfs" | "proc" | "sysfs" | "cgroup2" | "devpts" | "securityfs" | "debugfs"
+        | "tracefs" | "configfs" | "fusectl" | "bpf" | "pstore" | "mqueue" | "hugetlbfs" | "autofs"
+        | "binfmt_misc" | "nsfs" => true,
+        _ => false,
+    }
+}
+
+fn used_part(mount: JVal) -> f64 {
+    let used = match jval_get(mount, "used") { .Some(v) => jval_as_f64(v) ?? 0.0, .None => 0.0 }
+    let free = match jval_get(mount, "free") { .Some(v) => jval_as_f64(v) ?? 0.0, .None => 0.0 }
+    let whole = used + free
+    if whole <= 0.0 { 0.0 }
+    else {
+        let p = used / whole
+        if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+    }
+}
+
+fn used_percent(mount: JVal) -> u32 {
+    let v = used_part(mount) * 100.0
+    let i = v.to_i64()
+    if i.to_f64() < v { (i + 1i64).to_u32() } else { i.to_u32() }
+}
+
+fn is_filled(mount: JVal) -> bool {
+    let size = jval_get_u64(mount, "size") ?? 0u64
+    let ty = jval_get_str(mount, "type") ?? ""
+    size > 0u64 && !is_not_filled_fs(ty)
+}
+
+fn mount_name(mount: JVal, has_roots: bool, booted: str, other: str, other_mount: str) -> str {
+    let target = jval_get_str(mount, "target") ?? ""
+    if target == "/" {
+        if has_roots { "Root $booted" } else { "The running system" }
+    } else if has_roots && !other_mount.is_empty() && target == other_mount {
+        "Root $other"
+    } else if has_roots && target == "/boot" {
+        "Boot files"
+    } else if has_roots && target == "/boot/efi" {
+        "Boot files (/boot/efi)"
+    } else {
+        target
+    }
+}
+
+fn path_basename(path: str) -> str {
+    match rsplit_once(path, 47u8) { .Some((_, r)) => r, .None => path.clone() }
+}
+
+fn roots_of_val(recab: Option<JVal>) -> (bool, str, str, str) {
+    let .Some(s) = recab else { return (false, "", "", "") }
+    let booted = jval_get_str(s, "booted") ?? ""
+    let other = jval_get_str(s, "other") ?? ""
+    if booted.is_empty() || other.is_empty() { return (false, "", "", "") }
+    (true, booted, other, jval_get_str(s, "other_mount") ?? "")
+}
+
+fn render_needs_panel(title: str, rows: Vec<(str, str, str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("<section class=\"panel rows\">")
+    if !title.is_empty() { out.push_str("<h2>${html_esc(title)}</h2>") }
+    for r in rows {
+        out.push_str("<div class=\"r need\"><div><strong>${html_esc(r.0)}</strong><small>${html_esc(r.1)}</small></div><span class=\"end\"><a class=\"b\" href=\"${html_esc(r.3)}\">${html_esc(r.2)}</a></span></div>")
+    }
+    out.push_str("</section>")
+    out.to_str() catch { _ => "" }
+}
+
+fn bar_line(name: str, amount: str, value: f64, warn: bool) -> str {
+    "<div style=\"display:flex;flex-direction:column;gap:5px;width:100%\"><div class=\"row\"><span>${html_esc(name)}</span><span class=\"sp\"></span><span class=\"dim\">${html_esc(amount)}</span></div>${html_bar(value, warn)}</div>"
+}
+
+fn network_address(network: Option<JVal>) -> str {
+    let .Some(n) = network else { return "" }
+    let .Some(links) = jval_ptr_arr(n, "/links") else { return "" }
+    for l in links {
+        if jval_get_str(l, "name") == .Some("lo") { continue }
+        for addr in words_list_of(jval_get(l, "addresses")) {
+            if addr.contains(".") {
+                return match split_once(addr, 47u8) { .Some((a, _)) => a.clone(), .None => addr.clone() }
+            }
+        }
+    }
+    for l in links {
+        if jval_get_str(l, "name") == .Some("lo") { continue }
+        let addrs = words_list_of(jval_get(l, "addresses"))
+        if !addrs.is_empty() {
+            return match split_once(addrs[0], 47u8) { .Some((a, _)) => a, .None => addrs[0].clone() }
+        }
+    }
+    ""
+}
+
+fn fmt_load_2(val: f64) -> str {
+    let neg = val < 0.0
+    let a = if neg { -val } else { val }
+    let scaled = (a * 100.0 + 0.5).to_i64()
+    let w = scaled / 100i64
+    let f = scaled % 100i64
+    let fs = if f < 10i64 { "0$f" } else { "$f" }
+    if neg { "-$w.$fs" } else { "$w.$fs" }
+}
+
+// ------------------------------------------------------------ /overview
+
+pub fn overview_render(
+    about: JVal,
+    who: Option<JVal>,
+    disks: Option<JVal>,
+    network: Option<JVal>,
+    release_known: Option<JVal>,
+    recab_raw: Option<JVal>,
+    mine_upd: Option<JVal>,
+    everyone_upd: Option<JVal>,
+    listed: Option<JVal>,
+) -> (str, str, str) needs { WebSys } {
+    let roots_count = jval_get_u64(about, "roots") ?? 1u64
+    let recab: Option<JVal> = if roots_count == 2u64 {
+        match read_recab_status(recab_raw) { .Ok(s) => .Some(s), .Err(_) => .None }
+    } else { .None }
+    let (has_roots, rb, ro, rom) = roots_of_val(recab)
+    let host = jval_get_str(about, "host") ?? "This server"
+    let os_n = jval_ptr_str(about, "/os/name") ?? ""
+    let os_v = jval_ptr_str(about, "/os/version") ?? ""
+    let os_part = if !os_n.is_empty() && !os_v.is_empty() { "$os_n $os_v" } else if !os_n.is_empty() { os_n } else { os_v }
+    let kernel = jval_get_str(about, "kernel") ?? ""
+    let clauses: Vec<str> = []
+    if !os_part.is_empty() { clauses.push(os_part) }
+    if !kernel.is_empty() { clauses.push("Linux $kernel") }
+    let uptime = jval_get_u64(about, "uptime_secs") ?? 0u64
+    let detail = "${std.text.join(clauses, " on ")}. Running for ${html_duration(uptime)}."
+    let restart_btn = "<button class=\"b\" type=\"button\" hx-get=\"/overview/restart-ask\" hx-target=\"#slot\">Restart…</button>"
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("<div class=\"stack\">${html_head_text(host, detail, [restart_btn])}")
+
+    let needs: Vec<(str, str, str, str)> = []
+    let (rstate, installed) = rel_release_state(release_known)
+    let rtarget = if roots_count == 2u64 { "/roots" } else { "/updater" }
+    if !rstate.interrupted_version.is_empty() {
+        needs.push(("An earlier update did not finish", "Release ${rstate.interrupted_version} was being installed when it stopped. Until it is finished, some files of this system are new and some are old.", "See the release", rtarget.clone()))
+    }
+    if rstate.kind == "failed" {
+        needs.push(("The check for updates did not work", rstate.error.clone(), "See the release", rtarget.clone()))
+    }
+    if rstate.kind == "available" && !rstate.version.is_empty() {
+        let running = match installed { .Some(i) => i.version.clone(), .None => rstate.installed_version.clone() }
+        let text = if roots_count == 2u64 {
+            if has_roots { "It goes into $ro. $rb, which you are using, is not changed." }
+            else { "It goes into the other root. The one you are using is not changed." }
+        } else if !running.is_empty() { "This system runs $running." }
+        else { "It is installed into this system's one root." }
+        if !rstate.unfinished.is_empty() {
+            needs.push(("Release ${rstate.version} is partly installed", "The system itself is updated. ${rel_unfinished_words(rstate.unfinished)}", "See the release", rtarget.clone()))
+        } else {
+            needs.push(("Release ${rstate.version} is available", text, "See the release", rtarget.clone()))
+        }
+    }
+    if !rstate.stale.is_empty() && (rstate.kind == "available" || rstate.kind == "up-to-date") {
+        needs.push(("The update channel may be out of date", rstate.stale.clone(), "See the release", rtarget.clone()))
+    }
+    if recab is .Some(s) {
+        let b = jval_get_str(s, "booted") ?? "A"
+        let o = jval_get_str(s, "other") ?? "B"
+        let startup = jval_get_str(s, "startup") ?? ""
+        if startup == "held_back" {
+            let failed: Vec<str> = []
+            for u in words_list_of(jval_get(s, "new_failures")) { failed.push(rel_service_name(u)) }
+            let fx = if failed.is_empty() { "" } else { "${html_list_words(failed)} did not start. " }
+            needs.push(("$b is running, but not everything started", "${fx}The next start goes back to $o, unless you keep $b.", "See A and B", "/roots"))
+        } else if rel_not_default(s) && startup != "starting" && startup != "restarting" {
+            let def = jval_get_str(s, "boot_default") ?? o
+            needs.push(("The next start does not use $b", "It goes back to $def, unless you keep $b.", "See A and B", "/roots"))
+        } else if rel_copy_unfinished(s) || jval_get_bool(s, "other_bootable") == .Some(false) {
+            needs.push(("$o is not finished", "$o cannot be started. Copy $b to $o to finish it.", "See A and B", "/roots"))
+        } else if jval_ptr_str(s, "/settings_set_aside/fstab") is .Some(fs) {
+            if !fs.is_empty() && jval_ptr_bool(s, "/settings_set_aside/this_boot") == .Some(true) {
+                let om = jval_get_str(s, "other_mount") ?? "/run/recab/other"
+                needs.push(("Your change to /etc/fstab was set aside", "Mounts belong to A and B each. Put the line into $om/etc/fstab and restart into $o.", "See A and B", "/roots"))
+            }
+        } else if jval_get_str(s, "settings") == .Some("locked") || jval_get_str(s, "settings") == .Some("temporary") {
+            let locked = jval_get_str(s, "settings") == .Some("locked")
+            let reason = rel_without_commands(jval_get_str(s, "settings_reason") ?? "")
+            needs.push((
+                if locked { "The settings are locked at this start" } else { "Changes to settings are lost at the next start" },
+                if reason.is_empty() { "This start uses the settings the system ships." } else { reason },
+                "See A and B",
+                "/roots",
+            ))
+        } else if jval_get_bool(s, "other_healthy") == .Some(false) {
+            let ps = rel_each_without_commands(jval_get(s, "other_problems"))
+            let p = if ps.is_empty() { "Its checks found a problem." } else { ps[0].clone() }
+            needs.push(("$o should not be started", p, "See A and B", "/roots"))
+        } else if jval_get_str(s, "relation") == .Some("unknown") {
+            needs.push(("recab cannot tell how A and B compare", "See A and B for what it knows and what you can do.", "See A and B", "/roots"))
+        } else {
+            let its = rel_changes_of(s, o)
+            let mine_c = rel_changes_of(s, b)
+            if !its.is_empty() && !mine_c.is_empty() {
+                let txt = if rel_holds_release(its) {
+                    "$o holds another release, waiting to be started. Copying $b to $o removes that release."
+                } else {
+                    "Copying $b to $o can keep what only $o has."
+                }
+                needs.push(("A and B each have changes the other does not", txt, "See A and B", "/roots"))
+            } else if !its.is_empty() {
+                needs.push(("$o has ${rel_changes_words(its.len())} to try", "Restart to use $o. ${rel_goes_back_by_itself(o, b)}", "See A and B", "/roots"))
+            }
+        }
+    }
+    let upd_count = 0u64
+    if mine_upd is .Some(m) {
+        if jval_ptr_arr(m, "/updates") is .Some(a) { upd_count += a.len() }
+    }
+    if everyone_upd is .Some(e) {
+        if jval_ptr_arr(e, "/updates") is .Some(a) { upd_count += a.len() }
+    }
+    if upd_count > 0u64 {
+        needs.push(("${html_counted(upd_count, "program", "programs")} can be updated now", "The recipes name a newer version.", "Show what is installed", "/installed"))
+    }
+    for unit in words_list_of(jval_get(about, "failed")) {
+        needs.push(("$unit failed", "The service is not running. Its log says what stopped it.", "Open its log", "/logs?unit=${url_encode(unit)}"))
+    }
+    if disks is .Some(d) {
+        if jval_ptr_arr(d, "/mounts") is .Some(mounts) {
+            for m in mounts {
+                if is_filled(m) && used_part(m) >= 0.9 {
+                    let free = jval_get_u64(m, "free") ?? 0u64
+                    let size = jval_get_u64(m, "size") ?? 0u64
+                    needs.push(("${mount_name(m, has_roots, rb, ro, rom)} is ${used_percent(m)}% full", "${html_bytes(free)} left of ${html_bytes(size)}.", "See the disks", "/disks"))
+                }
+            }
+        }
+    }
+    if !needs.is_empty() { out.push_str(render_needs_panel("", needs)) }
+
+    let use_html = std.bytes.Bytes.with_capacity(256u64)
+    let mem_total = jval_ptr_u64(about, "/memory/total") ?? 0u64
+    if mem_total > 0u64 {
+        let avail = jval_ptr_u64(about, "/memory/available") ?? 0u64
+        let used = if mem_total > avail { mem_total - avail } else { 0u64 }
+        use_html.push_str(bar_line("Memory", "${html_bytes(used)} of ${html_bytes(mem_total)}", used.to_f64() / mem_total.to_f64(), false))
+    }
+    if disks is .Some(d) {
+        if jval_ptr_arr(d, "/mounts") is .Some(mounts) {
+            let best_other: Option<JVal> = .None
+            let best_p = -1.0
+            for m in mounts {
+                if jval_get_str(m, "target") == .Some("/") && jval_get(m, "used").is_some() {
+                    let p = used_part(m)
+                    use_html.push_str(bar_line(
+                        mount_name(m, has_roots, rb, ro, rom),
+                        "${html_bytes(jval_get_u64(m, "used") ?? 0u64)} of ${html_bytes(jval_get_u64(m, "size") ?? 0u64)}",
+                        p, p >= 0.9,
+                    ))
+                } else if is_filled(m) && jval_get(m, "used").is_some() {
+                    let p = used_part(m)
+                    if p > best_p { best_p = p; best_other = .Some(m.clone()) }
+                }
+            }
+            if best_other is .Some(fm) {
+                let p = used_part(fm)
+                use_html.push_str(bar_line(
+                    mount_name(fm, has_roots, rb, ro, rom),
+                    "${html_bytes(jval_get_u64(fm, "used") ?? 0u64)} of ${html_bytes(jval_get_u64(fm, "size") ?? 0u64)}",
+                    p, p >= 0.9,
+                ))
+            }
+        }
+    }
+    let addr = network_address(network)
+    let load_str = match jval_ptr_arr(about, "/load") {
+        .Some(arr) => {
+            let ls: Vec<str> = []
+            for v in arr {
+                if jval_as_f64(v) is .Some(f) { ls.push(fmt_load_2(f)) }
+            }
+            if ls.is_empty() { "—" } else { std.text.join(ls, ", ") }
+        },
+        .None => "—",
+    }
+    let signed_in = match who {
+        .Some(w) => match jval_ptr_arr(w, "/others") {
+            .Some(arr) if arr.is_empty() => "No one",
+            .Some(arr) => {
+                let items: Vec<str> = []
+                for o in arr {
+                    let u = jval_get_str(o, "user") ?? ""
+                    let f = jval_get_str(o, "from") ?? ""
+                    items.push(if f.is_empty() { u } else { "$u, from $f" })
+                }
+                html_list_words(items)
+            },
+            .None => "Could not be told",
+        },
+        .None => "Could not be told",
+    }
+    let cpus_s = match jval_get_u64(about, "cpus") { .Some(c) => "$c cores", .None => "—" }
+    let mem_s = if mem_total > 0u64 { html_bytes(mem_total) } else { "—" }
+    let swap_t = jval_ptr_u64(about, "/swap/total") ?? 0u64
+    let swap_s = if swap_t > 0u64 { html_bytes(swap_t) } else { "None" }
+    let frows: Vec<(str, str)> = [
+        ("Processor", html_esc(cpus_s)),
+        ("Memory", html_esc(mem_s)),
+        ("Swap", html_esc(swap_s)),
+    ]
+    if !addr.is_empty() { frows.push(("Address", html_esc(addr))) }
+    frows.push(("Load", html_esc(load_str)))
+    frows.push(("Signed in", html_esc(signed_in)))
+    out.push_str("<div class=\"two\">${html_panel("In use now", "plain", use_html.to_str() catch { _ => "" })}${html_panel("This server", "plain", html_facts(frows))}</div>")
+
+    let past: Vec<(str, str, str, str)> = []
+    if listed is .Some(lv) {
+        if jval_as_arr(lv) is .Some(arr) {
+            for r in arr {
+                if jval_get_bool(r, "running") == .Some(true) { continue }
+                let id = jval_get_str(r, "id") ?? ""
+                let title = html_unqualified(jval_get_str(r, "title") ?? (jval_get_str(r, "op") ?? id))
+                let has_end = match jval_get(r, "end") { .Some(e) => jval_is_obj(e), .None => false }
+                let outcome = if !has_end { "Cut off" } else {
+                    let code = jval_ptr_i64(r, "/end/code")
+                    let sig = jval_ptr_i64(r, "/end/signal")
+                    if code.is_none() && sig.is_none() { "Cut off" }
+                    else if code == .Some(0i64) { "Finished" }
+                    else if code == .Some(143i64) || code == .Some(23i64) || sig == .Some(15i64) || jval_ptr_bool(r, "/end/answer/stopped") == .Some(true) { "Stopped" }
+                    else { "Did not work" }
+                }
+                let ts = if has_end { jval_ptr_u64(r, "/end/ended") ?? (jval_get_u64(r, "started") ?? 0u64) }
+                    else { jval_get_u64(r, "started") ?? 0u64 }
+                let wl = if has_end { "Ended" } else { "Started" }
+                past.push((title, "$outcome. $wl ${html_when(ts)}.", "Open", "/run/$id"))
+                if past.len() >= 3u64 { break }
+            }
+        }
+    }
+    if !past.is_empty() { out.push_str(render_needs_panel("Last changes", past)) }
+    out.push_str("</div>")
+    (out.to_str() catch { _ => "" }, host, "Read at ${html_clock_hm(WebSys.rw_now_unix_secs())}")
+}
+
+pub fn overview_restart_ask_render(admin_on: bool, about: Option<JVal>, recab_raw: Option<JVal>, who: Option<JVal>, listed: Option<JVal>) -> str {
+    let single = match about { .Some(a) => jval_get_u64(a, "roots") != .Some(2u64), .None => true }
+    let recab: Option<JVal> = if single { .None } else {
+        match read_recab_status(recab_raw) { .Ok(s) => .Some(s), .Err(_) => .None }
+    }
+    let go = form_button("/system/restart", "Restart now", true, false, [], "#slot")
+    let cancel = "<a class=\"b\" href=\"/overview\">Cancel</a>"
+    rel_ask_restart_page(admin_on, recab, who, listed, single, [], "Restart now?", "reboot", go, cancel)
+}
+
+// ------------------------------------------------------------ /services
+
+pub fn services_port_asked(req: HttpRequest) -> Option<u16> {
+    let .Some(host) = req_host(req) else { return .None }
+    let port_s = if host.starts_with("[") {
+        match str_find_substr(host, "]:") {
+            .Some(i) => str_slice(host, i + 2u64, host.len()),
+            .None => return .None,
+        }
+    } else {
+        match rsplit_once(host, 58u8) { .Some((_, p)) => p, .None => return .None }
+    }
+    let v = std.num.parse_u64(port_s) catch { _ => return .None }
+    if v > 65535u64 { .None } else { .Some(v.to_u16()) }
+}
+
+pub fn render_services(answer: JVal, q: str, state: str) -> str {
+    if jval_get_bool(answer, "available") == .Some(false) {
+        let why = jval_get_str(answer, "why") ?? "The services of this system could not be read."
+        return "<div class=\"stack\">${html_head_text("Services", "", [])}${html_panel("Services are not available", "plain", html_say(why, ""))}</div>"
+    }
+    let svcs = jval_ptr_arr(answer, "/services") ?? []
+    let running = 0u64
+    let failed = 0u64
+    for s in svcs {
+        let a = jval_get_str(s, "active") ?? ""
+        if a == "active" { running += 1u64 }
+        else if a == "failed" { failed += 1u64 }
+    }
+    let summary = if failed > 0u64 { "$running running, $failed failed." } else { "$running running." }
+    let state_opts = ""
+    let pairs: Vec<(str, str)> = [("all", "All states"), ("running", "Running"), ("failed", "Failed"), ("stopped", "Stopped")]
+    for p in pairs {
+        let sel = if state == p.0 { " selected" } else { "" }
+        state_opts = "$state_opts<option value=\"${p.0}\"$sel>${p.1}</option>"
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<div class=\"stack\">${html_head_text("Services", summary, [])}<form id=\"services-filter\" class=\"row\" hx-get=\"/services/rows\" hx-target=\"#services-rows\" hx-swap=\"outerHTML\" hx-trigger=\"input changed delay:200ms, change, submit\"><input class=\"f\" type=\"search\" name=\"q\" value=\"${html_esc(q)}\" aria-label=\"Filter services\" placeholder=\"Filter by name or by what it does\" style=\"flex:1 1 300px\"><select class=\"f grow\" name=\"state\" aria-label=\"State\">$state_opts</select></form>")
+    for s in svcs {
+        if jval_get_str(s, "active") != .Some("failed") { continue }
+        let unit = jval_get_str(s, "unit") ?? ""
+        let desc = jval_get_str(s, "description") ?? "The service is not running."
+        let active = jval_get_str(s, "active") ?? ""
+        let sub = jval_get_str(s, "sub") ?? ""
+        let enabled = jval_get_str(s, "enabled") ?? ""
+        let copy = "$unit failed\n$desc\nstate: $active/$sub\nenabled: $enabled\nNo end status was read: services.list names the state, not the exit code."
+        let log_url = "/logs?unit=${url_encode(unit)}"
+        let body = "<div class=\"row\"><div style=\"flex:1 1 320px\"><h2>${html_esc(unit)} failed</h2><p>${html_esc(desc)}</p><p class=\"dim\">State ${html_esc(active)}/${html_esc(sub)}.</p></div><a class=\"b\" href=\"${html_esc(log_url)}\">Open its log</a>${form_button_inc("/services/do", "Start", false, false, [("action", "start"), ("unit", unit)], "#slot", "#services-filter")}${html_copy_for_agent(copy)}</div>"
+        out.push_str(html_panel("", "wrong", body))
+    }
+    out.push_str(render_services_rows(answer, q, state))
+    out.push_str("</div>")
+    out.to_str() catch { _ => "" }
+}
+
+pub fn render_services_rows(answer: JVal, q: str, state: str) -> str {
+    let svcs = jval_ptr_arr(answer, "/services") ?? []
+    let wanted = ascii_lower_str(q.trim())
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<section id=\"services-rows\" class=\"panel rows\">")
+    let count = 0u64
+    for s in svcs {
+        let active = jval_get_str(s, "active") ?? ""
+        if active == "failed" { continue }
+        let cat = if active == "active" { "running" } else { "stopped" }
+        if state != "all" && cat != state { continue }
+        let unit = jval_get_str(s, "unit") ?? ""
+        let desc = jval_get_str(s, "description") ?? ""
+        if !wanted.is_empty() && !ascii_lower_str(unit).contains(wanted) && !ascii_lower_str(desc).contains(wanted) {
+            continue
+        }
+        count += 1u64
+        let short = match strip_suffix(unit, ".service") { .Some(x) => x, .None => unit }
+        let sub = jval_get_str(s, "sub") ?? ""
+        let enabled = jval_get_str(s, "enabled") ?? ""
+        let carries = jval_get_bool(s, "carries_page") == .Some(true)
+        let st_html = if active == "active" && sub == "exited" { "<span>Finished</span>" }
+            else if active == "active" { "<span>Running</span>" }
+            else if active == "inactive" { "<span class=\"dim\">Stopped</span>" }
+            else if active.is_empty() { "<span class=\"dim\">Unknown</span>" }
+            else { "<span class=\"dim\">${html_esc(active)}</span>" }
+        let en_words = match enabled {
+            "enabled" => "At start-up",
+            "disabled" => "Not at start-up",
+            "static" | "indirect" => "Static",
+            _ => "",
+        }
+        let acts = ""
+        let svc_actions: Vec<(str, str)> = []
+        if active == "active" { svc_actions.push(("restart", "Restart")); svc_actions.push(("stop", "Stop")) }
+        else { svc_actions.push(("start", "Start")) }
+        if enabled == "enabled" { svc_actions.push(("disable", "Disable")) }
+        else if enabled == "disabled" { svc_actions.push(("enable", "Enable")) }
+        for act in svc_actions {
+            let risky = carries && (act.0 == "stop" || act.0 == "restart" || act.0 == "disable")
+            if risky {
+                let ask = "/services/ask?action=${act.0}&unit=${url_encode(unit)}"
+                acts = "$acts<button class=\"b\" type=\"button\" hx-get=\"${html_esc(ask)}\" hx-target=\"#slot\">${act.1}</button>"
+            } else {
+                acts = "$acts${form_button_inc("/services/do", act.1, false, false, [("action", act.0.clone()), ("unit", unit.clone())], "#slot", "#services-filter")}"
+            }
+        }
+        out.push_str("<div class=\"r sv\"><div><strong>${html_esc(short)}</strong><small>${html_esc(desc)}</small></div>$st_html<span class=\"dim hp\">$en_words</span><span class=\"end\" style=\"display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end\">$acts</span></div>")
+    }
+    if count == 0u64 {
+        let msg = if state == "failed" { "The failed services are in the panels above." } else { "Nothing matches these filters." }
+        out.push_str("<div class=\"r need\"><div><span class=\"dim\">$msg</span></div></div>")
+    }
+    out.push_str("</section>")
+    out.to_str() catch { _ => "" }
+}
+
+pub fn service_ask_render(req: HttpRequest) -> str {
+    let action = req_query_arg(req, "action") ?? "stop"
+    let unit = req_query_arg(req, "unit") ?? ""
+    let verb = match action {
+        "start" => "Start", "stop" => "Stop", "restart" => "Restart", "enable" => "Enable", "disable" => "Disable", _ => "Change",
+    }
+    let happens: Vec<str> = match action {
+        "stop" => ["The service stops now. Anything that uses it loses its connection.", "Changes that have already started are not stopped."],
+        "restart" => ["The service restarts at once. Anything that uses it loses its connection for a moment."],
+        "disable" => ["The service does not start at the next boot.", "It keeps running now until it is stopped or the server restarts."],
+        _ => [],
+    }
+    let cn = if unit.contains("recweb") {
+        "This console stops answering, including the page you are on. Its socket stays open: opening this address again starts it."
+    } else if unit.contains("sshd") || unit.contains("ssh.service") {
+        "You may lose the way you reach this server from another computer, including this console opened through an SSH tunnel."
+    } else {
+        "The page you are using now depends on it."
+    }
+    happens.push(cn)
+    let go = form_button("/services/do", "$verb it", true, false, [("action", action.clone()), ("unit", unit.clone())], "#slot")
+    html_before_page("$verb $unit?", happens, "systemctl $action -- $unit", go, "<a class=\"b\" href=\"/services\">Cancel</a>")
+}
+
+// ------------------------------------------------------------ /logs
+
+fn log_level_name(p: u64) -> str {
+    match p {
+        0u64 => "Emergency", 1u64 => "Alert", 2u64 => "Critical", 3u64 => "Error",
+        4u64 => "Warning", 5u64 => "Notice", 6u64 => "Info", _ => "Debug",
+    }
+}
+
+pub fn logs_args_json(unit: str, priority: str, since: str, text: str, extra: Vec<(str, str)>) -> JVal {
+    let fs: Vec<(str, JVal)> = []
+    if !unit.is_empty() { fs.push(("unit", jval_str(unit))) }
+    if !text.is_empty() { fs.push(("text", jval_str(text))) }
+    if priority != "any" {
+        if (std.num.parse_u64(priority) catch { _ => 999u64 }) < 999u64 {
+            let n = std.num.parse_u64(priority) catch { _ => 4u64 }
+            fs.push(("priority", jval_u64(n)))
+        }
+    }
+    if since != "any" { fs.push(("since", jval_str(since))) }
+    for e in extra { fs.push((e.0.clone(), jval_str(e.1))) }
+    .Obj(move fs)
+}
+
+fn format_log_lines_newest_first(lines: Vec<JVal>) -> str needs { WebSys } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let last_day = ""
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line = lines[i]
+        let at = jval_get_u64(line, "at") ?? 0u64
+        let d = html_day(at, false)
+        if !d.is_empty() && d != last_day {
+            out.push_str("<span class=\"ln\"><b>${html_esc(d)}</b></span>")
+            last_day = d
+        }
+        let clock = html_clock_hms(at)
+        let pri = jval_get_u64(line, "priority") ?? 6u64
+        let lvl_html = if pri <= 3u64 { "<s>${log_level_name(pri)}</s>" }
+            else if pri == 4u64 { "<em>Warning</em>" }
+            else { "" }
+        let unit = jval_get_str(line, "unit") ?? ""
+        let unit_html = if unit.is_empty() { "" } else { "<i>${html_esc(unit)}: </i>" }
+        let text = jval_get_str(line, "text") ?? ""
+        let cursor = jval_get_str(line, "cursor") ?? ""
+        out.push_str("<span class=\"ln\" data-cursor=\"${html_esc(cursor)}\"><span class=\"dim\">$clock</span>  <span style=\"display:inline-block;width:78px\">$lvl_html</span>$unit_html${html_esc(text)}</span>")
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn logs_summary(count: u64, unit: str, since: str) -> str {
+    let sw = match since {
+        "-1h" => "an hour ago", "yesterday" => "yesterday", "boot" => "this start-up", "-7 days" => "a week ago", _ => "",
+    }
+    let s = "$count line${if count == 1u64 { "" } else { "s" }}"
+    if !unit.is_empty() { s = "$s from $unit" }
+    if !sw.is_empty() { s = "$s since $sw" }
+    "$s. New lines appear at the top."
+}
+
+pub fn render_logs(answer: JVal, unit: str, priority: str, since: str, text: str) -> str needs { WebSys } {
+    let available = jval_get_bool(answer, "available") != .Some(false)
+    let lines = jval_ptr_arr(answer, "/lines") ?? []
+    let actions: Vec<str> = if available {
+        [
+            "<button class=\"b\" type=\"button\" data-download-from=\"#log-lines\" data-download-name=\"recweb-logs.txt\">Save as a file</button>",
+            "<button class=\"b\" type=\"button\" data-copy-from=\"#log-lines\">Copy for agent</button>",
+        ]
+    } else { [] }
+    let summary_text = if available { logs_summary(lines.len(), unit, since) } else { "The journal could not be read." }
+    let summary_p = "<p id=\"log-summary\">${html_esc(summary_text)}</p>"
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<div class=\"stack\">${html_head("Logs", summary_p, actions)}")
+    if !available {
+        let why = jval_get_str(answer, "why") ?? "journalctl could not be read."
+        out.push_str(html_panel("The journal is not available", "plain", html_say(why, "")))
+        out.push_str("</div>")
+        return out.to_str() catch { _ => "" }
+    }
+    let pri_opts = ""
+    let ps: Vec<(str, str)> = [("3", "Error"), ("4", "Warning"), ("any", "Everything")]
+    for p in ps {
+        pri_opts = "$pri_opts<option value=\"${p.0}\"${if priority == p.0 { " selected" } else { "" }}>${p.1}</option>"
+    }
+    let since_opts = ""
+    let ss: Vec<(str, str)> = [("-1h", "An hour ago"), ("yesterday", "Yesterday"), ("boot", "This start-up"), ("-7 days", "A week ago"), ("any", "Everything")]
+    for s in ss {
+        since_opts = "$since_opts<option value=\"${s.0}\"${if since == s.0 { " selected" } else { "" }}>${s.1}</option>"
+    }
+    out.push_str("<form class=\"row\" style=\"align-items:flex-end\" hx-get=\"/logs/area\" hx-target=\"#logs-area\" hx-swap=\"outerHTML\" hx-trigger=\"input changed delay:400ms, change, submit\"><label class=\"lab\" style=\"flex:1 1 220px\">Service<input class=\"f\" type=\"text\" name=\"unit\" value=\"${html_esc(unit)}\" aria-label=\"Service\"></label><label class=\"lab\" style=\"flex:0 1 140px\">At least<select class=\"f\" name=\"priority\" aria-label=\"At least\">$pri_opts</select></label><label class=\"lab\" style=\"flex:0 1 150px\">Since<select class=\"f\" name=\"since\" aria-label=\"Since\">$since_opts</select></label><label class=\"lab\" style=\"flex:1 1 220px\">Containing<input class=\"f\" type=\"search\" name=\"text\" value=\"${html_esc(text)}\" aria-label=\"Containing\" placeholder=\"Any text\"></label></form>")
+    out.push_str(render_logs_area(answer, unit, priority, since, text))
+    out.push_str("</div>")
+    out.to_str() catch { _ => "" }
+}
+
+pub fn render_logs_area(answer: JVal, unit: str, priority: str, since: str, text: str) -> str needs { WebSys } {
+    let available = jval_get_bool(answer, "available") != .Some(false)
+    let partial = jval_get_bool(answer, "partial") == .Some(true)
+    let lines = jval_ptr_arr(answer, "/lines") ?? []
+    let oldest = if lines.is_empty() { "" } else { jval_get_str(lines[0], "cursor") ?? "" }
+    let rt = jval_get_str(answer, "read_to") ?? ""
+    let newest = if !rt.is_empty() { rt }
+        else if !lines.is_empty() { jval_get_str(lines[lines.len() - 1u64], "cursor") ?? "" }
+        else { "" }
+    let body = if !available {
+        "<span class=\"ln\"><span class=\"dim\">${html_esc(jval_get_str(answer, "why") ?? "The journal is not available.")}</span></span>"
+    } else if lines.is_empty() {
+        "<span class=\"ln\"><span class=\"dim\">Nothing in the journal matches these filters.</span></span>"
+    } else {
+        format_log_lines_newest_first(lines)
+    }
+    let qp = "unit=${url_encode(unit)}&amp;priority=${url_encode(priority)}&amp;since=${url_encode(since)}&amp;text=${url_encode(text)}"
+    let ph = if partial { "<p class=\"dim\">You see fewer lines than an administrator sees. Turn on administrator access to read them all.</p>" } else { "" }
+    let older = if oldest.is_empty() {
+        "<span id=\"logs-older-slot\"><button class=\"b\" type=\"button\" disabled>Older lines</button></span>"
+    } else {
+        "<span id=\"logs-older-slot\"><button class=\"b\" type=\"button\" hx-get=\"/logs/older?before=${url_encode(oldest)}&amp;$qp\" hx-target=\"#log-lines\" hx-swap=\"beforeend\">Older lines</button></span>"
+    }
+    "<div id=\"logs-area\" class=\"stack\">$ph<pre id=\"log-lines\" class=\"code\" style=\"min-height:420px\" tabindex=\"0\" aria-label=\"Log lines\">$body</pre><div class=\"row\">$older<span class=\"sp\"></span><span id=\"logs-follow-slot\"><button class=\"b\" type=\"button\" hx-get=\"/logs/follow?on=1&amp;after=${url_encode(newest)}&amp;$qp\" hx-target=\"#logs-follow-slot\" hx-swap=\"outerHTML\">Follow new lines</button></span></div><p id=\"log-summary\" hx-swap-oob=\"outerHTML\">${html_esc(logs_summary(lines.len(), unit, since))}</p></div>"
+}
+
+pub fn render_logs_older(answer: JVal, unit: str, priority: str, since: str, text: str) -> str needs { WebSys } {
+    let lines = jval_ptr_arr(answer, "/lines") ?? []
+    let next_before = if lines.is_empty() { "" } else { jval_get_str(lines[0], "cursor") ?? "" }
+    let out = format_log_lines_newest_first(lines)
+    let qp = "unit=${url_encode(unit)}&amp;priority=${url_encode(priority)}&amp;since=${url_encode(since)}&amp;text=${url_encode(text)}"
+    let btn = if next_before.is_empty() {
+        "<span id=\"logs-older-slot\" hx-swap-oob=\"outerHTML\"><button class=\"b\" type=\"button\" disabled>Older lines</button></span>"
+    } else {
+        "<span id=\"logs-older-slot\" hx-swap-oob=\"outerHTML\"><button class=\"b\" type=\"button\" hx-get=\"/logs/older?before=${url_encode(next_before)}&amp;$qp\" hx-target=\"#log-lines\" hx-swap=\"beforeend\">Older lines</button></span>"
+    }
+    let extra = if lines.is_empty() { "<span id=\"status-said\" class=\"said\" role=\"status\" aria-live=\"polite\" hx-swap-oob=\"outerHTML\">No older lines match.</span>" } else { "" }
+    "$out$btn$extra"
+}
+
+pub fn logs_follow_render(req: HttpRequest) -> str {
+    let unit = (req_query_arg(req, "unit") ?? "").trim()
+    let priority = req_query_arg(req, "priority") ?? "4"
+    let since = req_query_arg(req, "since") ?? "yesterday"
+    let text = (req_query_arg(req, "text") ?? "").trim()
+    let after = req_query_arg(req, "after") ?? ""
+    let on = req_query_arg(req, "on") != .Some("0")
+    let qp = "unit=${url_encode(unit)}&amp;priority=${url_encode(priority)}&amp;since=${url_encode(since)}&amp;text=${url_encode(text)}"
+    if !on {
+        "<span id=\"logs-follow-slot\"><button class=\"b\" type=\"button\" hx-get=\"/logs/follow?on=1&amp;after=${url_encode(after)}&amp;$qp\" hx-target=\"#logs-follow-slot\" hx-swap=\"outerHTML\">Follow new lines</button></span>"
+    } else {
+        "<span id=\"logs-follow-slot\"><button class=\"b\" type=\"button\" hx-get=\"/logs/follow?on=0&amp;after=${url_encode(after)}&amp;$qp\" hx-target=\"#logs-follow-slot\" hx-swap=\"outerHTML\">Stop following</button><div id=\"log-poll\" hidden data-poll-visible hx-get=\"/logs/poll?after=${url_encode(after)}&amp;$qp\" hx-trigger=\"every 4s\" hx-headers='{\"X-Recweb-Auto\":\"1\"}' hx-target=\"#log-lines\" hx-swap=\"afterbegin\"></div></span>"
+    }
+}
+
+pub fn render_logs_poll(answer: JVal, unit: str, priority: str, since: str, text: str, after: str) -> str needs { WebSys } {
+    let lines = jval_ptr_arr(answer, "/lines") ?? []
+    let rt = jval_get_str(answer, "read_to") ?? ""
+    let next_after = if !rt.is_empty() { rt }
+        else if !lines.is_empty() { jval_get_str(lines[lines.len() - 1u64], "cursor") ?? after }
+        else { after.clone() }
+    let qp = "unit=${url_encode(unit)}&amp;priority=${url_encode(priority)}&amp;since=${url_encode(since)}&amp;text=${url_encode(text)}"
+    let out = if lines.is_empty() { "" } else { format_log_lines_newest_first(lines) }
+    "$out<div id=\"log-poll\" hidden data-poll-visible hx-swap-oob=\"outerHTML\" hx-get=\"/logs/poll?after=${url_encode(next_after)}&amp;$qp\" hx-trigger=\"every 4s\" hx-headers='{\"X-Recweb-Auto\":\"1\"}' hx-target=\"#log-lines\" hx-swap=\"afterbegin\"></div>"
+}
+
+// ------------------------------------------------------------ /disks
+
+fn collect_dev_names(node: JVal, mut names: Vec<str>, depth: u64) {
+    if depth > 32u64 { return }
+    if jval_get_str(node, "name") is .Some(n) { names.push(n) }
+    if jval_ptr_arr(node, "/children") is .Some(children) {
+        for c in children { collect_dev_names(c, mut names, depth + 1u64) }
+    }
+}
+
+fn disk_row_html(m: JVal, has_roots: bool, rb: str, ro: str, rom: str) -> str {
+    let frac = used_part(m)
+    let src = path_basename(jval_get_str(m, "source") ?? "")
+    let ty = jval_get_str(m, "type") ?? ""
+    let small = if !src.is_empty() && !ty.is_empty() { "$src, $ty" } else if !src.is_empty() { src } else { ty }
+    let target = jval_get_str(m, "target") ?? ""
+    let det = if has_roots && target == "/" { "$small, running" }
+        else if has_roots && !rom.is_empty() && target == rom { "$small, the other root" }
+        else { small }
+    let known = jval_get(m, "used").is_some()
+    let size = jval_get_u64(m, "size") ?? 0u64
+    let amount = if size > 0u64 {
+        if known { "${html_bytes(jval_get_u64(m, "used") ?? 0u64)} of ${html_bytes(size)}" } else { html_bytes(size) }
+    } else { "Size not known" }
+    let bar_h = if known { html_bar(frac, frac >= 0.9) } else { "<span></span>" }
+    let cls = if frac >= 0.9 { "end warn" } else { "end dim" }
+    "<div class=\"r disk\"><div><strong>${html_esc(mount_name(m, has_roots, rb, ro, rom))}</strong><small>${html_esc(det)}</small></div>$bar_h<span class=\"$cls\">${html_esc(amount)}</span></div>"
+}
+
+pub fn render_disks(disks: JVal, about: Option<JVal>, recab_raw: Option<JVal>) -> (str, str, str) needs { WebSys } {
+    let recab: Option<JVal> = match about {
+        .Some(a) if jval_get_u64(a, "roots") == .Some(2u64) => match read_recab_status(recab_raw) { .Ok(s) => .Some(s), .Err(_) => .None },
+        _ => .None,
+    }
+    let (has_roots, rb, ro, rom) = roots_of_val(recab)
+    let mounts: Vec<JVal> = []
+    if jval_ptr_arr(disks, "/mounts") is .Some(ms) {
+        for m in ms {
+            if !is_not_filled_fs(jval_get_str(m, "type") ?? "") { mounts.push(m.clone()) }
+        }
+    }
+    let raw_devs: Vec<JVal> = match jval_get(disks, "disks") {
+        .Some(d) => match jval_as_arr(d) {
+            .Some(a) => a,
+            .None => jval_ptr_arr(d, "/blockdevices") ?? [],
+        },
+        .None => [],
+    }
+    let dnames: Vec<str> = []
+    let dsizes: Vec<u64> = []
+    let dmembers: Vec<Vec<str>> = []
+    for dev in raw_devs {
+        if jval_get_str(dev, "type") != .Some("disk") { continue }
+        let mem: Vec<str> = []
+        collect_dev_names(dev, mut mem, 0u64)
+        dnames.push(jval_get_str(dev, "name") ?? "")
+        dsizes.push(jval_get_u64(dev, "size") ?? 0u64)
+        dmembers.push(mem)
+    }
+    let g_idx: Vec<u64> = []
+    let g_mounts: Vec<Vec<JVal>> = []
+    let other_m: Vec<JVal> = []
+    for i in 0..dnames.len() { g_mounts.push([]); g_idx.push(i) }
+    for m in mounts {
+        let src = path_basename(jval_get_str(m, "source") ?? "")
+        let hit = false
+        for i in 0..dnames.len() {
+            if str_vec_contains(dmembers[i], src) {
+                g_mounts[i].push(m.clone())
+                hit = true
+                break
+            }
+        }
+        if !hit { other_m.push(m.clone()) }
+    }
+    let used_groups = 0u64
+    for i in 0..dnames.len() { if !g_mounts[i].is_empty() { used_groups += 1u64 } }
+    let detail = "${html_counted(used_groups, "disk", "disks")}, ${html_counted(mounts.len(), "mounted filesystem", "mounted filesystems")}."
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<div class=\"stack\">${html_head_text("Disks", detail, [])}")
+    if jval_get_str(disks, "why") is .Some(why) {
+        if !why.is_empty() {
+            let sized = false
+            for m in mounts { if jval_get(m, "used").is_some() { sized = true } }
+            let what = if sized { "The disks could not be listed" } else { "How full the disks are could not be read" }
+            out.push_str("<p class=\"dim\">$what: ${html_esc(why)}</p>")
+        }
+    } else if used_groups == 0u64 && other_m.is_empty() {
+        out.push_str("<p class=\"dim\">No mounted filesystems were read.</p>")
+    }
+    for i in 0..dnames.len() {
+        if g_mounts[i].is_empty() { continue }
+        let h = if dsizes[i] > 0u64 { "${dnames[i]} · ${html_bytes(dsizes[i])}" } else { dnames[i].clone() }
+        out.push_str("<h2>${html_esc(h)}</h2><section class=\"panel rows\">")
+        for m in g_mounts[i] { out.push_str(disk_row_html(m, has_roots, rb, ro, rom)) }
+        out.push_str("</section>")
+    }
+    if !other_m.is_empty() {
+        let h = if mounts.len() == other_m.len() { "Mounted filesystems" } else { "Not on a listed disk" }
+        out.push_str("<h2>$h</h2><section class=\"panel rows\">")
+        for m in other_m { out.push_str(disk_row_html(m, has_roots, rb, ro, rom)) }
+        out.push_str("</section>")
+    }
+    out.push_str("<p class=\"dim\">What Recipe keeps on this server is under Recipe, <a class=\"l\" href=\"/storage\">Storage</a>.</p></div>")
+    (out.to_str() catch { _ => "" }, "Disks", "Read at ${html_clock_hm(WebSys.rw_now_unix_secs())}")
+}
+
+// ------------------------------------------------------------ /network
+
+pub fn render_network(answer: JVal) -> (str, str, str) needs { WebSys } {
+    let all = jval_ptr_arr(answer, "/links") ?? []
+    let links: Vec<JVal> = []
+    for l in all { if jval_get_str(l, "name") != .Some("lo") { links.push(l.clone()) } }
+    for l in all { if jval_get_str(l, "name") == .Some("lo") { links.push(l.clone()) } }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("<div class=\"stack\">${html_head_text("Network", "", [])}<h2>Connections</h2>")
+    if links.is_empty() {
+        let why = jval_get_str(answer, "links_why") ?? "ip reported no links."
+        out.push_str(html_panel("No connections were read", "plain", html_say(why, "")))
+    } else {
+        out.push_str("<section class=\"panel rows\">")
+        for link in links {
+            let name = jval_get_str(link, "name") ?? ""
+            let st = ascii_upper_str(jval_get_str(link, "state") ?? "")
+            let addrs = words_list_of(jval_get(link, "addresses"))
+            let routable: Vec<str> = []
+            for a in addrs {
+                if !a.starts_with("fe80:") && !a.starts_with("FE80:") { routable.push(a.clone()) }
+            }
+            let shown = if routable.is_empty() { addrs } else { routable }
+            let detail = if shown.is_empty() { jval_get_str(link, "mac") ?? "No address" } else { html_list_words(shown) }
+            let st_html = if name == "lo" { "<span class=\"dim\">Inside this computer</span>" }
+                else if st == "UP" { "<span>Connected</span>" }
+                else if st == "DOWN" { "<span class=\"dim\">Not connected</span>" }
+                else if st == "UNKNOWN" && !addrs.is_empty() { "<span>On</span>" }
+                else { "<span class=\"dim\">Unknown</span>" }
+            out.push_str("<div class=\"r need\"><div><strong>${html_esc(name)}</strong><small>${html_esc(detail)}</small></div><span class=\"end\">$st_html</span></div>")
+        }
+        out.push_str("</section>")
+    }
+    out.push_str("</div>")
+    (out.to_str() catch { _ => "" }, "Network", "Read at ${html_clock_hm(WebSys.rw_now_unix_secs())}")
+}
+
+// ------------------------------------------------------------ /firewall
+
+fn fw_from_words(from: Option<JVal>) -> str {
+    match from {
+        .Some(.Arr(arr)) => {
+            let items: Vec<str> = []
+            for v in arr { if jval_as_str(v) is .Some(s) { items.push(s) } }
+            "Only ${std.text.join(items, ", ")}"
+        },
+        .Some(.Str("multicast")) => "Discovery on the network",
+        .Some(.Str("private")) => "Private addresses",
+        .Some(.Str("anywhere")) => "Everyone",
+        .Some(.Str(s)) => s.clone(),
+        _ => "",
+    }
+}
+
+fn fw_next_list(next: Option<JVal>) -> str {
+    let .Some(nv) = next else { return "" }
+    let .Some(arr) = jval_as_arr(nv) else { return "" }
+    if arr.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("<ul class=\"say\">")
+    for step in arr {
+        let say = jval_get_str(step, "say") ?? ""
+        let cmd = jval_get_str(step, "command") ?? ""
+        out.push_str("<li>${html_esc(say)}")
+        if !cmd.is_empty() { out.push_str(" <span class=\"m\">${html_esc(cmd)}</span>") }
+        out.push_str("</li>")
+    }
+    out.push_str("</ul>")
+    out.to_str() catch { _ => "" }
+}
+
+pub fn fw_failed_panel(err: Failure, extra_btns: str) -> str {
+    let copy = failure_agent_text(err)
+    html_panel("", "wrong", "<p>${html_esc(refusal_text(err))}</p><div class=\"row\">${html_copy_for_agent(copy)}$extra_btns</div>")
+}
+
+fn fw_quoted(word: str) -> str {
+    let ok = !word.is_empty()
+    if ok {
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 47u8 || b == 44u8 || b == 58u8 || b == 61u8 || b == 45u8) {
+                ok = false; break
+            }
+        }
+    }
+    if ok { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+fn fw_command(action: str, port: str, from: Option<JVal>, why: str) -> str {
+    let parts: Vec<str> = ["recfirewall", "change", action.clone(), fw_quoted(port)]
+    if from is .Some(f) {
+        let val = match f {
+            .Arr(arr) => {
+                let items: Vec<str> = []
+                for v in arr { if jval_as_str(v) is .Some(s) { items.push(s) } }
+                std.text.join(items, ",")
+            },
+            .Str(s) => s.clone(),
+            other => jval_compact(other),
+        }
+        parts.push("--from=${fw_quoted(val)}")
+    }
+    if !why.is_empty() { parts.push("--why=${fw_quoted(why)}") }
+    std.text.join(parts, " ")
+}
+
+fn carries_page_port(req: HttpRequest, secure: bool, port: str) -> bool {
+    let .Some((range, proto)) = split_once(port, 47u8) else { return false }
+    if proto != "tcp" { return false }
+    let here = services_port_asked(req) ?? (if secure { 443u16 } else { 80u16 })
+    match split_once(range, 45u8) {
+        .Some((a, b)) => {
+            let lo = std.num.parse_u64(a) catch { _ => return false }
+            let hi = std.num.parse_u64(b) catch { _ => return false }
+            here.to_u64() >= lo && here.to_u64() <= hi
+        },
+        .None => {
+            let p = std.num.parse_u64(range) catch { _ => return false }
+            p == here.to_u64()
+        },
+    }
+}
+
+pub fn render_firewall(admin_on: bool, res: Result<JVal, Failure>, flash: str) -> (str, str, str) needs { WebSys } {
+    let status_text = if flash.is_empty() { "Read at ${html_clock_hm(WebSys.rw_now_unix_secs())}" } else { flash.clone() }
+    let state = match res {
+        .Ok(v) => v,
+        .Err(err) => {
+            let body = "<div class=\"stack\">${html_head_text("Firewall", "", [])}${fw_failed_panel(err, "<button class=\"b\" type=\"button\" hx-get=\"/firewall\" hx-target=\"#slot\">Try again</button>")}</div>"
+            return (body, "Firewall", status_text)
+        },
+    }
+    let active = jval_get_str(state, "active") == .Some("matches")
+    let sb = "<p>${html_esc(jval_get_str(state, "message") ?? "")}</p>"
+    if !active {
+        if jval_get_str(state, "reason") is .Some(r) {
+            if !r.is_empty() { sb = "$sb<p>${html_esc(r)}</p>" }
+        }
+    }
+    if jval_ptr_str(state, "/file_mistake/message") is .Some(m) {
+        if !m.is_empty() { sb = "$sb<p class=\"bad\">${html_esc(m)}</p>" }
+    }
+    for left in words_list_of(jval_get(state, "left_from_firewalld")) {
+        sb = "$sb<p>${html_esc(left)}</p>"
+    }
+    sb = "$sb${fw_next_list(jval_get(state, "next"))}"
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<div class=\"stack\">${html_head_text("Firewall", "", [])}${html_panel("", if active { "plain" } else { "wrong" }, sb)}<div id=\"fw-slot\"></div>")
+    let open = jval_ptr_arr(state, "/open") ?? []
+    out.push_str("<div class=\"row\"><h2>Open</h2><span class=\"sp\"></span><button class=\"b\" type=\"button\" hx-get=\"/firewall/open-form\" hx-target=\"#fw-slot\" hx-swap=\"innerHTML\">Open…</button></div><section class=\"panel rows\">")
+    if open.is_empty() {
+        out.push_str("<div class=\"r need\"><div><span class=\"dim\">Nothing is open</span></div></div>")
+    } else {
+        for each in open {
+            let port = jval_get_str(each, "port") ?? ""
+            let why = jval_get_str(each, "why") ?? ""
+            let listen = match jval_get(each, "listening") {
+                .Some(.Null) => "Nothing uses this now",
+                .Some(.Str("unknown")) => "A program listens here",
+                .Some(.Str(s)) => "$s listens here",
+                _ => "",
+            }
+            let dparts: Vec<str> = []
+            if !port.is_empty() { dparts.push(port.clone()) }
+            let fw = fw_from_words(jval_get(each, "from"))
+            if !fw.is_empty() { dparts.push(fw) }
+            if !listen.is_empty() { dparts.push(listen) }
+            let det = std.text.join(dparts, " · ")
+            let cb = form_button("/firewall/preview", "Close…", false, false, [("action", "close"), ("port", port)], "#fw-slot")
+            out.push_str("<div class=\"r need\"><div><strong>${html_esc(why)}</strong><small>${html_esc(det)}</small></div><span class=\"end\">$cb</span></div>")
+        }
+    }
+    out.push_str("</section>")
+
+    let closed = jval_ptr_arr(state, "/listening_but_closed") ?? []
+    if !closed.is_empty() {
+        out.push_str("<h2>Wants to be reached</h2><section class=\"panel rows\">")
+        for each in closed {
+            let port = jval_get_str(each, "port") ?? ""
+            let prog = match jval_get_str(each, "program") ?? "" {
+                "unknown" | "" => "A program",
+                other => other,
+            }
+            out.push_str("<div class=\"r need\"><div><strong>${html_esc(prog)}</strong><small>${html_esc(port)}</small></div><span class=\"end\"><button class=\"b\" type=\"button\" hx-get=\"/firewall/open-form?preset=${url_encode(port)}\" hx-target=\"#fw-slot\" hx-swap=\"innerHTML\">Open…</button></span></div>")
+        }
+        out.push_str("</section>")
+    }
+
+    let unseen = if admin_on { "Not looked at" } else { "Not looked at: needs administrator access" }
+    match jval_get(state, "refused_lately") {
+        .Some(.Null) => out.push_str("<h2>Refused in the last hour</h2><section class=\"panel rows\"><div class=\"r need\"><div><span class=\"dim\">$unseen</span></div></div></section>"),
+        .Some(.Arr(arr)) if !arr.is_empty() => {
+            out.push_str("<h2>Refused in the last hour</h2><section class=\"panel rows\">")
+            for each in arr {
+                let addr = jval_get_str(each, "address") ?? ""
+                let port = jval_get_str(each, "port") ?? ""
+                let times = jval_get_u64(each, "times") ?? 0u64
+                let url = "/firewall/check?port=${url_encode(port)}&from=${url_encode(addr)}"
+                out.push_str("<div class=\"r need\"><div><strong>${html_esc(addr)}</strong><small>${html_esc(port)} · $times ${if times == 1u64 { "time" } else { "times" }}</small></div><span class=\"end\"><button class=\"b\" type=\"button\" hx-get=\"${html_esc(url)}\" hx-target=\"#fw-check-answer\" hx-swap=\"innerHTML\">Why?</button></span></div>")
+            }
+            out.push_str("</section>")
+        },
+        _ => (),
+    }
+    match jval_get(state, "other_rules") {
+        .Some(.Null) => out.push_str("<h2>Opened by other programs</h2><section class=\"panel rows\"><div class=\"r need\"><div><span class=\"dim\">$unseen</span></div></div></section>"),
+        .Some(.Arr(arr)) => {
+            let rows_h = ""
+            for each in arr {
+                let ports = words_list_of(jval_get(each, "ports"))
+                if ports.is_empty() { continue }
+                let nm = jval_get_str(each, "program") ?? (jval_get_str(each, "table") ?? "")
+                rows_h = "$rows_h<div class=\"r need\"><div><strong>${html_esc(nm)}</strong><small>${html_esc(std.text.join(ports, ", "))}</small></div></div>"
+            }
+            if !rows_h.is_empty() {
+                out.push_str("<h2>Opened by other programs</h2><section class=\"panel rows\">$rows_h</section>")
+            }
+        },
+        _ => (),
+    }
+    out.push_str("<h2>A device cannot connect</h2><section class=\"panel\"><form class=\"stack\" hx-get=\"/firewall/check\" hx-target=\"#fw-check-answer\" hx-swap=\"innerHTML\"><label class=\"row\"><span>Port</span><input class=\"f\" type=\"text\" name=\"port\" placeholder=\"8096/tcp\" style=\"flex:1 1 200px\"></label><label class=\"row\"><span>Address of the device, if you know it</span><input class=\"f\" type=\"text\" name=\"from\" placeholder=\"192.168.1.20\" style=\"flex:1 1 200px\"></label><div class=\"row\"><button class=\"b p\" type=\"submit\">Check</button></div></form><div id=\"fw-check-answer\" role=\"status\"></div></section></div>")
+    (out.to_str() catch { _ => "" }, "Firewall", status_text)
+}
+
+pub fn firewall_open_form_render(req: HttpRequest) -> str {
+    let preset = req_query_arg(req, "preset") ?? ""
+    "<section class=\"panel open\"><form class=\"stack\" hx-post=\"/firewall/preview\" hx-target=\"#fw-slot\" hx-swap=\"innerHTML\"><h2>Open a port</h2><input type=\"hidden\" name=\"action\" value=\"open\"><label class=\"row\"><span>Port</span><input class=\"f\" type=\"text\" name=\"port\" value=\"${html_esc(preset)}\" placeholder=\"8096/tcp\" style=\"flex:1 1 200px\"></label><fieldset class=\"fw-from\"><legend>From where</legend><label class=\"row\"><input type=\"radio\" name=\"from\" value=\"private\"><span>Private addresses: Devices on the network you are in, also in a café</span></label><label class=\"row\"><input type=\"radio\" name=\"from\" value=\"anywhere\"><span>Everyone: Every network this computer is in, also the internet if it reaches you</span></label><label class=\"row\"><input type=\"radio\" name=\"from\" value=\"list\"><span>Only these addresses</span></label><label class=\"row fw-addrs\"><span>Addresses</span><input class=\"f\" type=\"text\" name=\"addresses\" placeholder=\"192.168.1.20, 10.8.0.0/24\" style=\"flex:1 1 200px\"></label></fieldset><label class=\"row\"><span>Why</span><input class=\"f\" type=\"text\" name=\"why\" style=\"flex:1 1 200px\"></label><div class=\"row foot\"><button class=\"b\" type=\"button\" hx-get=\"/ui/empty\" hx-target=\"#fw-slot\" hx-swap=\"innerHTML\">Cancel</button><button class=\"b p\" type=\"submit\">Continue</button></div></form></section>"
+}
+
+pub fn firewall_check_render(res: Result<JVal, Failure>) -> str {
+    match res {
+        .Ok(found) => {
+            let msg = jval_get_str(found, "message") ?? ""
+            let open_btn = if jval_get_str(found, "cause") == .Some("no_opening") {
+                let port = jval_get_str(found, "port") ?? ""
+                "<div class=\"row\"><button class=\"b\" type=\"button\" hx-get=\"/firewall/open-form?preset=${url_encode(port)}\" hx-target=\"#fw-slot\" hx-swap=\"innerHTML\">Open…</button></div>"
+            } else { "" }
+            "<p>${html_esc(msg)}</p>$open_btn"
+        },
+        .Err(err) => fw_failed_panel(err, ""),
+    }
+}
+
+pub fn firewall_preview_render(req: HttpRequest, secure: bool, action: str, port: str, from_val: Option<JVal>, why: str, res: Result<JVal, Failure>) -> (bool, str) {
+    let preview = match res {
+        .Ok(v) => v,
+        .Err(err) => return (false, fw_failed_panel(err, "<button class=\"b\" type=\"button\" hx-get=\"/ui/empty\" hx-target=\"#fw-slot\" hx-swap=\"innerHTML\">Close</button>")),
+    }
+    let happens: Vec<str> = [jval_get_str(preview, "message") ?? ""]
+    if carries_page_port(req, secure, port) {
+        happens.push("This page came in on this port.")
+    }
+    let close = action == "close"
+    let from_json = match from_val { .Some(v) => jval_compact(v), .None => "" }
+    let go = form_button(
+        "/firewall/change",
+        if close { "Close it" } else { "Open it" },
+        true,
+        false,
+        [("action", action.clone()), ("port", port.clone()), ("from_json", from_json.clone()), ("why", why.clone())],
+        "#slot",
+    )
+    let page = html_before_page(
+        "${if close { "Close" } else { "Open" }} $port?",
+        happens,
+        fw_command(action, port, from_val, why),
+        go,
+        "<a class=\"b\" href=\"/firewall\">Cancel</a>",
+    )
+    (true, page)
+}
+
+// ------------------------------------------------------------ /terminal
+
+pub fn terminal_render(user: str) -> (str, str, str) {
+    let html = "<div class=\"stack\">${html_head_text("Terminal", "A shell as $user. Administrator access does not reach it: use sudo here. Leaving this page ends the shell.", ["<button class=\"b\" type=\"button\" data-term-new>New shell</button>", "<button class=\"b\" type=\"button\" data-term-close>Close</button>"])}<div id=\"term-ask\" style=\"display:contents\"></div><p id=\"term-note\" class=\"dim\" hidden></p><div id=\"term-box\" class=\"termbox\" data-terminal-box></div></div>"
+    (html, "Terminal", "A shell is open")
+}

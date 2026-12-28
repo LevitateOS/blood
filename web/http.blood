@@ -1,0 +1,477 @@
+/// HTTP/1.1 framing, query/form parsing, cookies, CSP headers, and replies
+/// (ported from tools/recweb/src/server/http.rs).
+namespace web
+
+pub const HTTP_MAX_LINE: u64 = 8192u64
+pub const HTTP_MAX_HEADER_BYTES: u64 = 16384u64
+pub const HTTP_MAX_BODY: u64 = 131072u64
+
+pub const CONTENT_SECURITY_POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+pub struct HttpRequest {
+    method: str,
+    target: str,
+    path: str,
+    query: Vec<(str, str)>,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+pub enum HttpParse {
+    NeedMore,
+    Eof,
+    Bad(str),
+    Ok { req: HttpRequest, consumed: u64 },
+}
+
+pub fn kv_get(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in pairs {
+        if p.0 == key { found = .Some(p.1.clone()) }
+    }
+    found
+}
+
+pub fn kv_set(mut pairs: Vec<(str, str)>, key: str, val: str) -> Vec<(str, str)> {
+    let found = false
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i] = (key.clone(), val.clone())
+            found = true
+            break
+        }
+    }
+    if !found { pairs.push((key.clone(), val.clone())) }
+    pairs.clone()
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn ascii_upper_str(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let xl = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let yl = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if xl != yl { return false }
+    }
+    true
+}
+
+pub fn req_header(req: HttpRequest, name: str) -> Option<str> {
+    kv_get(req.headers, ascii_lower_str(name))
+}
+
+pub fn req_cookie(req: HttpRequest, name: str) -> Option<str> {
+    let .Some(header) = req_header(req, "cookie") else { return .None }
+    for part in split_by(header, 59u8) {
+        if split_once(part.trim(), 61u8) is .Some((k, v)) {
+            if k.trim() == name {
+                return .Some(v.trim())
+            }
+        }
+    }
+    .None
+}
+
+pub fn req_query_arg(req: HttpRequest, name: str) -> Option<str> {
+    kv_get(req.query, name)
+}
+
+pub fn req_host(req: HttpRequest) -> Option<str> {
+    match req_header(req, "host") {
+        .Some(h) => {
+            let t = h.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+}
+
+pub fn req_is_websocket(req: HttpRequest) -> bool {
+    match req_header(req, "upgrade") {
+        .Some(u) => eq_ignore_case(u, "websocket"),
+        .None => false,
+    }
+}
+
+pub fn req_is_htmx(req: HttpRequest) -> bool {
+    req_header(req, "hx-request") == .Some("true")
+}
+
+pub fn req_is_hx_history_restore(req: HttpRequest) -> bool {
+    req_header(req, "hx-history-restore-request") == .Some("true")
+}
+
+pub fn percent_decode(input: str) -> str {
+    let bs = std.bytes.of_str(input)
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else if b == 37u8 && i + 2u64 < n {
+            match (hex_digit_val(bs[i + 1u64]), hex_digit_val(bs[i + 2u64])) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                },
+                _ => { out.push_byte(37u8); i += 1u64 },
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    from_utf8_lossy_slice(out.view_of())
+}
+
+pub fn parse_query_map(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if raw.is_empty() { return out }
+    for pair in split_by(raw, 38u8) {
+        if pair.is_empty() { continue }
+        let (k, v) = match split_once(pair, 61u8) {
+            .Some((a, b)) => (a, b),
+            .None => (pair.clone(), ""),
+        }
+        out = kv_set(mut out, percent_decode(k), percent_decode(v))
+    }
+    out
+}
+
+pub fn parse_form(body: [u8]) -> Vec<(str, str)> {
+    parse_query_map(from_utf8_lossy_slice(body))
+}
+
+pub fn parse_form_multi(body: [u8]) -> Vec<(str, Vec<str>)> {
+    let raw = from_utf8_lossy_slice(body)
+    let out: Vec<(str, Vec<str>)> = []
+    if raw.is_empty() { return out }
+    for pair in split_by(raw, 38u8) {
+        if pair.is_empty() { continue }
+        let (k, v) = match split_once(pair, 61u8) {
+            .Some((a, b)) => (a, b),
+            .None => (pair.clone(), ""),
+        }
+        let dk = percent_decode(k)
+        let dv = percent_decode(v)
+        let found = false
+        for i in 0..out.len() {
+            if out[i].0 == dk {
+                let vals = out[i].1.clone()
+                vals.push(dv.clone())
+                out[i] = (dk.clone(), vals)
+                found = true
+                break
+            }
+        }
+        if !found { out.push((dk, [dv])) }
+    }
+    out
+}
+
+pub fn form_multi_get(map: Vec<(str, Vec<str>)>, key: str) -> Vec<str> {
+    for p in map {
+        if p.0 == key { return p.1.clone() }
+    }
+    []
+}
+
+fn header_name_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    let bs = std.bytes.of_str(name)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = is_ascii_alnum(b)
+            || b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8
+            || b == 39u8 || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8
+            || b == 94u8 || b == 95u8 || b == 96u8 || b == 124u8 || b == 126u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn has_bad_ctrl(bs: [u8], allow_tab: bool) -> bool {
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if (b < 0x20u8 || b == 0x7fu8) && !(allow_tab && b == 9u8) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_newline(buf: [u8], start: u64, limit: u64) -> Option<u64> {
+    let end = buf.len()
+    let cap = start + limit
+    if cap < end { end = cap }
+    let i = start
+    while i < end {
+        if buf[i] == 10u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Non-blocking HTTP/1.1 request parser over an accumulated byte buffer.
+pub fn http_try_parse(buf: [u8], eof: bool) -> HttpParse {
+    let n = buf.len()
+    if n == 0u64 {
+        return if eof { .Eof } else { .NeedMore }
+    }
+    let pos = 0u64
+    let nl = match find_newline(buf, pos, HTTP_MAX_LINE) {
+        .Some(i) => i,
+        .None => {
+            if n >= HTTP_MAX_LINE {
+                return .Bad("the request line or the headers are too long")
+            }
+            return if eof { .Bad("the request ended inside its headers") } else { .NeedMore }
+        },
+    }
+    let line_end = if nl > pos && buf[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+    let rl_slice = buf[pos..line_end]
+    if has_bad_ctrl(rl_slice, false) {
+        return .Bad("a control character in the request")
+    }
+    let req_line = from_utf8_lossy_slice(rl_slice)
+    pos = nl + 1u64
+
+    let parts = split_by(req_line, 32u8)
+    if parts.len() != 3u64 { return .Bad("unreadable request line") }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    if method.is_empty() || target.is_empty() || version.is_empty() {
+        return .Bad("unreadable request line")
+    }
+    if !version.starts_with("HTTP/1.") {
+        return .Bad("unsupported HTTP version")
+    }
+    let (raw_path, raw_query) = match split_once(target, 63u8) {
+        .Some((p, q)) => (p, q),
+        .None => (target.clone(), ""),
+    }
+    if !raw_path.starts_with("/") {
+        return .Bad("the request target is not a path")
+    }
+    let path = percent_decode(raw_path)
+    let query = parse_query_map(raw_query)
+
+    let headers: Vec<(str, str)> = []
+    let left = HTTP_MAX_HEADER_BYTES
+    let got_empty = false
+    while !got_empty {
+        if pos >= n {
+            return if eof { .Bad("the request ended inside its headers") } else { .NeedMore }
+        }
+        let hnl = match find_newline(buf, pos, left) {
+            .Some(i) => i,
+            .None => {
+                if n - pos >= left {
+                    return .Bad("the request line or the headers are too long")
+                }
+                return if eof { .Bad("the request ended inside its headers") } else { .NeedMore }
+            },
+        }
+        let h_end = if hnl > pos && buf[hnl - 1u64] == 13u8 { hnl - 1u64 } else { hnl }
+        let h_slice = buf[pos..h_end]
+        if has_bad_ctrl(h_slice, true) {
+            return .Bad("a control character in the request")
+        }
+        let h_line = from_utf8_lossy_slice(h_slice)
+        let consumed_h = (hnl - pos) + 1u64
+        pos = hnl + 1u64
+        if h_line.is_empty() {
+            got_empty = true
+            break
+        }
+        if consumed_h >= left { left = 0u64 } else { left = left - consumed_h }
+        let .Some((hname, hval)) = split_once(h_line, 58u8) else {
+            return .Bad("unreadable header")
+        }
+        if !header_name_ok(hname) { return .Bad("unreadable header") }
+        let lname = ascii_lower_str(hname)
+        let single = lname == "host" || lname == "origin" || lname == "content-length"
+        if single && kv_get(headers, lname).is_some() {
+            return .Bad("a header that may come once came twice")
+        }
+        headers = kv_set(mut headers, lname, hval.trim())
+    }
+
+    match kv_get(headers, "host") {
+        .Some(h) if !h.is_empty() => (),
+        _ => return .Bad("the request names no Host"),
+    }
+    if kv_get(headers, "transfer-encoding").is_some() {
+        return .Bad("chunked request bodies are not accepted")
+    }
+    let length = 0u64
+    if kv_get(headers, "content-length") is .Some(cl) {
+        if cl.is_empty() || !is_ascii_digits(cl) {
+            return .Bad("unreadable Content-Length")
+        }
+        length = std.num.parse_u64(cl) catch { _ => return .Bad("unreadable Content-Length") }
+    }
+    if length > HTTP_MAX_BODY {
+        return .Bad("the request body is too large")
+    }
+    if n - pos < length {
+        return if eof { .Bad("the request ended inside its body") } else { .NeedMore }
+    }
+    let body: Vec<u8> = []
+    if length > 0u64 {
+        let bs = std.bytes.Bytes.with_capacity(length)
+        bs.push_bytes(buf[pos..(pos + length)])
+        body = std.bytes.Bytes.into_vec(move bs)
+    }
+    let consumed = pos + length
+    let pipelined = consumed < n
+    let keep_alive = !pipelined && match kv_get(headers, "connection") {
+        .Some(val) => {
+            let low = ascii_lower_str(val)
+            let has_close = false
+            let has_ka = false
+            for tok in split_by(low, 44u8) {
+                let tt = tok.trim()
+                if tt == "close" { has_close = true }
+                if tt == "keep-alive" { has_ka = true }
+            }
+            if has_close { false }
+            else if version == "HTTP/1.1" { true }
+            else { has_ka }
+        },
+        .None => version == "HTTP/1.1",
+    }
+    .Ok {
+        req: HttpRequest { method, target, path, query, headers, body, keep_alive },
+        consumed,
+    }
+}
+
+/// Peek only whether headers have finished (`\r\n\r\n` or `\n\n`) so timeout switches to REQUEST_TIME.
+pub fn http_headers_complete(buf: [u8]) -> bool {
+    let n = buf.len()
+    let i = 0u64
+    while i < n {
+        if buf[i] == 10u8 {
+            if i + 1u64 < n && buf[i + 1u64] == 10u8 { return true }
+            if i + 2u64 < n && buf[i + 1u64] == 13u8 && buf[i + 2u64] == 10u8 { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ------------------------------------------------------------ replies
+
+pub struct HttpReply {
+    status: u16,
+    content_type: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+}
+
+pub fn reply_new(status: u16, content_type: str, move body: Vec<u8>) -> HttpReply {
+    HttpReply { status, content_type: content_type.clone(), headers: [], body }
+}
+
+pub fn reply_text(status: u16, text: str) -> HttpReply {
+    let b = std.bytes.of_str(text)
+    reply_new(status, "text/plain; charset=utf-8", move b)
+}
+
+pub fn reply_html(status: u16, html: str) -> HttpReply {
+    let b = std.bytes.of_str(html)
+    reply_new(status, "text/html; charset=utf-8", move b)
+}
+
+pub fn reply_redirect(status: u16, location: str) -> HttpReply {
+    HttpReply {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        headers: [("Location", location.clone())],
+        body: [],
+    }
+}
+
+pub fn reply_header(move r: HttpReply, name: str, value: str) -> HttpReply {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+pub fn http_reason(status: u16) -> str {
+    match status {
+        200u16 => "OK",
+        201u16 => "Created",
+        204u16 => "No Content",
+        301u16 => "Moved Permanently",
+        302u16 => "Found",
+        303u16 => "See Other",
+        304u16 => "Not Modified",
+        308u16 => "Permanent Redirect",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        409u16 => "Conflict",
+        410u16 => "Gone",
+        413u16 => "Content Too Large",
+        421u16 => "Misdirected Request",
+        500u16 => "Internal Server Error",
+        _ => "Unknown",
+    }
+}
+
+pub fn http_common_headers(no_store: bool) -> str {
+    http_common_headers_conn(no_store, false)
+}
+
+pub fn http_common_headers_conn(no_store: bool, keep_alive: bool) -> str {
+    let cc = if no_store { "no-store" } else { "no-cache" }
+    let conn = if keep_alive { "keep-alive\r\nKeep-Alive: timeout=15" } else { "close" }
+    "Content-Security-Policy: $CONTENT_SECURITY_POLICY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: $cc\r\nConnection: $conn\r\n"
+}
+
+pub fn reply_to_bytes(reply: HttpReply, no_store: bool, keep_alive: bool) -> Vec<u8> {
+    let no_body = reply.status == 204u16 || reply.status == 304u16
+    let head = std.bytes.Bytes.with_capacity(512u64 + reply.body.len())
+    if no_body {
+        head.push_str("HTTP/1.1 ${reply.status} ${http_reason(reply.status)}\r\n${http_common_headers_conn(no_store, keep_alive)}")
+    } else {
+        head.push_str("HTTP/1.1 ${reply.status} ${http_reason(reply.status)}\r\nContent-Type: ${reply.content_type}\r\nContent-Length: ${reply.body.len()}\r\n${http_common_headers_conn(no_store, keep_alive)}")
+    }
+    for h in reply.headers {
+        head.push_str("${h.0}: ${h.1}\r\n")
+    }
+    head.push_str("\r\n")
+    if !no_body && !reply.body.is_empty() {
+        head.push_bytes(reply.body.view_of())
+    }
+    std.bytes.Bytes.into_vec(move head)
+}

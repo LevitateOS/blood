@@ -1,0 +1,524 @@
+/// OpenRC service inspection without running scripts (ported from tools/recmcp/src/openrc.rs).
+namespace web
+
+pub const OPENRC_STATE: str = "/run/openrc"
+const OPENRC_RUNLEVELS: str = "/etc/runlevels"
+pub const OPENRC_CRASHED: str = "--crashed"
+const OPENRC_AT_START: str = "/run/recab/started.json"
+
+fn openrc_folders() -> Vec<str> {
+    ["/etc/rc", "/etc", "/usr/local/rc", "/usr/local", "/usr/libexec/rc", OPENRC_STATE]
+}
+
+fn openrc_starting() -> Vec<str> {
+    ["sysinit", "boot", "default"]
+}
+
+pub fn openrc_name_of(unit: str) -> Option<str> {
+    let name = strip_suffix(unit, ".service") ?? unit.clone()
+    if name.is_empty() || name.len() > 128u64 { return .None }
+    let first = name.byte(0)
+    if !(is_ascii_alnum(first) || first == 95u8) { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 43u8 || b == 45u8) {
+            return .None
+        }
+    }
+    .Some(name)
+}
+
+pub fn openrc_names_in(folder: str) -> std.Set<str> needs { std.sys.Fs } {
+    let out: std.Set<str> = std.Set.new()
+    if list_dir_names(folder) is .Ok(names) {
+        for nm in names {
+            let _ = std.Set.insert(mut out, nm.clone())
+        }
+    }
+    out
+}
+
+fn openrc_is_script(path: str) -> bool needs { WebSys } {
+    let .Ok(st) = stat_path(path) else { return false }
+    if !stat_is_file(st) || (st.mode & 0o111u64) == 0u64 { return false }
+    let .Ok(bs) = ops_read_regular(path) else { return false }
+    let view = bs.view_of()
+    let end = view.len()
+    for i in 0..view.len() {
+        if view[i] == 10u8 { end = i; break }
+    }
+    let first = from_utf8_lossy_slice(view[0..end])
+    let .Some(prog) = strip_prefix(first, "#!") else { return false }
+    let ws = split_ws(prog)
+    if ws.is_empty() { return false }
+    ws[0].ends_with("/openrc-run") || ws[0].ends_with("/runscript")
+}
+
+pub fn openrc_script(name: str) -> Option<str> needs { WebSys } {
+    for state in ["started", "inactive"] {
+        let lp = path_join(path_join(OPENRC_STATE, state), name)
+        if read_link_path(lp) is .Ok(target) {
+            if openrc_is_script(target) { return .Some(target) }
+            return .None
+        }
+    }
+    for folder in openrc_folders() {
+        let p = path_join(path_join(folder, "init.d"), name)
+        if path_exists(p) {
+            if openrc_is_script(p) { return .Some(p) }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn openrc_names() -> Vec<str> needs { WebSys, std.sys.Fs } {
+    let found: std.Set<str> = std.Set.new()
+    for folder in openrc_folders() {
+        let d = path_join(folder, "init.d")
+        if list_dir_names(d) is .Ok(names) {
+            for nm in names {
+                if openrc_name_of(nm.clone()) == .Some(nm.clone()) && openrc_script(nm.clone()).is_some() {
+                    let _ = std.Set.insert(mut found, nm.clone())
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for k in found.items_view() { out.push(k.clone()) }
+    out.sort()
+    out
+}
+
+pub fn openrc_settings(name: str) -> Vec<str> needs { WebSys, std.sys.Fs } {
+    let first = match split_once(name, 46u8) { .Some((f, _)) => f, .None => name.clone() }
+    let files: Vec<str> = []
+    for folder in openrc_folders() {
+        let rcconf = path_join(folder, "rc.conf")
+        if lstat_path(rcconf).is_ok() { files.push(rcconf) }
+        let all_d = path_join(folder, "rc.conf.d")
+        if list_dir_names(all_d) is .Ok(ns) {
+            for f in ns {
+                let fp = path_join(all_d, f)
+                if lstat_path(fp).is_ok() { files.push(fp) }
+            }
+        }
+        let conf_d = path_join(folder, "conf.d")
+        if list_dir_names(conf_d) is .Ok(ns) {
+            for f in ns {
+                let match_f = f == first || f.starts_with("$first.")
+                    || f == name || f.starts_with("$name.")
+                if match_f {
+                    let fp = path_join(conf_d, f)
+                    if lstat_path(fp).is_ok() { files.push(fp) }
+                }
+            }
+        }
+    }
+    files
+}
+
+pub fn openrc_with_name(text: str, name: str) -> str {
+    text.replace("$${RC_SVCNAME}", name)
+        .replace("$$RC_SVCNAME", name)
+        .replace("$${SVCNAME}", name)
+        .replace("$$SVCNAME", name)
+}
+
+pub fn openrc_description(name: str) -> str needs { WebSys } {
+    let .Some(sc) = openrc_script(name) else { return "" }
+    let .Ok(bs) = ops_read_regular(sc) else { return "" }
+    let text = from_utf8_lossy(bs)
+    let raw = ""
+    let found = false
+    for line in split_by(text, 10u8) {
+        if strip_prefix(line, "description=") is .Some(v) {
+            raw = v.trim()
+            found = true
+            break
+        }
+    }
+    if !found { return "" }
+    let said = if strip_prefix(raw, "\"") is .Some(r) {
+        match split_once(r, 34u8) { .Some((a, _)) => a, .None => r }
+    } else if strip_prefix(raw, "'") is .Some(r) {
+        match split_once(r, 39u8) { .Some((a, _)) => a, .None => r }
+    } else { raw }
+    let expanded = openrc_with_name(said, name)
+    if expanded.contains("$") || expanded.contains("`") { return "" }
+    let out = std.bytes.Bytes.with_capacity(expanded.len())
+    for c in expanded.chars() {
+        if is_control_char(c) { out.push_byte(32u8) } else { push_utf8_char(mut out, c) }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn openrc_is_shell(prog: str) -> bool {
+    prog == "sh" || prog == "bash" || prog == "ash" || prog == "env"
+        || prog == "busybox" || prog == "perl" || prog == "openrc-run"
+        || prog.starts_with("python")
+}
+
+fn openrc_spelled_out(word: str, vars: std.Map<str, str>, deep: u8) -> Option<str> {
+    let .Some((before, rest)) = split_once(word, 36u8) else {
+        return if word.contains("`") { .None } else { .Some(word.clone()) }
+    }
+    let braced = strip_prefix(rest, "{")
+    let from = match braced { .Some(b) => b, .None => rest }
+    let ve = 0u64
+    while ve < from.len() {
+        let b = from.byte(ve)
+        if is_ascii_alnum(b) || b == 95u8 { ve += 1u64 } else { break }
+    }
+    let vname = from[0..ve].clone()
+    let after = from[ve..from.len()].clone()
+    if vname.is_empty() { return .None }
+    let usual: Option<str> = .None
+    if braced.is_some() {
+        let .Some((u, a2)) = split_once(after, 125u8) else { return .None }
+        after = a2
+        if strip_prefix(u, ":-") is .Some(d) { usual = .Some(d) }
+        else if strip_prefix(u, ":=") is .Some(d) { usual = .Some(d) }
+    }
+    let val_opt: Option<str> = .None
+    if deep > 0u8 {
+        if std.Map.get_cloned_str(vars, vname) is .Some(vv) {
+            if openrc_spelled_out(vv, vars, deep - 1u8) is .Some(ev) {
+                if !ev.is_empty() { val_opt = .Some(ev) }
+            }
+        }
+    }
+    if val_opt.is_none() && deep > 0u8 {
+        if usual is .Some(u) {
+            val_opt = openrc_spelled_out(u, vars, deep - 1u8)
+        }
+    }
+    let .Some(val) = val_opt else { return .None }
+    let .Some(tail) = openrc_spelled_out(after, vars, deep) else { return .None }
+    .Some("$before$val$tail")
+}
+
+pub fn openrc_programs(name: str) -> std.Set<str> needs { WebSys, std.sys.Fs } {
+    let vars: std.Map<str, str> = std.Map.new()
+    std.Map.insert(mut vars, "RC_SVCNAME", name.clone())
+    std.Map.insert(mut vars, "SVCNAME", name.clone())
+    let named: Vec<str> = []
+    let files = openrc_settings(name)
+    if openrc_script(name) is .Some(sc) { files.push(sc) }
+    for f in files {
+        let .Ok(bs) = ops_read_regular(f) else { continue }
+        for raw_l in split_by(from_utf8_lossy(bs), 10u8) {
+            let line = raw_l.trim()
+            if line.starts_with("#") { continue }
+            let clean_l = line.replace("\"", "").replace("'", "")
+            if split_once(clean_l, 61u8) is .Some((vn, vv)) {
+                let ok_v = !vn.is_empty()
+                if ok_v {
+                    for i in 0..vn.len() {
+                        let b = vn.byte(i)
+                        if !(is_ascii_alnum(b) || b == 95u8) { ok_v = false; break }
+                    }
+                }
+                if ok_v && !std.Map.contains_str(vars, vn) {
+                    std.Map.insert(mut vars, vn, vv)
+                }
+            }
+            let ws = split_ws(clean_l)
+            if ws.len() >= 2u64 {
+                for i in 0..(ws.len() - 1u64) {
+                    let w0 = ws[i].clone()
+                    if w0 == "--exec" || w0 == "-x" || w0 == "--startas" || w0 == "-a" {
+                        named.push(ws[i + 1u64].clone())
+                    }
+                }
+            }
+        }
+    }
+    if std.Map.get_cloned_str(vars, "command") is .Some(c) { named.push(c) }
+    let out: std.Set<str> = std.Set.new()
+    for w in named {
+        if openrc_spelled_out(w, vars, 4u8) is .Some(exp) {
+            let ws = split_ws(exp)
+            if !ws.is_empty() {
+                let prog = path_file_name(ws[0])
+                if !prog.is_empty() && !openrc_is_shell(prog) {
+                    let _ = std.Set.insert(mut out, prog)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn openrc_runlevels(name: str) -> std.Set<str> needs { WebSys, std.sys.Fs } {
+    let out: std.Set<str> = std.Set.new()
+    let levels = openrc_names_in(OPENRC_RUNLEVELS)
+    for lv in levels.items_view() {
+        let folder = path_join(OPENRC_RUNLEVELS, lv)
+        let entries = openrc_names_in(folder)
+        let hit = false
+        for en in entries.items_view() {
+            if en == name { hit = true; break }
+            if path_is_dir(path_join(folder, en)) {
+                let sub = openrc_names_in(path_join(OPENRC_RUNLEVELS, en))
+                if std.Set.contains_str(sub, name) { hit = true; break }
+            }
+        }
+        if hit { let _ = std.Set.insert(mut out, lv.clone()) }
+    }
+    out
+}
+
+pub fn openrc_enabled(name: str) -> str needs { WebSys, std.sys.Fs } {
+    let lvs = openrc_runlevels(name)
+    for s in openrc_starting() {
+        if std.Set.contains_str(lvs, s) { return "enabled" }
+    }
+    if std.Set.contains_str(lvs, "shutdown") { return "enabled" }
+    "disabled"
+}
+
+pub fn openrc_is_state(name: str, state: str) -> bool needs { WebSys } {
+    lstat_path(path_join(path_join(OPENRC_STATE, state), name)).is_ok()
+}
+
+pub fn openrc_up(name: str) -> bool needs { WebSys } {
+    openrc_is_state(name, "started") || openrc_is_state(name, "starting")
+        || openrc_is_state(name, "stopping") || openrc_is_state(name, "inactive")
+}
+
+pub struct OpenrcFailures {
+    crashed: std.Set<str>,
+    has_at_start: bool,
+    at_start: std.Set<str>,
+}
+
+pub fn openrc_failures_default() -> OpenrcFailures {
+    OpenrcFailures { crashed: std.Set.new(), has_at_start: false, at_start: std.Set.new() }
+}
+
+pub fn openrc_failures_read(crashed: std.Set<str>) -> OpenrcFailures needs { WebSys } {
+    let this_id = (read_file_text("/proc/sys/kernel/random/boot_id", 256u64) ?? "").trim()
+    let has_at = false
+    let failed_s: std.Set<str> = std.Set.new()
+    if ops_read_regular(OPENRC_AT_START) is .Ok(bs) {
+        if jval_parse(from_utf8_lossy(bs)) is .Some(jv) {
+            let bid = (jval_get_str(jv, "boot_id") ?? "").trim()
+            let verdict = jval_get_str(jv, "verdict") ?? ""
+            let unlisted = jval_get(jv, "failed_unlisted")
+            let no_unlisted = match unlisted { .None => true, .Some(u) => jval_is_null(u) }
+            if bid == this_id && verdict != "starting" && no_unlisted {
+                has_at = true
+                if jval_get(jv, "failed") is .Some(fv) {
+                    if jval_as_arr(fv) is .Some(items) {
+                        for it in items {
+                            if jval_as_str(it) is .Some(nm) {
+                                let _ = std.Set.insert(mut failed_s, nm)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    OpenrcFailures { crashed: crashed.clone(), has_at_start: has_at, at_start: move failed_s }
+}
+
+fn openrc_reached() -> bool needs { WebSys } {
+    if path_exists(path_join(OPENRC_STATE, "rc.starting")) { return false }
+    let .Some(sl) = read_file_text(path_join(OPENRC_STATE, "softlevel"), 256u64) else { return false }
+    let t = sl.trim()
+    !(t.is_empty() || t == "sysinit" || t == "boot" || t == "shutdown")
+}
+
+fn openrc_missing(name: str) -> bool needs { WebSys, std.sys.Fs } {
+    let lvs = openrc_runlevels(name)
+    for s in openrc_starting() {
+        if std.Set.contains_str(lvs, s) { return true }
+    }
+    false
+}
+
+pub fn openrc_state(name: str, failures: OpenrcFailures) -> (str, str) needs { WebSys, std.sys.Fs } {
+    if openrc_is_state(name, "starting") { return ("activating", "starting") }
+    if openrc_is_state(name, "stopping") { return ("deactivating", "stopping") }
+    if std.Set.contains_str(failures.crashed, name) { return ("failed", "crashed") }
+    if openrc_is_state(name, "started") {
+        return ("active", if openrc_is_state(name, "daemons") { "running" } else { "exited" })
+    }
+    if openrc_is_state(name, "inactive") {
+        return ("active", if openrc_is_state(name, "daemons") { "waiting" } else { "exited" })
+    }
+    if openrc_is_state(name, "failed") { return ("failed", "start-failed") }
+    if failures.has_at_start {
+        if std.Set.contains_str(failures.at_start, name) { return ("failed", "start-failed") }
+    } else if openrc_reached() && openrc_missing(name) {
+        return ("inactive", "stopped-or-failed")
+    }
+    ("inactive", "dead")
+}
+
+pub struct OpenrcTies {
+    map: std.Map<str, std.Map<str, std.Set<str>>>,
+}
+
+pub fn openrc_ties_read() -> Option<OpenrcTies> needs { WebSys } {
+    let .Some(text) = read_file_text(path_join(OPENRC_STATE, "deptree"), 0u64) else { return .None }
+    let names: std.Map<str, str> = std.Map.new()
+    let map: std.Map<str, std.Map<str, std.Set<str>>> = std.Map.new()
+    for line in split_by(text, 10u8) {
+        let .Some(after) = strip_prefix(line, "depinfo_") else { continue }
+        let .Some((key, val_raw)) = split_once(after, 61u8) else { continue }
+        let .Some(val1) = strip_prefix(val_raw, "'") else { continue }
+        let .Some(val) = strip_suffix(val1, "'") else { continue }
+        let .Some((num, kind)) = split_once(key, 95u8) else { continue }
+        if kind == "service" {
+            std.Map.insert(mut names, num, val.clone())
+            if !std.Map.contains_str(map, val) {
+                std.Map.insert(mut map, val, std.Map.new())
+            }
+            continue
+        }
+        let .Some((kname, _)) = rsplit_once(kind, 95u8) else { continue }
+        let .Some(svc) = std.Map.get_cloned_str(names, num) else { continue }
+        let kinds = std.Map.get_cloned_str(map, svc) ?? std.Map.new()
+        let set = std.Map.get_cloned_str(kinds, kname) ?? std.Set.new()
+        let _ = std.Set.insert(mut set, val)
+        std.Map.insert(mut kinds, kname, move set)
+        std.Map.insert(mut map, svc, move kinds)
+    }
+    .Some(OpenrcTies { map })
+}
+
+pub fn openrc_ties_knows(t: OpenrcTies, name: str) -> bool {
+    std.Map.contains_str(t.map, name)
+}
+
+fn openrc_ties_of(t: OpenrcTies, name: str, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if std.Map.get_cloned_str(t.map, name) is .Some(kinds) {
+        if std.Map.get_cloned_str(kinds, kind) is .Some(set) {
+            for x in set.items_view() { out.push(x.clone()) }
+        }
+    }
+    out
+}
+
+pub fn openrc_ties_provides(t: OpenrcTies, name: str) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    for x in openrc_ties_of(t, name, "iprovide") { let _ = std.Set.insert(mut out, x.clone()) }
+    out
+}
+
+pub fn openrc_ties_come_along(t: OpenrcTies, asked: std.Set<str>, at_boot: bool) -> Vec<str> needs { WebSys, std.sys.Fs } {
+    let seen: std.Set<str> = std.Set.new()
+    let ahead: Vec<str> = []
+    for a in asked.items_view() {
+        let _ = std.Set.insert(mut seen, a.clone())
+        ahead.push(a.clone())
+    }
+    while !ahead.is_empty() {
+        let nm = ahead.pop() catch { _ => break }
+        let prov = openrc_ties_provides(t, nm)
+        let wanted: Vec<str> = []
+        for k in ["ineed", "iwant", "iuse"] {
+            for o in openrc_ties_of(t, nm, k) { wanted.push(o.clone()) }
+        }
+        let sched_names: Vec<str> = [nm.clone()]
+        for p in prov.items_view() { sched_names.push(p.clone()) }
+        for sn in sched_names {
+            let sd = path_join(path_join(OPENRC_STATE, "scheduled"), sn)
+            if list_dir_names(sd) is .Ok(ns) {
+                for o in ns { wanted.push(o.clone()) }
+            }
+        }
+        for other in wanted {
+            let stand_ins = openrc_ties_of(t, other, "providedby")
+            let one_runs = false
+            if !at_boot {
+                for s in stand_ins { if openrc_up(s) { one_runs = true; break } }
+            }
+            for s in stand_ins {
+                let keep_s = !one_runs || !std.Set.is_empty(openrc_runlevels(s))
+                let skip_s = if at_boot { openrc_missing(s) } else { openrc_up(s) }
+                if keep_s && !skip_s && !std.Set.contains_str(seen, s) {
+                    let _ = std.Set.insert(mut seen, s.clone())
+                    ahead.push(s.clone())
+                }
+            }
+            let skip_o = if at_boot { openrc_missing(other) } else { openrc_up(other) }
+            if !skip_o && !std.Set.contains_str(seen, other) {
+                let _ = std.Set.insert(mut seen, other.clone())
+                ahead.push(other.clone())
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for s in seen.items_view() {
+        if !std.Set.contains_str(asked, s) && openrc_script(s).is_some() {
+            out.push(s.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn openrc_ties_go_along(t: OpenrcTies, asked: std.Set<str>) -> Vec<str> needs { WebSys } {
+    let seen: std.Set<str> = std.Set.new()
+    let ahead: Vec<str> = []
+    for a in asked.items_view() {
+        let _ = std.Set.insert(mut seen, a.clone())
+        ahead.push(a.clone())
+    }
+    while !ahead.is_empty() {
+        let nm = ahead.pop() catch { _ => break }
+        let keys: Vec<str> = [nm.clone()]
+        for p in openrc_ties_provides(t, nm).items_view() { keys.push(p.clone()) }
+        for k in keys {
+            for other in openrc_ties_of(t, k, "needsme") {
+                if openrc_up(other) && !std.Set.contains_str(seen, other) {
+                    let _ = std.Set.insert(mut seen, other.clone())
+                    ahead.push(other.clone())
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for s in seen.items_view() {
+        if !std.Set.contains_str(asked, s) && openrc_script(s).is_some() {
+            out.push(s.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn openrc_ties_are_old() -> bool needs { WebSys, std.sys.Fs } {
+    let .Ok(st_dt) = stat_path(path_join(OPENRC_STATE, "deptree")) else { return true }
+    let made = st_dt.mtime
+    for folder in openrc_folders() {
+        let rcconf = path_join(folder, "rc.conf")
+        if stat_path(rcconf) is .Ok(st) { if st.mtime > made { return true } }
+        for part in ["init.d", "conf.d", "rc.conf.d"] {
+            let pd = path_join(folder, part)
+            if stat_path(pd) is .Ok(st) { if st.mtime > made { return true } }
+            if list_dir_names(pd) is .Ok(ns) {
+                for nm in ns {
+                    if stat_path(path_join(pd, nm)) is .Ok(st) {
+                        if st.mtime > made { return true }
+                    }
+                }
+            }
+        }
+    }
+    if read_file_text(path_join(OPENRC_STATE, "depconfig"), 0u64) is .Some(cfg) {
+        for line in split_by(cfg, 10u8) {
+            if !line.is_empty() {
+                if stat_path(line) is .Ok(st) {
+                    if st.mtime > made { return true }
+                }
+            }
+        }
+    }
+    false
+}

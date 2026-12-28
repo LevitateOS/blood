@@ -1,6 +1,6 @@
 # BloodLoss Tools (`LevitateOS/blood`)
 
-Ports of 17 standalone tool packages (26 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
+Ports of 18 standalone tool packages (27 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
 
 > **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These ports are for evaluation and benchmarking and do not replace the Rust tools shipped in LevitateOS, EmberOS, or AcornOS releases.
 
@@ -29,6 +29,7 @@ Ports of 17 standalone tool packages (26 binaries) from [LevitateOS](https://git
 | `update/` | `update` | Signed release checker/downloader/updater (8 subcommands, Ed25519 + revocation union, auto-resume on cut downloads, `memfd` curl headers, 3-way parallel `fetch-parts`, `dlopen("libzstd.so.1")` streaming tar+zstd, host initramfs tailoring, `RENAME_EXCHANGE`, `efivarfs` check) — **uses pre-alpha unaudited `std.crypto` for Ed25519/SHA-256** |
 | `recipe/` | `recipe`, `recipe-ginux-guard` | Package manager port (`0.5.1`): full `recipe-ginux-guard` parity, Rhai static declaration parser & `NAME.pins` reader, `hash`/`list`/`info`/`validate`/`inspect`/`diff`/`explain`/`state`/`installed`/`history`/`storage`/`updates`/`snapshot`, host-mode download/SHA-256/extract/store/remove/cleanup, `runtime status|remove|stage|fetch` (full Rhai eval, `--__recipe-worker`, RPM/DEB, and `--system` journal deferred; see `recipe/README.md`) — **uses pre-alpha unaudited `std.crypto`/`std.hash`** |
 | `login/` | `logind`, `login-greeter`, `login-page` | Display manager & Agent Pages port (`0.5.0`, from `tools/reclogin` `b352643`): VT7/KMS/libinput/xkbcommon/PAM/login1 D-Bus/guest cleanup via `dlopen` shims in `sys_shim.c`, Landlock/netns/caps/seccomp walls, Agent Page Standard `0.1` validator, atomic edits, H16 drawn-page verifier, 13-state preview PNG renderer, versioned storage, and standalone stdio MCP (live VT7/PAM/D-Bus/guest paths unverified; **uses pre-alpha unaudited `std.crypto.sha256`**) |
+| `web/` | `web` | HTMX-native server-rendered web console port (`0.6.0`, from `tools/recweb` `5188b96`): single-threaded non-blocking `poll()` HTTP/1.1 + HTTPS server (`dlopen("libssl.so.3")`/`libcrypto.so.3` TLS 1.3 + self-signed EC P-256 cert generation), 16 embedded static assets (`FNV-1a` ETag / `304`), session cookies & `Host`/`Origin` CSRF checks, `su` PAM sign-in, detached `run` + SSE live streams + finished-run `run.follow` output & `run_said` caching, RFC 6455 WebSocket PTY terminal, `recmcp` ops dispatch (`RECWEB_*`), thin C shim `sys_shim.c` (live `su`/`sudo` PAM escalation and root `/var/lib/recweb` TLS paths unverified) |
 
 ## Build
 
@@ -63,6 +64,7 @@ blood build recipe_guard.main --release -o .artifacts/blood/recipe-ginux-guard
 blood build logind.main --release -o .artifacts/blood/logind
 blood build login_greeter.main --release -o .artifacts/blood/login-greeter
 blood build login_page.main --release -o .artifacts/blood/login-page
+blood build web.main --release -o .artifacts/blood/web
 ```
 
 ## Parity & Benchmarks
@@ -98,7 +100,7 @@ cargo xtask prebuilt get blood ab
 cargo xtask prebuilt publish blood ab
 ```
 
-Current `blood` family names (11 of 12 `TOOLS`): `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `update`, `mcp`, `firewall`, `agent`, `recipe`, and `install-split`. `release-key` is intentionally excluded (see warning above). Only `recweb` remains unported.
+Current `blood` family names (12 of 12 `TOOLS`): `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `update`, `mcp`, `firewall`, `agent`, `recipe`, `install-split`, and `web`. `release-key` is intentionally excluded (see warning above).
 
 When a Blood port is proven ready to replace its Rust counterpart, flipping its `backend` from `Backend::Rust` to `Backend::Blood` in `distro/builder/src/recipe/tools.rs` compiles and publishes it under `tools/<rec*>` for LevitateOS, EmberOS, AcornOS (once Blood supports static musl), and BloodLoss alike, and automatically retires its `blood/<name>` entry.
 
