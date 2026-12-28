@@ -1,12 +1,19 @@
-# BloodLoss Tools (`LevitateOS/blood`)
+# BloodLoss tools
 
-Ports of 18 standalone tool packages (27 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
+The tools inside [BloodLoss](https://levitateos.org/bloodloss/), a Linux distribution where your own AI agent looks after the system, and a change that breaks it has a way back. All of them are written in [Blood](https://blood-lang.org).
 
-> **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These ports are for evaluation and benchmarking and do not replace the Rust tools shipped in LevitateOS, EmberOS, or AcornOS releases.
+**[Get BloodLoss](https://levitateos.org/bloodloss/)** · [Download LevitateOS](https://levitateos.org/download/), the system it is based on · [See the desktop](https://levitateos.org/bloodloss/desktop/) · [All the tools](https://levitateos.org/bloodloss/tools/) · [Watch the teaser](https://levitateos.org/bloodloss/#teaser)
 
-## Do Not Use `release-key` Yet
+[![The BloodLoss desktop: a pair of lungs drawn in dots, and a panel with a red pulse line](docs/images/desktop.webp)](https://levitateos.org/bloodloss/desktop/)
 
-`release-key/` (`levitate-release-key`) is kept in this repository for parity and benchmarking **only**. **Do not use it to generate, store, encrypt, sign, or verify real release keys** until Blood's `std.crypto` primitives (`ed25519`, `sha256`, `scrypt`, `hkdf`, `hmac`, `chacha20_poly1305`) pass an independent security audit and Blood's ownership checker reaches audited stability. Use the Rust `tools/release-key` binary instead.
+- **Your agent is the maintainer.** It writes a short recipe, you read it, and [`recipe`](recipe/) installs the program. A download that doesn't match its checksum is refused.
+- **Break one, boot the other.** The root is there twice, as A and B. Your agent changes one while you use the other, and [`ab`](ab/) takes you back to the one that worked.
+- **Your agent asks, you answer.** [`mcp`](mcp/) connects the agent you already use, such as Claude Code, Codex or OpenCode, and shows you what it would do first.
+- **Keep the off switch.** [`agent`](agent/) starts your agent as root, records every start, and stops them all with one command.
+
+This repository is the collection of tools: 18 packages and 27 programs, ported from [LevitateOS](https://github.com/LevitateOS/LevitateOS) and [compared with the Rust versions](docs/perf-comparison.md). These are the tools you get in [BloodLoss](https://levitateos.org/bloodloss/). To try one tool, [build it yourself](#build).
+
+BloodLoss is not made by, or affiliated with, the makers of Blood.
 
 ## Packages
 
@@ -100,9 +107,17 @@ cargo xtask prebuilt get blood ab
 cargo xtask prebuilt publish blood ab
 ```
 
-Current `blood` family names (12 of 12 `TOOLS`): `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `update`, `mcp`, `firewall`, `agent`, `recipe`, `install-split`, and `web`. `release-key` is intentionally excluded (see warning above).
+Current `blood` family names (12 of 12 `TOOLS`): `part`, `strap` (bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`), `guest`, `update`, `mcp`, `firewall`, `agent`, `recipe`, `install-split`, and `web`. `release-key` is intentionally excluded (see the warning below).
 
 When a Blood port is proven ready to replace its Rust counterpart, flipping its `backend` from `Backend::Rust` to `Backend::Blood` in `distro/builder/src/recipe/tools.rs` compiles and publishes it under `tools/<rec*>` for LevitateOS, EmberOS, AcornOS (once Blood supports static musl), and BloodLoss alike, and automatically retires its `blood/<name>` entry.
+
+## Before you rely on these tools
+
+Blood `v0.0.25` is early pre-alpha, with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. LevitateOS, EmberOS and AcornOS ship the Rust tools.
+
+### Do not use `release-key` yet
+
+`release-key/` (`levitate-release-key`) is kept in this repository for parity and benchmarking **only**. **Do not use it to generate, store, encrypt, sign, or verify real release keys** until Blood's `std.crypto` primitives (`ed25519`, `sha256`, `scrypt`, `hkdf`, `hmac`, `chacha20_poly1305`) pass an independent security audit and Blood's ownership checker reaches audited stability. Use the Rust `tools/release-key` binary instead.
 
 ## License
 
