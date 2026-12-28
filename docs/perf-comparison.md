@@ -255,3 +255,54 @@ All three Blood fix waves (A, B, C) and three Rust performance backports (`insta
 - `init` uses `dlopen("libz.so.1")` for strict gzip trailing-byte rejection; without `libz.so.1`, fallback `std.compress.gzip.decompress` cannot report trailing bytes.
 - `boot`: `init-boot` links dynamically against glibc (not static musl like Rust) and uses standard `main` rather than `#![no_main]` + `catch_unwind`. AcornOS uses musl, so AcornOS promotion stays on `Backend::Rust` until Blood supports static/musl linking.
 - Root-only live hardware paths (destructive `part apply`, real `nft` apply/hold, PID 1 `init-boot` `switch_root`, live `agent run`/`look` walls, `setup apply`, live A/B `sync`/`tailor_initramfs_for_host`/vfat ESP, live `update` resume & 3-way `fetch-parts`, live systemd `services.states`, interactive `install-split` PTY) are compile-verified and smoke-checked only — not executed as root or in a VM.
+
+## 7. On an Installed LevitateOS Computer (2026-12-28)
+
+Commit `57a0030` against the Rust programs of the same day, on LevitateOS with an A/B installation: Intel Core
+i5-1240P, fast cores only, as an ordinary user, with `bench/on_levitateos.py`. Medians; Rust and Blood take turns.
+Differences under 3% count as the same.
+
+| Job | Rust | Blood | Result |
+|---|---:|---:|---|
+| `ab status --json` | **28 ms** | 342–354 ms | Rust **12×**, 18 MiB against 112 MiB of memory; same output |
+| `init build-tiny` | **13.9 ms** | 18.3 ms | Rust **1.32×** |
+| `mcp` start and list its tools | 1.75 ms | **1.51 ms** | Blood **1.16×** |
+| `release-key` sign 64 MiB | 239 ms | **221 ms** | Blood **1.08×** (DO NOT USE) |
+| `release-key` verify 64 MiB | 150 ms | **141 ms** | Blood **1.07×** (DO NOT USE) |
+| `release-key` verify 1 MiB | 3.05 ms | **2.89 ms** | Blood **1.06×** (DO NOT USE) |
+| `guest`, 20,000 answers | 116 ms | **108 ms** | Blood **1.08×** |
+| `release-key` encrypt / decrypt a key | 447 / 447 ms | 440 / 438 ms | the same |
+| `firewall state` / `change --preview` / `check` | 9.7 / 10.0 / 9.6 ms | 9.7 / 9.8 / 9.7 ms | the same |
+| `agent list` | 2.0 ms | 2.0 ms | the same |
+| `agent-start --find sh` | 0.39 ms | 0.38 ms | the same |
+| `part list-disks` | 2.7 ms | 2.6 ms | the same |
+
+The processor has SHA instructions, which the Xeon of section 6 has not: that is why signing differs less here.
+Not measured: `fstab /` and `boot status` (they need root there), `iso` (its tools are not installed),
+`power` (it could restart the computer), and `update check` (it waits for the network).
+
+Start with `--version`, 200 runs in each of two rounds, in ms:
+
+| Program | Rust | Blood | Blood faster by |
+|---|---:|---:|---:|
+| `guest` | 0.347 | 0.312 | 1.10× / 1.13× |
+| `levitate-release-key` | 0.383 | 0.298 | 1.24× / 1.34× |
+| `fstab` | 0.415 | 0.330 | 1.22× / 1.30× |
+| `iso` | 0.436 | 0.339 | 1.26× / 1.32× |
+| `agent` | 0.390 | 0.345 | 1.13× / 1.13× |
+| `agent-launcher` | 0.383 | 0.350 | 1.05× / 1.14× |
+| `agent-start` | 0.347 | 0.312 | 1.10× / 1.12× |
+| `agent-check` | 0.417 | 0.396 | 1.10× / 1.02× |
+| `firewall` | 0.459 | 0.339 | 1.38× / 1.33× |
+| `init` | 0.484 | 0.368 | 1.32× / 1.31× |
+| `part` | 0.462 | 0.331 | 1.39× / 1.41× |
+| `boot` | 0.404 | 0.318 | 1.28× / 1.26× |
+| `init-boot` | 0.287 | 0.289 | 0.99× / 1.00× |
+| `strap` | 0.413 | 0.316 | 1.35× / 1.27× |
+| `chroot` | 0.360 | 0.311 | 1.15× / 1.17× |
+| `setup` | 0.488 | 0.355 | 1.37× / 1.38× |
+| `ab` | 0.575 | 0.400 | 1.37× / 1.52× |
+| `mcp` | 0.545 | 0.406 | 1.39× / 1.30× |
+| `install-split` | 0.395 | 0.310 | 1.26× / 1.29× |
+| `update` | 0.538 | 0.377 | 1.47× / 1.39× |
+| `power` | 0.455 | 0.428 | 1.07× / 1.04× |
