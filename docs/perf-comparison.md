@@ -313,3 +313,43 @@ Start with `--version`, 200 runs in each of two rounds, in ms:
 | `install-split` | 0.395 | 0.310 | 1.26× / 1.29× |
 | `update` | 0.538 | 0.377 | 1.47× / 1.39× |
 | `power` | 0.455 | 0.428 | 1.07× / 1.04× |
+
+### `recipe`, `login` and `web` on the same computer (2026-12-28)
+
+Commit `6fdef11` against the Rust programs of the same day (`recipe` 0.5.1, `reclogin` 0.5.0, `recweb` 0.6.0), with
+`bench/on_levitateos_software.py`. `recipe` and `recweb` are workspace release builds; the three `reclogin` programs are the
+published build `login-screen-b77a22bfea21c698`. Medians; Rust and Blood take turns. Differences under 3% count as the same.
+
+| Job | Rust | Blood | Result |
+|---|---:|---:|---|
+| `recipe list --json`, 88 recipes | 25.5 ms | **8.3 ms** | Blood **3.1×**; Blood leaves out `source`, `hidden` and `not_runnable_override`, and has not all of `runs_here` |
+| `recipe info ripgrep --json` | 1.90 ms | **0.62 ms** | Blood **3.1×**; same answer but for `network_note` |
+| `recipe installed --json` | 1.45 ms | **0.53 ms** | Blood **2.8×**; an empty store |
+| `recipe hash`, 64 MiB | **147 ms** | 172 ms | Rust **1.17×** |
+| `login-page check` | **3.0 ms** | 4.6 ms | Rust **1.55×** |
+| `login-page preview`, 1920x1080 | **136 ms** | 349 ms | Rust **2.6×**, and it draws the page in more detail |
+| `web` `/installed` | 1.42 s | **0.78 s** | Blood **1.8×** |
+| `web` `/browse` | 1.42 s | **0.71 s** | Blood **2.0×** |
+| `web` `/storage` | 1.10 s | **0.64 s** | Blood **1.7×** |
+| `web` `/roots` | 52 ms | **27 ms** | Blood **1.9×** |
+| `web` `/logs` | 46 ms | **18 ms** | Blood **2.5×** (2.1× to 3.5×) |
+| `web` `/services` | 0.66 s | **0.58 s** | Blood **1.1×** |
+| `web` `/network` | 1.07 s | **1.02 s** | Blood **1.05×** |
+| `web` `/sources` | 0.57 s | 0.58 s | the same |
+| `web` `/firewall` | **0.25 ms** | 0.65 ms | Rust **2.6×** |
+
+Every `web` page had the same length in both. They ran with `--dev`, with the computer's own `recipe` 0.4.1, so signing in
+and TLS are not in it. Memory of `web` after the heavy pages: 14.9 MiB in Rust, 15.1 in Blood.
+
+| Program | Size, Rust | Size, Blood | Start, Rust | Start, Blood |
+|---|---:|---:|---:|---:|
+| `recipe` | 12,927 KiB | 1,087 KiB | 1.29 ms | 0.47 ms |
+| `recipe-ginux-guard` | 695 KiB | 495 KiB | 0.38 ms | 0.32 ms |
+| `logind` | 2,670 KiB | 587 KiB | 0.78 ms | 0.58 ms |
+| `login-greeter` | 6,686 KiB | 939 KiB | 1.25 ms | 0.51 ms |
+| `login-page` | 6,646 KiB | 1,087 KiB | 0.63 ms | 0.49 ms |
+| `web` | 5,513 KiB | 3,231 KiB | 0.50 ms | 0.37 ms |
+
+The size of `recipe` does not compare yet: the Blood one does not run a recipe's own steps (see `recipe/README.md`). The
+login programs draw with the system's Cairo and Pango in Blood; in Rust the drawing is inside the program.
+The 684.6 ms for `recipe list` in `recipe/README.md` was Rust 0.4.0 on another computer.
