@@ -1,0 +1,127 @@
+/// Root B partition safety check before init saves its record or writes.
+/// Ported from tools/recab/src/slot_b.rs.
+namespace ab
+
+@derive(Copy, Eq)
+pub enum SlotBVerdict {
+    Retried,
+    Blank,
+    EmptyExt4,
+    EarlierCopy,
+    Erase,
+}
+
+pub fn slot_b_may_create_fs(v: SlotBVerdict) -> bool {
+    (v is .Blank) || (v is .EmptyExt4) || (v is .Erase)
+}
+
+fn slot_b_ext4_content(b: str, a_uuid: str) -> Result<Result<SlotBVerdict, str>, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let point = path_with_file_name(OTHER_MOUNT, "check-b")
+    let mounted = match mounted_new(b, point, "ro,nosuid,nodev,noexec,noload") {
+        .Ok(m) => m,
+        .Err(e) => return .Ok(.Err("its ext4 filesystem does not mount (${e.message})")),
+    }
+    let root = match root_open(mounted.point) {
+        .Ok(r) => r,
+        .Err(e) => { mounted_drop(mounted); return .Err(e) },
+    }
+    let names = match root_names(root.clone(), "") {
+        .Ok(n) => n,
+        .Err(e) => { root_close(root); mounted_drop(mounted); return .Err(e) },
+    }
+    let only_lf = true
+    for n in names {
+        if n != "lost+found" { only_lf = false; break }
+    }
+    if only_lf && !names.is_empty() {
+        let lf: Vec<str> = match root_names(root.clone(), "lost+found") {
+            .Ok(xs) => xs,
+            .Err(_) => ["x".clone()],
+        }
+        if !lf.is_empty() { only_lf = false }
+    }
+    if only_lf {
+        root_close(root)
+        mounted_drop(mounted)
+        return .Ok(.Ok(.EmptyExt4))
+    }
+    let marker = root_optional_text(root.clone(), IMMUTABLE_CONFIG)
+    root_close(root)
+    mounted_drop(mounted)
+    match marker? {
+        .Some(text) => {
+            let fields = split_ws(text)
+            if fields.len() == 3u64 {
+                let other_pu = ascii_lower(strip_prefix(fields[2], "PARTUUID=") ?? fields[2].clone())
+                if fields[0] == "B" && other_pu == a_uuid {
+                    return .Ok(.Ok(.EarlierCopy))
+                }
+            }
+            .Ok(.Err("it holds a root of another A/B install (its slot marker says '${text.trim()}')"))
+        },
+        .None => .Ok(.Err("its ext4 filesystem holds files (${names.len()} at the top level), and no slot marker of this install")),
+    }
+}
+
+pub fn slot_b_check(
+    a: str,
+    b: str,
+    fs: str,
+    a_uuid: str,
+    b_uuid: str,
+    recorded: bool,
+    erase: Option<str>,
+) -> Result<SlotBVerdict, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if erase is .Some(given_raw) {
+        let given = ascii_lower(given_raw.trim())
+        if given != b_uuid {
+            return .Err(err_refuse(
+                "$ERASE_FLAG $given does not name root B: '$b' has PARTUUID $b_uuid. Pass exactly that PARTUUID to erase it"
+            ))
+        }
+        eprintln_err("ab: $ERASE_FLAG $b_uuid given: '$b' is used as root B whatever it holds")
+        return .Ok(.Erase)
+    }
+    if recorded { return .Ok(.Retried) }
+    let structure = slot_b_structure(a, b)
+    let reasons: Vec<str> = []
+    for p in structure.problems { reasons.push(p.clone()) }
+    let facts = structure.slot_b.clone()
+    let encrypted = match facts.filesystem {
+        .Some(f) => f == "crypto_LUKS",
+        .None => false,
+    }
+    let content_fs: Option<str> = if encrypted {
+        match tr_blkid_tag(fs, "TYPE") {
+            .Ok(.Some(t)) if t == "ext4" => .Some("ext4".clone()),
+            .Ok(.Some(_)) => {
+                reasons.push("its open LUKS container holds no ext4 filesystem".clone())
+                .None
+            },
+            _ => {
+                reasons.push("its open LUKS container holds no filesystem".clone())
+                .None
+            },
+        }
+    } else {
+        facts.filesystem.clone()
+    }
+    let verdict: Option<SlotBVerdict> = if !facts.probed {
+        reasons.push("blkid could not read it, so what it holds is unknown".clone())
+        .None
+    } else {
+        match content_fs {
+            .None if encrypted => .None,
+            .None => .Some(.Blank),
+            .Some(t) if t == "ext4" => match slot_b_ext4_content(fs, a_uuid)? {
+                .Ok(v) => .Some(v),
+                .Err(why) => { reasons.push(why); .None },
+            },
+            .Some(_) => .None,
+        }
+    }
+    match verdict {
+        .Some(v) if reasons.is_empty() => .Ok(v),
+        _ => .Err(err_refuse(slot_refusal_text(structure, reasons))),
+    }
+}

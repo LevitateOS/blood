@@ -1,0 +1,498 @@
+// Ported from tools/recmcp/src/tools/rules.rs
+// `rules`: wraps `recagent rules ... --json` via `sudo -n` where needed.
+
+namespace mcp;
+
+const RULES_PATIENCE_MS: u64 = 20000u64
+const RULES_LONGEST_INSTRUCTIONS: u64 = 16384u64
+const RULES_LONGEST_COMMAND: u64 = 6144u64
+pub const RULES_LONGEST_MINUTES: u64 = 240u64
+pub const RULES_PAUSE_MINUTES: u64 = 1440u64
+pub const RULES_PER_DAY: u64 = 24u64
+const RULES_MOST: u64 = 20u64
+
+fn rules_what_list() -> Vec<str> {
+    ["add", "show", "try", "remove", "off", "on"]
+}
+
+pub fn rules_events_list() -> Vec<str> {
+    ["service_failed", "disk_nearly_full", "release_available", "root_fell_back"]
+}
+
+pub fn rules_agents_list() -> Vec<str> {
+    ["claude", "codex", "opencode"]
+}
+
+fn rules_of_a_rule() -> Vec<str> {
+    [
+        "event", "service", "mount", "agent", "command", "instructions",
+        "may", "longest_minutes", "pause_minutes", "per_day",
+    ]
+}
+
+struct ParsedRule {
+    options: Vec<str>,
+    command: Vec<str>,
+    instructions: str,
+    fix: bool,
+    only: Option<str>,
+    event: str,
+}
+
+enum RulesTrouble {
+    Sudo(str),
+    Other(Stop),
+}
+
+fn rules_program(app: AppState) -> Result<str, Stop> needs { McpSys } {
+    let missing_msg = "recagent is no longer on this computer, so no rules can be made, shown or run. It is the program that starts an agent by itself, and it was here when this server started. A chat program that takes MCP events can still be told of them while it runs."
+    if app_recagent_stand_in(app) is .Some(named) {
+        if path_is_file(named) {
+            return .Ok(named)
+        }
+        return .Err(tools_refused(missing_msg))
+    }
+    let path_env = env_var("PATH") ?? "/usr/bin"
+    let not_roots: Option<(str, str)> = .None
+    for folder in split_by(path_env, 58u8) {
+        if folder.is_empty() { continue }
+        let found = path_join(folder, "recagent")
+        if !path_is_file(found) { continue }
+        match root_alone(found) {
+            .Ok(real) => return .Ok(real),
+            .Err(why) => {
+                if not_roots.is_none() {
+                    not_roots = .Some((found, why))
+                }
+            },
+        }
+    }
+    match not_roots {
+        .Some((found, why)) => .Err(tools_refused(
+            "$found is not used, because not only root decides what it is: $why. recagent is run as root, so it must be installed for the whole system."
+        )),
+        .None => .Err(tools_refused(missing_msg)),
+    }
+}
+
+pub fn rules_offered(app: AppState) -> bool needs { McpSys } {
+    rules_program(app).is_ok()
+}
+
+fn rules_sudo_said_no(errors: str) -> bool {
+    for line in split_by(errors, 10u8) {
+        if line.starts_with("sudo:") || line.starts_with("sudo-rs:") || line.starts_with("Sorry, ") || line.contains("is not in the sudoers file") {
+            return true
+        }
+    }
+    false
+}
+
+fn rules_call(
+    caller: Caller,
+    words: Vec<str>,
+    command: Vec<str>,
+    input: str,
+    as_root: bool,
+) -> Result<JVal, RulesTrouble> needs { McpSys } {
+    let prog = match rules_program(caller.app) {
+        .Ok(p) => p,
+        .Err(s) => return .Err(.Other(s)),
+    }
+    let exe: str = prog.clone()
+    let argv: Vec<str> = []
+    let env_vars: Vec<str> = ["LC_ALL=C"]
+    if as_root {
+        let ctx = tools_context(caller)
+        exe = ops_context_named(ctx, "SUDO") ?? ops_tool("sudo")
+        argv.push("-n")
+        argv.push("--")
+        argv.push(prog)
+    }
+    argv.push("rules")
+    for w in words {
+        argv.push(w.clone())
+    }
+    argv.push("--json")
+    if command.len() > 0u64 {
+        argv.push("--")
+        for c in command {
+            argv.push(c.clone())
+        }
+    }
+    let stdin_bs = std.bytes.of_str(input)
+    let res = run_cmd_full(exe, argv, env_vars, false, "/", stdin_bs.view_of(), RULES_PATIENCE_MS, true)
+    if res.spawn_err != 0i32 {
+        return .Err(.Other(tools_failed("recagent could not be asked: ${errno_text(res.spawn_err)}.")))
+    }
+    if res.timed_out {
+        return .Err(.Other(tools_failed("recagent did not answer within 20 seconds and was stopped. Whether it was done is not known: `rules` with `what` `show` says.")))
+    }
+    let out_s = from_utf8_lossy(res.stdout.clone())
+    let err_s = from_utf8_lossy(res.stderr.clone())
+    let parsed: Option<JVal> = match jval_parse(out_s.trim()) {
+        .Some(v) => {
+            if jval_is_obj(v) && jval_get_bool(v, "ok").is_some() { .Some(v) } else { .None }
+        },
+        .None => .None,
+    }
+    match parsed {
+        .Some(ans) => {
+            if res.status == 0i32 && jval_get_bool(ans, "ok") == .Some(true) {
+                .Ok(ans)
+            } else {
+                .Err(.Other(tools_refused(quoted("recagent", tools_text_of(ans, "text"), 2000u64))))
+            }
+        },
+        .None => {
+            if as_root && rules_sudo_said_no(err_s) {
+                .Err(.Sudo(tools_word(err_s.trim(), 200u64)))
+            } else {
+                .Err(.Other(tools_failed("recagent gave no answer this program can read.\n${quoted("recagent", "$out_s\n$err_s", 1000u64)}")))
+            }
+        },
+    }
+}
+
+fn rules_for_a_terminal(why: str, command: str, acc: Option<str>) -> Stop {
+    match acc {
+        .None => tools_refused("Nothing was done. This needs root, and sudo asks for a password here ($why). In an AI started with `recagent run` it does not. The person can do it in a terminal:\n\n$command"),
+        .Some(name) => tools_refused("Nothing was done. This needs root, and sudo did not give it ($why). The account ${tools_word(name, 100u64)} is no administrator, so an administrator runs this in a terminal:\n\n$command"),
+    }
+}
+
+fn rules_for_user(acc: Option<str>) -> str {
+    match acc {
+        .Some(name) => " --user ${shell_quote(name)}",
+        .None => "",
+    }
+}
+
+fn rules_parse_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 40u64 || name.starts_with("-") {
+        return false
+    }
+    let bs = std.bytes.of_str(name)
+    for b in bs {
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn rules_parse_rule(given: ToolArgs) -> Result<ParsedRule, Stop> {
+    let event = args_need(given, "event")?
+    let ev_name = event.clone()
+    if !str_vec_contains(rules_events_list(), ev_name) {
+        return .Err(tools_bad("`event` is one of: ${str_join(rules_events_list(), ", ")}."))
+    }
+    let options: Vec<str> = ["--event", event.clone()]
+    let only: Option<str> = .None
+    if args_text(given, "service")? is .Some(service) {
+        if event.clone() != "service_failed" {
+            return .Err(tools_bad("`service` goes with the event `service_failed` only."))
+        }
+        if !sys_unit_name(service) || service.starts_with("-") {
+            return .Err(tools_bad("`service` must be the name of a service, such as `sshd`."))
+        }
+        options.push("--service")
+        options.push(service.clone())
+        only = .Some("the service $service")
+    }
+    if args_text(given, "mount")? is .Some(mount) {
+        if event != "disk_nearly_full" {
+            return .Err(tools_bad("`mount` goes with the event `disk_nearly_full` only."))
+        }
+        if !mount.starts_with("/") || mount.len() > 4096u64 || plain(mount) != mount || mount.contains("\n") {
+            return .Err(tools_bad("`mount` must be where a disk is mounted, such as `/home`."))
+        }
+        options.push("--mount")
+        options.push(mount.clone())
+        only = .Some("the disk at ${tools_word(mount, 200u64)}")
+    }
+    let agent = args_text(given, "agent")?
+    let command: Vec<str> = []
+    match jval_get(given.map, "command") {
+        .None => {},
+        .Some(.Null) => {},
+        .Some(.Arr(list)) => {
+            if list.len() == 0u64 || list.len() > 64u64 {
+                return .Err(tools_bad("`command` must be a list of texts, the program first, without characters nobody can see."))
+            }
+            for each in list {
+                let .Some(s) = jval_as_str(each) else {
+                    return .Err(tools_bad("`command` must be a list of texts, the program first, without characters nobody can see."))
+                }
+                if s.len() > 4096u64 || plain(s) != s {
+                    return .Err(tools_bad("`command` must be a list of texts, the program first, without characters nobody can see."))
+                }
+                command.push(s)
+            }
+            if command[0].is_empty() {
+                return .Err(tools_bad("`command` must be a list of texts, the program first, without characters nobody can see."))
+            }
+        },
+        .Some(_) => return .Err(tools_bad("`command` must be a list of texts, the program first, without characters nobody can see.")),
+    }
+    match (agent, command.len() == 0u64) {
+        (.Some(ag), true) => {
+            if !str_vec_contains(rules_agents_list(), ag) {
+                return .Err(tools_bad("`agent` is one of: ${str_join(rules_agents_list(), ", ")}. Another program goes in `command`."))
+            }
+            options.push("--agent")
+            options.push(ag)
+        },
+        (.None, false) => {},
+        _ => return .Err(tools_bad("A rule takes `agent` or `command`: one of the two.")),
+    }
+    let may = args_text(given, "may")?
+    if may is .Some(m) {
+        if m != "look" && m != "fix" {
+            return .Err(tools_bad("`may` is `look` or `fix`."))
+        }
+        options.push("--may")
+        options.push(m.clone())
+    }
+    for (key, flag, most) in [
+        ("longest_minutes", "--longest", RULES_LONGEST_MINUTES),
+        ("pause_minutes", "--pause", RULES_PAUSE_MINUTES),
+        ("per_day", "--per-day", RULES_PER_DAY),
+    ] {
+        if args_number(given, key, 1u64, most)? is .Some(n) {
+            options.push(flag.clone())
+            options.push("$n")
+        }
+    }
+    let instructions = args_need(given, "instructions")?
+    if instructions.trim().is_empty() {
+        return .Err(tools_bad("`instructions` is empty: say what the agent is to do."))
+    }
+    if instructions.len() > RULES_LONGEST_INSTRUCTIONS {
+        return .Err(tools_bad("`instructions` has ${instructions.len()} bytes, and $RULES_LONGEST_INSTRUCTIONS fit. Say it shorter."))
+    }
+    if plain(instructions) != instructions {
+        return .Err(tools_bad("`instructions` holds characters nobody can see, or line ends that are not plain. Write it in plain text."))
+    }
+    .Ok(ParsedRule {
+        options,
+        command,
+        instructions,
+        fix: may == .Some("fix"),
+        only,
+        event: event.clone(),
+    })
+}
+
+fn rules_plain_answer(caller: Caller, what: str, words: Vec<str>, as_root: bool) -> Result<Reply, Stop> needs { McpSys } {
+    let ans = match rules_call(caller, words.clone(), [], "", as_root) {
+        .Ok(a) => a,
+        .Err(.Other(s)) => return .Err(s),
+        .Err(.Sudo(why)) => {
+            let acc = no_administrator()
+            let cmd = as_admin("recagent rules ${str_join(words, " ")}${rules_for_user(acc)}")
+            return .Err(rules_for_a_terminal(why, cmd, acc))
+        },
+    }
+    let doc = doc_new()
+    doc_quoted(mut doc, "recagent", tools_text_of(ans, "text"), 2000u64)
+    if what == "try" {
+        doc_line(mut doc, "The run was accepted; it has not ended. `rules` with `what` `show` says where the rule stands.")
+    }
+    tools_reply(doc, jval_obj([("what", jval_str(what))]))
+}
+
+fn rules_add_command(name: str, rule: ParsedRule, acc: Option<str>) -> str needs { McpSys } {
+    let line = as_admin("recagent rules add ${shell_quote(name)}")
+    for each in rule.options {
+        line = "$line ${shell_quote(each)}"
+    }
+    line = "$line${rules_for_user(acc)}"
+    if rule.command.len() > 0u64 {
+        line = "$line --"
+        for each in rule.command {
+            line = "$line ${shell_quote(each)}"
+        }
+    }
+    let end_tok = "RULE"
+    while str_vec_contains(split_by(rule.instructions, 10u8), end_tok) {
+        end_tok = "${end_tok}_"
+    }
+    let text = trim_end_nl(rule.instructions)
+    let whole = "$line <<'$end_tok'\n$text\n$end_tok"
+    if whole.len() <= RULES_LONGEST_COMMAND {
+        whole
+    } else {
+        "$line < FILE\n\nFILE is a file with the instructions; they are too long to be written out here."
+    }
+}
+
+fn rules_add(caller: Caller, name: str, rule: ParsedRule) -> Result<Reply, Stop> needs { McpSys } {
+    let words: Vec<str> = ["add", name.clone()]
+    for o in rule.options {
+        words.push(o.clone())
+    }
+    let ans = match rules_call(caller, words, rule.command.clone(), rule.instructions, true) {
+        .Ok(a) => a,
+        .Err(.Other(s)) => return .Err(s),
+        .Err(.Sudo(why)) => {
+            let acc = no_administrator()
+            return .Err(rules_for_a_terminal(why, rules_add_command(name, rule, acc), acc))
+        },
+    }
+    let doc = doc_new()
+    doc_quoted(mut doc, "recagent", tools_text_of(ans, "text"), 2000u64)
+    if rule.fix {
+        match rule.only {
+            .Some(only) => doc_line(mut doc, "It is for $only only. That one filter keeps the risk small."),
+            .None => {
+                if rule.event == "service_failed" || rule.event == "disk_nearly_full" {
+                    doc_line(mut doc, "It has no filter: every such event wakes it. Naming one `service` or `mount` keeps the risk small.")
+                } else {
+                    doc_line(mut doc, "This event takes no filter: every one of them wakes it.")
+                }
+            },
+        }
+    }
+    tools_reply(doc, jval_obj([("what", jval_str("add"))]))
+}
+
+fn rules_show(caller: Caller, name: Option<str>) -> Result<Reply, Stop> needs { McpSys } {
+    let words: Vec<str> = match name {
+        .Some(n) => ["show", n.clone()],
+        .None => ["list"],
+    }
+    let ans = match rules_call(caller, words, [], "", false) {
+        .Ok(a) => a,
+        .Err(.Other(s)) => return .Err(s),
+        .Err(.Sudo(why)) => return .Err(tools_refused(why)),
+    }
+    let on = jval_get_bool(ans, "on")
+    let stopped = jval_get_bool(ans, "stopped")
+    let listed = jval_as_arr(jval_get(ans, "rules") ?? jval_null()) ?? []
+    let doc = doc_new()
+    let txt = tools_text_of(ans, "text")
+    if !txt.trim().is_empty() {
+        doc_quoted(mut doc, "recagent", txt, 1000u64)
+    }
+    if on == .Some(false) {
+        doc_line(mut doc, "The rules are off: none starts an agent until they are turned on (`rules` with `what` `on`).")
+    }
+    if listed.len() == 0u64 {
+        doc_line(mut doc, "There are no rules.")
+    }
+    let most = if name.is_some() { 6000u64 } else { 300u64 }
+    let structured: Vec<JVal> = []
+    let idx = 0u64
+    while idx < listed.len() && idx < RULES_MOST {
+        let each = jval_clone(listed[idx])
+        let rule = jval_get(each, "rule") ?? jval_null()
+        let nm = tools_word(jval_get_str(rule, "name") ?? "?", 100u64)
+        let ev = tools_word(jval_get_str(rule, "event") ?? "?", 100u64)
+        let my = tools_word(jval_get_str(rule, "may") ?? "?", 100u64)
+        let lm = match jval_get_u64(rule, "longest_minutes") { .Some(n) => "$n", .None => "?" }
+        let pm = match jval_get_u64(rule, "pause_minutes") { .Some(n) => "$n", .None => "?" }
+        let pd = match jval_get_u64(rule, "per_day") { .Some(n) => "$n", .None => "?" }
+        let st_n = match jval_get_u64(each, "starts") { .Some(n) => "$n", .None => "?" }
+        let state_w = tools_word(jval_get_str(each, "state") ?? "?", 20u64)
+        let added_w = match jval_get_u64(each, "added") { .Some(n) => run_utc(n), .None => "?" }
+        let filter = match jval_get_str(rule, "service") {
+            .Some(sv) => " for ${tools_word(sv, 200u64)}",
+            .None => match jval_get_str(rule, "mount") {
+                .Some(mt) => " for ${tools_word(mt, 200u64)}",
+                .None => ", no filter",
+            },
+        }
+        let program = match jval_get_str(rule, "agent") {
+            .Some(ag) => tools_word(ag, 40u64),
+            .None => "a command",
+        }
+        doc_line(mut doc, "$nm: on $ev$filter, runs $program, may $my. At most $lm minutes a run, $pm between starts, $pd starts in 24 hours. $st_n starts in the last 24 hours; $state_w; added $added_w.")
+        let task = ""
+        let cmd_parts: Vec<str> = []
+        for c in jval_as_arr(jval_get(rule, "command") ?? jval_null()) ?? [] {
+            if jval_as_str(c) is .Some(cs) {
+                cmd_parts.push(shell_quote(cs))
+            }
+        }
+        if cmd_parts.len() > 0u64 {
+            task = "Command: ${str_join(cmd_parts, " ")}\n"
+        }
+        task = "$task${jval_get_str(rule, "instructions") ?? ""}"
+        doc_quoted(mut doc, "the rule $nm", task, most)
+        let clean_rule = jval_remove(rule, "instructions")
+        if jval_get(clean_rule, "command") is .Some(.Arr(cl)) {
+            let trimmed: Vec<JVal> = []
+            let ci = 0u64
+            while ci < cl.len() && ci < 16u64 {
+                match cl[ci] {
+                    .Str(s) => trimmed.push(jval_str(clean(s, 200u64))),
+                    _ => trimmed.push(jval_clone(cl[ci])),
+                }
+                ci += 1u64
+            }
+            clean_rule = jval_set(clean_rule, "command", .Arr(move trimmed))
+        }
+        structured.push(jval_set(each, "rule", clean_rule))
+        idx += 1u64
+    }
+    if listed.len() > RULES_MOST {
+        let more = listed.len() - RULES_MOST
+        doc_line(mut doc, "$more more are not listed. `rules` with `what` `show` and a `name` shows one.")
+    }
+    let facts = jval_obj([("what", jval_str("show")), ("rules", .Arr(move structured))])
+    if on is .Some(b) { facts = jval_set(facts, "on", jval_bool(b)) }
+    if stopped is .Some(b) { facts = jval_set(facts, "stopped", jval_bool(b)) }
+    tools_reply(doc, facts)
+}
+
+pub fn tool_rules(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys } {
+    let allowed: Vec<str> = ["what", "name"]
+    for k in rules_of_a_rule() {
+        allowed.push(k.clone())
+    }
+    let given = tools_args(arguments, "rules", allowed)?
+    let what = args_need(given, "what")?
+    if !str_vec_contains(rules_what_list(), what) {
+        return .Err(tools_bad("`what` is one of: ${str_join(rules_what_list(), ", ")}."))
+    }
+    if what != "add" {
+        for key in rules_of_a_rule() {
+            match jval_get(given.map, key) {
+                .Some(v) => {
+                    if !jval_is_null(v) {
+                        return .Err(tools_bad("`$key` goes with `what` `add` only."))
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let name = args_text(given, "name")?
+    if name is .Some(nm) {
+        if !rules_parse_name_ok(nm) {
+            return .Err(tools_bad("`name` is up to 40 letters, digits, `-` and `_`, and does not start with `-`."))
+        }
+    }
+    match what {
+        "add" => {
+            let .Some(nm) = name else { return .Err(tools_bad("`what` `add` needs a `name`.")) }
+            let pr = rules_parse_rule(given)?
+            rules_add(caller, nm, pr)
+        },
+        "show" => rules_show(caller, name),
+        "try" => {
+            let .Some(nm) = name else { return .Err(tools_bad("`what` `try` needs a `name`.")) }
+            rules_plain_answer(caller, what, ["try", nm], true)
+        },
+        "remove" => {
+            let .Some(nm) = name else { return .Err(tools_bad("`what` `remove` needs a `name`.")) }
+            rules_plain_answer(caller, what, ["remove", nm], false)
+        },
+        _ => {
+            if name.is_some() {
+                return .Err(tools_bad("`what` `$what` is for all rules and takes no `name`."))
+            }
+            rules_plain_answer(caller, what.clone(), [what.clone()], what == "on")
+        },
+    }
+}

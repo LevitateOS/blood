@@ -1,6 +1,6 @@
 # Blood OS Tools (`LevitateOS/blood`)
 
-Ports of 11 standalone tool packages (17 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
+Ports of 13 standalone tool packages (19 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
 
 > **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These ports are for evaluation and benchmarking and do not replace the Rust tools shipped in LevitateOS, EmberOS, or AcornOS releases.
 
@@ -23,6 +23,8 @@ Ports of 11 standalone tool packages (17 binaries) from [LevitateOS](https://git
 | `part/` | `part` | Disk inspection, layout planning (`--mode ab` / `--layout`), LUKS/argon2id + parallel mkfs execution via non-blocking `poll()` pool (`list-disks`, `inspect`, `plan`, `apply`), thin C shim `sys_shim.c` |
 | `boot/` | `boot`, `init-boot` | ESP/systemd-boot manager (`status`, `refresh`), PE `.sdmagic`, efivarfs/Secure Boot, plus PID 1 installed initramfs runner (`init-boot`) with multi-console LUKS prompt & native `switch_root`, thin C shim `sys_shim.c` |
 | `strap/` | `strap`, `chroot`, `setup` | EROFS rootfs extractor (8-worker pthread pool), bind-mounted `chroot`, and system configurator (`inspect`, `plan`, `apply`, `x11-keyboard`) with durable `apply.json` progress, thin C shim `sys_shim.c` |
+| `ab/` | `ab` | A/B root image & update manager (`status`, `copy`, `update`, `changes`, `compare`, `check`, `verify`, `take`, etc.) with pure Blood state/ledger/plan logic, thin C shim `sys_shim.c` |
+| `mcp/` | `mcp` | Stdio JSON-RPC 2.0 MCP server (`allow`, `connect`, 26 tools) using `std.crypto` HMAC-SHA256/SHA-256 (**pre-alpha unaudited crypto caveat**), thin C shim `sys_shim.c` |
 
 ## Build
 
@@ -48,6 +50,8 @@ blood build init_boot.main --release -o .artifacts/blood/init-boot
 blood build strap.main --release -o .artifacts/blood/strap
 blood build chroot.main --release -o .artifacts/blood/chroot
 blood build setup.main --release -o .artifacts/blood/setup
+blood build ab.main --release -o .artifacts/blood/ab
+blood build mcp.main --release -o .artifacts/blood/mcp
 ```
 
 ## Parity & Benchmarks
@@ -69,7 +73,7 @@ REAL_KERNEL=/path/to/vmlinuz \
 python3 bench/compare.py
 ```
 
-See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 186/186 parity checklist and Rust vs Blood benchmark results.
+See [docs/perf-comparison.md](docs/perf-comparison.md) for the full 206/206 parity checklist and Rust vs Blood benchmark results.
 
 ## License
 

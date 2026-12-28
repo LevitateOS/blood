@@ -1,0 +1,428 @@
+/// Reader (and `without` editor) for Recipe's receipt (usr/lib/recipe/system.json).
+/// External contract owned by Recipe (schema version 2).
+/// Ported from tools/recab/src/receipt.rs.
+namespace ab
+
+pub const RECEIPT_PATH: str = "usr/lib/recipe/system.json"
+const RECEIPT_SCHEMA_VERSION: u32 = 2u32
+pub const RECEIPT_RELEASE: str = "base"
+pub const RECEIPT_EFFECTS: str = "system-effects"
+const SELINUX_ATTR: str = "security.selinux"
+const RELEASE_RECIPES: str = "usr/lib/recipe/system-recipes"
+
+pub fn receipt_is_hidden(name: str) -> bool {
+    name == RECEIPT_EFFECTS || name == "previous-kernel"
+}
+
+pub struct PkgVersion {
+    version: str,
+    digest: str,
+    recipe: str,
+}
+
+pub fn pkg_version_eq(a: PkgVersion, b: PkgVersion) -> bool {
+    a.version == b.version && a.digest == b.digest
+}
+
+pub fn pkg_version_of_release(v: PkgVersion) -> bool {
+    let parent = path_parent(v.recipe)
+    parent == RELEASE_RECIPES || parent.ends_with("/$RELEASE_RECIPES")
+}
+
+pub fn pkg_version_to_json(v: PkgVersion) -> JVal {
+    .Obj([
+        ("version", .Str(v.version.clone())),
+        ("digest", .Str(v.digest.clone())),
+    ])
+}
+
+pub fn pkg_version_from_json(v: JVal) -> Option<PkgVersion> {
+    let version = jval_as_str(jval_get(v.clone(), "version")?)?
+    let digest = jval_as_str(jval_get(v, "digest")?)?
+    .Some(PkgVersion { version, digest, recipe: "".clone() })
+}
+
+pub fn versions_to_json(vs: std.Map<str, PkgVersion>) -> JVal {
+    let keys = std.Map.keys(vs)
+    keys.sort()
+    let fs: Vec<(str, JVal)> = []
+    for k in keys {
+        if std.Map.get_cloned_str(vs, k) is .Some(v) {
+            fs.push((k.clone(), pkg_version_to_json(v)))
+        }
+    }
+    .Obj(move fs)
+}
+
+pub fn versions_from_json(v: JVal) -> Option<std.Map<str, PkgVersion>> {
+    let .Some(fs) = jval_as_obj(v) else { return .None }
+    let m: std.Map<str, PkgVersion> = std.Map.new()
+    for f in fs {
+        let .Some(pv) = pkg_version_from_json(f.1.clone()) else { return .None }
+        std.Map.insert(mut m, f.0.clone(), pv)
+    }
+    .Some(m)
+}
+
+pub struct PkgAccount {
+    name: str,
+    group: Option<str>,
+}
+
+pub struct Recorded {
+    kind: u8, // 'f', 'l', 'h', 'd'
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    user: Option<str>,
+    group: Option<str>,
+    xattrs: Vec<(str, str)>, // hex values
+    link: Option<str>,
+    sha256: Option<str>,
+}
+
+pub fn recorded_is_folder(r: Recorded) -> bool { r.kind == 100u8 }
+
+pub fn recorded_restored(r: Recorded, n: Node) -> Node {
+    let xas: Vec<XAttr> = []
+    for xa in n.xattrs {
+        if bytes_eq_str(xa.name.view_of(), SELINUX_ATTR) {
+            xas.push(xa.clone())
+        }
+    }
+    for kv in r.xattrs {
+        if kv.0 != SELINUX_ATTR {
+            let val = hex_decode(kv.1) ?? []
+            xas.push(XAttr { name: vec_u8_from_str(kv.0), value: val })
+        }
+    }
+    Node {
+        path: n.path.clone(),
+        path_str: n.path_str.clone(),
+        kind: n.kind.clone(),
+        mode: r.mode & 0o7777u32,
+        uid: if r.user is .None { r.uid } else { n.uid },
+        gid: if r.group is .None { r.gid } else { n.gid },
+        size: n.size,
+        modified: n.modified,
+        modified_ns: n.modified_ns,
+        xattrs: xattrs_sort(mut xas),
+        content: n.content.clone(),
+        normalized: n.normalized.clone(),
+        link: n.link.clone(),
+        hardlink: n.hardlink.clone(),
+        extents: n.extents.clone(),
+        ino: n.ino,
+        ctime: n.ctime,
+        ctime_nsec: n.ctime_nsec,
+    }
+}
+
+pub fn recorded_matches(r: Recorded, n: Node) -> bool {
+    let want_kind = if r.kind == 100u8 { "dir" } else if r.kind == 108u8 { "link" } else { "file" }
+    if n.kind != want_kind { return false }
+    if r.kind != 108u8 && n.mode != (r.mode & 0o7777u32) { return false }
+    if (r.user is .None) && n.uid != r.uid { return false }
+    if (r.group is .None) && n.gid != r.gid { return false }
+    if r.kind == 108u8 {
+        match (r.link, n.link) {
+            (.Some(rl), .Some(nl)) => if !bytes_eq_str(nl.view_of(), rl) { return false },
+            (.None, .None) => (),
+            _ => return false,
+        }
+    }
+    if r.sha256 is .Some(rs) {
+        match n.content {
+            .Some(nc) if nc == rs => (),
+            _ => return false,
+        }
+    }
+    // Compare non-SELinux xattrs
+    let nx: Vec<(str, str)> = []
+    for xa in n.xattrs {
+        if !bytes_eq_str(xa.name.view_of(), SELINUX_ATTR) {
+            nx.push((utf8_lossy(xa.name.view_of()), bytes_to_hex_lower(xa.value.view_of())))
+        }
+    }
+    let rx: Vec<(str, str)> = []
+    for kv in r.xattrs {
+        if kv.0 != SELINUX_ATTR {
+            rx.push((kv.0.clone(), ascii_lower(kv.1)))
+        }
+    }
+    if nx.len() != rx.len() { return false }
+    for item in nx {
+        let found = false
+        for rit in rx {
+            if rit.0 == item.0 && rit.1 == item.1 { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+pub struct OwnerRec {
+    package: str,
+    file: Recorded,
+}
+
+pub struct Receipt {
+    versions: std.Map<str, PkgVersion>,
+    accounts: std.Map<str, Vec<PkgAccount>>,
+    owners: std.Map<str, Vec<OwnerRec>>,
+}
+
+pub fn receipt_empty() -> Receipt {
+    Receipt {
+        versions: std.Map.new(),
+        accounts: std.Map.new(),
+        owners: std.Map.new(),
+    }
+}
+
+pub fn receipt_text(root: str) -> Result<Option<str>, AbErr> needs { AbSys, std.mem.Arena } {
+    let r = root_open(root)?
+    let res = root_optional_text(r.clone(), RECEIPT_PATH)
+    root_close(r)
+    res
+}
+
+fn receipt_parse_root(text: str) -> Result<JVal, AbErr> {
+    let .Some(doc) = jval_parse(text) else {
+        return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+    }
+    let .Some(sv) = jval_get(doc.clone(), "schema_version") else {
+        return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+    }
+    let .Some(svn) = jval_as_u64(sv) else {
+        return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+    }
+    if svn.to_u32() != RECEIPT_SCHEMA_VERSION {
+        return .Err(err_refuse(
+            "/$RECEIPT_PATH has format $svn, and this ab reads format $RECEIPT_SCHEMA_VERSION; start the root with the newer system and run the command there"
+        ))
+    }
+    .Ok(doc)
+}
+
+pub fn receipt_versions(text: Option<str>) -> Result<std.Map<str, PkgVersion>, AbErr> {
+    let out: std.Map<str, PkgVersion> = std.Map.new()
+    let .Some(t) = text else { return .Ok(out) }
+    let doc = receipt_parse_root(t)?
+    let .Some(.Obj(pkgs)) = jval_get(doc, "packages") else {
+        return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+    }
+    for kv in pkgs {
+        let ver = match jval_get(kv.1.clone(), "version") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        let dig = match jval_get(kv.1.clone(), "recipe_digest") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        let rec = match jval_get(kv.1.clone(), "recipe") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        std.Map.insert(mut out, kv.0.clone(), PkgVersion { version: ver, digest: dig, recipe: rec })
+    }
+    .Ok(out)
+}
+
+fn parse_file_record(row: Vec<JVal>, prev_path: str) -> Result<(str, Recorded), AbErr> {
+    if row.len() < 3u64 { return .Err(err_generic("a file record is too short".clone())) }
+    let .Some(shared_u64) = jval_as_u64(row[0].clone()) else { return .Err(err_generic("bad shared prefix".clone())) }
+    let .Some(rest) = jval_as_str(row[1].clone()) else { return .Err(err_generic("bad path rest".clone())) }
+    let .Some(code) = jval_as_str(row[2].clone()) else { return .Err(err_generic("bad file kind".clone())) }
+    if shared_u64 > prev_path.len() { return .Err(err_generic("a file record shares too much".clone())) }
+    let full_path = "${prev_path[0u64..shared_u64]}$rest"
+    if code.is_empty() { return .Err(err_generic("unknown file kind ''".clone())) }
+    let k0 = code.byte(0u64)
+    let usual: u32 = if k0 == 102u8 || k0 == 104u8 { 0o644u32 }
+        else if k0 == 108u8 { 0o777u32 }
+        else if k0 == 100u8 { 0o755u32 }
+        else { return .Err(err_generic("unknown file kind '$code'")) }
+    let mode: u32 = if code.len() == 1u64 {
+        usual
+    } else {
+        match parse_octal_u32(code[1u64..code.len()].clone()) {
+            .Some(m) => m,
+            .None => return .Err(err_generic("unknown file kind '$code'")),
+        }
+    }
+    let idx = 3u64
+    let link: Option<str> = .None
+    let sha256: Option<str> = .None
+    if k0 == 108u8 || k0 == 104u8 {
+        if idx >= row.len() { return .Err(err_generic("a file record is too short".clone())) }
+        link = jval_as_str(row[idx].clone())
+        idx += 1u64
+    }
+    if k0 == 102u8 || k0 == 104u8 {
+        if idx >= row.len() { return .Err(err_generic("a file record is too short".clone())) }
+        sha256 = jval_as_str(row[idx].clone())
+        idx += 1u64
+    }
+    let uid = 0u32
+    let gid = 0u32
+    let user: Option<str> = .None
+    let group: Option<str> = .None
+    let xattrs: Vec<(str, str)> = []
+    if idx < row.len() {
+        let extra = row[idx].clone()
+        if extra is .Obj(_) {
+            if jval_get(extra.clone(), "uid") is .Some(v) { uid = (jval_as_u64(v) ?? 0u64).to_u32() }
+            if jval_get(extra.clone(), "gid") is .Some(v) { gid = (jval_as_u64(v) ?? 0u64).to_u32() }
+            if jval_get(extra.clone(), "user") is .Some(v) { user = jval_as_str(v) }
+            if jval_get(extra.clone(), "group") is .Some(v) { group = jval_as_str(v) }
+            if jval_get(extra.clone(), "link") is .Some(v) {
+                if link is .None { link = jval_as_str(v) }
+            }
+            if jval_get(extra.clone(), "sha256") is .Some(v) {
+                if sha256 is .None { sha256 = jval_as_str(v) }
+            }
+            if jval_get(extra, "xattrs") is .Some(.Obj(xfs)) {
+                for xf in xfs {
+                    if jval_as_str(xf.1.clone()) is .Some(xv) {
+                        xattrs.push((xf.0.clone(), xv))
+                    }
+                }
+            }
+        }
+    }
+    .Ok((full_path, Recorded { kind: k0, mode, uid, gid, user, group, xattrs, link, sha256 }))
+}
+
+pub fn receipt_read(text: Option<str>) -> Result<Receipt, AbErr> {
+    let rec = receipt_empty()
+    let .Some(t) = text else { return .Ok(rec) }
+    let doc = receipt_parse_root(t)?
+    let .Some(.Obj(pkgs)) = jval_get(doc, "packages") else {
+        return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+    }
+    for kv in pkgs {
+        let name = kv.0.clone()
+        let p = kv.1.clone()
+        let ver = match jval_get(p.clone(), "version") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        let dig = match jval_get(p.clone(), "recipe_digest") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        let rpath = match jval_get(p.clone(), "recipe") { .Some(v) => jval_as_str(v) ?? "", .None => "" }
+        std.Map.insert(mut rec.versions, name.clone(), PkgVersion { version: ver, digest: dig, recipe: rpath })
+
+        let accs: Vec<PkgAccount> = []
+        if jval_get(p.clone(), "accounts") is .Some(.Arr(as_)) {
+            for a in as_ {
+                if jval_get(a.clone(), "name") is .Some(nv) {
+                    if jval_as_str(nv) is .Some(aname) {
+                        let agrp: Option<str> = match jval_get(a.clone(), "group") { .Some(gv) => jval_as_str(gv), .None => Option.None }
+                        accs.push(PkgAccount { name: aname, group: agrp })
+                    }
+                }
+            }
+        }
+        std.Map.insert(mut rec.accounts, name.clone(), accs)
+
+        if jval_get(p, "files") is .Some(.Arr(rows)) {
+            let prev = "".clone()
+            for r in rows {
+                if r is .Arr(cols) {
+                    let (fp, frec) = parse_file_record(cols.clone(), prev)?
+                    prev = fp.clone()
+                    let existing = std.Map.get_cloned_str(rec.owners, fp) ?? []
+                    existing.push(OwnerRec { package: name.clone(), file: frec })
+                    std.Map.insert(mut rec.owners, fp, existing)
+                }
+            }
+        }
+    }
+    .Ok(rec)
+}
+
+pub fn receipt_owners(r: Receipt, path: str) -> Vec<OwnerRec> {
+    std.Map.get_cloned_str(r.owners, path) ?? []
+}
+
+pub fn receipt_files_of(r: Receipt, pkg: str) -> Vec<(str, Recorded)> {
+    let out: Vec<(str, Recorded)> = []
+    let keys = std.Map.keys(r.owners)
+    for p in keys {
+        if std.Map.get_cloned_str(r.owners, p) is .Some(os) {
+            for o in os {
+                if o.package == pkg {
+                    out.push((p.clone(), o.file.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn receipt_without(text: str, drop: std.Map<str, std.Set<str>>) -> Result<str, AbErr> {
+    let doc = receipt_parse_root(text)?
+    let .Some(.Obj(pkgs)) = jval_get(doc.clone(), "packages") else {
+        return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+    }
+    let new_pkgs: Vec<(str, JVal)> = []
+    for kv in pkgs {
+        let pname = kv.0.clone()
+        let pval = kv.1.clone()
+        match std.Map.get_cloned_str(drop, pname) {
+            .None => new_pkgs.push((pname, pval)),
+            .Some(paths) => {
+                if jval_get(pval.clone(), "files") is .Some(.Arr(rows)) {
+                    let before = "".clone()
+                    let kept = "".clone()
+                    let left: Vec<JVal> = []
+                    for r in rows {
+                        if r is .Arr(cols) {
+                            if cols.len() < 2u64 { continue }
+                            let .Some(sh) = jval_as_u64(cols[0].clone()) else {
+                                return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+                            }
+                            let .Some(rest) = jval_as_str(cols[1].clone()) else {
+                                return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+                            }
+                            if sh > before.len() {
+                                return .Err(err_generic("/$RECEIPT_PATH is not a receipt ab can read"))
+                            }
+                            let full = "${before[0u64..sh]}$rest"
+                            if !std.Set.contains_str(paths, full) {
+                                let common = 0u64
+                                let lim = min_u64(full.len(), kept.len())
+                                while common < lim && full.byte(common) == kept.byte(common) {
+                                    common += 1u64
+                                }
+                                // Back up to UTF-8 char boundary
+                                while common > 0u64 && common < full.len() && (full.byte(common) & 0xC0u8) == 0x80u8 {
+                                    common -= 1u64
+                                }
+                                let ncols: Vec<JVal> = []
+                                ncols.push(.Num("$common"))
+                                ncols.push(.Str(full[common..full.len()].clone()))
+                                for i in 2..cols.len() { ncols.push(cols[i].clone()) }
+                                left.push(.Arr(move ncols))
+                                kept = full.clone()
+                            }
+                            before = full
+                        }
+                    }
+                    let .Some(.Obj(pfs)) = .Some(pval) else { continue }
+                    let new_pfs: Vec<(str, JVal)> = []
+                    let left_arr = JVal.Arr(move left)
+                    for pf in pfs {
+                        if pf.0 == "files" {
+                            new_pfs.push(("files", left_arr.clone()))
+                        } else {
+                            new_pfs.push(pf.clone())
+                        }
+                    }
+                    new_pkgs.push((pname, .Obj(move new_pfs)))
+                } else {
+                    new_pkgs.push((pname, pval))
+                }
+            },
+        }
+    }
+    let .Some(.Obj(top_fs)) = .Some(doc) else { return .Err(err_generic("bad receipt".clone())) }
+    let out_fs: Vec<(str, JVal)> = []
+    let pkgs_obj = JVal.Obj(move new_pkgs)
+    for tf in top_fs {
+        if tf.0 == "packages" {
+            out_fs.push(("packages", pkgs_obj.clone()))
+        } else {
+            out_fs.push(tf.clone())
+        }
+    }
+    .Ok(jval_to_compact(.Obj(move out_fs)))
+}

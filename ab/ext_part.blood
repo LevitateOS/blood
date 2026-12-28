@@ -1,0 +1,277 @@
+/// Ported subset of tools/recpart/src/{policy,passphrase,slot}.rs.
+namespace ab
+
+pub const ESP_MOUNT: str = "/boot"
+pub const STATE_MOUNT: str = "/var"
+pub const ERASE_FLAG: str = "--slot-b-erase"
+
+pub const MIN_PASSPHRASE_LEN: u64 = 8u64
+pub const MAX_PASSPHRASE_LEN: u64 = 512u64
+pub const RECOVERY_LEN: u64 = 64u64
+pub const MODHEX: str = "cbdefghijklnrtuv"
+
+const SYS_BLOCK: str = "/sys/class/block"
+const LINUX_TYPE: str = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+const EFI_TYPE: str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+const SWAP_TYPE: str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"
+
+// ---- Passphrase helpers ----
+
+pub fn pp_untypeable(passphrase: [u8]) -> Option<str> {
+    for i in 0..passphrase.len() {
+        let b = passphrase[i]
+        if is_ascii_control(b) {
+            let name = if b == 13u8 {
+                "a carriage return (a file with Windows line ends)".clone()
+            } else if b == 9u8 {
+                "a tab".clone()
+            } else {
+                "the control character 0x${hex_byte_lower(b)}"
+            }
+            return .Some("byte ${i + 1u64} of the passphrase is $name")
+        }
+    }
+    if passphrase.len() > MAX_PASSPHRASE_LEN {
+        return .Some("the passphrase is ${passphrase.len()} bytes; the boot prompt reads at most $MAX_PASSPHRASE_LEN")
+    }
+    .None
+}
+
+pub fn pp_new_recovery_key() -> Result<Vec<u8>, AbErr> needs { AbSys } {
+    let buf = [0u8; 64]
+    let rc = AbSys.rab_random_bytes(mut buf, RECOVERY_LEN)
+    if rc < 0i32 { return .Err(err_io("generating recovery key", -rc)) }
+    let out = std.bytes.Bytes.with_capacity(RECOVERY_LEN)
+    for i in 0..RECOVERY_LEN {
+        out.push_byte(MODHEX.byte((buf[i] % 16u8).to_u64()))
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn pp_show_recovery_key(key: [u8]) -> str {
+    let groups: Vec<str> = []
+    let i = 0u64
+    while i < key.len() {
+        let end = min_u64(i + 8u64, key.len())
+        groups.push(utf8_lossy(key[i..end]))
+        i += 8u64
+    }
+    str_vec_join(groups, " ")
+}
+
+// ---- Slot B structural check ----
+
+pub struct PartitionFacts {
+    device: str,
+    partuuid: Option<str>,
+    disk: Option<str>,
+    size_bytes: Option<u64>,
+    gpt_type: Option<str>,
+    filesystem: Option<str>,
+    label: Option<str>,
+    probed: bool,
+}
+
+pub struct SlotCheck {
+    slot_a: PartitionFacts,
+    slot_b: PartitionFacts,
+    problems: Vec<str>,
+    candidates: Vec<PartitionFacts>,
+    passed: bool,
+}
+
+fn whole_disk_name(device: str) -> Option<str> needs { AbSys, std.mem.Arena } {
+    let canon = sys_canonicalize(device) ?? device.clone()
+    let name = path_file_name(canon)
+    if name.is_empty() { return .None }
+    let link = sys_readlink(path_join(SYS_BLOCK, name))
+    match link {
+        .Ok(target) => {
+            let parent = path_parent(target)
+            let pname = path_file_name(parent)
+            if !pname.is_empty() && pname != "block" && pname != "virtual" {
+                .Some(pname)
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn slot_tag_get(tags: Vec<(str, str)>, key: str) -> Option<str> {
+    for kv in tags {
+        if kv.0 == key {
+            if !kv.1.is_empty() { return .Some(kv.1.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+fn slot_blkid_probe(device: str) -> (bool, Vec<(str, str)>) needs { AbSys, std.mem.Arena } {
+    let out = run_capture("blkid", ["-p", "-o", "export", device.clone()])
+    if out.spawn_err is .Some(_) { return (false, []) }
+    if out.code != 0i32 && out.code != 2i32 { return (false, []) }
+    let tags: Vec<(str, str)> = []
+    for line in out.stdout.lines() {
+        if split_once(line, 61u8) is .Some((k, v)) {
+            tags.push((k.trim().clone(), v.trim().clone()))
+        }
+    }
+    (true, tags)
+}
+
+fn slot_lsblk_value(device: str, col: str) -> Option<str> needs { AbSys, std.mem.Arena } {
+    let out = run_capture("lsblk", ["-dno", col.clone(), device.clone()])
+    if !out.ok { return .None }
+    let v = out.stdout.trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+pub fn slot_partition_facts(device: str) -> PartitionFacts needs { AbSys, std.mem.Arena } {
+    let canon = sys_canonicalize(device) ?? device.clone()
+    let name = path_file_name(canon)
+    let entry = path_join(SYS_BLOCK, name)
+    let is_part = match sys_stat(path_join(entry, "partition")) { .Ok(s) => s.is_file(), .Err(_) => false }
+    let disk: Option<str> = if is_part {
+        match whole_disk_name(canon) {
+            .Some(d) => Option.Some(path_join("/dev", d)),
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let size_bytes: Option<u64> = match tr_read_optional(path_join(entry, "size")) {
+        .Ok(.Some(t)) => match parse_u64_strict(t.trim()) {
+            .Some(s) => Option.Some(s * 512u64),
+            .None => Option.None,
+        },
+        _ => Option.None,
+    }
+    let (probed, tags) = slot_blkid_probe(canon)
+    let gpt_type: Option<str> = match slot_tag_get(tags.clone(), "PART_ENTRY_TYPE") {
+        .Some(v) => Option.Some(v),
+        .None => slot_lsblk_value(canon, "PARTTYPE"),
+    }
+    let pu_raw: Option<str> = match slot_tag_get(tags.clone(), "PART_ENTRY_UUID") {
+        .Some(v) => Option.Some(v),
+        .None => match slot_lsblk_value(canon, "PARTUUID") {
+            .Some(v) => Option.Some(v),
+            .None => {
+                match tr_partuuid(canon) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+            },
+        },
+    }
+    let partuuid: Option<str> = match pu_raw {
+        .Some(v) => Option.Some(ascii_lower(v)),
+        .None => Option.None,
+    }
+    PartitionFacts {
+        device: device.clone(),
+        partuuid,
+        disk,
+        size_bytes,
+        gpt_type,
+        filesystem: slot_tag_get(tags.clone(), "TYPE"),
+        label: slot_tag_get(tags, "LABEL"),
+        probed,
+    }
+}
+
+fn slot_type_name(gpt_type: str) -> str {
+    if eq_ignore_ascii_case(gpt_type, LINUX_TYPE) { return "Linux filesystem".clone() }
+    if eq_ignore_ascii_case(gpt_type, EFI_TYPE) { return "EFI system partition".clone() }
+    if eq_ignore_ascii_case(gpt_type, SWAP_TYPE) { return "Linux swap".clone() }
+    gpt_type.clone()
+}
+
+fn slot_structural_problems(a: PartitionFacts, b: PartitionFacts) -> Vec<str> {
+    let problems: Vec<str> = []
+    match (b.disk, a.disk) {
+        (.None, _) => problems.push("it is not a partition".clone()),
+        (.Some(bd), .Some(ad)) if bd != ad => problems.push("it is on $bd, root A is on $ad"),
+        _ => (),
+    }
+    match b.gpt_type {
+        .Some(t) if !eq_ignore_ascii_case(t, LINUX_TYPE) => {
+            problems.push("its partition type is ${slot_type_name(t)}, not Linux filesystem")
+        },
+        .None if b.probed => problems.push("it has no GPT partition type (not a GPT partition)".clone()),
+        _ => (),
+    }
+    match (a.size_bytes, b.size_bytes) {
+        (.Some(asize), .Some(bsize)) if asize != bsize => {
+            problems.push("it is ${human_size_binary(bsize)}, root A is ${human_size_binary(asize)}; the two roots are the same size")
+        },
+        _ => (),
+    }
+    if (b.partuuid is .None) && b.probed {
+        problems.push("it has no PARTUUID, which root B's boot entry needs".clone())
+    }
+    problems
+}
+
+pub fn slot_b_structure(a: str, b: str) -> SlotCheck needs { AbSys, std.mem.Arena } {
+    let slot_a = slot_partition_facts(a)
+    let slot_b = slot_partition_facts(b)
+    let problems = slot_structural_problems(slot_a.clone(), slot_b.clone())
+    let a_dev = sys_canonicalize(a)
+    let candidates: Vec<PartitionFacts> = []
+    if slot_a.disk is .Some(d) {
+        let disk_name = path_file_name(d)
+        if !disk_name.is_empty() {
+            let entries = match sys_readdir_path(path_join(SYS_BLOCK, disk_name)) {
+                .Ok(xs) => xs,
+                .Err(_) => [],
+            }
+            for e in entries {
+                let part_flag = path_join(path_join(SYS_BLOCK, disk_name), "$e/partition")
+                if sys_stat(part_flag) is .Ok(_) {
+                    let p = path_join("/dev", e)
+                    let p_canon = sys_canonicalize(p)
+                    let same = match (p_canon, a_dev.clone()) {
+                        (.Some(x), .Some(y)) => x == y,
+                        _ => false,
+                    }
+                    if same { continue }
+                    let facts = slot_partition_facts(p)
+                    if slot_structural_problems(slot_a.clone(), facts.clone()).is_empty() {
+                        candidates.push(facts)
+                    }
+                }
+            }
+        }
+    }
+    SlotCheck { passed: problems.is_empty(), slot_a, slot_b, problems, candidates }
+}
+
+pub fn slot_refusal_text(check: SlotCheck, reasons: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("'${check.slot_b.device}' cannot be used as root B:")
+    for r in reasons {
+        out.push_str("\n  - $r")
+    }
+    if check.slot_b.filesystem is .Some(fs) {
+        let lbl = match check.slot_b.label {
+            .Some(l) => " labelled '$l'",
+            .None => "",
+        }
+        out.push_str("\n  Found filesystem: $fs$lbl")
+    }
+    if !check.candidates.is_empty() {
+        out.push_str("\nPartitions on the same disk that fit:")
+        for c in check.candidates {
+            let sz = match c.size_bytes { .Some(b) => human_size_binary(b), .None => "unknown size".clone() }
+            let pu = c.partuuid ?? "no PARTUUID".clone()
+            out.push_str("\n  ${c.device} ($sz, PARTUUID $pu)")
+        }
+    }
+    if check.slot_b.partuuid is .Some(pu) {
+        out.push_str("\nTo use '${check.slot_b.device}' anyway (erasing what it holds), pass: $ERASE_FLAG $pu")
+    }
+    out.to_str() catch { _ => "'${check.slot_b.device}' cannot be used as root B" }
+}

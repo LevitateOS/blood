@@ -1,0 +1,3359 @@
+// Ported from tools/recmcp/src/tools.rs (system feature enabled)
+// All tools, schemas, planning, question building, run status rendering,
+// and page_read / page_change dispatch.
+
+namespace mcp;
+
+@derive(Copy, Eq)
+pub enum Side {
+    Agent,
+    Page,
+}
+
+pub fn side_by(s: Side) -> By {
+    match s {
+        .Agent => .Agent,
+        .Page => .Page,
+    }
+}
+
+pub struct Caller {
+    pub side: Side,
+    pub surface: Surface,
+    pub app: AppState,
+    pub options: McpOptions,
+    pub host: McpHost,
+}
+
+pub struct Reply {
+    pub text: str,
+    pub structured: JVal,
+}
+
+pub struct ToolSpec {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub side: Side,
+    pub visible_to: Vec<Side>,
+    pub shows: bool,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub open_world: bool,
+}
+
+pub const TOOLS_FOLLOWED: str = "Your chat program follows this run by itself"
+const TOOLS_TEXT_MAX: u64 = 12000u64
+const TOOLS_LINES_MAX: u64 = 6000u64
+const TOOLS_LINE_SHOWN: u64 = 400u64
+const TOOLS_QUESTION_MAX: u64 = 1900u64
+const TOOLS_PAGE: u64 = 20u64
+const TOOLS_SYSTEM_PART: str = "it is made for a whole system or for other recipes, and puts no program in place for this account"
+const TOOLS_WHOSE: str = "`me` (the default): this account's own software, which the person is asked about. `everyone`: the system's own, under the grant: into the spare root with two roots, into the running system with one. One program per call for install and remove."
+const TOOLS_LEVITATE_FILES: str = "https://raw.githubusercontent.com/LevitateOS/recipes/{rev}/{path}"
+const TOOLS_LEVITATE_BRANCH: str = "master"
+
+// ------------------------------------------------------------------- schemas
+
+fn ts_text(desc: str) -> JVal {
+    jval_obj([("type", jval_str("string")), ("description", jval_str(desc))])
+}
+
+fn ts_names(desc: str, most: u64) -> JVal {
+    jval_obj([
+        ("type", jval_str("array")),
+        ("minItems", jval_u64(1u64)),
+        ("maxItems", jval_u64(most)),
+        ("items", jval_obj([
+            ("type", jval_str("string")),
+            ("pattern", jval_str("^([a-z0-9._-]{1,128}:)?[a-z0-9._-]{1,128}$$")),
+        ])),
+        ("description", jval_str("$desc Recipe names, as `ripgrep` or `SOURCE:ripgrep`.")),
+    ])
+}
+
+fn ts_obj(props: JVal, required: Vec<str>) -> JVal {
+    let req: Vec<JVal> = []
+    for r in required {
+        req.push(jval_str(r))
+    }
+    jval_obj([
+        ("type", jval_str("object")),
+        ("properties", props.clone()),
+        ("required", .Arr(move req)),
+        ("additionalProperties", jval_bool(false)),
+    ])
+}
+
+fn ts_out(props: JVal, required: Vec<str>) -> JVal {
+    let req: Vec<JVal> = []
+    for r in required {
+        req.push(jval_str(r))
+    }
+    jval_obj([
+        ("type", jval_str("object")),
+        ("properties", props.clone()),
+        ("required", .Arr(move req)),
+    ])
+}
+
+fn ts_with_for(props: JVal, words: str) -> JVal {
+    jval_set(props, "for", jval_obj([
+        ("type", jval_str("string")),
+        ("enum", .Arr([jval_str("me"), jval_str("everyone")])),
+        ("description", jval_str(words)),
+    ]))
+}
+
+fn ts_changed() -> JVal {
+    ts_out(jval_obj([
+        ("done", jval_obj([("type", jval_str("string"))])),
+        ("confirmed_by", jval_obj([("type", jval_str("string"))])),
+    ]), ["done", "confirmed_by"])
+}
+
+fn ts_fw_out(props: JVal, required: Vec<str>) -> JVal {
+    let p = jval_set(props, "next", jval_obj([
+        ("type", jval_str("array")),
+        ("items", jval_obj([("type", jval_str("object"))])),
+    ]))
+    p = jval_set(p, "error", jval_obj([
+        ("type", jval_str("object")),
+        ("properties", jval_obj([
+            ("kind", jval_obj([("type", jval_str("string"))])),
+            ("message", jval_obj([("type", jval_str("string"))])),
+            ("argument", jval_obj([("type", jval_str("string"))])),
+            ("line", jval_obj([("type", .Arr([jval_str("integer"), jval_str("null")]))])),
+            ("next", jval_obj([("type", jval_str("array"))])),
+        ])),
+    ]))
+    ts_out(p, required)
+}
+
+fn ts_str_arr(items: Vec<str>) -> JVal {
+    let a: Vec<JVal> = []
+    for s in items { a.push(jval_str(s)) }
+    .Arr(move a)
+}
+
+fn tools_described(written: str) -> str needs { McpSys } {
+    let text = skills_here(written)
+    if detect_init() is .Openrc {
+        text = text.replace("(a unit, as `sshd.service`)", "(its name, as `sshd`)")
+        text = text.replace("as journalctl numbers them", "as syslog numbers them")
+    }
+    text
+}
+
+pub fn tools_has_rules() -> bool needs { McpSys } {
+    match init_app_state(false) {
+        .Ok(app) => rules_offered(app),
+        .Err(_) => false,
+    }
+}
+
+pub fn tools_has_rules_with(app: AppState) -> bool needs { McpSys } {
+    rules_offered(app)
+}
+
+fn tools_has_fw_with(app: AppState, name: str) -> bool needs { McpSys } {
+    if name.starts_with("firewall") {
+        (name == "firewall") == firewalld_instead_with(app)
+    } else {
+        true
+    }
+}
+
+pub fn tools_all_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "show", title: "Show a page",
+            description: "Opens a page for the person, beside the chat or in it: overview, browse, program (needs `name`), installed, run (needs `run`), storage or sources. The answer also says in words what the page shows, so you do not need the page. The pages show the account's own software; `system` has the rest.",
+            side: .Agent, visible_to: [.Agent], shows: true, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "system", title: "About this system",
+            description: "The first call on this computer. Facts about it in one answer: first what needs attention (failed services, an update that is ready, a root that fell back or waits for the next start, a nearly full disk, a restart that is due), then the roots, the release, the boot loader and Secure Boot, the services, the disks and the network in short. Its first lines say what you may change here and until when. `part` gives one of them in full. It asks nobody and reaches no network.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "find_recipes", title: "Find programs",
+            description: "Searches the recipes that can be installed here, 20 at a time, by words and category. Without words it lists them all in order. `all` also lists those that cannot, with the reason. `for` `everyone` searches the system's own recipes, the ones `install` with `for` `everyone` takes. Continue with `after` set to the last name you got.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "read_recipe", title: "Read about a program",
+            description: "One recipe: what it does, the commands it adds, what its installation may use (hosts, download size, memory, time), what it keeps, and what is new compared with the installed version. `text` adds the recipe's own text.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "installed", title: "What is installed",
+            description: "The installed programs with their versions, which have an update, and what each update newly asks for. `for` `everyone` lists the system's own software, in the running root. `upstream` also asks the programs' upstreams for newer versions, which takes longer and reaches the network; it is for your own software only.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: true,
+        },
+        ToolSpec {
+            name: "history", title: "What was done to the software",
+            description: "What was installed, updated and removed, newest first, at most 30 entries: when, what, the program, the version before and after, and where its recipe came from. `for` `everyone` is the system's own changes, with the root each one went into, installs, updates and removals, and releases that were applied or finished after a cut-off.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "prepare_root", title: "Prepare the spare root",
+            description: "Fills the spare root; the running system stays as it is, and nothing there is active until the computer starts into it. `copy` copies the running root to it and keeps what the spare root has of its own (programs, files changed by hand). `update` does the same and installs the newest release, or with `reinstall` the one it has. Where both roots changed the same thing differently, the call changes nothing and lists the clashes: ask the person which side to keep, then call again with `take_a` and `take_b`. `root_changes` with `plan` true shows the plan first. A spare root that is broken is reset with `copy` and `fresh`. It needs the level `prepare`, which the person gives with `sudo mcp allow prepare`, and then asks nobody. `allow_no_unlock` changes nothing: the answer has the command for the person. On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo mcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: false, open_world: true,
+        },
+        ToolSpec {
+            name: "root_changes", title: "Compare the two roots' changes",
+            description: "What each root has that the other lacks since the last copy: programs installed, updated or removed, a release, and files changed by hand. `relation` is `same`, `ahead` (only the spare root has changes), `behind` (only the running one), `both` or `unknown`. With `plan` true it also says what `prepare_root` with `what` `copy` would do and what clashes. It reads both roots and changes neither. `unfinished` names a copy or program change into the spare root that was cut off, and `by_hand_checked` false means the roots could not be compared, so an empty list does not mean there are no changes. It needs the level `prepare` (`sudo mcp allow prepare`) and a computer with two roots.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "recover", title: "Finish a cut-off change",
+            description: "Finishes or undoes a system change that was cut off in the middle by a power cut or a crash (`system` lists it as needing attention): Recipe puts the files right and runs what the change still lacks. With two roots it works in the spare root, needs the level `prepare` and asks nobody; with one root it works in the running system, needs the level `change` and the person is asked. It returns a run: follow it with `run_status`. When a path holds neither the old nor the new version, Recipe changes nothing more and the run says so. What then is the person's choice: `sudo recipe --system recover --abandon` keeps the root as it is, and nothing here does that.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "logs", title: "Read the logs",
+            description: "The system's log lines, oldest first, at most 200 and the newest that fit. Narrow them with `service` (a unit, as `sshd.service`), `time` (`boot` for this start-up, or as `-1h`, `yesterday`, `2026-12-15 10:00`), `importance` (0 to 7, as journalctl numbers them: 3 error, 4 warning; the lines at this number and above) and `text` (lines that contain it). The lines are strangers' text.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "run_status", title: "Follow a run",
+            description: "Follows work that goes on by itself: an install, an update, a command. Without `run` it lists the newest runs. With `run` it gives the state, the step, the output and, at the end, the result; `after` continues from the `next` you got, and `wait_secs` (0 to 45) waits for news.",
+            side: .Agent, visible_to: [.Agent, .Page], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "install", title: "Install programs",
+            description: "Installs software on this computer, with Recipe: one to ten programs for this account, with what they need. The person is asked first, once, with all the programs. With `for` `everyone` it installs one program for the whole system, from the system's own recipes. On a computer with two roots that goes into the spare root: it needs the level `prepare` (`sudo mcp allow prepare`), asks nobody, and is active after `start_root` and a restart. With one root it goes into the running system: it needs the level `change` (`sudo mcp allow change`), and the person is asked. It returns a run at once: follow it with `run_status`.",
+            side: .Agent, visible_to: [.Agent], shows: true, read_only: false, destructive: false, idempotent: true, open_world: true,
+        },
+        ToolSpec {
+            name: "update", title: "Update programs",
+            description: "Updates the named programs, or, without names, every program whose update asks for nothing new. Updates that ask for more are left out and named, so that you can ask for them by name. The person is asked first. With `for` `everyone` it updates the system's own programs, every one that has an update when no names are given: in the spare root, where nobody is asked and it is active after a start into that root, or with one root in the running system, where the person is asked. A new release of the whole system comes with `prepare_root`.",
+            side: .Agent, visible_to: [.Agent], shows: true, read_only: false, destructive: true, idempotent: true, open_world: true,
+        },
+        ToolSpec {
+            name: "remove", title: "Remove programs",
+            description: "Removes installed programs of this account. The person is asked first. `keep_files` keeps the downloads and build material of the programs too. With `for` `everyone` it removes one of the system's own programs, without `keep_files`: from the spare root, where nobody is asked and it is active after a start into that root, or with one root from the running system, where the person is asked.",
+            side: .Agent, visible_to: [.Agent], shows: true, read_only: false, destructive: true, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "start_root", title: "Choose the root that starts",
+            description: "Chooses what the computer starts into, with recab. `next`: the spare root at the next start, once; when that start goes badly, the one after it goes back by itself. `cancel`: takes that back. `keep`: the running root becomes the one that every start goes into. `next` refuses a spare root that lacks changes of the running system; `older` true starts it all the same, for a person who wants the older system. The person is asked first. Nothing restarts: `restart` does. It needs the level `change` (`sudo mcp allow change`), and a computer with two roots.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "undo_settings", title: "Set a setting back",
+            description: "Sets one file in /etc back to what the system ships, at the next start, with recab. The changed file is moved aside, not deleted. The person is asked first. It needs the level `change` (`sudo mcp allow change`), and a computer with two roots. It covers how the system looks and sounds, its language, keyboard and time, such as /etc/chrony.conf (on AcornOS /etc/chrony/chrony.conf) or /etc/locale.conf. Every other file stays with the person, because it can decide who gets in or what root runs: `sudo recab settings reset /etc/FILE`. So does bringing back the whole /etc from before an update: `sudo recab status` names the saved ones, and `sudo recab settings restore NAME` brings one back.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "service", title: "Start or stop a service",
+            description: "Starts, stops or restarts a service of this system now, or lets it start with the computer (`enable`) or not (`disable`). `system` with `part` `services` lists them. The person is asked first. It needs the level `change` (`sudo mcp allow change`). Services that hold the system together, guard it or keep its log stay with the person, and the answer names the command for them. With two roots the settings in /etc are saved before the first such change; `sudo recab settings restore NAME` brings them back (`sudo recab status` lists the names).",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "firewall", title: "Open or close a port",
+            description: "Opens or closes one port, or one service the firewall knows by name, now and after a restart. `system` with `part` `network` says what is open. The person is asked first. It needs the level `change` (`sudo mcp allow change`). With two roots the settings in /etc are saved before the first such change; `sudo recab settings restore NAME` brings them back (`sudo recab status` lists the names).",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "firewall_state", title: "What may reach this computer",
+            description: "What can reach this computer over a network, and why: the firewall (recfirewall) in one answer. `open` has each opening with who it is for, what it is for and the program that listens (null: nothing uses it, so it may be closed). `listening_but_closed` has the programs that wait for connections which the firewall refuses, usually the answer to `I installed it and cannot reach it`. `refused_lately` has who was turned away in the last hour, and `other_rules` what Podman and other programs open past the firewall. `active` says whether the rules in force are those of its file (`matches`, `differs`, `missing`: everything is open, `unknown`: not looked at), and `next` what to do then. It changes nothing and asks nobody.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "firewall_change", title: "Open or close a port",
+            description: "Opens a port in the firewall of this computer, or closes it, now and after a restart. `open` needs `from`, who may connect, and `why`, what it is for. `from` has no default: ask the person when you do not know who should reach it, and prefer the narrowest that works. `preview` true says what would change, with its warnings, and changes nothing and asks nobody. `close` takes `port` alone and closes that whole opening for everyone it is open to. Without `preview` the person is asked first, and it needs the level `change` (`sudo mcp allow change`). With two roots the settings in /etc are saved before the first such change; `sudo recab settings restore NAME` brings them back (`sudo recab status` lists the names). `firewall_state` says what is open.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "firewall_check", title: "Why a device cannot connect",
+            description: "Answers one question, `can a device connect to this port, and if not, what stops it?`, and stops at the first thing that does: nothing listens (`cause` `not_listening`), the program listens for this computer only so no firewall change will help (`this_computer_only`), no opening covers the port or this address (`no_opening`, with the `firewall_change` call that would in `next`), another program's rules (`other_rules`), or nothing on this computer (`nothing_here`: look at the network between). With `from` it also says whether that device was really refused in the last hour. It reads the rules and sends no packets, changes nothing and asks nobody.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "put_recipe", title: "Give the system a recipe",
+            description: "Puts one recipe file you wrote into the system's own recipe folder, so that `install` with `for` `everyone` takes it as `local:NAME`: no source to add, and no sudo. Recipe checks it first; the person is asked, with its digest and the hosts it may reach. A recipe of that name there is replaced. It needs the level `change` (`sudo mcp allow change`).",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "restart", title: "Restart the computer",
+            description: "Restarts this computer, a few seconds after the answer. The person is asked first, and told who is signed in, what is cut off and which root starts. It is refused while a change of the system is under way. It needs the level `change` (`sudo mcp allow change`).",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: false, open_world: false,
+        },
+        ToolSpec {
+            name: "tell_person", title: "Send the person a message",
+            description: "Sends the person a short message on their phone, for when they are not at the chat: what broke, what you did about it, or what you need from them. It works once the person set it up (`sudo mcp messages ntfy`), and asks nobody. The computer's name is added. Plain words, no logs, no secrets and nothing private: it passes through a server that others run. It brings no answer back, so it is no way to ask for a yes. Do not send what you already say in the chat to a person who is there.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: false, idempotent: false, open_world: true,
+        },
+        ToolSpec {
+            name: "rules", title: "Start an agent when something happens",
+            description: "The rules of recagent: when a service fails, a disk fills, a release appears or a root falls back, start an agent program with your instructions, also with nobody signed in and no chat open. `what`: `add` (a `name` that exists is replaced), `show` (all, or one `name`), `try` (start it now), `remove`, `off` and `on` (all rules). A rule `may` `look` (changes nothing, the default) or `fix` (its agent is root). Without limits: 20 minutes a run, 10 between starts, 3 starts in 24 hours. recagent keeps the rules and decides what is allowed. `add`, `try` and `on` need root through sudo without a password, as in an AI started with `recagent run`; where that fails the answer is the command for a terminal.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: false, open_world: true,
+        },
+        ToolSpec {
+            name: "change_sources", title: "Change where recipes come from",
+            description: "`add` a source (an `address` or a `folder`), `remove` one (`name`), or `refresh` the lists (all, or one `name`). Adding and removing ask the person. Recipes from a folder you wrote are installed like any other, and the question says they are from that folder. With `for` `everyone` it is the system's own sources, which `install` with `for` `everyone` takes recipes from and runs as root: it needs the level `change` (`sudo mcp allow change`) and the person is asked every time, also for `refresh`. An address for everyone must start with `https://`, and a folder for everyone must be root's alone with everything in it, so a folder of yours is copied by the person into one that is (the refusal names the command); for one recipe `put_recipe` is the way.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: true, open_world: true,
+        },
+        ToolSpec {
+            name: "clean_up", title: "Clean up",
+            description: "Deletes downloads, build leftovers or old logs. Recipe fetches or makes the first two again when they are needed. `name` limits it to one program, and then the person is asked, because the cleanup of the recipe itself runs too. With `for` `everyone` it cleans what the system's own changes left (downloads, build material, logs), under the grant, and asks nobody; it takes no `name`, because the recipe's own cleanup would run as root.",
+            side: .Agent, visible_to: [.Agent], shows: false, read_only: false, destructive: true, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "stop_run", title: "Stop a run",
+            description: "Stops a run. One that changes the whole system (`for` `everyone`, `prepare_root`) needs the level it was started with, and goes on to its end without it.",
+            side: .Agent, visible_to: [.Agent, .Page], shows: false, read_only: false, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "page_read", title: "Read for a page",
+            description: "For the pages the person sees. It answers reads only, and refuses every operation that changes something.",
+            side: .Page, visible_to: [.Page], shows: false, read_only: true, destructive: false, idempotent: true, open_world: false,
+        },
+        ToolSpec {
+            name: "page_change", title: "Change for a page",
+            description: "For the pages the person sees. A change is asked about like any other; where the host shows no question it is refused, and the page hands the sentence to the agent.",
+            side: .Page, visible_to: [.Page], shows: false, read_only: false, destructive: true, idempotent: false, open_world: true,
+        },
+    ]
+}
+
+pub fn tools_offered(app: AppState) -> Vec<ToolSpec> needs { McpSys } {
+    let has_r = tools_has_rules_with(app)
+    let out: Vec<ToolSpec> = []
+    for t in tools_all_specs() {
+        if t.name == "rules" && !has_r { continue }
+        if !tools_has_fw_with(app, t.name) { continue }
+        let desc = tools_described(t.description)
+        out.push(ToolSpec {
+            name: t.name.clone(),
+            title: t.title.clone(),
+            description: desc,
+            side: t.side,
+            visible_to: t.visible_to.clone(),
+            shows: t.shows,
+            read_only: t.read_only,
+            destructive: t.destructive,
+            idempotent: t.idempotent,
+            open_world: t.open_world,
+        })
+    }
+    out
+}
+
+pub fn tools_find_spec(app: AppState, name: str) -> Option<ToolSpec> needs { McpSys } {
+    for t in tools_offered(app) {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn tools_input_schema(name: str) -> JVal needs { McpSys } {
+    let is_openrc = detect_init() is .Openrc
+    match name {
+        "show" => ts_obj(jval_obj([
+            ("page", jval_obj([
+                ("type", jval_str("string")),
+                ("enum", ts_str_arr(["overview", "browse", "program", "installed", "run", "storage", "sources"])),
+                ("description", jval_str("Which page.")),
+            ])),
+            ("name", ts_text("The program, for the page `program`.")),
+            ("run", ts_text("The run, for the page `run`.")),
+        ]), ["page"]),
+        "system" => ts_obj(jval_obj([
+            ("part", jval_obj([
+                ("type", jval_str("string")),
+                ("enum", ts_str_arr(["roots", "release", "boot", "services", "disks", "network"])),
+                ("description", jval_str("Only this part, in full.")),
+            ])),
+        ]), []),
+        "find_recipes" => ts_obj(ts_with_for(jval_obj([
+            ("words", ts_text("Words to look for in the name, the description and the commands. Every word must be there.")),
+            ("category", ts_text("Only this category.")),
+            ("all", jval_obj([("type", jval_str("boolean")), ("description", jval_str("Also the recipes that cannot be installed here, with the reason."))])),
+            ("after", ts_text("Continue after this recipe name.")),
+        ]), "`me` (the default): the recipes for this account. `everyone`: the system's own."), []),
+        "read_recipe" => ts_obj(ts_with_for(jval_obj([
+            ("name", ts_text("The recipe's name.")),
+            ("source", ts_text("The source it comes from, when two sources have the name.")),
+            ("text", jval_obj([("type", jval_str("boolean")), ("description", jval_str("Also give the recipe's text."))])),
+        ]), "`me` (the default): the recipe for this account. `everyone`: the system's own."), ["name"]),
+        "installed" => ts_obj(ts_with_for(jval_obj([
+            ("upstream", jval_obj([("type", jval_str("boolean")), ("description", jval_str("Also ask upstream for newer versions."))])),
+        ]), "`me` (the default): the programs of this account. `everyone`: the system's own."), []),
+        "history" => ts_obj(ts_with_for(jval_empty_obj(), "`me` (the default): the changes of this account's own software. `everyone`: those of the system's own."), []),
+        "prepare_root" => ts_obj(jval_obj([
+            ("what", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["copy", "update"])), ("description", jval_str("`copy` the running root, or `update` to the newest release."))])),
+            ("take_a", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("string"))])), ("description", jval_str("The clashes where root A's side stays, as `root_changes` names them: `package:NAME`, `file:/PATH` or `root`."))])),
+            ("take_b", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("string"))])), ("description", jval_str("The same for root B's side."))])),
+            ("fresh", jval_obj([("type", jval_str("boolean")), ("description", jval_str("Throws away what the spare root had of its own: the copy is exactly the running root. Not with `take_a` or `take_b`."))])),
+            ("reinstall", jval_obj([("type", jval_str("boolean")), ("description", jval_str("With `update`: install the release the system has again."))])),
+            ("allow_no_unlock", jval_obj([("type", jval_str("boolean")), ("description", jval_str("With `update`: accepting a release initramfs without the unlock step on an encrypted installation. Changes nothing: the answer says what would happen and the command for a person who replaces the initramfs before that root starts."))])),
+        ]), ["what"]),
+        "root_changes" => ts_obj(jval_obj([
+            ("plan", jval_obj([("type", jval_str("boolean")), ("description", jval_str("Also what a copy would do, with its clashes. Default false."))])),
+        ]), []),
+        "recover" => ts_obj(jval_empty_obj(), []),
+        "logs" => ts_obj(jval_obj([
+            ("service", ts_text(if is_openrc { "Only this service." } else { "Only this unit." })),
+            ("time", ts_text(if is_openrc {
+                "Since when: `boot`, or a time such as `-1h`, `yesterday` or `2026-12-15 10:00`."
+            } else {
+                "Since when: `boot`, or a time as journalctl takes it, such as `-1h`, `yesterday` or `2026-12-15 10:00`."
+            })),
+            ("importance", jval_obj([("type", jval_str("integer")), ("minimum", jval_u64(0u64)), ("maximum", jval_u64(7u64)), ("description", jval_str("Only lines at this number and more urgent."))])),
+            ("text", ts_text("Only lines that contain this text.")),
+        ]), []),
+        "run_status" => ts_obj(jval_obj([
+            ("run", ts_text("The run's number.")),
+            ("after", jval_obj([("type", jval_str("integer")), ("minimum", jval_u64(0u64)), ("description", jval_str("The number of the last line you saw (the `next` of the last answer); you get the lines after it."))])),
+            ("wait_secs", jval_obj([("type", jval_str("integer")), ("minimum", jval_u64(0u64)), ("maximum", jval_u64(45u64)), ("description", jval_str("Wait up to this long for news."))])),
+        ]), []),
+        "install" => ts_obj(ts_with_for(jval_obj([("names", ts_names("The recipes to install.", 10u64))]), TOOLS_WHOSE), ["names"]),
+        "update" => ts_obj(ts_with_for(jval_obj([("names", ts_names("The programs to update.", 10u64))]), TOOLS_WHOSE), []),
+        "remove" => ts_obj(ts_with_for(jval_obj([
+            ("names", ts_names("The programs to remove.", 10u64)),
+            ("keep_files", jval_obj([("type", jval_str("boolean")), ("description", jval_str("Keep their downloads and build material."))])),
+        ]), TOOLS_WHOSE), ["names"]),
+        "start_root" => ts_obj(jval_obj([
+            ("what", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["next", "cancel", "keep"])), ("description", jval_str("`next`: start the spare root once. `cancel`: take that back. `keep`: make the running root the default."))])),
+            ("older", jval_obj([("type", jval_str("boolean")), ("description", jval_str("With `next`: start the spare root although it lacks changes of the running system. Default false."))])),
+        ]), ["what"]),
+        "undo_settings" => ts_obj(jval_obj([("path", ts_text("The whole path of the file, as /etc/hostname."))]), ["path"]),
+        "service" => ts_obj(jval_obj([
+            ("action", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["start", "stop", "restart", "enable", "disable"]))])),
+            ("name", ts_text("The service, as `sshd` or `sshd.service`.")),
+        ]), ["action", "name"]),
+        "firewall" => ts_obj(jval_obj([
+            ("action", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["open", "close"]))])),
+            ("port", ts_text("The port and its protocol, as `8443/tcp`. This or `service`.")),
+            ("service", ts_text("A service of the firewall, as `https`. This or `port`.")),
+            ("zone", ts_text("The zone of the firewall. Without it: the one this computer's network is in.")),
+        ]), ["action"]),
+        "firewall_state" => ts_obj(jval_empty_obj(), []),
+        "firewall_change" => ts_obj(jval_obj([
+            ("action", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["open", "close"])), ("description", jval_str("`open` lets connections in, `close` stops letting them in."))])),
+            ("port", ts_text("The port and its protocol, as `8096/tcp` or `53/udp`, or a range, `6000-6010/tcp`.")),
+            ("from", jval_obj([
+                ("anyOf", .Arr([
+                    jval_obj([("type", jval_str("string"))]),
+                    jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("string"))])), ("minItems", jval_u64(1u64))]),
+                ])),
+                ("description", jval_str("Who may connect; needed for `open`, and there is no default. `private`: devices with private addresses, which is the network the computer is in, at home and also in a café. `anywhere`: every network the computer is in, also the internet if it reaches the computer. `multicast`: udp only, discovery on the network such as mDNS. Or addresses, one or a list: [\"192.168.1.20\", \"10.8.0.0/24\", \"fd00::/64\"]. A name of a network is not taken.")),
+            ])),
+            ("why", ts_text("Needed for `open`: one line that says what it is for, as `Jellyfin for the television`, so that whoever looks later knows whether it may be closed.")),
+            ("preview", jval_obj([("type", jval_str("boolean")), ("description", jval_str("true: only say what would change."))])),
+        ]), ["action", "port"]),
+        "firewall_check" => ts_obj(jval_obj([
+            ("port", ts_text("One port and its protocol, as `8096/tcp` or `53/udp`; no range.")),
+            ("from", ts_text("The address of the device that cannot connect, as `192.168.1.20`, if it is known. Not a word such as `private`, and no list.")),
+        ]), ["port"]),
+        "put_recipe" => ts_obj(jval_obj([
+            ("file", ts_text("The recipe file, as a whole path this account can read, such as /home/you/recipes/prog.rhai.")),
+            ("name", ts_text("Its name there. Without it: the file's name without `.rhai`.")),
+        ]), ["file"]),
+        "restart" => ts_obj(jval_empty_obj(), []),
+        "tell_person" => ts_obj(jval_obj([
+            ("message", jval_obj([("type", jval_str("string")), ("maxLength", jval_u64(MSG_LONGEST)), ("description", jval_str("What the person should know, in a few sentences."))])),
+            ("urgent", jval_obj([("type", jval_str("boolean")), ("description", jval_str("It cannot wait: the phone may sound through its quiet hours. Default false."))])),
+        ]), ["message"]),
+        "rules" => ts_obj(jval_obj([
+            ("what", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["add", "show", "try", "remove", "off", "on"]))])),
+            ("name", ts_text("The rule's name: up to 40 letters, digits, `-` and `_`. For `add`, `try`, `remove`; with `show`, only that rule.")),
+            ("event", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(rules_events_list())), ("description", jval_str("For `add`: what wakes the rule."))])),
+            ("service", ts_text("With `service_failed`: only this service, such as `nginx`.")),
+            ("mount", ts_text("With `disk_nearly_full`: only the disk mounted here, such as `/home`.")),
+            ("agent", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(rules_agents_list())), ("description", jval_str("The agent program to start. This or `command`. recagent refuses `opencode` with `look`."))])),
+            ("command", jval_obj([("type", jval_str("array")), ("minItems", jval_u64(1u64)), ("items", jval_obj([("type", jval_str("string"))])), ("description", jval_str("Another program and its arguments, which reads the instructions on standard input. This or `agent`."))])),
+            ("instructions", ts_text("For `add`: the task, in the words of the person or yours, at most 16 KiB. The agent has nothing of this conversation: say what to read first and what to do.")),
+            ("may", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["look", "fix"])), ("description", jval_str("Default `look`."))])),
+            ("longest_minutes", jval_obj([("type", jval_str("integer")), ("minimum", jval_u64(1u64)), ("maximum", jval_u64(RULES_LONGEST_MINUTES)), ("description", jval_str("The longest run."))])),
+            ("pause_minutes", jval_obj([("type", jval_str("integer")), ("minimum", jval_u64(1u64)), ("maximum", jval_u64(RULES_PAUSE_MINUTES)), ("description", jval_str("The shortest time between two starts."))])),
+            ("per_day", jval_obj([("type", jval_str("integer")), ("minimum", jval_u64(1u64)), ("maximum", jval_u64(RULES_PER_DAY)), ("description", jval_str("The most starts in 24 hours."))])),
+        ]), ["what"]),
+        "change_sources" => ts_obj(ts_with_for(jval_obj([
+            ("action", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["add", "remove", "refresh"]))])),
+            ("address", ts_text("For `add`: a repository on github.com or gitlab.com, or the address its files are fetched from.")),
+            ("branch", ts_text("For `add` with an `address`: the branch its list of recipes is on. Without it: main.")),
+            ("folder", ts_text("For `add`: a folder of recipes on this computer, as an absolute path.")),
+            ("name", ts_text("For `remove`: the source. For `refresh`: only this source.")),
+        ]), "`me` (the default): this account's own sources. `everyone`: the system's own sources, under the grant of level `change`."), ["action"]),
+        "clean_up" => ts_obj(ts_with_for(jval_obj([
+            ("what", jval_obj([("type", jval_str("string")), ("enum", ts_str_arr(["downloads", "build", "logs"]))])),
+            ("name", ts_text("Only this program. Not with `for` `everyone`.")),
+        ]), "`me` (the default): what this account's own software left. `everyone`: what the system's own changes left."), ["what"]),
+        "stop_run" => ts_obj(jval_obj([("run", ts_text("The run's number."))]), ["run"]),
+        "page_read" => ts_obj(jval_obj([("op", ts_text("The operation.")), ("args", jval_obj([("type", jval_str("object"))]))]), ["op"]),
+        "page_change" => ts_obj(jval_obj([("op", ts_text("The operation.")), ("args", jval_obj([("type", jval_str("object"))]))]), ["op"]),
+        _ => ts_obj(jval_empty_obj(), []),
+    }
+}
+
+pub fn tools_output_schema(name: str) -> JVal {
+    match name {
+        "show" => ts_out(jval_obj([("page", jval_obj([("type", jval_str("string"))])), ("system", jval_obj([("type", jval_str("string"))])), ("summary", jval_obj([("type", jval_str("string"))]))]), ["page", "system", "summary"]),
+        "system" => ts_out(jval_obj([
+            ("level", jval_obj([("type", jval_str("string"))])),
+            ("until", jval_obj([("type", ts_str_arr(["integer", "null"]))])),
+            ("free_sudo", jval_obj([("type", jval_str("boolean"))])),
+            ("attention", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("string"))]))])),
+        ]), ["level", "attention"]),
+        "find_recipes" => ts_out(jval_obj([
+            ("found", jval_obj([("type", jval_str("integer"))])),
+            ("recipes", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("object"))]))])),
+            ("more", jval_obj([("type", jval_str("object"))])),
+        ]), ["found", "recipes"]),
+        "read_recipe" => ts_out(jval_obj([
+            ("name", jval_obj([("type", jval_str("string"))])),
+            ("version", jval_obj([("type", jval_str("string"))])),
+            ("source", jval_obj([("type", jval_str("string"))])),
+            ("sha256", jval_obj([("type", jval_str("string"))])),
+            ("programs", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("string"))]))])),
+            ("why_not", jval_obj([("type", jval_str("string"))])),
+            ("uses", jval_obj([("type", jval_str("object"))])),
+            ("new_since_installed", jval_obj([("type", jval_str("array"))])),
+        ]), ["name", "version", "uses"]),
+        "installed" => ts_out(jval_obj([("programs", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("object"))]))]))]), ["programs"]),
+        "history" => ts_out(jval_obj([("entries", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("object"))]))]))]), ["entries"]),
+        "prepare_root" => ts_out(jval_obj([("run", jval_obj([("type", jval_str("string"))])), ("confirmed_by", jval_obj([("type", jval_str("string"))]))]), ["run", "confirmed_by"]),
+        "root_changes" => ts_out(jval_obj([
+            ("relation", jval_obj([("type", jval_str("string"))])),
+            ("changes", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("object"))]))])),
+            ("plan", jval_obj([("type", ts_str_arr(["object", "null"]))])),
+            ("by_hand_checked", jval_obj([("type", jval_str("boolean"))])),
+            ("unfinished", jval_obj([("type", ts_str_arr(["string", "null"]))])),
+        ]), ["relation", "changes", "plan", "by_hand_checked", "unfinished"]),
+        "recover" => ts_out(jval_obj([("run", jval_obj([("type", ts_str_arr(["string", "null"]))])), ("confirmed_by", jval_obj([("type", jval_str("string"))]))]), ["run", "confirmed_by"]),
+        "logs" => ts_out(jval_obj([("lines", jval_obj([("type", jval_str("integer"))])), ("partial", jval_obj([("type", jval_str("boolean"))]))]), ["lines"]),
+        "run_status" => ts_out(jval_obj([
+            ("run", jval_obj([("type", jval_str("string"))])),
+            ("title", jval_obj([("type", jval_str("string"))])),
+            ("command", jval_obj([("type", jval_str("string"))])),
+            ("state", jval_obj([("type", jval_str("string"))])),
+            ("step", jval_obj([("type", jval_str("string"))])),
+            ("progress", jval_obj([("type", jval_str("object"))])),
+            ("next", jval_obj([("type", jval_str("integer"))])),
+            ("result", jval_obj([("type", jval_str("object"))])),
+            ("runs", jval_obj([("type", jval_str("array"))])),
+        ]), []),
+        "install" | "remove" => ts_out(jval_obj([
+            ("runs", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("string"))]))])),
+            ("programs", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("object"))]))])),
+            ("confirmed_by", jval_obj([("type", jval_str("string"))])),
+        ]), ["runs", "programs", "confirmed_by"]),
+        "update" => ts_out(jval_obj([
+            ("runs", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("string"))]))])),
+            ("programs", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("object"))]))])),
+            ("confirmed_by", jval_obj([("type", jval_str("string"))])),
+            ("left_out", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("object"))]))])),
+        ]), ["runs", "programs", "confirmed_by"]),
+        "start_root" | "undo_settings" | "service" | "firewall" | "put_recipe" | "restart" => ts_changed(),
+        "firewall_state" => ts_fw_out(jval_obj([
+            ("active", jval_obj([("type", jval_str("string"))])),
+            ("reason", jval_obj([("type", jval_str("string"))])),
+            ("locked", jval_obj([("type", ts_str_arr(["boolean", "null"]))])),
+            ("open", jval_obj([("type", jval_str("array"))])),
+            ("listening_but_closed", jval_obj([("type", jval_str("array"))])),
+            ("other_rules", jval_obj([("type", ts_str_arr(["array", "null"]))])),
+            ("refused_lately", jval_obj([("type", ts_str_arr(["array", "null"]))])),
+            ("file_mistake", jval_obj([("type", jval_str("object"))])),
+            ("left_from_firewalld", jval_obj([("type", jval_str("array"))])),
+        ]), ["active", "open"]),
+        "firewall_change" => ts_fw_out(jval_obj([
+            ("changed", jval_obj([("type", jval_str("boolean"))])),
+            ("preview", jval_obj([("type", jval_str("boolean"))])),
+            ("listening", jval_obj([("type", ts_str_arr(["string", "null"]))])),
+            ("before", jval_obj([("type", jval_str("array"))])),
+            ("after", jval_obj([("type", jval_str("array"))])),
+            ("confirmed_by", jval_obj([("type", jval_str("string"))])),
+        ]), ["changed", "preview", "before", "after"]),
+        "firewall_check" => ts_fw_out(jval_obj([
+            ("cause", jval_obj([("type", jval_str("string"))])),
+            ("port", jval_obj([("type", jval_str("string"))])),
+            ("from", jval_obj([("type", ts_str_arr(["string", "null"]))])),
+            ("listening", jval_obj([("type", ts_str_arr(["string", "null"]))])),
+            ("open", jval_obj([("type", jval_str("array"))])),
+            ("refused_lately", jval_obj([("type", ts_str_arr(["array", "null"]))])),
+            ("active", jval_obj([("type", jval_str("string"))])),
+        ]), ["cause", "port"]),
+        "tell_person" => ts_out(jval_obj([("sent", jval_obj([("type", jval_str("boolean"))]))]), ["sent"]),
+        "rules" => ts_out(jval_obj([
+            ("what", jval_obj([("type", jval_str("string"))])),
+            ("on", jval_obj([("type", jval_str("boolean"))])),
+            ("stopped", jval_obj([("type", jval_str("boolean"))])),
+            ("rules", jval_obj([("type", jval_str("array")), ("items", jval_obj([("type", jval_str("object"))]))])),
+        ]), ["what"]),
+        "change_sources" | "clean_up" => ts_out(jval_obj([("run", jval_obj([("type", jval_str("string"))]))]), ["run"]),
+        "stop_run" => ts_out(jval_obj([("run", jval_obj([("type", jval_str("string"))])), ("state", jval_obj([("type", jval_str("string"))]))]), ["run", "state"]),
+        _ => jval_obj([("type", jval_str("object"))]),
+    }
+}
+
+pub fn tools_call(name: str, arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    match name {
+        "show" => tool_show(arguments, caller),
+        "system" => tool_system(arguments, caller),
+        "find_recipes" => tool_find_recipes(arguments, caller),
+        "read_recipe" => tool_read_recipe(arguments, caller),
+        "installed" => tool_installed(arguments, caller),
+        "history" => tool_history(arguments, caller),
+        "prepare_root" => tool_prepare_root(arguments, mut caller),
+        "root_changes" => tool_root_changes(arguments, caller),
+        "recover" => tool_recover(arguments, mut caller),
+        "logs" => tool_logs(arguments, caller),
+        "run_status" => tool_run_status(arguments, caller),
+        "install" => tool_install(arguments, mut caller),
+        "update" => tool_update(arguments, mut caller),
+        "remove" => tool_remove(arguments, mut caller),
+        "start_root" => tool_start_root(arguments, mut caller),
+        "undo_settings" => tool_undo_settings(arguments, mut caller),
+        "service" => tool_service(arguments, mut caller),
+        "firewall" => tool_firewall(arguments, mut caller),
+        "firewall_state" => tool_firewall_state(arguments, caller),
+        "firewall_change" => tool_firewall_change(arguments, mut caller),
+        "firewall_check" => tool_firewall_check(arguments, caller),
+        "put_recipe" => tool_put_recipe(arguments, mut caller),
+        "restart" => tool_restart(arguments, mut caller),
+        "tell_person" => tool_tell_person(arguments, caller),
+        "rules" => tool_rules(arguments, caller),
+        "change_sources" => tool_change_sources(arguments, mut caller),
+        "clean_up" => tool_clean_up(arguments, mut caller),
+        "stop_run" => tool_stop_run(arguments, caller),
+        "page_read" => tool_page_read(arguments, caller),
+        "page_change" => tool_page_change(arguments, mut caller),
+        _ => .Err(.Failed(failure_new(.BadRequest, "There is no tool called `$name`."))),
+    }
+}
+
+// -------------------------------------------------------------------- helpers
+
+pub fn tools_bad(text: str) -> Stop { .Failed(failure_new(.BadRequest, text)) }
+pub fn tools_refused(text: str) -> Stop { .Failed(failure_new(.Refused, text)) }
+pub fn tools_failed(text: str) -> Stop { .Failed(failure_new(.Failed, text)) }
+
+fn tools_with_for_keys(own: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for k in own { all.push(k.clone()) }
+    all.push("for")
+    all
+}
+
+pub struct ToolArgs {
+    pub map: JVal,
+}
+
+pub fn tools_args(value: JVal, tool: str, allowed: Vec<str>) -> Result<ToolArgs, Stop> {
+    let map = match value {
+        .Obj(_) => value,
+        .Null => jval_empty_obj(),
+        _ => return .Err(tools_bad("The arguments must be one JSON object.")),
+    }
+    if map is .Obj(fields) {
+        for (k, _) in fields {
+            if !str_vec_contains(allowed.clone(), k) {
+                let allowed_s = if allowed.len() == 0u64 { "none" } else { str_join(allowed, ", ") }
+                return .Err(tools_bad("`$tool` takes no argument `${clean(k, 40u64)}`. It takes: $allowed_s."))
+            }
+        }
+    }
+    .Ok(ToolArgs { map })
+}
+
+pub fn args_text(a: ToolArgs, key: str) -> Result<Option<str>, Stop> {
+    match jval_get(a.map, key) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(.Str(s)) => .Ok(.Some(s)),
+        .Some(_) => .Err(tools_bad("`$key` must be text.")),
+    }
+}
+
+pub fn args_need(a: ToolArgs, key: str) -> Result<str, Stop> {
+    match args_text(a, key)? {
+        .Some(s) => .Ok(s),
+        .None => .Err(tools_bad("`$key` is needed.")),
+    }
+}
+
+pub fn args_everyone(a: ToolArgs) -> Result<bool, Stop> {
+    match jval_get(a.map, "for") {
+        .None | .Some(.Null) => .Ok(false),
+        .Some(.Str("me")) => .Ok(false),
+        .Some(.Str("everyone")) => .Ok(true),
+        .Some(_) => .Err(tools_bad("`for` is `me` or `everyone`.")),
+    }
+}
+
+pub fn args_flag(a: ToolArgs, key: str) -> Result<bool, Stop> {
+    match jval_get(a.map, key) {
+        .None | .Some(.Null) => .Ok(false),
+        .Some(.Bool(b)) => .Ok(b),
+        .Some(_) => .Err(tools_bad("`$key` must be true or false.")),
+    }
+}
+
+pub fn args_number(a: ToolArgs, key: str, least: u64, most: u64) -> Result<Option<u64>, Stop> {
+    match jval_get(a.map, key) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match jval_as_u64(v) {
+            .Some(n) => {
+                if n >= least && n <= most { .Ok(.Some(n)) } else { .Err(tools_bad("`$key` must be a whole number from $least to $most.")) }
+            },
+            .None => .Err(tools_bad("`$key` must be a whole number from $least to $most.")),
+        },
+    }
+}
+
+pub fn args_names(a: ToolArgs, key: str, most: u64) -> Result<Vec<str>, Stop> {
+    let val_opt = jval_get(a.map, key)
+    let .Some(val) = val_opt else { return .Ok([]) }
+    if jval_is_null(val) { return .Ok([]) }
+    let .Arr(list) = val else { return .Err(tools_bad("`$key` must be a list of names.")) }
+    if list.len() > most {
+        return .Err(tools_bad("`$key` takes at most $most names; ${list.len()} came."))
+    }
+    let names: Vec<str> = []
+    for item in list {
+        let .Some(txt) = jval_as_str(item) else { return .Err(tools_bad("`$key` must be a list of names.")) }
+        let .Some(nm) = ops_qualified_name(txt) else {
+            return .Err(tools_bad("`${clean(txt, 80u64)}` is not a recipe name: lowercase letters, digits, `.`, `_` and `-`, optionally after `SOURCE:`."))
+        }
+        if !str_vec_contains(names.clone(), nm) {
+            names.push(nm)
+        }
+    }
+    .Ok(names)
+}
+
+pub fn tools_context(caller: Caller) -> OpContext {
+    ops_context_new(caller.surface, caller.app, caller.options.dev, side_by(caller.side))
+}
+
+pub fn tools_op_named(caller: Caller, name: str) -> Result<Op, Stop> {
+    match ops_find(name) {
+        .Some(op) => .Ok(op),
+        .None => .Err(tools_failed("This program has no operation `$name`. This is a fault in it.")),
+    }
+}
+
+pub fn tools_read(caller: Caller, name: str, arguments: JVal) -> Result<JVal, Stop> needs { McpSys, std.sys.Fs } {
+    let op = tools_op_named(caller, name)?
+    match ops_read_value(op, arguments, tools_context(caller)) {
+        .Ok(v) => .Ok(v),
+        .Err(f) => .Err(.Failed(f)),
+    }
+}
+
+pub fn tools_text_of(v: JVal, key: str) -> str {
+    jval_get_str(v, key) ?? ""
+}
+
+pub fn tools_texts_of(v: JVal, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in jval_as_arr(jval_get(v, key) ?? jval_null()) ?? [] {
+        if jval_as_str(item) is .Some(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn tools_last_segment(s: str) -> str {
+    let parts = split_by(s, 58u8)
+    if parts.len() == 0u64 { s } else { parts[parts.len() - 1u64].clone() }
+}
+
+pub fn tools_word(text: str, most: u64) -> str {
+    clean(text, most).replace("\n", " ")
+}
+
+pub fn tools_plain_word(text: str, most: u64) -> str {
+    let bs = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let count = 0u64
+    while i < bs.len() && count < most {
+        let b = bs[i]
+        if b < 0x80u8 {
+            let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+                || b == 46u8 || b == 95u8 || b == 43u8 || b == 126u8 || b == 58u8 || b == 64u8
+                || b == 47u8 || b == 45u8 || b == 42u8 || b == 91u8 || b == 93u8
+            out.push_byte(if ok { b } else { 63u8 })
+            i += 1u64
+        } else {
+            let step = if (b & 0xE0u8) == 0xC0u8 { 2u64 } else if (b & 0xF0u8) == 0xE0u8 { 3u64 } else if (b & 0xF8u8) == 0xF0u8 { 4u64 } else { 1u64 }
+            out.push_byte(63u8)
+            i += step
+        }
+        count += 1u64
+    }
+    from_utf8_lossy_slice(out.view_of())
+}
+
+pub fn tools_sentence(text: str, most: u64) -> str {
+    let w = tools_word(text, most)
+    while w.ends_with(".") || w.ends_with(" ") {
+        w = str_slice(w, 0u64, w.len() - 1u64)
+    }
+    "$w."
+}
+
+fn tools_host_words(host: str) -> str {
+    let h = strip_suffix(host, ":443") ?? host
+    tools_plain_word(h, 260u64)
+}
+
+fn tools_fmt_1dp(value: f64, unit: str) -> str {
+    let tenths = (value * 10.0f64 + 0.5f64).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    if frac == 0u64 { "$whole $unit" } else { "$whole.$frac $unit" }
+}
+
+pub fn tools_bytes_words(bytes: u64) -> str {
+    let kib = 1024.0f64
+    let num = bytes.to_f64()
+    if num >= kib * kib * kib {
+        tools_fmt_1dp(num / (kib * kib * kib), "GiB")
+    } else if num >= kib * kib {
+        tools_fmt_1dp(num / (kib * kib), "MiB")
+    } else if num >= kib {
+        tools_fmt_1dp(num / kib, "KiB")
+    } else {
+        "$bytes bytes"
+    }
+}
+
+fn tools_seconds_words(seconds: u64) -> str {
+    if seconds >= 3600u64 && (seconds % 3600u64) == 0u64 {
+        let h = seconds / 3600u64
+        "$h hour${if h == 1u64 { "" } else { "s" }}"
+    } else if seconds >= 60u64 {
+        let m = (seconds + 59u64) / 60u64
+        "$m minute${if m == 1u64 { "" } else { "s" }}"
+    } else {
+        "$seconds seconds"
+    }
+}
+
+pub fn tools_account_name() -> str needs { McpSys } {
+    let u = euid()
+    match user_info(u) {
+        .Some(info) => tools_word(info.name, 40u64),
+        .None => "$u",
+    }
+}
+
+fn tools_join_and(list: Vec<str>) -> str {
+    if list.len() == 0u64 { return "" }
+    if list.len() == 1u64 { return list[0].clone() }
+    let first: Vec<str> = []
+    let i = 0u64
+    while i + 1u64 < list.len() {
+        first.push(list[i].clone())
+        i += 1u64
+    }
+    "${str_join(first, ", ")} and ${list[list.len() - 1u64]}"
+}
+
+// ----------------------------------------------------------------------- Doc
+
+pub struct Doc {
+    pub text: str,
+}
+
+pub fn doc_new() -> Doc { Doc { text: "" } }
+
+pub fn doc_line(mut d: Doc, text: str) {
+    d.text = "${d.text}$text\n"
+}
+
+pub fn doc_quoted(mut d: Doc, origin: str, body: str, most: u64) needs { McpSys } {
+    let used = d.text.len() + 400u64
+    let room = if TOOLS_TEXT_MAX > used { TOOLS_TEXT_MAX - used } else { 0u64 }
+    if room < 200u64 {
+        doc_line(mut d, "[Text from ${tools_word(origin, 60u64)} left out: this answer is full.]")
+        return
+    }
+    let lim = if most < room { most } else { room }
+    doc_line(mut d, quoted(origin, body, lim))
+}
+
+fn tools_truncate_utf8(s: str, max_bytes: u64) -> str {
+    let bs = std.bytes.of_str(s)
+    if bs.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (bs[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    str_slice(s, 0u64, end)
+}
+
+pub fn doc_finish(d: Doc) -> str {
+    let text = trim_end_nl(d.text).trim_end()
+    if text.len() > TOOLS_TEXT_MAX {
+        "${tools_truncate_utf8(text, TOOLS_TEXT_MAX - 80u64)}\n[This answer was cut at 12 KB.]"
+    } else {
+        text
+    }
+}
+
+pub fn tools_reply(d: Doc, structured: JVal) -> Result<Reply, Stop> {
+    .Ok(Reply { text: doc_finish(d), structured: jval_clone(structured) })
+}
+
+// ----------------------------------------------------------------- tell_person
+
+fn tool_tell_person(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys } {
+    let given = tools_args(arguments, "tell_person", ["message", "urgent"])?
+    let msg = plain(args_need(given, "message")?).trim()
+    if msg.is_empty() {
+        return .Err(tools_bad("`message` is empty."))
+    }
+    let len = utf8_char_count(msg)
+    if len > MSG_LONGEST {
+        return .Err(tools_bad("`message` has $len characters, and $MSG_LONGEST fit. Say it shorter; the rest can wait for the chat."))
+    }
+    match msg_tell(caller.app.exe_path, msg, args_flag(given, "urgent")?) {
+        .Ok(_) => {},
+        .Err(why) => return .Err(tools_failed(why)),
+    }
+    .Ok(Reply {
+        text: "Sent. Whether the person has seen it cannot be known from here.",
+        structured: jval_obj([("sent", jval_bool(true))]),
+    })
+}
+
+fn utf8_char_count(s: str) -> u64 {
+    let bs = std.bytes.of_str(s.clone())
+    let count = 0u64
+    for b in bs {
+        if (b & 0xC0u8) != 0x80u8 { count += 1u64 }
+    }
+    count
+}
+
+// ------------------------------------------------------------------ the world
+
+pub struct Facts {
+    pub name: str,
+    pub version: str,
+    pub source: str,
+    pub from: str,
+    pub approval: str,
+    pub sha256: str,
+    pub needs: Vec<str>,
+    pub hosts: Vec<str>,
+    pub download_max: Option<u64>,
+    pub memory_mib: Option<u64>,
+    pub timeout_secs: Option<u64>,
+    pub in_ginux: bool,
+    pub any_address: bool,
+    pub why_not: Option<str>,
+    pub system_part: bool,
+    pub programs: Vec<str>,
+    pub keeps: Vec<str>,
+    pub details: str,
+    pub homepage: str,
+    pub license: str,
+    pub category: str,
+    pub description: str,
+    pub installed_version: Option<str>,
+}
+
+pub struct World {
+    pub entries: Vec<JVal>,
+    pub sources: Vec<JVal>,
+    pub problems: Vec<JVal>,
+    pub everyone: bool,
+}
+
+@derive(Copy, Eq)
+pub enum RootPick {
+    Running,
+    Changed,
+}
+
+pub fn tools_programs_in(answer: JVal, root: RootPick) -> Result<Vec<JVal>, Stop> {
+    let two = match root {
+        .Running => jval_get_path(answer, ["booted", "packages"]) ?? jval_null(),
+        .Changed => jval_get_path(answer, ["other", "packages"]) ?? jval_null(),
+    }
+    let arr_opt: Option<Vec<JVal>> = match jval_as_arr(two) {
+        .Some(a) => Option.Some(a),
+        .None => jval_as_arr(jval_get(answer, "packages") ?? jval_null()),
+    }
+    let .Some(list) = arr_opt else {
+        return .Err(.Failed(failure_new(.Failed, "Recipe's list of installed programs has another form than this mcp knows.")))
+    }
+    let out: Vec<JVal> = []
+    for pkg in list {
+        if jval_get_bool(pkg, "release") != .Some(true) {
+            out.push(jval_clone(pkg))
+        }
+    }
+    .Ok(out)
+}
+
+fn pkg_matches_entry(pkg: JVal, entry: JVal) -> bool {
+    if tools_text_of(pkg, "name") != tools_text_of(entry, "name") { return false }
+    match (jval_get_str(pkg, "recipe"), jval_get_str(entry, "path")) {
+        (.Some(f), .Some(p)) => f.ends_with(p) || p.ends_with(f),
+        _ => false,
+    }
+}
+
+fn tools_catalog(caller: Caller, everyone: bool) -> Result<JVal, Stop> needs { McpSys, std.sys.Fs } {
+    if !everyone {
+        return tools_read(caller, "recipe.list", jval_empty_obj())
+    }
+    let list = tools_read(caller, "recipe.list", jval_obj([("place", jval_str("everyone"))]))?
+    let answer = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str("everyone"))]))?
+    let programs = tools_programs_in(answer, .Running)?
+    let recipes = jval_as_arr(jval_get(list, "recipes") ?? jval_null()) ?? []
+    let known: Vec<bool> = []
+    for pkg in programs {
+        let hit = false
+        for entry in recipes {
+            if pkg_matches_entry(pkg, entry) {
+                hit = true
+                break
+            }
+        }
+        known.push(hit)
+    }
+    let updated: Vec<JVal> = []
+    for entry in recipes {
+        let ver_opt: Option<JVal> = .None
+        let pi = 0u64
+        while pi < programs.len() {
+            let pkg = jval_clone(programs[pi])
+            let matched = if known[pi] {
+                pkg_matches_entry(pkg, entry)
+            } else {
+                tools_text_of(pkg, "name") == tools_text_of(entry, "name")
+            }
+            if matched {
+                ver_opt = .Some(jval_get(pkg, "version") ?? jval_null())
+                break
+            }
+            pi += 1u64
+        }
+        let e2 = jval_set(jval_clone(entry), "state", jval_str(if ver_opt.is_some() { "installed" } else { "none" }))
+        e2 = jval_set(e2, "installed_version", ver_opt ?? jval_null())
+        updated.push(e2)
+    }
+    .Ok(jval_set(list, "recipes", .Arr(move updated)))
+}
+
+pub fn tools_world_for(caller: Caller, everyone: bool) -> Result<World, Stop> needs { McpSys, std.sys.Fs } {
+    let list = tools_catalog(caller, everyone)?
+    .Ok(World {
+        entries: jval_as_arr(jval_get(list, "recipes") ?? jval_null()) ?? [],
+        sources: jval_as_arr(jval_get(list, "sources") ?? jval_null()) ?? [],
+        problems: jval_as_arr(jval_get(list, "problems") ?? jval_null()) ?? [],
+        everyone,
+    })
+}
+
+fn world_problem_of(w: World, name: str) -> Option<str> {
+    let suffix = "/$name.rhai"
+    for p in w.problems {
+        if tools_text_of(p, "path").ends_with(suffix) {
+            return .Some("${tools_text_of(p, "path")}: ${tools_text_of(p, "problem")}")
+        }
+    }
+    .None
+}
+
+pub fn world_pick(w: World, wanted: str, prefer: Option<str>) -> Result<JVal, Stop> needs { McpSys } {
+    let (src_opt, name): (Option<str>, str) = match split_once(wanted, 58u8) {
+        .Some((s, n)) => (Option.Some(s), n),
+        .None => (Option.None, wanted.clone()),
+    }
+    let found: Vec<JVal> = []
+    for entry in w.entries {
+        if tools_text_of(entry, "name") != name { continue }
+        if src_opt is .Some(src) {
+            if tools_text_of(entry, "source") != src { continue }
+        }
+        found.push(jval_clone(entry))
+    }
+    if found.len() == 0u64 {
+        if world_problem_of(w, name) is .Some(prob) {
+            let text = "There is a recipe file for `${tools_word(name, 80u64)}`, and Recipe cannot read it.\n${quoted("Recipe", prob, 1000u64)}"
+            return .Err(tools_refused(text))
+        }
+        if w.everyone {
+            return .Err(tools_refused("There is no recipe called `${tools_word(wanted, 80u64)}` in the system's own sources. `find_recipes` with `for` `everyone` searches them by words."))
+        }
+        return .Err(tools_refused("There is no recipe called `${tools_word(wanted, 80u64)}`. `find_recipes` searches by words."))
+    }
+    if found.len() == 1u64 {
+        return .Ok(found[0].clone())
+    }
+    if prefer is .Some(pref) {
+        for entry in found {
+            if tools_text_of(entry, "source") == pref {
+                return .Ok(jval_clone(entry))
+            }
+        }
+    }
+    let srcs: Vec<str> = []
+    for entry in found {
+        srcs.push(tools_word(tools_text_of(entry, "source"), 40u64))
+    }
+    .Err(tools_refused("`${tools_word(name, 80u64)}` is in several sources (${str_join(srcs, ", ")}). Name it with its source, as `${srcs[0]}:${tools_word(name, 80u64)}`."))
+}
+
+fn world_source(w: World, name: str) -> JVal {
+    for src in w.sources {
+        if tools_text_of(src, "name") == name {
+            return jval_clone(src)
+        }
+    }
+    jval_null()
+}
+
+fn world_installed(w: World) -> std.Map<str, str> {
+    let m: std.Map<str, str> = std.Map.new()
+    for entry in w.entries {
+        if jval_get_str(entry, "state") == .Some("installed") {
+            let nm = tools_text_of(entry, "name")
+            let ver = jval_get_str(entry, "installed_version") ?? ""
+            m.insert(nm, ver)
+        }
+    }
+    m
+}
+
+fn tools_first_line(s: str) -> str {
+    match split_once(s, 10u8) {
+        .Some((first, _)) => first,
+        .None => s,
+    }
+}
+
+fn tools_why_not(entry: JVal) -> Option<str> {
+    if jval_get_str(entry, "account_reason") is .Some(ar) {
+        return .Some(tools_first_line(ar))
+    }
+    if jval_get_bool(entry, "runs_here") == .Some(true) {
+        return .None
+    }
+    let r = jval_get_str(entry, "not_runnable_reason") ?? "it says that it cannot"
+    .Some(tools_first_line(r))
+}
+
+pub fn tools_why_not_for(entry: JVal, everyone: bool) -> Option<str> {
+    if !everyone { return tools_why_not(entry) }
+    if jval_get_bool(entry, "runs_here") == .Some(false) {
+        let r = jval_get_str(entry, "not_runnable_reason") ?? "it says that it cannot"
+        return .Some(tools_first_line(r))
+    }
+    .None
+}
+
+fn tools_system_part(entry: JVal) -> bool {
+    let needs = jval_get(entry, "needs") ?? jval_null()
+    match jval_get(needs, "outputs") {
+        .Some(.Obj(fields)) => {
+            if fields.len() == 0u64 { return false }
+            for (k, _) in fields {
+                if k == "package" { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn tools_can_have(entry: JVal, everyone: bool) -> bool {
+    tools_why_not_for(entry, everyone).is_none() && (everyone || !tools_system_part(entry))
+}
+
+fn tools_is_levitate(source: JVal) -> bool {
+    jval_get_str(source, "kind") == .Some("release")
+        || (jval_get_str(source, "files") == .Some(TOOLS_LEVITATE_FILES) && jval_get_str(source, "branch") == .Some(TOOLS_LEVITATE_BRANCH))
+}
+
+fn tools_source_words(source: JVal) -> str {
+    if tools_is_levitate(source) { return "from LevitateOS's source" }
+    let nm = tools_plain_word(tools_text_of(source, "name"), 60u64)
+    match (jval_get_str(source, "files"), jval_get_str(source, "path")) {
+        (.Some(files), _) => "not from LevitateOS, but from the source $nm at ${visible(files)}",
+        (.None, .Some(path)) => "not from LevitateOS, but from the folder ${visible(path)}",
+        (.None, .None) => if nm.is_empty() {
+            "not from LevitateOS, but from a recipe file on this computer"
+        } else {
+            "not from LevitateOS, but from $nm"
+        },
+    }
+}
+
+fn tools_facts_of(caller: Caller, world: World, entry: JVal) -> Result<Facts, Stop> needs { McpSys, std.sys.Fs } {
+    let name = tools_text_of(entry, "name")
+    let source = tools_text_of(entry, "source")
+    let qualified = if source.is_empty() { name.clone() } else { "$source:$name" }
+    let req = if world.everyone {
+        jval_obj([("name", jval_str(qualified)), ("place", jval_str("everyone"))])
+    } else {
+        jval_obj([("name", jval_str(qualified))])
+    }
+    let info = tools_read(caller, "recipe.info", req)?
+    let about = jval_get(info, "about") ?? jval_null()
+    let needs_j = jval_get(info, "needs") ?? jval_null()
+    let from = tools_source_words(world_source(world, source))
+    let deps = tools_texts_of(info, "deps")
+    for bd in tools_texts_of(info, "build_deps") {
+        deps.push(bd.clone())
+    }
+    .Ok(Facts {
+        name: tools_text_of(info, "name"),
+        version: tools_text_of(info, "version"),
+        source,
+        from,
+        approval: tools_text_of(info, "approval"),
+        sha256: tools_text_of(info, "sha256"),
+        needs: deps,
+        hosts: tools_texts_of(needs_j, "network"),
+        download_max: jval_get_u64(needs_j, "network_max_bytes"),
+        memory_mib: jval_get_u64(needs_j, "memory_mib"),
+        timeout_secs: jval_get_u64(needs_j, "timeout_secs"),
+        in_ginux: jval_get_str(info, "runs_in") == .Some("ginux"),
+        any_address: jval_get_str(info, "network_note").is_some(),
+        why_not: tools_why_not_for(jval_clone(info), world.everyone),
+        system_part: !world.everyone && tools_system_part(jval_clone(info)),
+        programs: tools_texts_of(jval_get(about, "adds") ?? jval_null(), "programs"),
+        keeps: tools_texts_of(about, "keeps"),
+        details: tools_text_of(about, "details"),
+        homepage: tools_text_of(about, "homepage"),
+        license: tools_text_of(about, "license"),
+        category: tools_text_of(about, "category"),
+        description: tools_text_of(info, "description"),
+        installed_version: jval_get_str(entry, "installed_version"),
+    })
+}
+
+pub fn tools_gather(caller: Caller, world: World, wanted: Vec<(str, Option<str>)>) -> Result<(Vec<Facts>, u64), Stop> needs { McpSys, std.sys.Fs } {
+    let found: Vec<Facts> = []
+    let named = 0u64
+    let seen: std.Set<str> = std.Set.new()
+    let queue: Vec<(str, Option<str>, bool)> = []
+    for (nm, pr) in wanted {
+        queue.push((nm.clone(), pr.clone(), true))
+    }
+    let qi = 0u64
+    while qi < queue.len() {
+        let (wn, pref, is_named) = queue[qi]
+        qi += 1u64
+        let entry = world_pick(world, wn, pref)?
+        let key = "${tools_text_of(entry, "source")}\x00${tools_text_of(entry, "name")}"
+        if std.Set.contains_str(seen, key) { continue }
+        std.Set.insert(mut seen, key)
+        if found.len() >= 40u64 {
+            return .Err(tools_refused("These programs need more than 40 recipes together. Ask for fewer."))
+        }
+        let facts = tools_facts_of(caller, world, entry)?
+        for dep in facts.needs {
+            queue.push((dep.clone(), .Some(facts.source.clone()), false))
+        }
+        if is_named { named += 1u64 }
+        found.push(facts)
+    }
+    .Ok((found, named))
+}
+
+pub fn tools_runnable(facts: Vec<Facts>, named: u64) -> Result<(), Stop> {
+    let i = 0u64
+    while i < facts.len() {
+        let each = facts[i]
+        if i < named && each.why_not.is_none() && each.system_part {
+            return .Err(tools_refused("Nothing was changed. `${tools_word(each.name, 80u64)}` cannot be installed here: $TOOLS_SYSTEM_PART. `find_recipes` lists what can."))
+        }
+        if each.why_not is .Some(why) {
+            let who = if i < named {
+                "`${tools_word(each.name, 80u64)}`"
+            } else {
+                "`${tools_word(each.name, 80u64)}`, which the programs you asked for need,"
+            }
+            return .Err(tools_refused("Nothing was changed. $who cannot run on this system. Recipe says: ${tools_sentence(why, 300u64)} `find_recipes` lists what can."))
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+fn tools_change_words(change: JVal) -> str {
+    let field = tools_plain_word(tools_text_of(change, "field"), 40u64)
+    let before = tools_split_host_list(tools_text_of(change, "before"))
+    let after = tools_split_host_list(tools_text_of(change, "after"))
+    let name = match field {
+        "network" => "the hosts it reaches",
+        "network_max_bytes" => "the size of its download",
+        "memory_mib" => "its memory",
+        "timeout_secs" => "its time",
+        "storage_max_bytes" => "its space while it installs",
+        "storage_max_objects" => "its number of files while it installs",
+        other => other,
+    }
+    match jval_get_str(change, "kind") {
+        .Some("added") => {
+            let only: Vec<str> = []
+            for a in after {
+                if !str_vec_contains(before.clone(), a) { only.push(a.clone()) }
+            }
+            "$name: now also ${tools_join_and(only)}"
+        },
+        .Some("removed") => {
+            let only: Vec<str> = []
+            for b in before {
+                if !str_vec_contains(after.clone(), b) { only.push(b.clone()) }
+            }
+            "$name: no longer ${tools_join_and(only)}"
+        },
+        _ => "$name: ${tools_fmt_amount(str_join(before, ", "))} became ${tools_fmt_amount(str_join(after, ", "))}",
+    }
+}
+
+fn tools_split_host_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in split_by_str(s, ", ") {
+        let words: Vec<str> = []
+        for w in split_by(part, 32u8) {
+            words.push(tools_host_words(w))
+        }
+        out.push(str_join(words, " "))
+    }
+    out
+}
+
+fn tools_fmt_amount(text: str) -> str {
+    match split_once(text, 32u8) {
+        .Some((num_s, "bytes")) => {
+            let n = std.num.parse_u64(num_s) catch { _ => return text.clone() }
+            tools_bytes_words(n)
+        },
+        .Some((num_s, "s")) => {
+            let n = std.num.parse_u64(num_s) catch { _ => return text.clone() }
+            tools_seconds_words(n)
+        },
+        _ => text.clone(),
+    }
+}
+
+fn split_by_str(s: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = s.clone()
+    while true {
+        match split_once_str(rest, sep) {
+            .Some((head, tail)) => {
+                out.push(head)
+                rest = tail
+            },
+            .None => {
+                out.push(rest.clone())
+                break
+            },
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------- what changes
+
+pub struct Plan {
+    pub op: Op,
+    pub args: JVal,
+    pub question: Option<Question>,
+    pub approvals: Vec<(str, str)>,
+    pub programs: Vec<(str, str)>,
+    pub nothing: Option<str>,
+    pub left_out: Vec<JVal>,
+}
+
+@derive(Copy, Eq)
+pub enum Verb {
+    Install,
+    Update,
+    Download,
+    Build,
+}
+
+fn verb_word(v: Verb) -> str {
+    match v { .Install => "Install", .Update => "Update", .Download => "Download", .Build => "Build" }
+}
+
+fn verb_command(v: Verb) -> str {
+    match v { .Install => "install", .Update => "update", .Download => "download", .Build => "build" }
+}
+
+pub fn tools_question(text: str, yes: str, no: str) -> Result<Question, Stop> {
+    if visible(text).len() > TOOLS_QUESTION_MAX {
+        return .Err(tools_refused("Nothing was changed. The question for this would be longer than the 2 KB a person can check before saying yes. Ask for fewer programs at once. What cannot be asked for in less, the person can do in a terminal of this system."))
+    }
+    .Ok(Question { text: text.clone(), yes: yes.clone(), no: no.clone() })
+}
+
+fn tools_approvals_of(facts: Vec<Facts>) -> Vec<(str, str)> {
+    let m: std.Map<str, str> = std.Map.new()
+    for each in facts {
+        m.insert(each.name.clone(), each.approval.clone())
+    }
+    let keys = str_vec_dedup_sorted(mut std.Map.keys(m))
+    let out: Vec<(str, str)> = []
+    for k in keys {
+        out.push((k.clone(), std.Map.get_cloned_str(m, k) ?? ""))
+    }
+    out
+}
+
+pub fn tools_new_in(updates: JVal) -> std.Map<str, Option<Vec<str>>> {
+    let m: std.Map<str, Option<Vec<str>>> = std.Map.new()
+    for u in jval_as_arr(jval_get(updates, "updates") ?? jval_null()) ?? [] {
+        let nm = tools_text_of(u, "name")
+        let list_opt: Option<Vec<str>> = match jval_get(u, "changes") {
+            .Some(.Arr(arr)) => {
+                let cs: Vec<str> = []
+                for c in arr {
+                    cs.push(tools_change_words(jval_clone(c)))
+                }
+                .Some(cs)
+            },
+            _ => .None,
+        }
+        m.insert(nm, list_opt)
+    }
+    m
+}
+
+pub fn tools_fetch_question(
+    verb: Verb,
+    place: str,
+    facts: Vec<Facts>,
+    named: u64,
+    new_map: std.Map<str, Option<Vec<str>>>,
+    command: str,
+) -> Result<Question, Stop> {
+    let vw = verb_word(verb)
+    let text = "$vw $place:\n"
+    let i = 0u64
+    while i < named && i < facts.len() {
+        let each = facts[i]
+        let ver = tools_plain_word(each.version, 60u64)
+        let vers = match each.installed_version {
+            .Some(old) => if old != each.version { "${tools_plain_word(old, 60u64)} to $ver" } else { ver },
+            .None => ver,
+        }
+        text = "$text${tools_plain_word(each.name, 130u64)} $vers, ${each.from}\n"
+        i += 1u64
+    }
+    let along: Vec<str> = []
+    let j = named
+    while j < facts.len() {
+        let each = facts[j]
+        let one = "${tools_plain_word(each.name, 130u64)} ${tools_plain_word(each.version, 60u64)}"
+        let same_from = false
+        let k = 0u64
+        while k < named && k < facts.len() {
+            if facts[k].from == each.from {
+                same_from = true
+                break
+            }
+            k += 1u64
+        }
+        if same_from { along.push(one) } else { along.push("$one (${each.from})") }
+        j += 1u64
+    }
+    if along.len() == 0u64 {
+        text = "${text}No other recipe runs for it.\n"
+    } else {
+        text = "${text}These recipes run too, because they are needed: ${str_join(along, ", ")}.\n"
+    }
+    let host_set: std.Set<str> = std.Set.new()
+    let total_opt: Option<u64> = .Some(0u64)
+    for each in facts {
+        if each.hosts.len() == 0u64 { continue }
+        for h in each.hosts {
+            std.Set.insert(mut host_set, tools_host_words(h))
+        }
+        let max_opt: Option<u64> = match each.download_max {
+            .Some(m) => if m > 0u64 { Option.Some(m) } else { Option.None },
+            .None => Option.None,
+        }
+        total_opt = match (total_opt, max_opt) {
+            (.Some(t), .Some(m)) => .Some(t + m),
+            _ => .None,
+        }
+    }
+    let hosts_l: Vec<str> = []
+    for h in host_set.items_view() { hosts_l.push(h.clone()) }
+    hosts_l = str_vec_dedup_sorted(mut hosts_l)
+    let hlist = tools_join_and(hosts_l)
+    if hlist.is_empty() {
+        text = "${text}Downloads nothing.\n"
+    } else {
+        match total_opt {
+            .Some(tot) => text = "${text}Downloads at most ${tools_bytes_words(tot)}, from $hlist.\n",
+            .None => text = "${text}Downloads from $hlist. It names no limit.\n",
+        }
+    }
+    let ginux: Vec<str> = []
+    let any_addr = false
+    for each in facts {
+        if each.in_ginux { ginux.push(tools_plain_word(each.name, 130u64)) }
+        if each.any_address { any_addr = true }
+    }
+    if ginux.len() == 0u64 {
+        text = "${text}Starts no program while installing.\n"
+    } else {
+        text = "${text}Starts programs while installing, in Ginux: ${str_join(ginux, ", ")}."
+        if any_addr {
+            text = "$text These can reach any address on the internet.\n"
+        } else {
+            text = "$text\n"
+        }
+    }
+    for each in facts {
+        let nm = tools_plain_word(each.name, 130u64)
+        match new_map.get_cloned_str(each.name) {
+            .Some(.Some(list)) => {
+                if list.len() > 0u64 {
+                    text = "${text}New in $nm compared with the installed one: ${str_join(list, "; ")}.\n"
+                }
+            },
+            .Some(.None) => {
+                text = "${text}What is new in $nm compared with the installed one is not known.\n"
+            },
+            .None => {},
+        }
+    }
+    text = "${text}Command: $command"
+    tools_question(text, vw, "Do not ${ascii_lower(vw)}")
+}
+
+fn tools_keep_shown(args: JVal) -> str {
+    match jval_get_bool(args, "keep") {
+        .Some(true) => " --keep",
+        .Some(false) => " --no-keep",
+        .None => "",
+    }
+}
+
+fn tools_plan_fetch(caller: Caller, op: Op, verb: Verb, args: JVal, wanted: Vec<str>) -> Result<Plan, Stop> needs { McpSys, std.sys.Fs } {
+    let world = tools_world_for(caller, false)?
+    let asked: Vec<(str, Option<str>)> = []
+    for n in wanted {
+        asked.push((n.clone(), .None))
+    }
+    let (facts, named) = tools_gather(caller, world, asked)?
+    tools_runnable(facts.clone(), named)?
+    let updates = tools_read(caller, "recipe.updates", jval_obj([("place", jval_str("me"))]))?
+    let new_map = tools_new_in(updates)
+    if verb == .Install {
+        let all_same = true
+        let i = 0u64
+        while i < named && i < facts.len() {
+            let each = facts[i]
+            if each.installed_version != .Some(each.version.clone()) || std.Map.contains_str(new_map, each.name) {
+                all_same = false
+                break
+            }
+            i += 1u64
+        }
+        if all_same {
+            let list: Vec<str> = []
+            let j = 0u64
+            while j < named && j < facts.len() {
+                list.push("${tools_word(facts[j].name, 80u64)} ${tools_word(facts[j].version, 40u64)}")
+                j += 1u64
+            }
+            let approvals: Vec<(str, str)> = []
+            let programs: Vec<(str, str)> = []
+            let left_out: Vec<JVal> = []
+            return .Ok(Plan {
+                op: op.clone(),
+                args: jval_clone(args),
+                question: .None,
+                approvals,
+                programs,
+                nothing: .Some("Already installed: ${str_join(list, ", ")}. Nothing was changed, and nobody was asked."),
+                left_out,
+            })
+        }
+    }
+    let cmd = "recipe ${verb_command(verb)} ${str_join(wanted, " ")}${tools_keep_shown(args)}"
+    let q = tools_fetch_question(verb, "for this account on ${mcp_system_name()}", facts.clone(), named, new_map, cmd)?
+    let programs: Vec<(str, str)> = []
+    let k = 0u64
+    while k < named && k < facts.len() {
+        programs.push((facts[k].name.clone(), facts[k].version.clone()))
+        k += 1u64
+    }
+    let left_out: Vec<JVal> = []
+    .Ok(Plan {
+        op: op.clone(),
+        args: jval_clone(args),
+        question: .Some(q),
+        approvals: tools_approvals_of(facts),
+        programs,
+        nothing: .None,
+        left_out,
+    })
+}
+
+fn tools_plan_update(caller: Caller, op: Op, named: Vec<str>, extra: Option<JVal>) -> Result<Plan, Stop> needs { McpSys, std.sys.Fs } {
+    let updates = tools_read(caller, "recipe.updates", jval_obj([("place", jval_str("me"))]))?
+    let all = jval_as_arr(jval_get(updates, "updates") ?? jval_null()) ?? []
+    let new_map = tools_new_in(updates)
+    let left_out: Vec<JVal> = []
+    let chosen: Vec<str> = []
+    if named.len() == 0u64 {
+        for nm in std.Map.keys(new_map) {
+            match new_map.get_cloned_str(nm) {
+                .Some(.Some(list)) => {
+                    if list.len() == 0u64 {
+                        chosen.push(nm.clone())
+                    } else {
+                        left_out.push(jval_obj([
+                            ("name", jval_str(nm)),
+                            ("why", jval_str("Its newer recipe asks for more: ${str_join(list, "; ")}. Ask for it by name to include it.")),
+                        ]))
+                    }
+                },
+                .Some(.None) => {
+                    left_out.push(jval_obj([
+                        ("name", jval_str(nm)),
+                        ("why", jval_str("Recipe has no record of what the installed version asked for, so what is new is not known. Ask for it by name to include it.")),
+                    ]))
+                },
+                .None => {},
+            }
+        }
+    } else {
+        for nm in named {
+            let plain_n = tools_last_segment(nm)
+            if std.Map.contains_str(new_map, plain_n) {
+                chosen.push(plain_n)
+            } else {
+                left_out.push(jval_obj([
+                    ("name", jval_str(plain_n)),
+                    ("why", jval_str("It has no update here: it is not installed, or its recipe is as new as the installed one.")),
+                ]))
+            }
+        }
+    }
+    chosen = str_vec_dedup_sorted(mut chosen)
+    let chosen_jv: Vec<JVal> = []
+    for c in chosen { chosen_jv.push(jval_str(c)) }
+    let args = jval_obj([("place", jval_str("me")), ("names", .Arr(move chosen_jv))])
+    if extra is .Some(ex) {
+        if jval_get(ex, "keep") is .Some(kv) {
+            args = jval_set(args, "keep", kv)
+        }
+    }
+    if chosen.len() == 0u64 {
+        let why = if left_out.len() == 0u64 {
+            "Nothing to update: every program is as new as its recipe."
+        } else {
+            "Nothing was updated, and nobody was asked."
+        }
+        let approvals: Vec<(str, str)> = []
+        let programs: Vec<(str, str)> = []
+        return .Ok(Plan { op: op.clone(), args, question: .None, approvals, programs, nothing: .Some(why), left_out })
+    }
+    let world = tools_world_for(caller, false)?
+    let installed = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str("me"))]))?
+    let asked: Vec<(str, Option<str>)> = []
+    for nm in chosen {
+        let src_opt: Option<str> = .None
+        for u in all {
+            if jval_get_str(u, "name") == .Some(nm.clone()) {
+                src_opt = jval_get_str(u, "source")
+                break
+            }
+        }
+        if src_opt.is_none() {
+            for pkg in jval_as_arr(jval_get(installed, "packages") ?? jval_null()) ?? [] {
+                if jval_get_str(pkg, "name") == .Some(nm.clone()) {
+                    if jval_get_str(pkg, "recipe") is .Some(file) {
+                        for entry in world.entries {
+                            if jval_get_str(entry, "path") == .Some(file.clone()) {
+                                src_opt = jval_get_str(entry, "source")
+                                break
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        asked.push((nm.clone(), src_opt))
+    }
+    let (facts, cnt) = tools_gather(caller, world, asked)?
+    tools_runnable(facts.clone(), cnt)?
+    let cmd = "recipe update ${str_join(chosen, " ")}${tools_keep_shown(args)}"
+    let q = tools_fetch_question(.Update, "for this account on ${mcp_system_name()}", facts.clone(), cnt, new_map, cmd)?
+    let programs: Vec<(str, str)> = []
+    let k = 0u64
+    while k < cnt && k < facts.len() {
+        programs.push((facts[k].name.clone(), facts[k].version.clone()))
+        k += 1u64
+    }
+    .Ok(Plan {
+        op: op.clone(),
+        args: jval_clone(args),
+        question: .Some(q),
+        approvals: tools_approvals_of(facts),
+        programs,
+        nothing: .None,
+        left_out,
+    })
+}
+
+fn tools_plan_remove(caller: Caller, op: Op, args: JVal, wanted: Vec<str>, only_program: bool) -> Result<Plan, Stop> needs { McpSys, std.sys.Fs } {
+    let world = tools_world_for(caller, false)?
+    let installed = world_installed(world)
+    let text = "Remove from this account on ${mcp_system_name()}:\n"
+    let programs: Vec<(str, str)> = []
+    let stay_set: std.Set<str> = std.Set.new()
+    let unknown: Vec<str> = []
+    for nm in wanted {
+        let plain_n = tools_last_segment(nm)
+        let .Some(ver) = std.Map.get_cloned_str(installed, plain_n) else {
+            return .Err(tools_refused("`${tools_word(plain_n, 80u64)}` is not installed, so there is nothing to remove. `installed` lists what is."))
+        }
+        let dup = false
+        for (known, _) in programs {
+            if known == plain_n { dup = true; break }
+        }
+        if dup { continue }
+        text = "$text${tools_plain_word(plain_n, 130u64)} ${tools_plain_word(ver, 60u64)}\n"
+        programs.push((plain_n.clone(), ver))
+        match world_pick(world, nm, .None) {
+            .Ok(entry) => {
+                let about = jval_get(entry, "about") ?? jval_null()
+                for keep in tools_texts_of(about, "keeps") {
+                    std.Set.insert(mut stay_set, tools_word(keep, 200u64))
+                }
+            },
+            .Err(_) => unknown.push(tools_plain_word(plain_n, 130u64)),
+        }
+    }
+    let several = programs.len() > 1u64
+    let stays: Vec<str> = []
+    for s in stay_set.items_view() { stays.push(s.clone()) }
+    stays = str_vec_dedup_sorted(mut stays)
+    if stays.len() > 0u64 {
+        let who = if several { "Their recipes say" } else { "Its recipe says" }
+        text = "$text$who that these stay: ${str_join(stays, ", ")}.\n"
+    }
+    if unknown.len() > 0u64 {
+        text = "${text}The folders that stay are not known for: ${str_join(unknown, ", ")}.\n"
+    }
+    if only_program {
+        text = "$text${if several { "Their" } else { "Its" }} downloads and build material stay.\n"
+    } else {
+        let subj = if several { "They" } else { "It" }
+        let poss = if several { "Their" } else { "Its" }
+        let _ = subj
+        text = "$text$poss downloads and build material go too. What ${if several { "they" } else { "it" }} wrote in the home folder stays.\n"
+    }
+    let keep_flag = if only_program { " --keep" } else { "" }
+    text = "${text}Command: recipe remove ${str_join(wanted, " ")}$keep_flag"
+    let q = tools_question(text, "Remove", "Do not remove")?
+    let approvals: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    .Ok(Plan { op: op.clone(), args: jval_clone(args), question: .Some(q), approvals, programs, nothing: .None, left_out })
+}
+
+fn tools_plan_cleanup(caller: Caller, op: Op, args: JVal) -> Result<Plan, Stop> needs { McpSys, std.sys.Fs } {
+    let name = tools_text_of(args, "name")
+    let world = tools_world_for(caller, false)?
+    let facts = tools_facts_of(caller, world, world_pick(world, name, .None)?)?
+    let (part, flag) = match jval_get_str(args, "what") {
+        .Some("downloads") => ("downloads", " --downloads"),
+        .Some("build") => ("build material", " --build"),
+        _ => ("downloads and build material", ""),
+    }
+    let hosts: Vec<str> = []
+    for h in facts.hosts { hosts.push(tools_host_words(h)) }
+    let hosts_s = if hosts.len() == 0u64 { "no host" } else { tools_join_and(hosts) }
+    let ginux_s = if facts.in_ginux { ", and start programs in Ginux" } else { "" }
+    let text = "Delete the $part of a program for this account on ${mcp_system_name()}:\n${tools_plain_word(facts.name, 130u64)} ${tools_plain_word(facts.version, 60u64)}, ${facts.from}\nA recipe may have a cleanup of its own, and that runs with it. This one may reach $hosts_s$ginux_s.\nCommand: recipe cleanup $name$flag"
+    let q = tools_question(text, "Delete them", "Do not delete them")?
+    let programs: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    .Ok(Plan {
+        op: op.clone(),
+        args: jval_clone(args),
+        question: .Some(q),
+        approvals: tools_approvals_of([facts]),
+        programs,
+        nothing: .None,
+        left_out,
+    })
+}
+
+fn tools_plan_simple(op: Op, args: JVal, text: str, yes: str, no: str) -> Result<Plan, Stop> {
+    let approvals: Vec<(str, str)> = []
+    let programs: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    .Ok(Plan {
+        op: op.clone(),
+        args: jval_clone(args),
+        question: .Some(tools_question(text, yes, no)?),
+        approvals,
+        programs,
+        nothing: .None,
+        left_out,
+    })
+}
+
+pub fn tools_plan_source(op: Op, args: JVal) -> Result<Plan, Stop> needs { McpSys } {
+    let everyone = jval_get_str(args, "place") == .Some("everyone")
+    let here = if everyone { "for everyone on ${mcp_system_name()}" } else { "for this account on ${mcp_system_name()}" }
+    let sudo = if everyone { skills_here("sudo ") } else { "" }
+    let then_s = if everyone {
+        "Recipes from it can then be installed for everyone, and Recipe runs them as root."
+    } else {
+        "Recipes from it can then be found and installed. Each install is asked about again, and says that the recipe is from this source."
+    }
+    match op.name {
+        "recipe.source-add" => {
+            let addr_o = jval_get_str(args, "address")
+            let fold_o = jval_get_str(args, "folder")
+            let (what, cmd) = match (addr_o, fold_o) {
+                (.Some(raw_addr), .None) => {
+                    for b in std.bytes.of_str(raw_addr) {
+                        if b < 0x21u8 || b > 0x7Eu8 {
+                            return .Err(tools_bad("The address has characters that are not plain ASCII letters, digits and signs, and the person could take it for another one. Write it in its `xn--` form."))
+                        }
+                    }
+                    let addr = visible(raw_addr)
+                    match jval_get_str(args, "branch") {
+                        .Some(br) => {
+                            let bv = visible(br)
+                            ("Address: $addr\nBranch: $bv", "${sudo}recipe source add $addr --branch $bv")
+                        },
+                        .None => ("Address: $addr", "${sudo}recipe source add $addr"),
+                    }
+                },
+                (.None, .Some(raw_fold)) => {
+                    let fv = visible(raw_fold)
+                    ("Folder: $fv", "${sudo}recipe source add --path $fv")
+                },
+                _ => return .Err(tools_bad("`add` needs an `address` or a `folder`, one of the two.")),
+            }
+            tools_plan_simple(op, args, "Add a source of recipes $here:\n$what\n$then_s\nCommand: $cmd", "Add it", "Do not add it")
+        },
+        "recipe.source-remove" => {
+            let nm = visible(jval_get_str(args, "name") ?? "")
+            tools_plan_simple(op, args, "Remove the source of recipes $nm $here.\nPrograms already installed from it stay.\nCommand: ${sudo}recipe source remove $nm", "Remove it", "Do not remove it")
+        },
+        "recipe.refresh" => {
+            let (what, cmd) = match jval_get_str(args, "source") {
+                .Some(src) => {
+                    let sv = visible(src)
+                    ("the list of the source $sv", "${skills_here("sudo ")}recipe refresh $sv")
+                },
+                .None => ("the lists of every remote source of the system", skills_here("sudo recipe refresh")),
+            }
+            tools_plan_simple(op, args, "Fetch $what $here.\nRoot fetches them from the sources' addresses, and the recipes they name can then be installed for everyone. Nothing is installed.\nCommand: $cmd", "Fetch it", "Do not fetch it")
+        },
+        _ => .Err(tools_bad("That is not a change of sources.")),
+    }
+}
+
+fn tools_plan_op(caller: Caller, op: Op, args: JVal) -> Result<Plan, Stop> needs { McpSys, std.sys.Fs } {
+    if jval_get_str(args, "place") == .Some("everyone") {
+        return sys_plan_everyone(caller, op, args)
+    }
+    let checked = match ops_check(op, args, side_by(caller.side)) {
+        .Ok(c) => c,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let cargs = checked.args
+    match op.name {
+        "recipe.install" => tools_plan_fetch(caller, op, .Install, jval_clone(cargs), [tools_text_of(cargs, "name")]),
+        "recipe.download" => tools_plan_fetch(caller, op, .Download, jval_clone(cargs), [tools_text_of(cargs, "name")]),
+        "recipe.build" => tools_plan_fetch(caller, op, .Build, jval_clone(cargs), [tools_text_of(cargs, "name")]),
+        "recipe.install-many" => tools_plan_fetch(caller, op, .Install, jval_clone(cargs), tools_texts_of(cargs, "names")),
+        "recipe.update" => tools_plan_update(caller, op, tools_texts_of(cargs, "names"), .Some(cargs)),
+        "recipe.remove" => tools_plan_remove(caller, op, jval_clone(cargs), [tools_text_of(cargs, "name")], jval_get_bool(cargs, "only_program") == .Some(true)),
+        "recipe.remove-many" => tools_plan_remove(caller, op, jval_clone(cargs), tools_texts_of(cargs, "names"), jval_get_bool(cargs, "only_program") == .Some(true)),
+        "recipe.source-add" | "recipe.source-remove" => tools_plan_source(op, cargs),
+        "recipe.remove-image" => tools_plan_simple(
+            op,
+            cargs,
+            "Delete the build image for this account on ${mcp_system_name()}:\nRecipe's cached image for building programs. It is downloaded again when a recipe needs it.\nCommand: recipe runtime remove",
+            "Delete it",
+            "Do not delete it",
+        ),
+        "recipe.cleanup" => {
+            if jval_get_str(cargs, "name").is_some() {
+                tools_plan_cleanup(caller, op, cargs)
+            } else {
+                let approvals: Vec<(str, str)> = []
+                let programs: Vec<(str, str)> = []
+                let left_out: Vec<JVal> = []
+                .Ok(Plan { op: op.clone(), args: cargs, question: .None, approvals, programs, nothing: .None, left_out })
+            }
+        },
+        "recipe.cleanup-logs" | "recipe.refresh" => {
+            let approvals: Vec<(str, str)> = []
+            let programs: Vec<(str, str)> = []
+            let left_out: Vec<JVal> = []
+            .Ok(Plan { op: op.clone(), args: cargs, question: .None, approvals, programs, nothing: .None, left_out })
+        },
+        other => .Err(tools_bad("`${tools_word(other, 60u64)}` is not a change a page may ask for here.")),
+    }
+}
+
+pub struct Started {
+    pub run: Option<str>,
+    pub answer: Option<JVal>,
+    pub confirmed: ConfirmedBy,
+}
+
+pub fn tools_go(mut caller: Caller, tool: str, plan: Plan, pass: Option<str>) -> Result<Started, Stop> needs { McpSys, std.sys.Fs } {
+    let b = Binding {
+        tool: tool.clone(),
+        op: plan.op.clone(),
+        args: jval_clone(plan.args),
+        approvals: plan.approvals.clone(),
+        pass: pass.clone(),
+    }
+    let allowed = ask_need(plan.question, b, mut caller)?
+    let confirmed = allowed.confirmed_by
+    match allowed_carry_out(allowed, caller.app) {
+        .Ok(.Run(id)) => .Ok(Started { run: .Some(id), answer: .None, confirmed }),
+        .Ok(.Answer(v)) => .Ok(Started { run: .None, answer: .Some(v), confirmed }),
+        .Err(f) => .Err(.Failed(f)),
+    }
+}
+
+pub fn tools_confirmed_words(c: ConfirmedBy) -> str {
+    match c {
+        .Person => "The person confirmed it.",
+        .Host => "Your host's own approval was the only check: it could not show the person a question.",
+        .Nobody => "",
+    }
+}
+
+pub fn tools_confirmed_name(c: ConfirmedBy) -> str {
+    confirmed_by_str(c)
+}
+
+pub fn tools_next_line(mut caller: Caller, id: str) -> str {
+    if caller.side == .Agent && mcp_host_gives_task(mut caller.host, id) {
+        "$TOOLS_FOLLOWED and brings its end. Until then `run_status` with run=\"$id\" shows how far it is."
+    } else {
+        "Next: `run_status` with run=\"$id\" and wait_secs=45."
+    }
+}
+
+pub fn tools_quick(caller: Caller, id: str) -> Result<Option<JVal>, Stop> needs { McpSys } {
+    let _ = caller
+    let look = match run_read(id, 0xFFFFFFFFFFFFFFFFu64, 3000u64) {
+        .Ok(l) => l,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    if look.run.running { return .Ok(.None) }
+    let facts = tools_run_facts(look.run)
+    if jval_get_str(facts, "state") == .Some("finished") {
+        return .Ok(.Some(facts))
+    }
+    let (ours, theirs) = tools_why_it_failed(look.run)
+    if theirs.is_empty() {
+        if run_all_lines(id) is .Ok(lines) {
+            let said: Vec<str> = []
+            for line in lines {
+                if tools_render_line(line, true) is .Some((_, txt)) {
+                    said.push(txt)
+                }
+            }
+            let start = if said.len() > 3u64 { said.len() - 3u64 } else { 0u64 }
+            let last3: Vec<str> = []
+            while start < said.len() {
+                last3.push(said[start].clone())
+                start += 1u64
+            }
+            theirs = str_join(last3, "\n")
+        }
+    }
+    let text = "$ours Run $id has the details."
+    if !theirs.is_empty() {
+        text = "$text\n${quoted("Recipe's errors", theirs, 2000u64)}"
+    }
+    .Err(tools_failed(text))
+}
+
+fn tools_why_it_failed(listed: ListedRun) -> (str, str) {
+    if listed.end is .Some(end) {
+        if end.answer is .Some(ans) {
+            if jval_get_path_str(ans, ["failure", "kind"]) == .Some("not_approved") {
+                return ("The recipe changed after the person was asked, so Recipe started nothing and nothing was changed. Ask again with the same call.", "")
+            }
+            let fails: Vec<str> = []
+            for outc in jval_as_arr(jval_get(ans, "outcomes") ?? jval_null()) ?? [] {
+                if jval_get_bool(outc, "ok") == .Some(false) {
+                    fails.push("${tools_word(tools_text_of(outc, "name"), 80u64)}: ${tools_word(tools_text_of(outc, "error"), 300u64)}")
+                }
+            }
+            if fails.len() > 0u64 {
+                return ("Not everything was done.", str_join(fails, "\n"))
+            }
+        }
+        return match (end.signal, end.code) {
+            (.Some(_), .None) => ("It was stopped.", ""),
+            (.Some(sig), .Some(_)) => ("It was ended by signal $sig, which nobody here asked for: it crashed, or the system or somebody else ended it.", ""),
+            (.None, .Some(c)) => ("It ended with exit code $c.", ""),
+            (.None, .None) => ("It ended with exit code -1.", ""),
+        }
+    }
+    ("It was cut off.", "")
+}
+
+fn tools_started_reply(mut caller: Caller, plan: Plan, started: Started, present: str) -> Result<Reply, Stop> needs { McpSys } {
+    tools_started_reply_with(mut caller, plan, started, present, [])
+}
+
+pub fn tools_started_reply_with(mut caller: Caller, plan: Plan, started: Started, present: str, more: Vec<str>) -> Result<Reply, Stop> needs { McpSys } {
+    let .Some(id) = started.run else {
+        return .Err(tools_failed("The change did not start a run. This is a fault in this program."))
+    }
+    let ended = tools_quick(caller, id)?
+    let doc = doc_new()
+    let list: Vec<str> = []
+    for (nm, ver) in plan.programs {
+        list.push("${tools_word(nm, 80u64)} ${tools_word(ver, 40u64)}".trim_end())
+    }
+    doc_line(mut doc, "$present ${str_join(list, ", ")}. Run $id.")
+    let said = tools_confirmed_words(started.confirmed)
+    if !said.is_empty() { doc_line(mut doc, said) }
+    for line in more { doc_line(mut doc, line) }
+    if ended.is_some() {
+        doc_line(mut doc, "It has already finished, and it went well.")
+    } else {
+        doc_line(mut doc, tools_next_line(mut caller, id))
+    }
+    if plan.left_out.len() > 0u64 {
+        doc_line(mut doc, "Left out:")
+        for each in plan.left_out {
+            doc_line(mut doc, "- ${tools_word(tools_text_of(each, "name"), 80u64)}: ${tools_word(tools_text_of(each, "why"), 300u64)}")
+        }
+    }
+    let progs_jv: Vec<JVal> = []
+    for (nm, ver) in plan.programs {
+        progs_jv.push(jval_obj([("name", jval_str(nm)), ("version", jval_str(ver))]))
+    }
+    let structured = jval_obj([
+        ("runs", .Arr([jval_str(id)])),
+        ("programs", .Arr(move progs_jv)),
+        ("confirmed_by", jval_str(tools_confirmed_name(started.confirmed))),
+    ])
+    if plan.left_out.len() > 0u64 {
+        structured = jval_set(structured, "left_out", .Arr(plan.left_out.clone()))
+    }
+    tools_reply(doc, structured)
+}
+
+pub fn tools_nothing_reply(plan: Plan) -> Result<Reply, Stop> {
+    let doc = doc_new()
+    doc_line(mut doc, plan.nothing ?? "")
+    if plan.left_out.len() > 0u64 {
+        doc_line(mut doc, "Left out:")
+        for each in plan.left_out {
+            doc_line(mut doc, "- ${tools_word(tools_text_of(each, "name"), 80u64)}: ${tools_word(tools_text_of(each, "why"), 300u64)}")
+        }
+    }
+    let structured = jval_obj([
+        ("runs", jval_empty_arr()),
+        ("programs", jval_empty_arr()),
+        ("confirmed_by", jval_str("nobody")),
+    ])
+    if plan.left_out.len() > 0u64 {
+        structured = jval_set(structured, "left_out", .Arr(plan.left_out.clone()))
+    }
+    tools_reply(doc, structured)
+}
+
+// ---------------------------------------------------------------- the changes
+
+fn tool_install(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "install", tools_with_for_keys(["names"]))?
+    let names = args_names(a, "names", 10u64)?
+    if names.len() == 0u64 { return .Err(tools_bad("`names` needs one to ten recipe names.")) }
+    if args_everyone(a)? {
+        return sys_install_everyone(mut caller, names)
+    }
+    let op = tools_op_named(caller, "recipe.install-many")?
+    let names_jv: Vec<JVal> = []
+    for n in names { names_jv.push(jval_str(n)) }
+    let plan = tools_plan_fetch(caller, op, .Install, jval_obj([("names", .Arr(move names_jv))]), names)?
+    if plan.nothing.is_some() { return tools_nothing_reply(plan) }
+    let started = tools_go(mut caller, "install", plan.clone(), .None)?
+    tools_started_reply(mut caller, plan, started, "Installing")
+}
+
+fn tool_update(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "update", tools_with_for_keys(["names"]))?
+    let names = args_names(a, "names", 10u64)?
+    if args_everyone(a)? {
+        return sys_update_everyone(mut caller, names)
+    }
+    let op = tools_op_named(caller, "recipe.update")?
+    let plan = tools_plan_update(caller, op, names, .None)?
+    if plan.nothing.is_some() { return tools_nothing_reply(plan) }
+    let started = tools_go(mut caller, "update", plan.clone(), .None)?
+    tools_started_reply(mut caller, plan, started, "Updating")
+}
+
+fn tool_remove(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "remove", tools_with_for_keys(["names", "keep_files"]))?
+    let names = args_names(a, "names", 10u64)?
+    if names.len() == 0u64 { return .Err(tools_bad("`names` needs one to ten program names.")) }
+    let keep = args_flag(a, "keep_files")?
+    if args_everyone(a)? {
+        return sys_remove_everyone(mut caller, names, keep)
+    }
+    let plan = if names.len() == 1u64 {
+        let op = tools_op_named(caller, "recipe.remove")?
+        tools_plan_remove(caller, op, jval_obj([("place", jval_str("me")), ("name", jval_str(names[0])), ("only_program", jval_bool(keep))]), names, keep)?
+    } else {
+        let op = tools_op_named(caller, "recipe.remove-many")?
+        let nj: Vec<JVal> = []
+        for n in names { nj.push(jval_str(n)) }
+        tools_plan_remove(caller, op, jval_obj([("names", .Arr(move nj)), ("only_program", jval_bool(keep))]), names, keep)?
+    }
+    let started = tools_go(mut caller, "remove", plan.clone(), .None)?
+    tools_started_reply(mut caller, plan, started, "Removing")
+}
+
+fn tool_change_sources(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "change_sources", tools_with_for_keys(["action", "address", "branch", "folder", "name"]))?
+    let (op_name, change) = match args_need(a, "action")? {
+        "add" => {
+            let fields: Vec<(str, JVal)> = []
+            for key in ["address", "branch", "folder"] {
+                if args_text(a, key)? is .Some(t) {
+                    fields.push((key.clone(), jval_str(t)))
+                }
+            }
+            ("recipe.source-add", jval_obj(fields))
+        },
+        "remove" => ("recipe.source-remove", jval_obj([("name", jval_str(args_need(a, "name")?))])),
+        "refresh" => {
+            let fields: Vec<(str, JVal)> = []
+            if args_text(a, "name")? is .Some(n) {
+                fields.push(("source", jval_str(n)))
+            }
+            ("recipe.refresh", jval_obj(fields))
+        },
+        _ => return .Err(tools_bad("`action` is `add`, `remove` or `refresh`.")),
+    }
+    if args_everyone(a)? {
+        change = jval_set(change, "place", jval_str("everyone"))
+    }
+    let op = tools_op_named(caller, op_name)?
+    let plan = tools_plan_op(caller, op, change)?
+    let started = tools_go(mut caller, "change_sources", plan, .None)?
+    tools_run_only(mut caller, started, "Changing the sources.")
+}
+
+fn tool_clean_up(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "clean_up", tools_with_for_keys(["what", "name"]))?
+    let (op_name, change) = match args_need(a, "what")? {
+        "downloads" => {
+            let fields: Vec<(str, JVal)> = [("what", jval_str("downloads"))]
+            if args_text(a, "name")? is .Some(n) { fields.push(("name", jval_str(n))) }
+            ("recipe.cleanup", jval_obj(fields))
+        },
+        "build" => {
+            let fields: Vec<(str, JVal)> = [("what", jval_str("build"))]
+            if args_text(a, "name")? is .Some(n) { fields.push(("name", jval_str(n))) }
+            ("recipe.cleanup", jval_obj(fields))
+        },
+        "logs" => ("recipe.cleanup-logs", jval_empty_obj()),
+        _ => return .Err(tools_bad("`what` is `downloads`, `build` or `logs`.")),
+    }
+    if args_everyone(a)? {
+        if args_text(a, "name")?.is_some() {
+            return .Err(tools_refused("`name` is only for your own software (`for` `me`): for everyone the recipe's own cleanup would run as root. Call `clean_up` with `for` `everyone` and no `name`, which cleans all of it. Nothing was changed."))
+        }
+        change = jval_set(change, "place", jval_str("everyone"))
+    }
+    let op = tools_op_named(caller, op_name)?
+    let plan = tools_plan_op(caller, op, change)?
+    let started = tools_go(mut caller, "clean_up", plan, .None)?
+    tools_run_only(mut caller, started, "Cleaning up.")
+}
+
+fn tools_run_only(mut caller: Caller, started: Started, present: str) -> Result<Reply, Stop> needs { McpSys } {
+    let .Some(id) = started.run else {
+        return .Err(tools_failed("The change did not start a run. This is a fault in this program."))
+    }
+    let ended = tools_quick(caller, id)?
+    let doc = doc_new()
+    doc_line(mut doc, "$present Run $id.")
+    let said = tools_confirmed_words(started.confirmed)
+    if !said.is_empty() { doc_line(mut doc, said) }
+    if ended.is_some() {
+        doc_line(mut doc, "It has already finished, and it went well.")
+    } else {
+        doc_line(mut doc, tools_next_line(mut caller, id))
+    }
+    tools_reply(doc, jval_obj([("run", jval_str(id))]))
+}
+
+fn tool_stop_run(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys } {
+    let a = tools_args(arguments, "stop_run", ["run"])?
+    let id = args_need(a, "run")?
+    match run_stop(caller.app, id) {
+        .Ok(_) => {},
+        .Err(f) => {
+            if !(f.kind is .Gone && run_valid_id(id)) {
+                return .Err(.Failed(f))
+            }
+        },
+    }
+    let look = match run_read(id, 0xFFFFFFFFFFFFFFFFu64, 4000u64) {
+        .Ok(l) => l,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let facts = tools_run_facts(look.run)
+    let st = tools_text_of(facts, "state")
+    let doc = doc_new()
+    if look.run.running {
+        doc_line(mut doc, "Run $id was told to stop, and has not ended yet. `run_status` shows when it has.")
+    } else if st == "failed" {
+        doc_line(mut doc, "Run $id ended after it was asked to stop.")
+    } else {
+        doc_line(mut doc, "Run $id is $st.")
+    }
+    let out_st = if look.run.running { "stopping" } else if st == "failed" { "ended" } else { st }
+    tools_reply(doc, jval_obj([("run", jval_str(id)), ("state", jval_str(out_st))]))
+}
+
+// ----------------------------------------------------------------- run status
+
+fn tools_says_stopped(rec: RunRecord, end: RunEnd) -> bool {
+    if rec.op.starts_with("recab.") {
+        return end.code == .Some(23)
+    }
+    if rec.op.starts_with("recipe.") && end.code != .Some(0) {
+        if end.answer is .Some(ans) {
+            return jval_get_bool(ans, "stopped") == .Some(true)
+        }
+    }
+    false
+}
+
+pub fn tools_run_facts(listed: ListedRun) -> JVal {
+    let rec = listed.record
+    let state = if listed.running {
+        "running"
+    } else {
+        match listed.end {
+            .Some(end) => {
+                if (end.signal.is_some() && end.code.is_none()) || tools_says_stopped(rec, end) {
+                    "stopped"
+                } else if end.code == .Some(0) {
+                    "finished"
+                } else if end.code == .Some(143) || end.code == .Some(130) {
+                    "stopped"
+                } else {
+                    "failed"
+                }
+            },
+            .None => "cut off",
+        }
+    }
+    let facts = jval_obj([
+        ("run", jval_str(rec.id)),
+        ("title", jval_str(rec.title)),
+        ("command", jval_str(rec.command)),
+        ("state", jval_str(state)),
+        ("by", jval_str(by_str(rec.by))),
+    ])
+    if rec.confirmed_by is .Some(who) {
+        facts = jval_set(facts, "confirmed_by", jval_str(who))
+    }
+    if listed.end is .Some(end) {
+        if rec.op == "command.run" {
+            if end.code is .Some(c) {
+                facts = jval_set(facts, "exit_code", jval_i64(c.to_i64()))
+            }
+        }
+        if end.answer is .Some(ans) {
+            if jval_get(ans, "outcomes") is .Some(.Arr(outcomes)) {
+                let outs: Vec<JVal> = []
+                for o in outcomes {
+                    outs.push(jval_obj([
+                        ("name", jval_get(o, "name") ?? jval_null()),
+                        ("ok", jval_get(o, "ok") ?? jval_null()),
+                        ("changed", jval_get(o, "changed") ?? jval_null()),
+                        ("version", jval_get(o, "version") ?? jval_null()),
+                        ("error", jval_get(o, "error") ?? jval_null()),
+                    ]))
+                }
+                facts = jval_set(facts, "result", jval_obj([("outcomes", .Arr(move outs))]))
+            }
+        }
+    }
+    if state == "failed" {
+        let (ours, _) = tools_why_it_failed(listed)
+        facts = jval_set(facts, "why", jval_str(ours))
+    }
+    facts
+}
+
+pub struct Step {
+    pub step: Option<str>,
+    pub progress: Option<JVal>,
+    pub of: Option<(u64, u64)>,
+}
+
+pub fn step_default() -> Step {
+    Step { step: .None, progress: .None, of: .None }
+}
+
+pub fn step_hear(mut s: Step, op: str, event: JVal) {
+    let prefix = match split_once(op, 46u8) {
+        .Some((p, _)) => p,
+        .None => op,
+    }
+    let ev = jval_get_str(event, "event")
+    if prefix == "recipe" && ev == .Some("step") {
+        s.step = .Some("${tools_word(tools_text_of(event, "recipe"), 80u64)}: ${tools_word(tools_text_of(event, "step"), 40u64)} ${tools_word(tools_text_of(event, "status"), 20u64)}")
+        s.progress = .None
+        return
+    }
+    if prefix == "recab" && ev == .Some("step") && jval_get_str(event, "text").is_some() {
+        s.step = .Some(tools_word(tools_text_of(event, "text"), 120u64))
+        match (jval_get_u64(event, "n"), jval_get_u64(event, "of")) {
+            (.Some(n), .Some(of_n)) => {
+                if n <= of_n { s.of = .Some((n, of_n)) }
+            },
+            _ => {},
+        }
+        s.progress = .None
+        return
+    }
+    let (done_k, tot_k) = if prefix == "recipe" && ev == .Some("fetch") {
+        ("bytes", "total")
+    } else if prefix == "recab" && ev == .Some("progress") {
+        ("done", "total")
+    } else {
+        return
+    }
+    let done = jval_get_u64(event, done_k) ?? 0u64
+    let total = jval_get_u64(event, tot_k) ?? 0u64
+    if total > 0u64 {
+        let pct = (done * 100u64) / total
+        if pct > 100u64 { pct = 100u64 }
+        s.progress = .Some(jval_obj([
+            ("percent", jval_u64(pct)),
+            ("bytes", jval_u64(done)),
+            ("total", jval_u64(total)),
+        ]))
+    }
+}
+
+pub fn step_percent(s: Step) -> Option<u64> {
+    match s.progress {
+        .Some(p) => jval_get_u64(p, "percent"),
+        .None => .None,
+    }
+}
+
+pub fn step_words(s: Step) -> Option<str> {
+    let .Some(st) = s.step else { return .None }
+    match step_percent(s) {
+        .Some(pct) => .Some("$st, $pct%"),
+        .None => .Some(st.clone()),
+    }
+}
+
+fn tools_step_of(listed: ListedRun) -> (Option<str>, Option<JVal>) needs { McpSys } {
+    if listed.record.op == "command.run" { return (.None, .None) }
+    let s = step_default()
+    if run_all_lines(listed.record.id) is .Ok(lines) {
+        for line in lines {
+            if line is .Event { event, .. } {
+                step_hear(mut s, listed.record.op, event)
+            }
+        }
+    }
+    (s.step, s.progress)
+}
+
+fn tools_state_words(facts: JVal) -> str {
+    match jval_get_str(facts, "state") {
+        .Some("running") => "It is still running.",
+        .Some("finished") => match jval_get_i64(facts, "exit_code") {
+            .Some(c) => "It ended with exit code $c.",
+            .None => "It finished.",
+        },
+        .Some("stopped") => "It was stopped.",
+        .Some("failed") => match jval_get_i64(facts, "exit_code") {
+            .Some(c) => "It ended with exit code $c.",
+            .None => "It failed.",
+        },
+        _ => "It was cut off, for instance by a restart of the computer, and nobody knows how far it got.",
+    }
+}
+
+fn tools_head_words(listed: ListedRun, facts: JVal, step_o: Option<str>, prog_o: Option<JVal>) -> str {
+    let head = "Run ${listed.record.id}: ${tools_word(listed.record.title, 120u64)}. ${tools_state_words(facts)}"
+    if listed.end is .Some(end) {
+        if end.signal is .Some(sig) {
+            if jval_get_str(facts, "state") == .Some("failed") {
+                head = "$head Signal $sig ended it, which nobody here asked for."
+            }
+        }
+    }
+    if step_o is .Some(st) {
+        if jval_get_str(facts, "state") == .Some("running") {
+            let trimmed = trim_end_char(st, 46u8)
+            head = "$head Step: $trimmed."
+        }
+    }
+    if prog_o is .Some(p) {
+        if jval_get_u64(p, "percent") is .Some(pct) {
+            let what = if listed.record.op.starts_with("recab.") { "this step" } else { "the download" }
+            head = "$head $pct% of $what."
+        }
+    }
+    head
+}
+
+pub fn tools_run_head(listed: ListedRun, facts: JVal) -> str needs { McpSys } {
+    let (step_o, prog_o): (Option<str>, Option<JVal>) = if listed.running { tools_step_of(listed) } else { (Option.None, Option.None) }
+    tools_head_words(listed, facts, step_o, prog_o)
+}
+
+pub fn tools_run_words(id: str) -> Result<Reply, Stop> needs { McpSys } {
+    tools_run_view(id, .None, 0u64)
+}
+
+fn tools_one_word(t: str) -> bool {
+    !t.is_empty() && !t.contains(" ")
+}
+
+fn tools_narration(line: str) -> bool {
+    let begins: Vec<str> = [
+        "Preparing recipe for ", "Recipe: /", "Extends base recipe: /", "Recipe flow: ",
+        "No runtime dependency recipes declared", "No build-time dependency recipes declared",
+        "Now working through the ", "Next, we [", "With sources in place, the package will [",
+        "From here, the built output will [", "To leave things clean, we [",
+        "Everything is ready, so this step will [", "A required operation reported an error, so the ",
+        "Recipe packages are active in /", "  reason: ", "  action: ",
+        "recipe: diagnostics: /", "recipe: managed worker started", "recipe: invocation ",
+    ]
+    for b in begins {
+        if line.starts_with(b) { return true }
+    }
+    if strip_prefix(line, "Building ") is .Some(rest) { if tools_one_word(rest) { return true } }
+    if strip_prefix(line, "Cleaning up ") is .Some(rest) { if tools_one_word(rest) { return true } }
+    if line.starts_with("The ") && line.contains(" step is [") { return true }
+    if line.starts_with("The ") && line.contains(" step was done [") { return true }
+    if line.starts_with("This recipe has no ") && line.contains(" step: [") { return true }
+    let ends: Vec<str> = [
+        ": runs on the host (starts no program)", " step finished", " recipe step failed", " built",
+    ]
+    for e in ends {
+        if strip_suffix(line, e) is .Some(rest) {
+            if tools_one_word(rest) || (rest.contains(": ") && split_by(rest, 32u8).len() == 2u64) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn tools_render_line(line: OutputLine, recipes: bool) -> Option<(u64, str)> {
+    match line {
+        .Text { n, text, .. } => {
+            let ct = plain(text)
+            if recipes && tools_narration(ct) { .None } else { .Some((n, ct)) }
+        },
+        .Event { n, event, .. } => {
+            if !recipes { return .Some((n, jval_to_compact(event))) }
+            match jval_get_str(event, "event") {
+                .Some("step") => {
+                    if jval_get_str(event, "status") == .Some("skipped") { return .None }
+                    .Some((n, "${tools_text_of(event, "recipe")}: ${tools_text_of(event, "step")} ${tools_text_of(event, "status")}"))
+                },
+                .Some("failed") => .Some((n, "Failed: ${tools_text_of(event, "reason")}")),
+                .Some("not_connected") => .Some((n, "${tools_text_of(event, "package")} brings ${tools_text_of(event, "path")}, which has no effect here: ${tools_text_of(event, "why")}.")),
+                .Some("shadows") => .Some((n, "${tools_text_of(event, "package")}'s '${tools_text_of(event, "command")}' now comes before ${tools_text_of(event, "hidden")} on PATH.")),
+                .Some("plan") => {
+                    let names: Vec<str> = []
+                    for r in jval_as_arr(jval_get(event, "recipes") ?? jval_null()) ?? [] {
+                        names.push(tools_text_of(r, "name"))
+                    }
+                    if names.len() > 0u64 { .Some((n, "Plan: ${str_join(names, ", ")}")) } else { .None }
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+fn tools_run_view(id: str, after: Option<u64>, wait_ms: u64) -> Result<Reply, Stop> needs { McpSys } {
+    if !run_valid_id(id) {
+        return .Err(tools_bad("That is not a run's number. `run_status` without `run` lists them."))
+    }
+    let (listed, shown, next_n, more) = match after {
+        .Some(af) => {
+            let look = match run_read(id, af + 1u64, wait_ms) {
+                .Ok(l) => l,
+                .Err(f) => return .Err(.Failed(f)),
+            }
+            let recipes = look.run.record.op.starts_with("recipe.")
+            let sh: Vec<(u64, str)> = []
+            for line in look.lines {
+                if tools_render_line(line, recipes) is .Some(pair) {
+                    sh.push(pair)
+                }
+            }
+            let n1 = if look.next > 0u64 { look.next - 1u64 } else { 0u64 }
+            let nx = if n1 > af { n1 } else { af }
+            (look.run, sh, nx, look.more)
+        },
+        .None => {
+            let _ = match run_read(id, 0xFFFFFFFFFFFFFFFFu64, wait_ms) {
+                .Ok(l) => l,
+                .Err(f) => return .Err(.Failed(f)),
+            }
+            let look = match run_read(id, 0xFFFFFFFFFFFFFFFFu64, 0u64) {
+                .Ok(l) => l,
+                .Err(f) => return .Err(.Failed(f)),
+            }
+            let recipes = look.run.record.op.starts_with("recipe.")
+            let newest: Vec<(u64, str)> = []
+            let last = 0u64
+            if run_all_lines(id) is .Ok(all_l) {
+                for line in all_l {
+                    last = output_line_num(line)
+                    if tools_render_line(line, recipes) is .Some(pair) {
+                        newest.push(pair)
+                    }
+                }
+            }
+            let start = if newest.len() > 40u64 { newest.len() - 40u64 } else { 0u64 }
+            let tail: Vec<(u64, str)> = []
+            let i = start
+            while i < newest.len() {
+                tail.push(newest[i].clone())
+                i += 1u64
+            }
+            let room = TOOLS_LINES_MAX
+            let first = tail.len()
+            while first > 0u64 {
+                let l_len = tail[first - 1u64].1.len()
+                let capped = if l_len < TOOLS_LINE_SHOWN { l_len } else { TOOLS_LINE_SHOWN }
+                if capped >= room { break }
+                first -= 1u64
+                room -= (capped + 1u64)
+            }
+            let sliced: Vec<(u64, str)> = []
+            let j = first
+            while j < tail.len() {
+                sliced.push(tail[j].clone())
+                j += 1u64
+            }
+            (look.run, sliced, last, false)
+        },
+    }
+    let facts = tools_run_facts(listed)
+    let (step_o, prog_o) = tools_step_of(listed)
+    if step_o is .Some(st) { facts = jval_set(facts, "step", jval_str(st)) }
+    if prog_o is .Some(p) { facts = jval_set(facts, "progress", jval_clone(p)) }
+    let body = ""
+    let taken: Vec<(u64, str)> = []
+    for (n, raw_line) in shown {
+        let line = if raw_line.len() > TOOLS_LINE_SHOWN {
+            "${tools_truncate_utf8(raw_line, TOOLS_LINE_SHOWN)}…"
+        } else { raw_line.clone() }
+        if body.len() + line.len() > TOOLS_LINES_MAX { break }
+        body = "$body$line\n"
+        taken.push((n, line))
+    }
+    let cut = taken.len() < shown.len()
+    let more_f = more || cut
+    let next_f = if cut {
+        if taken.len() > 0u64 { taken[taken.len() - 1u64].0 } else { after ?? 0u64 }
+    } else { next_n }
+    facts = jval_set(facts, "next", jval_u64(next_f))
+    facts = jval_set(facts, "more", jval_bool(more_f))
+    let state = tools_text_of(facts, "state")
+    let doc = doc_new()
+    doc_line(mut doc, tools_head_words(listed, jval_clone(facts), step_o, prog_o))
+    if !body.is_empty() {
+        let origin = if listed.record.op == "command.run" {
+            "the output of the command"
+        } else if listed.record.op.starts_with("recab.") {
+            "recab's output for this run"
+        } else {
+            "Recipe's output for this run"
+        }
+        doc_quoted(mut doc, origin, body, TOOLS_LINES_MAX)
+    }
+    if state == "running" {
+        doc_line(mut doc, "Next: `run_status` with run=\"$id\", after=$next_f and wait_secs=45 for news.")
+    } else if more_f {
+        doc_line(mut doc, "More lines: `run_status` with run=\"$id\" and after=$next_f.")
+    }
+    let errors = ""
+    let res_obj = jval_get(facts, "result") ?? jval_null()
+    let outcomes = jval_as_arr(jval_get(res_obj, "outcomes") ?? jval_null()) ?? []
+    let cleaned_outs: Vec<JVal> = []
+    for outcome in outcomes {
+        let nm = tools_word(tools_text_of(outcome, "name"), 80u64)
+        let ver = tools_plain_word(tools_text_of(outcome, "version"), 40u64)
+        let removed = listed.record.op.starts_with("recipe.remove")
+        if jval_get_bool(outcome, "ok") != .Some(true) {
+            let reason_w = if state == "stopped" { "not done, the run was stopped." } else { "failed." }
+            doc_line(mut doc, "$nm: $reason_w")
+            let err_s = tools_text_of(outcome, "error")
+            if !err_s.is_empty() && !body.contains(err_s.trim()) {
+                errors = "$errors$nm: $err_s\n"
+            }
+        } else if jval_get_bool(outcome, "changed") == .Some(false) {
+            let why_n = if removed { ", it was not installed" } else { ", it was there already" }
+            doc_line(mut doc, "$nm: nothing to do$why_n.")
+        } else {
+            doc_line(mut doc, "$nm $ver: done.")
+        }
+        cleaned_outs.push(jval_remove(jval_clone(outcome), "error"))
+    }
+    if !errors.is_empty() {
+        doc_quoted(mut doc, "Recipe's errors", errors, 2000u64)
+    }
+    if outcomes.len() > 0u64 {
+        facts = jval_set(facts, "result", jval_set(res_obj, "outcomes", .Arr(move cleaned_outs)))
+    }
+    tools_reply(doc, facts)
+}
+
+fn tool_run_status(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let _ = caller
+    let a = tools_args(arguments, "run_status", ["run", "after", "wait_secs"])?
+    let wait_ms = (args_number(a, "wait_secs", 0u64, 45u64)? ?? 0u64) * 1000u64
+    match args_text(a, "run")? {
+        .Some(id) => tools_run_view(id, args_number(a, "after", 0u64, 0x3FFFFFFFFFFFFFFFu64)?, wait_ms),
+        .None => {
+            let runs = run_list()
+            let doc = doc_new()
+            let count = if runs.len() < 20u64 { runs.len() } else { 20u64 }
+            if count == 0u64 {
+                doc_line(mut doc, "There are no runs yet.")
+            } else if count == 1u64 {
+                doc_line(mut doc, "One run:")
+            } else {
+                doc_line(mut doc, "$count runs, the newest first:")
+            }
+            let list_jv: Vec<JVal> = []
+            let i = 0u64
+            while i < count {
+                let each = runs[i]
+                let facts = tools_run_facts(each)
+                let st = tools_text_of(facts, "state")
+                doc_line(mut doc, "- ${each.record.id}: ${tools_word(each.record.title, 100u64)} ($st)")
+                list_jv.push(jval_obj([
+                    ("run", jval_str(each.record.id)),
+                    ("title", jval_str(each.record.title)),
+                    ("state", jval_str(st)),
+                    ("by", jval_str(by_str(each.record.by))),
+                ]))
+                i += 1u64
+            }
+            if count > 0u64 {
+                doc_line(mut doc, "`run_status` with a run's number follows it.")
+            }
+            tools_reply(doc, jval_obj([("runs", .Arr(move list_jv))]))
+        },
+    }
+}
+
+// ----------------------------------------------------------------- the reads
+
+fn tools_entry_matches(entry: JVal, words: Vec<str>, cat_opt: Option<str>) -> bool {
+    let about = jval_get(entry, "about") ?? jval_null()
+    if cat_opt is .Some(wanted_c) {
+        let ec = ascii_lower(tools_text_of(about, "category"))
+        if ec != wanted_c { return false }
+    }
+    let adds = jval_get(about, "adds") ?? jval_null()
+    let hay = ascii_lower("${tools_text_of(entry, "name")} ${tools_text_of(entry, "description")} ${tools_text_of(about, "category")} ${str_join(tools_texts_of(adds, "programs"), " ")}")
+    for w in words {
+        if !hay.contains(w) { return false }
+    }
+    true
+}
+
+fn tool_find_recipes(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "find_recipes", tools_with_for_keys(["words", "category", "all", "after"]))?
+    let everyone = args_everyone(a)?
+    let words: Vec<str> = []
+    for w in split_ws(args_text(a, "words")? ?? "") {
+        words.push(ascii_lower(w))
+    }
+    let cat_opt: Option<str> = match args_text(a, "category")? {
+        .Some(c) => .Some(ascii_lower(c)),
+        .None => .None,
+    }
+    let all = args_flag(a, "all")?
+    let after = args_text(a, "after")?
+    let list = tools_catalog(caller, everyone)?
+    let all_recipes = jval_as_arr(jval_get(list, "recipes") ?? jval_null()) ?? []
+    let matched: Vec<JVal> = []
+    for entry in all_recipes {
+        if (all || tools_can_have(jval_clone(entry), everyone)) && tools_entry_matches(jval_clone(entry), words.clone(), cat_opt.clone()) {
+            matched.push(jval_clone(entry))
+        }
+    }
+    let found = matched.len()
+    let left_out = found == 0u64 && !all && words.len() > 0u64
+    if left_out {
+        for entry in all_recipes {
+            if tools_entry_matches(jval_clone(entry), words.clone(), cat_opt.clone()) {
+                matched.push(jval_clone(entry))
+            }
+        }
+    }
+    // Insertion sort by (name, source).
+    let si = 1u64
+    while si < matched.len() {
+        let cur = jval_clone(matched[si])
+        let ck = "${tools_text_of(cur, "name")}\x00${tools_text_of(cur, "source")}"
+        let sj = si
+        while sj > 0u64 {
+            let pk = "${tools_text_of(matched[sj - 1u64], "name")}\x00${tools_text_of(matched[sj - 1u64], "source")}"
+            if pk <= ck { break }
+            matched[sj] = jval_clone(matched[sj - 1u64])
+            sj -= 1u64
+        }
+        matched[sj] = cur
+        si += 1u64
+    }
+    if after is .Some(af) {
+        let filtered: Vec<JVal> = []
+        for entry in matched {
+            if tools_text_of(entry, "name") > af {
+                filtered.push(jval_clone(entry))
+            }
+        }
+        matched = filtered
+    }
+    let left = matched.len()
+    let size = if TOOLS_PAGE < left { TOOLS_PAGE } else { left }
+    while size > 0u64 && size < left && tools_text_of(matched[size], "name") == tools_text_of(matched[size - 1u64], "name") {
+        size += 1u64
+    }
+    let cats: std.Map<str, u64> = std.Map.new()
+    if words.len() == 0u64 && cat_opt.is_none() && after.is_none() {
+        for entry in all_recipes {
+            if all || tools_can_have(jval_clone(entry), everyone) {
+                let about = jval_get(entry, "about") ?? jval_null()
+                let ck = tools_word(tools_text_of(about, "category"), 40u64)
+                let prev = std.Map.get_cloned_str(cats, ck) ?? 0u64
+                cats.insert(ck, prev + 1u64)
+            }
+        }
+    }
+    let structured_list: Vec<JVal> = []
+    let block = ""
+    let pi = 0u64
+    while pi < size {
+        let entry = jval_clone(matched[pi])
+        let wn_o: Option<str> = match tools_why_not_for(jval_clone(entry), everyone) {
+            .Some(w) => Option.Some(w),
+            .None => if !everyone && tools_system_part(jval_clone(entry)) { Option.Some(TOOLS_SYSTEM_PART) } else { Option.None },
+        }
+        let inst = jval_get_str(entry, "state") == .Some("installed")
+        let nm = tools_text_of(entry, "name")
+        let src = tools_text_of(entry, "source")
+        let about = jval_get(entry, "about") ?? jval_null()
+        let desc = tools_word(tools_text_of(entry, "description"), 160u64)
+        let item = jval_obj([
+            ("name", jval_str(nm)),
+            ("version", jval_str(tools_text_of(entry, "version"))),
+            ("description", jval_str(desc)),
+            ("category", jval_str(tools_text_of(about, "category"))),
+            ("installed", jval_bool(inst)),
+            ("source", jval_str(src)),
+        ])
+        let src_p = if src.is_empty() || src == "levitate" { "" } else { "${tools_word(src, 60u64)}:" }
+        let inst_p = if inst { " [installed]" } else { "" }
+        block = "$block$src_p${tools_word(nm, 80u64)} ${tools_word(tools_text_of(entry, "version"), 30u64)}$inst_p - $desc"
+        if wn_o is .Some(w) {
+            block = "$block (not for here: ${tools_word(w, 200u64)})"
+            item = jval_set(item, "why_not", jval_str(w))
+        }
+        block = "$block\n"
+        structured_list.push(item)
+        pi += 1u64
+    }
+    let doc = doc_new()
+    let plural = if found == 1u64 { "" } else { "s" }
+    let verb_w = if all {
+        if words.len() == 0u64 { "in all" } else if found == 1u64 { "matches" } else { "match" }
+    } else {
+        if words.len() == 0u64 { "that can be installed here" } else if found == 1u64 { "that can be installed here matches" } else { "that can be installed here match" }
+    }
+    let qwords = if words.len() == 0u64 { "" } else { " \"${tools_word(str_join(words, " "), 80u64)}\"" }
+    let show_s = if size == 0u64 || left_out { "" } else { " Showing $size." }
+    doc_line(mut doc, "$found recipe$plural $verb_w$qwords.$show_s")
+    if left_out && !block.is_empty() {
+        doc_line(mut doc, "These match, and cannot be installed here:")
+    }
+    if !block.is_empty() {
+        doc_quoted(mut doc, "the descriptions of recipes", block, 7000u64)
+    }
+    if found == 0u64 && !everyone && words.len() > 0u64 {
+        if tools_catalog(caller, true) is .Ok(sys_cat) {
+            let there: Vec<str> = []
+            for entry in jval_as_arr(jval_get(sys_cat, "recipes") ?? jval_null()) ?? [] {
+                if there.len() >= 10u64 { break }
+                if jval_get_str(entry, "state") == .Some("installed") && tools_entry_matches(jval_clone(entry), words.clone(), cat_opt.clone()) {
+                    there.push("${tools_word(tools_text_of(entry, "name"), 80u64)} ${tools_word(tools_text_of(entry, "installed_version"), 40u64)}")
+                }
+            }
+            if there.len() > 0u64 {
+                doc_quoted(mut doc, "Recipe, already installed for everyone", str_join(there, "\n"), 1000u64)
+            }
+        }
+    }
+    let structured = jval_obj([("found", jval_u64(found)), ("recipes", .Arr(move structured_list))])
+    if left > size {
+        let last = tools_text_of(matched[size - 1u64], "name")
+        let more_n = left - size
+        doc_line(mut doc, "$more_n more. Continue with `after`=\"$last\", or add words to narrow it.")
+        structured = jval_set(structured, "more", jval_obj([("after", jval_str(last)), ("left", jval_u64(more_n))]))
+    }
+    let ckeys = str_vec_dedup_sorted(mut std.Map.keys(cats))
+    if ckeys.len() > 0u64 {
+        let shown_c: Vec<str> = []
+        let ci = 0u64
+        while ci < ckeys.len() && ci < 20u64 {
+            let k = ckeys[ci].clone()
+            let cnt = std.Map.get_cloned_str(cats, k) ?? 0u64
+            shown_c.push("${tools_plain_word(k, 40u64)} ($cnt)")
+            ci += 1u64
+        }
+        doc_line(mut doc, "Categories, for `category`: ${str_join(shown_c, ", ")}.")
+    }
+    let broken: Vec<str> = []
+    for p in jval_as_arr(jval_get(list, "problems") ?? jval_null()) ?? [] {
+        broken.push("${tools_text_of(p, "path")}: ${tools_text_of(p, "problem")}")
+    }
+    if broken.len() > 0u64 && after.is_none() {
+        let bw = if broken.len() == 1u64 { "One recipe file could" } else { "Some recipe files could" }
+        doc_line(mut doc, "$bw not be read:")
+        doc_quoted(mut doc, "Recipe", str_join(broken, "\n"), 1000u64)
+    }
+    if !all && !(left_out && size > 0u64) {
+        doc_line(mut doc, "`all` also lists the recipes that cannot be installed here, with the reason.")
+    }
+    if everyone {
+        doc_line(mut doc, "`read_recipe` says what a recipe may use. `install` with `for` `everyone` and one name puts it into the spare root.")
+    } else {
+        doc_line(mut doc, "`read_recipe` says what a recipe may use. `install` asks the person, then installs.")
+    }
+    tools_reply(doc, structured)
+}
+
+fn tool_read_recipe(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "read_recipe", tools_with_for_keys(["name", "source", "text"]))?
+    let everyone = args_everyone(a)?
+    let name = args_need(a, "name")?
+    let raw_wanted = match args_text(a, "source")? {
+        .Some(src) => "$src:$name",
+        .None => name,
+    }
+    let .Some(wanted) = ops_qualified_name(raw_wanted) else {
+        return .Err(tools_bad("`name` or `source` is not a name Recipe takes."))
+    }
+    let world = tools_world_for(caller, everyone)?
+    let entry = world_pick(world, wanted, .None)?
+    let facts = tools_facts_of(caller, world, entry)?
+    let new_since: Option<Vec<str>> = .None
+    if facts.installed_version.is_some() {
+        let place = if everyone { "everyone" } else { "me" }
+        if tools_read(caller, "recipe.updates", jval_obj([("place", jval_str(place))])) is .Ok(updates) {
+            for u in jval_as_arr(jval_get(updates, "updates") ?? jval_null()) ?? [] {
+                if jval_get_str(u, "name") == .Some(facts.name.clone()) {
+                    if jval_get(u, "changes") is .Some(.Arr(changes)) {
+                        let cs: Vec<str> = []
+                        for c in changes { cs.push(tools_change_words(jval_clone(c))) }
+                        new_since = .Some(cs)
+                    }
+                }
+            }
+        }
+    }
+    let recipe_text: Option<str> = if args_flag(a, "text")? {
+        let req = if everyone {
+            jval_obj([("name", jval_str(wanted)), ("place", jval_str("everyone"))])
+        } else {
+            jval_obj([("name", jval_str(wanted))])
+        }
+        match tools_read(caller, "recipe.read", req) {
+            .Ok(.Str(t)) => .Some(t),
+            .Ok(_) | .Err(.Failed(_)) => .None,
+            .Err(other) => return .Err(other),
+        }
+    } else {
+        .None
+    }
+    let hosts: Vec<str> = []
+    for h in facts.hosts { hosts.push(tools_host_words(h)) }
+    let doc = doc_new()
+    let inst_line = match facts.installed_version {
+        .Some(v) => if everyone { "Installed for everyone: ${tools_word(v, 40u64)}." } else { "Installed here: ${tools_word(v, 40u64)}." },
+        .None => if everyone { "Not installed for everyone." } else { "Not installed here." },
+    }
+    doc_line(mut doc, "${tools_word(facts.name, 80u64)} ${tools_word(facts.version, 40u64)}, ${facts.from}. $inst_line")
+    if facts.why_not is .Some(why) {
+        doc_line(mut doc, "It cannot run on this system. Recipe says: ${tools_sentence(why, 300u64)}")
+    }
+    let written = ""
+    if !facts.description.is_empty() { written = "$written${tools_word(facts.description, 1500u64)}\n" }
+    if !facts.details.is_empty() { written = "$written${tools_word(facts.details, 1500u64)}\n" }
+    if !facts.category.is_empty() { written = "${written}Category: ${tools_word(facts.category, 1500u64)}\n" }
+    if facts.programs.len() > 0u64 { written = "${written}Commands it adds: ${tools_word(str_join(facts.programs, ", "), 1500u64)}\n" }
+    if facts.keeps.len() > 0u64 { written = "${written}Stays after removing: ${tools_word(str_join(facts.keeps, ", "), 1500u64)}\n" }
+    if !facts.homepage.is_empty() { written = "${written}Homepage: ${tools_word(facts.homepage, 1500u64)}\n" }
+    if !facts.license.is_empty() { written = "${written}Licence: ${tools_word(facts.license, 1500u64)}\n" }
+    if !written.is_empty() {
+        doc_quoted(mut doc, "the recipe of ${tools_word(facts.name, 60u64)}", written, 4000u64)
+    }
+    doc_line(mut doc, "What its installation may use (it does not limit the program afterwards):")
+    doc_line(mut doc, "- Network: ${if hosts.len() == 0u64 { "none" } else { str_join(hosts, ", ") }}.")
+    if facts.needs.len() > 0u64 {
+        let nw: Vec<str> = []
+        for nd in facts.needs { nw.push(tools_word(nd, 80u64)) }
+        doc_line(mut doc, "- Other recipes that run with it: ${str_join(nw, ", ")}.")
+    }
+    if facts.download_max is .Some(max) {
+        if max > 0u64 { doc_line(mut doc, "- Download: up to ${tools_bytes_words(max)}.") }
+    }
+    if facts.memory_mib is .Some(mem) {
+        doc_line(mut doc, "- Memory: up to ${tools_bytes_words(mem * 1024u64 * 1024u64)}.")
+    }
+    if facts.timeout_secs is .Some(tm) {
+        doc_line(mut doc, "- Time: up to ${tools_seconds_words(tm)}.")
+    }
+    if facts.in_ginux && facts.any_address {
+        doc_line(mut doc, "- It starts programs while it installs, in Ginux. These can reach any address, not only those above.")
+    } else if facts.in_ginux {
+        doc_line(mut doc, "- It starts programs while it installs, in Ginux.")
+    } else {
+        doc_line(mut doc, "- It starts no program while it installs.")
+    }
+    match new_since {
+        .Some(list) => {
+            if list.len() > 0u64 {
+                doc_line(mut doc, "New compared with the installed version: ${str_join(list, "; ")}.")
+            } else {
+                doc_line(mut doc, "Compared with the installed version it asks for nothing new.")
+            }
+        },
+        .None => {},
+    }
+    if recipe_text is .Some(rt) {
+        doc_quoted(mut doc, "the text of the recipe ${tools_word(facts.name, 60u64)}", rt, 6000u64)
+    }
+    if facts.why_not.is_some() || facts.system_part {
+        doc_line(mut doc, "It cannot be installed here. `find_recipes` lists what can.")
+    } else if everyone && new_since.is_some() {
+        doc_line(mut doc, "`update` with `for` `everyone` and this name updates it in the spare root.")
+    } else if everyone && facts.installed_version.is_some() {
+        doc_line(mut doc, "It is installed for everyone and as new as its recipe.")
+    } else if everyone {
+        doc_line(mut doc, "`install` with `for` `everyone` and this name puts it into the spare root.")
+    } else if new_since.is_some() {
+        doc_line(mut doc, "`update` with this name updates it, after asking the person.")
+    } else if facts.installed_version.is_some() {
+        doc_line(mut doc, "It is installed and as new as its recipe.")
+    } else {
+        doc_line(mut doc, "`install` with this name installs it, after asking the person.")
+    }
+    let structured = jval_obj([
+        ("name", jval_str(facts.name)),
+        ("version", jval_str(facts.version)),
+        ("source", jval_str(facts.source)),
+        ("sha256", jval_str(facts.sha256)),
+        ("programs", ts_str_arr(facts.programs)),
+        ("needs", ts_str_arr(facts.needs)),
+        ("uses", jval_obj([
+            ("hosts", ts_str_arr(hosts)),
+            ("download_max", match facts.download_max { .Some(m) => jval_u64(m), .None => jval_null() }),
+            ("memory", match facts.memory_mib { .Some(m) => jval_u64(m * 1024u64 * 1024u64), .None => jval_null() }),
+            ("time", match facts.timeout_secs { .Some(t) => jval_u64(t), .None => jval_null() }),
+            ("starts_programs", jval_bool(facts.in_ginux)),
+        ])),
+    ])
+    if facts.why_not is .Some(w) {
+        structured = jval_set(structured, "why_not", jval_str(w))
+    }
+    if new_since is .Some(ns) {
+        structured = jval_set(structured, "new_since_installed", ts_str_arr(ns))
+    }
+    tools_reply(doc, structured)
+}
+
+fn tool_installed(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "installed", tools_with_for_keys(["upstream"]))?
+    let everyone = args_everyone(a)?
+    let place = if everyone { "everyone" } else { "me" }
+    let want_up = args_flag(a, "upstream")?
+    if everyone && want_up {
+        return .Err(tools_bad("`upstream` is only for your own software: `for` `everyone` does not take it."))
+    }
+    let list = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str(place))]))?
+    let updates = match tools_read(caller, "recipe.updates", jval_obj([("place", jval_str(place))])) {
+        .Ok(v) => v,
+        .Err(_) => jval_null(),
+    }
+    let upstream: Option<JVal> = if want_up {
+        .Some(tools_read(caller, "recipe.upstream", jval_empty_obj())?)
+    } else {
+        .None
+    }
+    let asks: std.Map<str, Vec<str>> = std.Map.new()
+    let newer: std.Map<str, str> = std.Map.new()
+    for u in jval_as_arr(jval_get(updates, "updates") ?? jval_null()) ?? [] {
+        let nm = tools_text_of(u, "name")
+        if everyone {
+            if jval_get_str(u, "to") is .Some(to_v) {
+                newer.insert(nm.clone(), to_v)
+            }
+        }
+        if jval_get_bool(u, "changes_known") == .Some(false) {
+            asks.insert(nm, ["what is new is not known"])
+        } else if jval_get(u, "changes") is .Some(.Arr(changes)) {
+            if changes.len() > 0u64 {
+                let cs: Vec<str> = []
+                for c in changes { cs.push(tools_change_words(jval_clone(c))) }
+                asks.insert(nm, cs)
+            }
+        }
+    }
+    let programs: Vec<JVal> = []
+    let block = ""
+    let packages = tools_programs_in(list, .Running)?
+    let pi = 0u64
+    let waiting = 0u64
+    while pi < packages.len() && pi < 60u64 {
+        let pkg = jval_clone(packages[pi])
+        let nm = tools_text_of(pkg, "name")
+        let ver = tools_text_of(pkg, "version")
+        let item = jval_obj([("name", jval_str(nm)), ("version", jval_str(ver))])
+        block = "$block${tools_word(nm, 80u64)} ${tools_word(ver, 40u64)}"
+        let to_opt: Option<str> = match jval_get_path_str(pkg, ["update", "to"]) {
+            .Some(t) => Option.Some(t),
+            .None => std.Map.get_cloned_str(newer, nm),
+        }
+        if to_opt is .Some(to_v) {
+            waiting += 1u64
+            item = jval_set(item, "update", jval_obj([("to", jval_str(to_v))]))
+            block = "$block - update to ${tools_word(to_v, 40u64)}"
+            if asks.get_cloned_str(nm) is .Some(alist) {
+                item = jval_set(item, "asks_more", ts_str_arr(alist.clone()))
+                block = "$block, asks for more: ${tools_word(str_join(alist, "; "), 400u64)}"
+            }
+        }
+        if upstream is .Some(up) {
+            for row in jval_as_arr(jval_get(up, "upstream") ?? jval_null()) ?? [] {
+                if jval_get_str(row, "name") == .Some(nm.clone()) {
+                    if jval_get_str(row, "error") is .Some(err_s) {
+                        let ew = tools_word(err_s, 200u64)
+                        block = "$block - upstream could not be asked: $ew"
+                        item = jval_set(item, "upstream_error", jval_str(ew))
+                    } else if jval_get_bool(row, "newer") == .Some(true) {
+                        let lat = tools_text_of(row, "latest")
+                        block = "$block - upstream has ${tools_word(lat, 40u64)}"
+                        item = jval_set(item, "newer_upstream", jval_str(lat))
+                    }
+                    break
+                }
+            }
+        }
+        block = "$block\n"
+        programs.push(item)
+        pi += 1u64
+    }
+    let doc = doc_new()
+    let pl = if packages.len() == 1u64 { "" } else { "s" }
+    let fe = if everyone { " for everyone" } else { "" }
+    let ww = if waiting == 0u64 { "None" } else { "$waiting" }
+    let hw = if waiting > 1u64 { "have updates" } else { "has an update" }
+    doc_line(mut doc, "${packages.len()} program$pl installed$fe. $ww $hw.")
+    if !block.is_empty() {
+        doc_quoted(mut doc, "the recipes of the installed programs", block, 6000u64)
+    }
+    if packages.len() > 60u64 {
+        doc_line(mut doc, "${packages.len() - 60u64} more are not listed.")
+    }
+    if waiting > 0u64 {
+        if everyone {
+            doc_line(mut doc, "`update` with `for` `everyone` updates them in the spare root.")
+        } else {
+            doc_line(mut doc, "`update` without names updates those that ask for nothing new.")
+        }
+    }
+    tools_reply(doc, jval_obj([("programs", .Arr(move programs))]))
+}
+
+fn tools_date_words(seconds: u64) -> str needs { McpSys } {
+    let s = format_local_time(seconds, "%F %R")
+    if s.is_empty() { "second $seconds" } else { s }
+}
+
+fn tool_history(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "history", tools_with_for_keys([]))?
+    let everyone = args_everyone(a)?
+    let place = if everyone { "everyone" } else { "me" }
+    let ans = tools_read(caller, "recipe.history", jval_obj([("place", jval_str(place))]))?
+    let all = jval_as_arr(jval_get(ans, "history") ?? jval_null()) ?? []
+    let entries: Vec<JVal> = []
+    let block = ""
+    let i = 0u64
+    while i < all.len() && i < 30u64 {
+        let entry = jval_clone(all[i])
+        let at = jval_get_u64(entry, "at") ?? 0u64
+        let what = tools_text_of(entry, "what")
+        let pkg = tools_text_of(entry, "package")
+        let from_v = tools_text_of(entry, "from")
+        let to_v = tools_text_of(entry, "to")
+        let src = tools_text_of(entry, "source")
+        let root = tools_text_of(entry, "root")
+        let when_s = tools_date_words(at)
+        let vers = if !from_v.is_empty() && !to_v.is_empty() {
+            " ${tools_word(from_v, 40u64)} to ${tools_word(to_v, 40u64)}"
+        } else if !to_v.is_empty() {
+            " ${tools_word(to_v, 40u64)}"
+        } else if !from_v.is_empty() {
+            " ${tools_word(from_v, 40u64)}"
+        } else { "" }
+        let pkg_s = if pkg.is_empty() { "" } else { " ${tools_word(pkg, 80u64)}" }
+        let src_s = if src.is_empty() { "" } else { ", from ${tools_word(src, 60u64)}" }
+        let root_s = if root.is_empty() { "" } else { ", into root ${tools_word(root, 60u64)}" }
+        block = "$block$when_s ${tools_word(what, 40u64)}$pkg_s$vers$src_s$root_s\n"
+        let item = jval_obj([
+            ("at", jval_u64(at)),
+            ("when", jval_str(when_s)),
+            ("what", jval_str(what)),
+            ("package", jval_str(pkg)),
+            ("from", jval_str(from_v)),
+            ("to", jval_str(to_v)),
+            ("source", jval_str(src)),
+        ])
+        if !root.is_empty() { item = jval_set(item, "root", jval_str(root)) }
+        entries.push(item)
+        i += 1u64
+    }
+    let doc = doc_new()
+    if all.len() == 0u64 {
+        doc_line(mut doc, if everyone {
+            "No system change has been recorded yet."
+        } else {
+            "Nothing has been done to this account's software yet."
+        })
+    } else {
+        let pl = if entries.len() == 1u64 { "" } else { "s" }
+        let to_s = if everyone { " to the system's software" } else { "" }
+        let older_s = if all.len() > entries.len() { " (${all.len() - entries.len()} older ones are not listed)" } else { "" }
+        doc_line(mut doc, "${entries.len()} change$pl$to_s, newest first$older_s.")
+        doc_quoted(mut doc, "the history of the installed programs", block, 6000u64)
+    }
+    tools_reply(doc, jval_obj([("entries", .Arr(move entries))]))
+}
+
+fn tools_storage_words(caller: Caller) -> Result<(Doc, JVal), Stop> needs { McpSys, std.sys.Fs } {
+    let doc = doc_new()
+    let storage = tools_read(caller, "recipe.storage", jval_empty_obj())?
+    doc_line(mut doc, "Recipe holds ${tools_bytes_words(jval_get_u64(storage, "total_bytes") ?? 0u64)} in all.")
+    for kind in jval_as_arr(jval_get(storage, "kinds") ?? jval_null()) ?? [] {
+        let progs: Vec<str> = []
+        let pi = 0u64
+        for p in jval_as_arr(jval_get(kind, "programs") ?? jval_null()) ?? [] {
+            if pi >= 5u64 { break }
+            progs.push("${tools_word(tools_text_of(p, "name"), 60u64)} ${tools_bytes_words(jval_get_u64(p, "bytes") ?? 0u64)}")
+            pi += 1u64
+        }
+        let progs_s = if progs.len() == 0u64 { "" } else { " (${str_join(progs, ", ")})" }
+        let rem_s = match jval_get_str(kind, "remove") {
+            .Some(cmd) => if jval_get_bool(kind, "removable") == .Some(true) { ". Can go: ${tools_word(cmd, 120u64)}" } else { "" },
+            .None => "",
+        }
+        doc_line(mut doc, "- ${tools_word(tools_text_of(kind, "kind"), 40u64)}: ${tools_bytes_words(jval_get_u64(kind, "bytes") ?? 0u64)}$progs_s$rem_s")
+    }
+    doc_line(mut doc, "`clean_up` deletes downloads, build leftovers and logs; `remove` deletes installed programs.")
+    .Ok((doc, storage))
+}
+
+fn tools_sources_words(caller: Caller) -> Result<(Doc, JVal), Stop> needs { McpSys, std.sys.Fs } {
+    let doc = doc_new()
+    let world = tools_world_for(caller, false)?
+    let pl = if world.sources.len() == 1u64 { "" } else { "s" }
+    doc_line(mut doc, "${world.sources.len()} source$pl of recipes:")
+    let block = ""
+    for src in world.sources {
+        let p_s = match jval_get_str(src, "path") { .Some(p) => ", ${tools_word(p, 160u64)}", .None => "" }
+        let pr_s = match jval_get_str(src, "problem") { .Some(p) => " - problem: ${tools_word(p, 200u64)}", .None => "" }
+        block = "$block${tools_word(tools_text_of(src, "name"), 60u64)} (${tools_word(tools_text_of(src, "kind"), 20u64)}$p_s)$pr_s\n"
+    }
+    doc_quoted(mut doc, "the list of sources", block, 4000u64)
+    doc_line(mut doc, "`change_sources` adds, removes or refreshes them.")
+    .Ok((doc, jval_obj([("sources", .Arr(world.sources))])))
+}
+
+// ---------------------------------------------------------------------- show
+
+fn tool_show(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "show", ["page", "name", "run"])?
+    let page = args_need(a, "page")?
+    let shown: Vec<str> = ["overview", "browse", "program", "installed", "run", "storage", "sources"]
+    if !str_vec_contains(shown.clone(), page) {
+        return .Err(tools_bad("`page` is one of: ${str_join(shown, ", ")}."))
+    }
+    let inner = match page {
+        "overview" => {
+            let about = tool_system(jval_empty_obj(), caller)?
+            let list = tool_installed(jval_empty_obj(), caller)?
+            let first = tools_first_line(list.text)
+            "${about.text}\n$first"
+        },
+        "browse" => tool_find_recipes(jval_empty_obj(), caller)?.text,
+        "program" => {
+            let .Some(nm) = args_text(a, "name")? else { return .Err(tools_bad("The page `program` needs `name`.")) }
+            tool_read_recipe(jval_obj([("name", jval_str(nm))]), caller)?.text
+        },
+        "installed" => tool_installed(jval_empty_obj(), caller)?.text,
+        "run" => {
+            let .Some(r) = args_text(a, "run")? else { return .Err(tools_bad("The page `run` needs `run`.")) }
+            tools_run_words(r)?.text
+        },
+        "storage" => doc_finish(tools_storage_words(caller)?.0),
+        "sources" => doc_finish(tools_sources_words(caller)?.0),
+        _ => return .Err(tools_bad("That page does not exist.")),
+    }
+    let summary = clean(inner, 2500u64)
+    let doc = doc_new()
+    doc_line(mut doc, "The page $page is open for the person, beside the chat or in it. In words it says:")
+    doc_line(mut doc, summary)
+    tools_reply(doc, jval_obj([
+        ("page", jval_str(page)),
+        ("system", jval_str(mcp_system_name())),
+        ("summary", jval_str(summary)),
+    ]))
+}
+
+// ------------------------------------------------------------- for the pages
+
+fn tools_page_args(arguments: JVal, tool: str) -> Result<(str, JVal), Stop> {
+    let a = tools_args(arguments, tool, ["op", "args"])?
+    let op = args_need(a, "op")?
+    let inner = jval_get(a.map, "args") ?? jval_empty_obj()
+    if !jval_is_obj(inner) {
+        return .Err(tools_bad("`args` must be an object."))
+    }
+    .Ok((op, inner))
+}
+
+fn tools_page_answer(value: JVal) -> Result<Reply, Stop> {
+    let structured = if jval_is_obj(value) { value.clone() } else { jval_obj([("value", jval_clone(value))]) }
+    .Ok(Reply { text: "The answer is for the page that asked.", structured })
+}
+
+fn tool_page_read(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let (name, inner) = tools_page_args(arguments, "page_read")?
+    match name {
+        "hello" => tools_page_answer(jval_obj([
+            ("shell", jval_str("mcp")),
+            ("places", .Arr([jval_str("me")])),
+            ("system", jval_str(mcp_system_name())),
+            ("program", jval_str(caller.surface.program)),
+            ("version", jval_str(caller.surface.version)),
+            ("strict", jval_bool(caller.options.strict)),
+            ("host_asks", jval_bool(caller.host.leaves_asking)),
+        ])),
+        "runs.list" => {
+            let runs = run_list()
+            let shown: Vec<JVal> = []
+            let i = 0u64
+            while i < runs.len() && i < 50u64 {
+                let listed = runs[i]
+                let facts = listed_run_to_json(listed)
+                if listed.running {
+                    let (st_o, pr_o) = tools_step_of(listed)
+                    let st_v = match st_o { .Some(s) => jval_str(s), .None => jval_null() }
+                    let pr_v = match pr_o { .Some(p) => jval_get(p, "percent") ?? jval_null(), .None => jval_null() }
+                    facts = jval_set(facts, "step", st_v)
+                    facts = jval_set(facts, "progress", pr_v)
+                }
+                shown.push(facts)
+                i += 1u64
+            }
+            tools_page_answer(jval_obj([("runs", .Arr(move shown))]))
+        },
+        "run.read" => {
+            let a = tools_args(inner, "run.read", ["run", "after", "wait_secs"])?
+            let id = args_need(a, "run")?
+            let after = args_number(a, "after", 0u64, 0x3FFFFFFFFFFFFFFFu64)? ?? 0u64
+            let wait_ms = (args_number(a, "wait_secs", 0u64, 25u64)? ?? 0u64) * 1000u64
+            let look = match run_read(id, after + 1u64, wait_ms) {
+                .Ok(l) => l,
+                .Err(f) => return .Err(.Failed(f)),
+            }
+            let lines_jv: Vec<JVal> = []
+            for l in look.lines {
+                lines_jv.push(output_line_to_json(l))
+            }
+            tools_page_answer(jval_obj([
+                ("run", listed_run_to_json(look.run)),
+                ("lines", .Arr(move lines_jv)),
+                ("next", jval_u64(look.next)),
+                ("more", jval_bool(look.more)),
+            ]))
+        },
+        _ => {
+            let .Some(op) = ops_find(name) else {
+                return .Err(.Failed(ops_unknown(tools_word(name, 60u64))))
+            }
+            if op.changes {
+                return .Err(tools_refused("`${op.name}` changes something, and `page_read` only reads. Use `page_change`."))
+            }
+            match ops_read_value(op, inner, tools_context(caller)) {
+                .Ok(v) => tools_page_answer(v),
+                .Err(f) => .Err(.Failed(f)),
+            }
+        },
+    }
+}
+
+fn tool_page_change(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let (name, inner) = tools_page_args(arguments, "page_change")?
+    let .Some(op) = ops_find(name) else {
+        return .Err(.Failed(ops_unknown(tools_word(name, 60u64))))
+    }
+    if !op.changes || !op.name.starts_with("recipe.") {
+        return .Err(tools_refused("A page may not carry out `${tools_word(op.name, 60u64)}`."))
+    }
+    let plan = tools_plan_op(caller, op, inner)?
+    if plan.nothing is .Some(nothing) {
+        return .Ok(Reply { text: nothing.clone(), structured: jval_obj([("nothing", jval_str(nothing))]) })
+    }
+    let started = tools_go(mut caller, "page_change", plan, .None)?
+    match started.run {
+        .Some(run_id) => .Ok(Reply { text: "Started run $run_id.", structured: jval_obj([("run", jval_str(run_id))]) }),
+        .None => .Ok(Reply { text: "Done.", structured: started.answer ?? jval_empty_obj() }),
+    }
+}

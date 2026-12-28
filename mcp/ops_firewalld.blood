@@ -1,0 +1,276 @@
+/// Firewalld fallback operations when recfirewall is not installed
+/// (ported from tools/recmcp/src/ops/firewalld.rs).
+namespace mcp
+
+pub const FIREWALLD_UNREAD: str = "The firewall runs, but its open ports cannot be read by this account at the moment."
+
+pub fn firewalld_instead() -> bool needs { McpSys } {
+    !path_is_file(ops_tool("recfirewall"))
+}
+
+pub fn firewalld_instead_with(app: AppState) -> bool needs { McpSys } {
+    match app.recfirewall_bin {
+        .Some(p) => !path_is_file(p),
+        .None => !path_is_file(ops_tool("recfirewall")),
+    }
+}
+
+pub fn firewalld_keeps(name: str) -> bool needs { McpSys } {
+    firewalld_instead() && (name == "firewalld" || name == "firewalld.service")
+}
+
+pub fn firewalld_changes(name: str) -> bool {
+    name == "network.port" || name == "network.service"
+}
+
+pub fn ops_firewalld_all() -> Vec<Op> {
+    [
+        Op {
+            name: "network.port",
+            arguments: [
+                Argument { name: "open", kind: .Bool, required: true },
+                Argument { name: "zone", kind: .Zone, required: true },
+                Argument { name: "port", kind: .PortAndProto, required: true },
+            ],
+            who: .Root,
+            answer: .Json,
+            changes: true,
+        },
+        Op {
+            name: "network.service",
+            arguments: [
+                Argument { name: "open", kind: .Bool, required: true },
+                Argument { name: "zone", kind: .Zone, required: true },
+                Argument { name: "name", kind: .FirewallService, required: true },
+            ],
+            who: .Root,
+            answer: .Json,
+            changes: true,
+        },
+    ]
+}
+
+fn fwd_simple_name(text: str, most: u64) -> bool {
+    if text.is_empty() || text.len() > most || text.starts_with("-") { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8) { return false }
+    }
+    true
+}
+
+fn fwd_port_valid(text: str) -> bool {
+    let .Some((num_s, proto)) = split_once(text, 47u8) else { return false }
+    if !is_ascii_digits(num_s) { return false }
+    let n = std.num.parse_u64(num_s) catch { _ => return false }
+    if n == 0u64 || n > 65535u64 { return false }
+    proto == "tcp" || proto == "udp" || proto == "sctp" || proto == "dccp"
+}
+
+pub fn firewalld_check_zone(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a zone")) }
+    if !fwd_simple_name(t, 64u64) { return .Err(ops_bad_request("`$t` is not a zone.")) }
+    .Ok(jval_str(t))
+}
+
+pub fn firewalld_check_service(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a firewall service")) }
+    if !fwd_simple_name(t, 64u64) { return .Err(ops_bad_request("`$t` is not a service.")) }
+    .Ok(jval_str(t))
+}
+
+pub fn firewalld_check_port(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a port and its protocol")) }
+    if !fwd_port_valid(t) { return .Err(ops_bad_request("`$t` is not a port and its protocol, as in `8443/tcp`.")) }
+    .Ok(jval_str(t))
+}
+
+pub fn ops_firewalld_build(call: OpCall) -> Result<Prepared, Failure> needs { McpSys } {
+    if !firewalld_instead() {
+        return .Err(ops_bad_request("The firewall here is recfirewall, and not firewalld."))
+    }
+    let open = call_given(call, "open") ?? true
+    let zone = call_text(call, "zone") ?? ""
+    let at_zone = "--zone=$zone"
+    let change = if call.op.name == "network.port" {
+        let fl = if open { "--add-port" } else { "--remove-port" }
+        "$fl=${call_text(call, "port") ?? ""}"
+    } else {
+        let fl = if open { "--add-service" } else { "--remove-service" }
+        "$fl=${call_text(call, "name") ?? ""}"
+    }
+    let fw = ops_tool("firewall-cmd")
+    .Ok(read_two(.Nothing, [fw.clone(), at_zone.clone(), change.clone()], [fw, at_zone, "--permanent", change]))
+}
+
+pub fn firewalld_in_terminal(op: str, args: JVal) -> str needs { McpSys } {
+    let is_open = jval_get_bool(args, "open") == .Some(true)
+    let verb = if is_open { "add" } else { "remove" }
+    let zone = jval_get_str(args, "zone") ?? ""
+    let (what, nm) = if op == "network.port" {
+        ("port", jval_get_str(args, "port") ?? "")
+    } else {
+        ("service", jval_get_str(args, "name") ?? "")
+    }
+    let ch = "firewall-cmd --zone=$zone --$verb-$what=$nm"
+    "$ch && ${as_admin(ch)} --permanent"
+}
+
+fn fwd_trouble(f: Failure) -> str {
+    let low = ascii_lower(f.text)
+    if f.kind == .NeedsAdmin || low.contains("authorization failed") {
+        FIREWALLD_UNREAD
+    } else if low.contains("not running") {
+        "The firewall is not running."
+    } else {
+        sys_plain_err(f, "firewall-cmd")
+    }
+}
+
+pub fn firewalld_compose_network(deadline_ms: u64) -> Result<JVal, Failure> needs { McpSys } {
+    let net = sys_compose_network(deadline_ms)?
+    let out_by = ""
+    if ops_exec([ops_tool("ip"), "-j", "route"], deadline_ms) is .Ok(o) {
+        if exec_out_ok(o) {
+            if jval_parse(o.stdout.trim()) is .Some(jv) {
+                if jval_as_arr(jv) is .Some(routes) {
+                    for r in routes {
+                        if jval_get_str(r, "dst") == .Some("default") {
+                            out_by = jval_get_str(r, "dev") ?? ""
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let fw_j = firewalld_read_state(deadline_ms, out_by)
+    .Ok(jval_set(net, "firewall", fw_j))
+}
+
+fn fwd_unavail(why: str, zone: Option<str>) -> JVal {
+    let fs: Vec<(str, JVal)> = [
+        ("available", jval_bool(false)),
+        ("why", jval_str(why)),
+    ]
+    if zone is .Some(z) { fs.push(("zone", jval_str(z))) }
+    .Obj(move fs)
+}
+
+fn firewalld_read_state(deadline_ms: u64, out_by: str) -> JVal needs { McpSys } {
+    let fw = ops_tool("firewall-cmd")
+    let def_zone = match ops_exec([fw.clone(), "--get-default-zone"], deadline_ms) {
+        .Ok(o) if exec_out_ok(o) => o.stdout.trim(),
+        .Ok(o) => return fwd_unavail(fwd_trouble(ops_what_it_said(o)), .None),
+        .Err((_, f)) => return fwd_unavail(fwd_trouble(f), .None),
+    }
+    let act_out = match ops_exec([fw.clone(), "--get-active-zones"], deadline_ms) {
+        .Ok(o) if exec_out_ok(o) => o.stdout,
+        .Ok(o) => return fwd_unavail(fwd_trouble(ops_what_it_said(o)), .Some(def_zone)),
+        .Err((_, f)) => return fwd_unavail(fwd_trouble(f), .Some(def_zone)),
+    }
+    let zones: Vec<(str, Vec<str>)> = []
+    for line in split_by(act_out, 10u8) {
+        if line.trim().is_empty() { continue }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if !zones.is_empty() {
+                if strip_prefix(line.trim(), "interfaces:") is .Some(rest) {
+                    let last = zones.len() - 1u64
+                    let cur = zones[last].clone()
+                    for iface in split_ws(rest) { cur.1.push(iface.clone()) }
+                    zones[last] = cur
+                }
+            }
+        } else {
+            let ws = split_ws(line)
+            if !ws.is_empty() { zones.push((ws[0].clone(), [])) }
+        }
+    }
+    if zones.is_empty() { zones.push((def_zone.clone(), [])) }
+
+    // Sort: out_by zone first, then default zone, then rest
+    let sorted: Vec<(str, Vec<str>)> = []
+    for z in zones { if !out_by.is_empty() && str_vec_contains(z.1, out_by) { sorted.push(z.clone()) } }
+    for z in zones { if !( !out_by.is_empty() && str_vec_contains(z.1, out_by) ) && z.0 == def_zone { sorted.push(z.clone()) } }
+    for z in zones { if !( !out_by.is_empty() && str_vec_contains(z.1, out_by) ) && z.0 != def_zone { sorted.push(z.clone()) } }
+    zones = move sorted
+
+    if euid() != 0u32 {
+        let pid = McpSys.rm_getpid()
+        let pk_ok = match ops_exec([ops_tool("pkcheck"), "--action-id", "org.fedoraproject.FirewallD1.config.info", "--process", "$pid"], deadline_ms) {
+            .Ok(o) => exec_out_ok(o),
+            .Err(_) => false,
+        }
+        if !pk_ok { return fwd_unavail(FIREWALLD_UNREAD, .Some(zones[0].0.clone())) }
+    }
+
+    let known_ports: std.Map<str, Vec<str>> = std.Map.new()
+    let z_objs: Vec<JVal> = []
+    let first_open: JVal = jval_empty_arr()
+    for z_idx in 0..zones.len() {
+        let z = zones[z_idx]
+        let at_z = "--zone=${z.0}"
+        let svcs_o = match ops_exec([fw.clone(), at_z.clone(), "--list-services"], deadline_ms) {
+            .Ok(o) if exec_out_ok(o) => o.stdout,
+            .Ok(o) => return fwd_unavail(fwd_trouble(ops_what_it_said(o)), .Some(zones[0].0.clone())),
+            .Err((_, f)) => return fwd_unavail(fwd_trouble(f), .Some(zones[0].0.clone())),
+        }
+        let ports_o = match ops_exec([fw.clone(), at_z.clone(), "--list-ports"], deadline_ms) {
+            .Ok(o) if exec_out_ok(o) => o.stdout,
+            .Ok(o) => return fwd_unavail(fwd_trouble(ops_what_it_said(o)), .Some(zones[0].0.clone())),
+            .Err((_, f)) => return fwd_unavail(fwd_trouble(f), .Some(zones[0].0.clone())),
+        }
+        let open_items: Vec<JVal> = []
+        for sname in split_ws(svcs_o) {
+            let sp = match std.Map.get_cloned_str(known_ports, sname) {
+                .Some(ps) => ps,
+                .None => {
+                    let found: Vec<str> = []
+                    if ops_exec([fw.clone(), "--info-service=$sname"], deadline_ms) is .Ok(o) {
+                        if exec_out_ok(o) {
+                            for l in split_by(o.stdout, 10u8) {
+                                if strip_prefix(l.trim(), "ports:") is .Some(pv) {
+                                    for pw in split_ws(pv) { found.push(pw.clone()) }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    std.Map.insert(mut known_ports, sname.clone(), found.clone())
+                    found
+                },
+            }
+            let pj: Vec<JVal> = []
+            for p in sp { pj.push(jval_str(p)) }
+            open_items.push(.Obj([
+                ("kind", jval_str("service")),
+                ("name", jval_str(sname)),
+                ("ports", .Arr(move pj)),
+                ("carries_page", jval_bool(sname == "recweb")),
+            ]))
+        }
+        for pt in split_ws(ports_o) {
+            open_items.push(.Obj([
+                ("kind", jval_str("port")),
+                ("name", jval_str(pt)),
+                ("ports", .Arr([jval_str(pt)])),
+                ("carries_page", jval_bool(false)),
+            ]))
+        }
+        if z_idx == 0u64 { first_open = jval_clone(.Arr(open_items.clone())) }
+        let if_j: Vec<JVal> = []
+        for inf in z.1 { if_j.push(jval_str(inf)) }
+        z_objs.push(.Obj([
+            ("zone", jval_str(z.0)),
+            ("default", jval_bool(z.0 == def_zone)),
+            ("interfaces", .Arr(move if_j)),
+            ("open", .Arr(move open_items)),
+        ]))
+    }
+    .Obj([
+        ("available", jval_bool(true)),
+        ("zone", jval_str(zones[0].0)),
+        ("open", first_open),
+        ("zones", .Arr(move z_objs)),
+    ])
+}

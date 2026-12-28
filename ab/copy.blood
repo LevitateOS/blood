@@ -1,0 +1,1439 @@
+/// ab copy: copy booted root to other root, keeping the other root's own
+/// packages and hand changes, with clash resolution (--take) and resume.
+/// Ported from tools/recab/src/copy.rs.
+namespace ab
+
+const COPY_ROOT_ID: str = "root"
+const COPY_DIR_NAME: str = "combine"
+const COPY_PLAN_FILE: str = "plan.json"
+const COPY_RECEIPT_FILE: str = "receipt.json"
+const COPY_RECIPE_PLAN_FILE: str = "recipe-plan.json"
+const COPY_FILES_DIR: str = "files"
+const COPY_VAR_ROOM: u64 = 67108864u64 // 64 MiB
+const COPY_TEXT_BYTES: u64 = 65536u64
+const COPY_TEXT_LINES: u64 = 20u64
+const COPY_TEXT_WIDTH: u64 = 200u64
+
+struct SavedFile {
+    node: Node,
+    is_there: bool,
+    content: Option<str>,
+    after_programs: bool,
+    program: Option<str>,
+}
+
+struct GivenUp {
+    program: str,
+    path: str,
+    folder: Option<Node>,
+}
+
+fn given_up_covers(g: GivenUp, path: str) -> bool {
+    match g.folder {
+        .Some(_) => path == g.path,
+        .None => changes_at_or_below(path, g.path),
+    }
+}
+
+struct CopyPrograms {
+    schema_version: u32,
+    put_back: Vec<str>,
+    remove: Vec<str>,
+}
+
+fn copy_programs_empty(p: CopyPrograms) -> bool {
+    p.put_back.is_empty() && p.remove.is_empty()
+}
+
+struct SavedCopy {
+    schema_version: u32,
+    into: Slot,
+    from: Slot,
+    taken: std.Map<str, Slot>,
+    put_back: Vec<str>,
+    gone: Vec<str>,
+    programs: CopyPrograms,
+    files: Vec<SavedFile>,
+    given_up: Vec<GivenUp>,
+    copied: bool,
+    cleared: bool,
+    programs_done: bool,
+}
+
+fn copy_dir(r: Running) -> str { path_join(r.target.state_dir, COPY_DIR_NAME) }
+
+pub fn copy_forget(r: Running) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let d = copy_dir(r)
+    if cstr_of(d) is .Some(cs) {
+        let rc = AbSys.rab_remove_dir_all(cs)
+        if rc < 0i32 && -rc != ENOENT {
+            return .Err(err_io("removing '$d'", -rc))
+        }
+    }
+    .Ok(())
+}
+
+// ---- JSON codecs for SavedCopy ----
+
+fn copy_programs_to_json(p: CopyPrograms) -> JVal {
+    let pb: Vec<JVal> = []
+    for x in p.put_back { pb.push(.Str(x.clone())) }
+    let rm: Vec<JVal> = []
+    for x in p.remove { rm.push(.Str(x.clone())) }
+    .Obj([
+        ("schema_version", .Num("${p.schema_version}")),
+        ("put_back", .Arr(move pb)),
+        ("remove", .Arr(move rm)),
+    ])
+}
+
+fn copy_programs_from_json(v: JVal) -> Option<CopyPrograms> {
+    let sv = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    let pb: Vec<str> = []
+    if jval_get(v.clone(), "put_back") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { pb.push(s) } }
+    }
+    let rm: Vec<str> = []
+    if jval_get(v, "remove") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { rm.push(s) } }
+    }
+    .Some(CopyPrograms { schema_version: sv, put_back: pb, remove: rm })
+}
+
+fn saved_copy_to_json(s: SavedCopy) -> JVal {
+    let tk_fs: Vec<(str, JVal)> = []
+    for k in std.Map.keys(s.taken) {
+        if std.Map.get_cloned_str(s.taken, k) is .Some(sl) {
+            tk_fs.push((k.clone(), .Str(sl.as_str())))
+        }
+    }
+    let pb: Vec<JVal> = []
+    for x in s.put_back { pb.push(.Str(x.clone())) }
+    let gn: Vec<JVal> = []
+    for x in s.gone { gn.push(.Str(x.clone())) }
+    let fs: Vec<JVal> = []
+    for f in s.files {
+        fs.push(.Obj([
+            ("node", node_to_json(f.node.clone())),
+            ("is_there", .Bool(f.is_there)),
+            ("content", jval_opt_str(f.content.clone())),
+            ("after_programs", .Bool(f.after_programs)),
+            ("program", jval_opt_str(f.program.clone())),
+        ]))
+    }
+    let gus: Vec<JVal> = []
+    for g in s.given_up {
+        gus.push(.Obj([
+            ("program", .Str(g.program.clone())),
+            ("path", .Str(g.path.clone())),
+            ("folder", match g.folder.clone() { .Some(nd) => node_to_json(nd), .None => .Null }),
+        ]))
+    }
+    .Obj([
+        ("schema_version", .Num("${s.schema_version}")),
+        ("into", .Str(s.into.as_str())),
+        ("from", .Str(s.from.as_str())),
+        ("taken", .Obj(move tk_fs)),
+        ("put_back", .Arr(move pb)),
+        ("gone", .Arr(move gn)),
+        ("programs", copy_programs_to_json(s.programs)),
+        ("files", .Arr(move fs)),
+        ("given_up", .Arr(move gus)),
+        ("copied", .Bool(s.copied)),
+        ("cleared", .Bool(s.cleared)),
+        ("programs_done", .Bool(s.programs_done)),
+    ])
+}
+
+fn saved_copy_from_json(v: JVal) -> Option<SavedCopy> {
+    let sv = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    if sv != COPY_SCHEMA_VERSION { return .None }
+    let into = match slot_parse(jval_as_str(jval_get(v.clone(), "into")?)?) { .Ok(s) => s, .Err(_) => return .None }
+    let from = match slot_parse(jval_as_str(jval_get(v.clone(), "from")?)?) { .Ok(s) => s, .Err(_) => return .None }
+    let taken: std.Map<str, Slot> = std.Map.new()
+    if jval_get(v.clone(), "taken") is .Some(.Obj(tfs)) {
+        for tf in tfs {
+            if jval_as_str(tf.1.clone()) is .Some(ss) {
+                if slot_parse(ss) is .Ok(sl) { std.Map.insert(mut taken, tf.0.clone(), sl) }
+            }
+        }
+    }
+    let pb: Vec<str> = []
+    if jval_get(v.clone(), "put_back") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { pb.push(s) } }
+    }
+    let gn: Vec<str> = []
+    if jval_get(v.clone(), "gone") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { gn.push(s) } }
+    }
+    let programs = copy_programs_from_json(jval_get(v.clone(), "programs")?)?
+    let files: Vec<SavedFile> = []
+    if jval_get(v.clone(), "files") is .Some(.Arr(xs)) {
+        for x in xs {
+            let node = node_from_json(jval_get(x.clone(), "node")?)?
+            let is_there = jval_as_bool(jval_get(x.clone(), "is_there")?)?
+            let content: Option<str> = match jval_get(x.clone(), "content") { .Some(c) => jval_as_str(c), .None => Option.None }
+            let after_programs = jval_as_bool(jval_get(x.clone(), "after_programs")?)?
+            let program: Option<str> = match jval_get(x.clone(), "program") { .Some(c) => jval_as_str(c), .None => Option.None }
+            files.push(SavedFile { node, is_there, content, after_programs, program })
+        }
+    }
+    let gus: Vec<GivenUp> = []
+    if jval_get(v.clone(), "given_up") is .Some(.Arr(xs)) {
+        for x in xs {
+            let program = jval_as_str(jval_get(x.clone(), "program")?)?
+            let path = jval_as_str(jval_get(x.clone(), "path")?)?
+            let folder: Option<Node> = match jval_get(x.clone(), "folder") {
+                .Some(fv) if !jval_is_null(fv.clone()) => node_from_json(fv),
+                _ => Option.None,
+            }
+            gus.push(GivenUp { program, path, folder })
+        }
+    }
+    let copied = jval_as_bool(jval_get(v.clone(), "copied")?)?
+    let cleared = jval_as_bool(jval_get(v.clone(), "cleared")?)?
+    let programs_done = jval_as_bool(jval_get(v, "programs_done")?)?
+    .Some(SavedCopy { schema_version: sv, into, from, taken, put_back: pb, gone: gn, programs, files, given_up: gus, copied, cleared, programs_done })
+}
+
+// ---- Planning ----
+
+fn package_id(name: str) -> str { "package:$name" }
+fn file_id(path: str) -> str { "file:${changes_shown(path)}" }
+
+fn change_id(c: Change) -> str {
+    match c.kind {
+        .Package => package_id(c.name),
+        .Release => package_id(c.name),
+        _ => "file:${c.name}",
+    }
+}
+
+fn id_names_path(id: str, path: str) -> bool {
+    match strip_prefix(id, "file:") {
+        .Some(folder) => folder == "/" || changes_at_or_below(changes_shown(path), folder),
+        .None => false,
+    }
+}
+
+struct PackageClash {
+    theirs: PackageChange,
+    given_up: Vec<GivenUp>,
+}
+
+fn in_the_way(checked: Checked, booted_map: std.Map<str, Node>, pkg: PackageChange) -> Vec<GivenUp> {
+    let held_map: std.Map<str, Recorded> = std.Map.new()
+    let paths: std.Map<str, u8> = std.Map.new()
+    for pair in receipt_files_of(checked.booted.receipt.clone(), pkg.name) {
+        std.Map.insert(mut held_map, pair.0.clone(), pair.1.clone())
+        std.Map.insert(mut paths, pair.0.clone(), 1u8)
+    }
+    let wanted_map: std.Map<str, Recorded> = std.Map.new()
+    if pkg.to is .Some(_) {
+        for pair in receipt_files_of(checked.other.receipt.clone(), pkg.name) {
+            std.Map.insert(mut wanted_map, pair.0.clone(), pair.1.clone())
+            std.Map.insert(mut paths, pair.0.clone(), 1u8)
+        }
+    }
+    let sorted = std.Map.keys(paths)
+    sorted.sort()
+    let found: Vec<GivenUp> = []
+    for p in sorted {
+        let covered = false
+        for g in found { if given_up_covers(g.clone(), p) { covered = true; break } }
+        if covered { continue }
+        let held = std.Map.get_cloned_str(held_map, p)
+        let wanted = std.Map.get_cloned_str(wanted_map, p)
+        let now = std.Map.get_cloned_str(booted_map, p)
+        let is_setting = p.starts_with("etc/")
+            && (match held { .Some(h) => !recorded_is_folder(h), .None => true })
+            && (match wanted { .Some(w) => !recorded_is_folder(w), .None => true })
+            && (match now { .Some(n) => n.kind != "dir", .None => true })
+        let keeps = match (held.clone(), now.clone()) {
+            (.Some(h), .Some(n)) => recorded_matches(h, n) || is_setting,
+            (.Some(_), .None) => is_setting && (wanted is .None),
+            (.None, .Some(n)) => {
+                let fits = match wanted {
+                    .Some(w) => if recorded_is_folder(w.clone()) { n.kind == "dir" } else { recorded_matches(w, n) || is_setting },
+                    .None => true,
+                }
+                fits || !receipt_owners(checked.booted.receipt.clone(), p).is_empty()
+            },
+            (.None, .None) => true,
+        }
+        if !keeps {
+            let folder: Option<Node> = match (held, now) {
+                (.Some(h), .Some(n)) if recorded_is_folder(h.clone()) && n.kind == "dir" => .Some(recorded_restored(h, n)),
+                _ => .None,
+            }
+            found.push(GivenUp { program: pkg.name.clone(), path: p.clone(), folder })
+        }
+    }
+    found
+}
+
+struct Sorted {
+    checked: Checked,
+    packages: Vec<PackageChange>,
+    files: Vec<FileChange>,
+    package_clashes: Vec<PackageClash>,
+    file_clashes: Vec<FileChange>,
+}
+
+fn given_up_with(s: Sorted, path: str) -> Option<PackageClash> {
+    for c in s.package_clashes {
+        for g in c.given_up {
+            if given_up_covers(g.clone(), path) { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+fn sort_checked(checked: Checked) -> Sorted {
+    let changed: std.Map<str, u8> = std.Map.new()
+    for f in checked.booted_own.files {
+        if !(f.cause is .Contents) { std.Map.insert(mut changed, f.path.clone(), 1u8) }
+    }
+    let booted_map: std.Map<str, Node> = std.Map.new()
+    for n in checked.booted.files.entries {
+        std.Map.insert(mut booted_map, n.path_str.clone(), n.clone())
+    }
+    let packages: Vec<PackageChange> = []
+    let pkg_clashes: Vec<PackageClash> = []
+    for pkg in checked.other_own.packages {
+        let in_both = false
+        for own_p in checked.booted_own.packages {
+            if own_p.name == pkg.name { in_both = true; break }
+        }
+        let gu = in_the_way(checked.clone(), booted_map.clone(), pkg.clone())
+        if !in_both && gu.is_empty() {
+            packages.push(pkg.clone())
+        } else {
+            pkg_clashes.push(PackageClash { theirs: pkg.clone(), given_up: gu })
+        }
+    }
+    let files: Vec<FileChange> = []
+    let file_clashes: Vec<FileChange> = []
+    let tmp_s = Sorted { checked: checked.clone(), packages: packages.clone(), files: [], package_clashes: pkg_clashes.clone(), file_clashes: [] }
+    for fc in own_by_hand(checked.other_own.clone()) {
+        if given_up_with(tmp_s.clone(), fc.path) is .Some(_) { continue }
+        let in_way = false
+        if fc.now is .Some(_) {
+            for a in changes_above(fc.path) {
+                if std.Map.get_cloned_str(booted_map, a) is .Some(n) {
+                    if n.kind != "dir" { in_way = true; break }
+                }
+            }
+        }
+        let over_changes = false
+        if fc.now is .Some(nd) {
+            if nd.kind != "dir" {
+                if std.Map.get_cloned_str(booted_map, fc.path) is .Some(bn) {
+                    if bn.kind == "dir" {
+                        for cp in std.Map.keys(changed) {
+                            for a in changes_above(cp) {
+                                if a == fc.path { over_changes = true; break }
+                            }
+                            if over_changes { break }
+                        }
+                    }
+                }
+            }
+        }
+        if std.Map.contains_str(changed, fc.path) || in_way || over_changes {
+            file_clashes.push(fc.clone())
+        } else {
+            files.push(fc.clone())
+        }
+    }
+    Sorted { checked: checked.clone(), packages, files, package_clashes: pkg_clashes, file_clashes }
+}
+
+fn sorted_part_own(base: Own, pkgs: Vec<PackageChange>, picked: Vec<FileChange>) -> Own {
+    let fs: Vec<FileChange> = []
+    for f in base.files {
+        if f.cause is .Contents { fs.push(f.clone()) }
+    }
+    for f in picked { fs.push(f.clone()) }
+    Own { packages: pkgs.clone(), files: fs }
+}
+
+fn described_node(n: Option<Node>) -> str {
+    match n {
+        .None => "removed".clone(),
+        .Some(nd) => {
+            if nd.kind == "dir" { "a folder".clone() }
+            else if nd.kind == "link" {
+                let tgt = match nd.link { .Some(l) => utf8_lossy(l.view_of()), .None => "".clone() }
+                "a link to $tgt"
+            } else {
+                "${nd.size} bytes, mode ${oct_u32(nd.mode)}"
+            }
+        },
+    }
+}
+
+fn small_text_of(root: str, n: Node) -> Option<str> needs { AbSys, std.mem.Arena } {
+    if n.kind != "file" || n.size > COPY_TEXT_BYTES || (n.mode & 0o004u32) == 0u32 {
+        return .None
+    }
+    let opened = match root_open(root) { .Ok(r) => r, .Err(_) => return .None }
+    let res = root_optional_text(opened.clone(), n.path_str)
+    root_close(opened)
+    match res {
+        .Ok(.Some(t)) => {
+            for i in 0..t.len() { if t.byte(i) == 0u8 { return .None } }
+            .Some(t)
+        },
+        _ => .None,
+    }
+}
+
+fn only_in_lines(text: str, beside: str) -> Vec<str> {
+    let left: std.Map<str, u64> = std.Map.new()
+    for l in beside.lines() {
+        let c = std.Map.get_cloned_str(left, l) ?? 0u64
+        std.Map.insert(mut left, l.clone(), c + 1u64)
+    }
+    let lines: Vec<str> = []
+    for l in text.lines() {
+        let c = std.Map.get_cloned_str(left, l) ?? 0u64
+        if c > 0u64 {
+            std.Map.insert(mut left, l.clone(), c - 1u64)
+        } else {
+            lines.push(truncate_utf8_chars(l, COPY_TEXT_WIDTH))
+        }
+    }
+    if lines.len() > COPY_TEXT_LINES {
+        let more = lines.len() - COPY_TEXT_LINES
+        let cut: Vec<str> = []
+        for i in 0..COPY_TEXT_LINES { cut.push(lines[i].clone()) }
+        cut.push("(and $more more lines)")
+        return cut
+    }
+    lines
+}
+
+fn package_clash_side(s: Sorted, clash: PackageClash, side: Side, own: Own) -> ClashSide {
+    let version: Option<str> = match std.Map.get_cloned_str(side.receipt.versions, clash.theirs.name) {
+        .Some(v) => .Some(v.version.clone()),
+        .None => .None,
+    }
+    let lines: Vec<str> = []
+    for fc in own_by_hand(own) {
+        for g in clash.given_up {
+            if given_up_covers(g.clone(), fc.path) {
+                lines.push(file_change_entry(side.slot, fc.clone()).line())
+                break
+            }
+        }
+    }
+    for fc in own_by_hand(s.checked.alike.clone()) {
+        let relevant = (fc.now is .Some(_))
+        if !relevant {
+            for o in receipt_owners(side.receipt.clone(), fc.path) {
+                if o.package == clash.theirs.name { relevant = true; break }
+            }
+        }
+        if !relevant { continue }
+        for g in clash.given_up {
+            if given_up_covers(g.clone(), fc.path) {
+                lines.push(file_change_entry(side.slot, fc.clone()).line())
+                break
+            }
+        }
+    }
+    if lines.is_empty() && side.slot == s.checked.booted.slot {
+        for g in clash.given_up {
+            lines.push("/${g.path}: changed by hand")
+        }
+    }
+    if lines.is_empty() {
+        return ClashSide {
+            version: version.clone(),
+            description: if version is .None { .Some("removed".clone()) } else { .None },
+            lines: [],
+        }
+    }
+    let what = version ?? "not installed".clone()
+    let hand = if lines.len() == 1u64 {
+        replace_once(lines[0], ": ", " ")
+    } else {
+        "${lines.len()} files changed by hand"
+    }
+    if lines.len() > COPY_TEXT_LINES {
+        let more = lines.len() - COPY_TEXT_LINES
+        let cut: Vec<str> = []
+        for i in 0..COPY_TEXT_LINES { cut.push(lines[i].clone()) }
+        cut.push("(and $more more files)")
+        lines = cut
+    }
+    ClashSide { version: .None, description: .Some("$what, with $hand"), lines }
+}
+
+fn sorted_plan(s: Sorted, taken: std.Map<str, Slot>) -> CopyPlan needs { AbSys, std.mem.Arena } {
+    let from = s.checked.booted.slot
+    let into = s.checked.other.slot
+    let items: Vec<CopyItem> = []
+    let clashing_pkgs: std.Set<str> = std.Set.new()
+    for c in s.package_clashes { let _ = std.Set.insert(mut clashing_pkgs, c.theirs.name.clone()) }
+    let clashing_files: std.Set<str> = std.Set.new()
+    for f in s.file_clashes { let _ = std.Set.insert(mut clashing_files, f.path.clone()) }
+
+    let our_pkgs: Vec<PackageChange> = []
+    for p in s.checked.booted_own.packages {
+        if !std.Set.contains_str(clashing_pkgs, p.name) { our_pkgs.push(p.clone()) }
+    }
+    let our_files: Vec<FileChange> = []
+    for f in own_by_hand(s.checked.booted_own.clone()) {
+        if !std.Set.contains_str(clashing_files, f.path) && (given_up_with(s.clone(), f.path) is .None) {
+            our_files.push(f.clone())
+        }
+    }
+    for ch in own_changes(sorted_part_own(s.checked.booted_own.clone(), our_pkgs, our_files), from) {
+        items.push(CopyItem { id: change_id(ch.clone()), fate: .Copied, change: ch.clone() })
+    }
+    for ch in own_changes(sorted_part_own(s.checked.other_own.clone(), s.packages.clone(), s.files.clone()), into) {
+        items.push(CopyItem { id: change_id(ch.clone()), fate: .PutBack, change: ch.clone() })
+    }
+    for ch in own_changes(s.checked.alike.clone(), from) {
+        items.push(CopyItem { id: change_id(ch.clone()), fate: .Same, change: ch.clone() })
+    }
+    let clashes: Vec<Clash> = []
+    for pc in s.package_clashes {
+        let ch = pkg_change_to_change(pc.theirs.clone(), into, 1u64)
+        items.push(CopyItem { id: change_id(ch.clone()), fate: .Clash, change: ch })
+        let id = package_id(pc.theirs.name)
+        let ours = package_clash_side(s.clone(), pc.clone(), s.checked.booted.clone(), s.checked.booted_own.clone())
+        let theirs = package_clash_side(s.clone(), pc, s.checked.other.clone(), s.checked.other_own.clone())
+        let (a, b) = match from { .A => (ours, theirs), .B => (theirs, ours) }
+        clashes.push(Clash { id: id.clone(), a, b, picked: std.Map.get_cloned_str(taken, id) })
+    }
+    let bmap: std.Map<str, Node> = std.Map.new()
+    for n in s.checked.booted.files.entries { std.Map.insert(mut bmap, n.path_str.clone(), n.clone()) }
+    let omap: std.Map<str, Node> = std.Map.new()
+    for n in s.checked.other.files.entries { std.Map.insert(mut omap, n.path_str.clone(), n.clone()) }
+    for fc in s.file_clashes {
+        let ch = file_change_entry(into, fc.clone())
+        items.push(CopyItem { id: change_id(ch.clone()), fate: .Clash, change: ch })
+        let id = file_id(fc.path)
+        let ours_n = std.Map.get_cloned_str(bmap, fc.path)
+        let theirs_n = std.Map.get_cloned_str(omap, fc.path)
+        let our_t: Option<str> = match ours_n.clone() { .Some(n) => small_text_of(s.checked.booted.root, n), .None => .None }
+        let their_t: Option<str> = match theirs_n.clone() { .Some(n) => small_text_of(s.checked.other.root, n), .None => .None }
+        let (ol, tl) = match (our_t, their_t) {
+            (.Some(ot), .Some(tt)) => (only_in_lines(ot, tt), only_in_lines(tt, ot)),
+            _ => {
+                let empty_ol: Vec<str> = []
+                let empty_tl: Vec<str> = []
+                (empty_ol, empty_tl)
+            },
+        }
+        let ours_s = ClashSide { version: .None, description: .Some(described_node(ours_n)), lines: ol }
+        let theirs_s = ClashSide { version: .None, description: .Some(described_node(theirs_n)), lines: tl }
+        let (a, b) = match from { .A => (ours_s, theirs_s), .B => (theirs_s, ours_s) }
+        clashes.push(Clash { id: id.clone(), a, b, picked: std.Map.get_cloned_str(taken, id) })
+    }
+    CopyPlan { schema_version: COPY_SCHEMA_VERSION, into, from, items, clashes }
+}
+
+fn sorted_decide(s: Sorted, taken: std.Map<str, Slot>) -> (CopyPrograms, Vec<SavedFile>, Vec<GivenUp>) {
+    let into = s.checked.other.slot
+    let progs = CopyPrograms { schema_version: 1u32, put_back: [], remove: [] }
+    for pkg in s.packages {
+        if pkg.to is .Some(_) { progs.put_back.push(pkg.name.clone()) }
+        else { progs.remove.push(pkg.name.clone()) }
+    }
+    for pc in s.package_clashes {
+        let id = package_id(pc.theirs.name)
+        if std.Map.get_cloned_str(taken, id) == .Some(into) {
+            if pc.theirs.to is .Some(_) { progs.put_back.push(pc.theirs.name.clone()) }
+            else { progs.remove.push(pc.theirs.name.clone()) }
+        }
+    }
+    let picked: Vec<FileChange> = []
+    for f in s.files { picked.push(f.clone()) }
+    for fc in s.file_clashes {
+        if std.Map.get_cloned_str(taken, file_id(fc.path)) == .Some(into) { picked.push(fc.clone()) }
+    }
+    for fc in own_by_hand(s.checked.other_own.clone()) {
+        if given_up_with(s.clone(), fc.path) is .Some(pc) {
+            if std.Map.get_cloned_str(taken, package_id(pc.theirs.name)) == .Some(into) { picked.push(fc.clone()) }
+        }
+    }
+    for fc in own_by_hand(s.checked.alike.clone()) {
+        if given_up_with(s.clone(), fc.path) is .Some(pc) {
+            if std.Map.get_cloned_str(taken, package_id(pc.theirs.name)) == .Some(into) { picked.push(fc.clone()) }
+        }
+    }
+    let given_up: Vec<GivenUp> = []
+    for pc in s.package_clashes {
+        if std.Map.get_cloned_str(taken, package_id(pc.theirs.name)) == .Some(into) {
+            for g in pc.given_up { given_up.push(g.clone()) }
+        }
+    }
+    let needed: std.Set<str> = std.Set.new()
+    let gone: std.Set<str> = std.Set.new()
+    for f in picked {
+        for a in changes_above(f.path) {
+            if f.now is .Some(_) { let _ = std.Set.insert(mut needed, a.clone()) }
+            else { let _ = std.Set.insert(mut gone, a.clone()) }
+        }
+    }
+    for f in s.checked.other_own.files {
+        if f.cause is .Contents {
+            let keep = match f.now {
+                .Some(_) => std.Set.contains_str(needed, f.path),
+                .None => std.Set.contains_str(gone, f.path),
+            }
+            if keep { picked.push(f.clone()) }
+        }
+    }
+    let files: Vec<SavedFile> = []
+    for f in picked {
+        let owners = receipt_owners(s.checked.other.receipt.clone(), f.path)
+        let returning: Option<str> = .None
+        for o in owners {
+            if str_vec_contains(progs.put_back.clone(), o.package) { returning = .Some(o.package.clone()); break }
+        }
+        let gu_prog: Option<str> = match given_up_with(s.clone(), f.path) {
+            .Some(pc) => .Some(pc.theirs.name.clone()),
+            .None => if !(f.cause is .Contents) { returning.clone() } else { .None },
+        }
+        files.push(SavedFile {
+            node: file_change_node(f.clone()),
+            is_there: f.now is .Some(_),
+            content: .None,
+            after_programs: returning is .Some(_),
+            program: gu_prog,
+        })
+    }
+    // Sort files by path
+    let i = 1u64
+    while i < files.len() {
+        let cur = files[i].clone()
+        let j = i
+        while j > 0u64 && files[j - 1u64].node.path_str > cur.node.path_str {
+            files[j] = files[j - 1u64].clone()
+            j -= 1u64
+        }
+        files[j] = cur
+        i += 1u64
+    }
+    for k in 0..files.len() {
+        if files[k].is_there && files[k].node.kind == "file" {
+            files[k].content = .Some("$k")
+        }
+    }
+    (progs, files, given_up)
+}
+
+fn copy_answers(take: Vec<(Slot, str)>) -> Result<std.Map<str, Slot>, AbErr> {
+    let taken: std.Map<str, Slot> = std.Map.new()
+    for pair in take {
+        let slot = pair.0
+        let id = pair.1.clone()
+        if std.Map.get_cloned_str(taken, id) is .Some(prev) {
+            if prev != slot {
+                return .Err(err_refuse("'--take' names both roots for $id; pick one"))
+            }
+        }
+        std.Map.insert(mut taken, id, slot)
+    }
+    .Ok(taken)
+}
+
+fn clash_words(s: ClashSide) -> str {
+    match s.version {
+        .Some(v) => v.clone(),
+        .None => (s.description ?? "".clone()).clone(),
+    }
+}
+
+fn copy_require_answers(plan: CopyPlan, taken: std.Map<str, Slot>) -> Result<(), AbErr> {
+    for k in std.Map.keys(taken) {
+        let found = false
+        for c in plan.clashes { if c.id == k { found = true; break } }
+        if !found {
+            return .Err(err_refuse("'$k' is not something both roots changed. 'ab copy --dry-run' lists what is."))
+        }
+    }
+    let open: Vec<Clash> = []
+    for c in plan.clashes {
+        if c.picked is .None { open.push(c.clone()) }
+    }
+    if open.is_empty() { return .Ok(()) }
+    if open[0].id == COPY_ROOT_ID {
+        let side = match plan.into { .A => open[0].a.clone(), .B => open[0].b.clone() }
+        return .Err(err_refuse_clashes(
+            "What root ${plan.into.as_str()} has of its own cannot be told: ${clash_words(side)}. 'ab copy --take ${plan.from.as_str()} root' overwrites it.",
+            plan,
+        ))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Both roots changed these, and only one of each can stay:")
+    for c in open {
+        out.push_str("\n  ${c.id}: root A has ${clash_words(c.a.clone())}, root B has ${clash_words(c.b.clone())}")
+    }
+    out.push_str("\nNothing was changed. Pick a root for each, for example '--take A ${open[0].id}'.")
+    .Err(err_refuse_clashes(out.to_str() catch { _ => "clashes require --take" }, plan))
+}
+
+enum CopyLook {
+    Nothing,
+    Saved(SavedCopy),
+    Unknown(str),
+    Found(Checked),
+}
+
+fn drop_waiting_release(mut checked: Checked) -> bool {
+    let has_rel = false
+    for p in checked.other_own.packages {
+        if p.name == RECEIPT_RELEASE { has_rel = true; break }
+    }
+    if !has_rel { return false }
+    let kept: Vec<PackageChange> = []
+    for p in checked.other_own.packages {
+        let is_rel = if p.name == RECEIPT_RELEASE {
+            true
+        } else if pkg_change_action(p.clone()) is .Updated {
+            match p.to { .Some(tv) => pkg_version_of_release(tv), .None => false }
+        } else if pkg_change_action(p.clone()) is .Removed {
+            let owned_by_rel = false
+            for pair in receipt_files_of(checked.booted.receipt.clone(), p.name) {
+                if !recorded_is_folder(pair.1) {
+                    for o in receipt_owners(checked.other.receipt.clone(), pair.0) {
+                        if o.package == RECEIPT_RELEASE { owned_by_rel = true; break }
+                    }
+                }
+                if owned_by_rel { break }
+            }
+            owned_by_rel
+        } else {
+            false
+        }
+        if !is_rel { kept.push(p.clone()) }
+    }
+    checked.other_own.packages = kept
+    true
+}
+
+fn copy_look(r: Running, fresh: bool) -> Result<(CopyLook, Option<str>), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if fresh { return .Ok((.Nothing, .None)) }
+    let rec = other_rec_read(r.target.state_dir, r.booted.other())?
+    match changes_half_written(rec) {
+        .Some(.Copy) => return .Ok((.Nothing, .None)),
+        .Some(.Merge) => return .Ok((.Saved(copy_load(r)?), .None)),
+        .Some(h) => return .Ok((.Unknown(half_text(h, r.booted.other())), .None)),
+        .None => (),
+    }
+    let other = r.booted.other()
+    let (pt, m) = match changes_other_root(r.clone()) {
+        .Ok(x) => x,
+        .Err(e) => {
+            if e.class is .Some(.Stopped) { return .Err(e) }
+            return .Err(err_refuse("Root ${other.as_str()} could not be read, so it was left as it is (${e.message}). 'ab copy --fresh' overwrites it and keeps nothing of it."))
+        },
+    }
+    let rec_text = match receipt_text(pt) {
+        .Ok(t) => t,
+        .Err(e) => {
+            if m is .Some(mm) { mounted_drop(mm) }
+            if e.class is .Some(.Stopped) { return .Err(e) }
+            return .Err(err_refuse("Root ${other.as_str()} could not be read, so it was left as it is (${e.message}). 'ab copy --fresh' overwrites it and keeps nothing of it."))
+        },
+    }
+    let missing = (rec_text is .None) && (match running_bare_root(r.clone()) {
+        .Ok(br) => match receipt_text(br) { .Ok(.Some(_)) => true, _ => false },
+        .Err(_) => false,
+    })
+    match receipt_read(rec_text) {
+        .Err(e) => { if m is .Some(mm) { mounted_drop(mm) }; return .Ok((.Unknown(e.message), .None)) },
+        .Ok(_) if missing => {
+            if m is .Some(mm) { mounted_drop(mm) }
+            return .Ok((.Unknown("/$RECEIPT_PATH, the list of its programs, is gone"), .None))
+        },
+        .Ok(_) => (),
+    }
+    let checked = match changes_check_at(r, pt, m, false) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if e.class is .Some(.Stopped) { return .Err(e) }
+            return .Err(err_refuse("Root ${other.as_str()} could not be read, so it was left as it is (${e.message}). 'ab copy --fresh' overwrites it and keeps nothing of it."))
+        },
+    }
+    if checked_relation(checked.clone()) is .Unknown {
+        checked_release_mount(checked)
+        return .Ok((.Unknown("ab has no record of the last copy".clone()), .None))
+    }
+    let rel_note: Option<str> = if drop_waiting_release(mut checked) {
+        .Some("The release waiting in root ${other.as_str()} was removed; 'ab update' puts it in again.")
+    } else {
+        .None
+    }
+    .Ok((.Found(checked), rel_note))
+}
+
+fn copy_plan_of(r: Running, lk: CopyLook, taken: std.Map<str, Slot>) -> CopyPlan needs { AbSys, std.mem.Arena } {
+    let from = r.booted
+    let into = r.booted.other()
+    match lk {
+        .Nothing => CopyPlan { schema_version: COPY_SCHEMA_VERSION, into, from, items: [], clashes: [] },
+        .Saved(_) => CopyPlan { schema_version: COPY_SCHEMA_VERSION, into, from, items: [], clashes: [] },
+        .Unknown(why) => {
+            let known = ClashSide { version: .None, description: .Some("the running system".clone()), lines: [] }
+            let unk = ClashSide { version: .None, description: .Some(trim_end_char(why, 46u8)), lines: [] }
+            let (a, b) = match from { .A => (known, unk), .B => (unk, known) }
+            CopyPlan {
+                schema_version: COPY_SCHEMA_VERSION, into, from, items: [],
+                clashes: [Clash { id: COPY_ROOT_ID.clone(), a, b, picked: std.Map.get_cloned_str(taken, COPY_ROOT_ID) }],
+            }
+        },
+        .Found(chk) => sorted_plan(sort_checked(chk), taken),
+    }
+}
+
+pub fn copy_plan_cmd(opts: CopyOptions, cmdline: str) -> Result<CopyPlan, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("copy")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = copy_plan_locked(r, opts)
+    lock_release(lock)
+    res
+}
+
+fn copy_plan_locked(r: Running, opts: CopyOptions) -> Result<CopyPlan, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let taken = copy_answers(opts.take)?
+    let (lk, _) = copy_look(r.clone(), opts.fresh)?
+    let plan = copy_plan_of(r, lk.clone(), taken)
+    if lk is .Found(chk) { checked_release_mount(chk) }
+    .Ok(plan)
+}
+
+// ---- Execution ----
+
+pub struct CopyPrepared {
+    saved: Option<SavedCopy>,
+    checked: Option<Checked>,
+    seen: Option<Inventory>,
+    looked: Option<Inventory>,
+    release: Option<str>,
+}
+
+pub fn copy_prepared_puts_back(p: CopyPrepared) -> bool { p.saved is .Some(_) }
+
+pub fn copy_prepare(r: Running, opts: CopyOptions) -> Result<CopyPrepared, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let taken = copy_answers(opts.take)?
+    let (lk, rel_note) = copy_look(r.clone(), opts.fresh)?
+    match lk {
+        .Saved(s) => {
+            let s_local = s.clone()
+            let res = copy_resume(r, mut s_local, taken)?
+            .Ok(CopyPrepared { saved: .Some(res), checked: .None, seen: .None, looked: .None, release: rel_note })
+        },
+        .Unknown(_) => {
+            copy_require_answers(copy_plan_of(r.clone(), lk, taken.clone()), taken.clone())?
+            if std.Map.get_cloned_str(taken, COPY_ROOT_ID) != .Some(r.booted) {
+                return .Err(err_refuse(
+                    "What root ${r.booted.other().as_str()} has of its own cannot be told, so only root ${r.booted.as_str()}'s side can be taken: '--take ${r.booted.as_str()} root'."
+                ))
+            }
+            .Ok(CopyPrepared { saved: .None, checked: .None, seen: .None, looked: .None, release: rel_note })
+        },
+        .Nothing => .Ok(CopyPrepared { saved: .None, checked: .None, seen: .None, looked: .None, release: rel_note }),
+        .Found(chk) => {
+            let sorted = sort_checked(chk.clone())
+            let plan = sorted_plan(sorted.clone(), taken.clone())
+            if copy_require_answers(plan.clone(), taken.clone()) is .Err(e) {
+                checked_release_mount(chk)
+                return .Err(e)
+            }
+            let seen: Option<Inventory> = Option.Some(chk.other.files.clone())
+            let looked: Option<Inventory> = Option.Some(chk.booted.files.clone())
+            if own_is_empty(chk.other_own.clone()) {
+                checked_release_mount(chk)
+                return .Ok(CopyPrepared { saved: .None, checked: .None, seen, looked, release: rel_note })
+            }
+            let (progs, files, given_up) = sorted_decide(sorted, taken.clone())
+            if !copy_programs_empty(progs.clone()) {
+                if update_resolve("recipe", "ab copy") is .Err(e) {
+                    checked_release_mount(chk)
+                    return .Err(e)
+                }
+            }
+            let pb: Vec<str> = []
+            let gn: Vec<str> = []
+            for item in plan.items {
+                let theirs = std.Map.get_cloned_str(taken, item.id) == .Some(plan.into)
+                if (item.fate is .PutBack) || ((item.fate is .Clash) && theirs) {
+                    pb.push(item.id.clone())
+                } else if (item.fate is .Clash) && !theirs {
+                    gn.push(item.id.clone())
+                }
+            }
+            let saved = SavedCopy {
+                schema_version: COPY_SCHEMA_VERSION,
+                into: plan.into, from: plan.from, taken,
+                put_back: pb, gone: gn, programs: progs, files, given_up,
+                copied: false, cleared: false, programs_done: false,
+            }
+            .Ok(CopyPrepared { saved: .Some(saved), checked: .Some(chk.clone()), seen, looked, release: rel_note })
+        },
+    }
+}
+
+fn copy_store(d: str, s: SavedCopy) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let p = path_join(d, COPY_PLAN_FILE)
+    tr_write_durable(p, jval_to_compact(saved_copy_to_json(s)), .Some(0o600u32))
+}
+
+fn copy_load(r: Running) -> Result<SavedCopy, AbErr> needs { AbSys, std.mem.Arena } {
+    let p = path_join(copy_dir(r.clone()), COPY_PLAN_FILE)
+    match tr_read_optional(p)? {
+        .Some(text) => match jval_parse(text) {
+            .Some(doc) => match saved_copy_from_json(doc) {
+                .Some(s) if s.into == r.booted.other() => return .Ok(s),
+                _ => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    .Err(err_refuse("The last copy did not finish, and its plan '$p' cannot be read. What it saved of root ${r.booted.other().as_str()} is still in that folder: take what you need from it, then run 'ab copy --fresh'."))
+}
+
+fn copy_save_files(d: str, root: str, s: SavedCopy) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    if tr_exists(d)? {
+        if cstr_of(d) is .Some(cs) {
+            let rc = AbSys.rab_remove_dir_all(cs)
+            if rc < 0i32 { return .Err(err_io("removing '$d'", -rc)) }
+        }
+    }
+    let files_dir = path_join(d, COPY_FILES_DIR)
+    match sys_mkdir_all(files_dir) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(err_io("creating '$files_dir'", e)),
+    }
+    if cstr_of(d) is .Some(cd) { let _ = AbSys.rab_chmod(cd, 0o700u32) }
+    if cstr_of(files_dir) is .Some(cf) { let _ = AbSys.rab_chmod(cf, 0o700u32) }
+    let rec_text = receipt_text(root)? ?? "".clone()
+    let need = rec_text.len()
+    for f in s.files {
+        if f.content is .Some(_) { need += f.node.size }
+    }
+    let opened = root_open(d)?
+    let free = fs_free_bytes(opened.clone())
+    if free is .Err(e) { root_close(opened); return .Err(e.clone()) }
+    let free_b = match free {
+        .Ok(b) => b,
+        .Err(e) => { root_close(opened); return .Err(e.clone()) },
+    }
+    if free_b < need + COPY_VAR_ROOM {
+        root_close(opened)
+        return .Err(err_refuse(
+            "/var has ${free_b >> 20u64} MiB free, and saving the changes of root ${s.into.as_str()} needs ${(need + COPY_VAR_ROOM) >> 20u64} MiB. Free some space on /var and run the command again; nothing was changed."
+        ))
+    }
+    let src_root = match root_open(root) {
+        .Ok(sr) => sr,
+        .Err(e) => { root_close(opened); return .Err(e.clone()) },
+    }
+    for f in s.files {
+        let .Some(cname) = f.content else { continue }
+        if stop_check() is .Err(e) { root_close(src_root); root_close(opened); return .Err(e) }
+        let e = match root_entry(src_root.clone(), f.node.path_str, false) {
+            .Ok(ent) => ent,
+            .Err(err) => { root_close(src_root); root_close(opened); return .Err(err) },
+        }
+        let in_fd = match entry_open_ro(e.clone()) {
+            .Ok(fd) => fd,
+            .Err(err) => { entry_close(e); root_close(src_root); root_close(opened); return .Err(err) },
+        }
+        entry_close(e)
+        let dst_p = path_join(files_dir, cname)
+        let .Some(cdst) = cstr_of(dst_p) else {
+            let _ = AbSys.rab_close(in_fd); root_close(src_root); root_close(opened)
+            return .Err(err_generic("invalid saved file path".clone()))
+        }
+        let out_fd = AbSys.rab_open_write_create_new(cdst, 0o600u32)
+        if out_fd < 0i32 {
+            let _ = AbSys.rab_close(in_fd); root_close(src_root); root_close(opened)
+            return .Err(err_io("creating '$dst_p'", -out_fd))
+        }
+        let hasher = std.crypto.Sha256.new()
+        let buf = [0u8; 65536]
+        let io_err: Option<AbErr> = .None
+        loop {
+            let n = AbSys.rab_read_fd(in_fd, mut buf, 65536u64)
+            if n < 0i64 { io_err = .Some(err_io("reading '${f.node.path_str}'", (-n).to_i32())); break }
+            if n == 0i64 { break }
+            hasher.update(buf[0..n.to_u64()])
+            let w = AbSys.rab_write_fd(out_fd, buf[0..n.to_u64()], n.to_u64())
+            if w < 0i64 { io_err = .Some(err_io("writing '$dst_p'", (-w).to_i32())); break }
+        }
+        let _ = AbSys.rab_close(in_fd)
+        let _ = AbSys.rab_close(out_fd)
+        if io_err is .Some(err) { root_close(src_root); root_close(opened); return .Err(err) }
+        let dig = sha256_finish_hex(mut hasher)
+        if f.node.content != .Some(dig) {
+            root_close(src_root); root_close(opened)
+            return .Err(err_refuse("'${changes_shown(f.node.path_str)}' changed while it was saved; stop what writes into root ${s.into.as_str()} and run the command again"))
+        }
+    }
+    root_close(src_root)
+    let w1 = tr_write_durable(path_join(d, COPY_RECEIPT_FILE), rec_text, .Some(0o600u32))
+    if w1 is .Err(e) { root_close(opened); return .Err(e) }
+    let w2 = tr_write_durable(path_join(d, COPY_RECIPE_PLAN_FILE), jval_to_pretty(copy_programs_to_json(s.programs.clone())), .Some(0o600u32))
+    if w2 is .Err(e) { root_close(opened); return .Err(e) }
+    let fl = fs_flush(opened.clone())
+    root_close(opened)
+    fl?
+    copy_store(d, s)
+}
+
+fn copy_resume(r: Running, mut s: SavedCopy, taken: std.Map<str, Slot>) -> Result<SavedCopy, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    for id in std.Map.keys(taken) {
+        let slot = std.Map.get_cloned_str(taken, id) ?? s.from
+        if std.Map.get_cloned_str(s.taken, id) == .Some(slot) { continue }
+        let name = strip_prefix(id, "package:") ?? "".clone()
+        let held = s.programs.put_back.len() + s.programs.remove.len()
+        if slot == s.from && !s.programs_done {
+            let npb: Vec<str> = []
+            for p in s.programs.put_back { if p != name { npb.push(p.clone()) } }
+            let nrm: Vec<str> = []
+            for p in s.programs.remove { if p != name { nrm.push(p.clone()) } }
+            s.programs.put_back = npb
+            s.programs.remove = nrm
+        }
+        if s.programs.put_back.len() + s.programs.remove.len() == held {
+            return .Err(err_refuse("The last copy is not finished, and '--take ${slot.as_str()} $id' does not fit what it saved. Run it without that to finish it first."))
+        }
+        let npb_ids: Vec<str> = []
+        for g in s.put_back { if g != id { npb_ids.push(g.clone()) } }
+        s.put_back = npb_ids
+        s.gone.push(id.clone())
+        let kept_f: Vec<SavedFile> = []
+        let left_f: Vec<SavedFile> = []
+        for f in s.files {
+            if f.program == .Some(name.clone()) { left_f.push(f.clone()) } else { kept_f.push(f.clone()) }
+        }
+        s.files = kept_f
+        for lf in left_f {
+            let p = lf.node.path_str.clone()
+            let cov = false
+            for gu in s.given_up { if given_up_covers(gu.clone(), p) { cov = true; break } }
+            if cov { continue }
+            let fp_kept: Vec<str> = []
+            for given in s.put_back {
+                let drop_g = false
+                if id_names_path(given, p) {
+                    let still = false
+                    for f in s.files {
+                        if (f.is_there || f.node.kind != "dir") && id_names_path(given, f.node.path_str) {
+                            still = true; break
+                        }
+                    }
+                    drop_g = !still
+                }
+                if !drop_g { fp_kept.push(given.clone()) }
+            }
+            s.put_back = fp_kept
+            s.gone.push(file_id(p))
+        }
+        let gu_before = s.given_up.len()
+        let gu_after: Vec<GivenUp> = []
+        for g in s.given_up { if g.program != name { gu_after.push(g.clone()) } }
+        s.given_up = gu_after
+        if s.cleared && s.given_up.len() != gu_before {
+            s.copied = false
+            s.cleared = false
+        }
+        std.Map.insert(mut s.taken, id.clone(), slot)
+    }
+    let d = copy_dir(r)
+    tr_write_durable(path_join(d, COPY_RECIPE_PLAN_FILE), jval_to_pretty(copy_programs_to_json(s.programs.clone())), .Some(0o600u32))?
+    copy_store(d, s.clone())?
+    .Ok(s.clone())
+}
+
+pub struct CopyMerge {
+    folder: str,
+    saved: SavedCopy,
+}
+
+pub fn merge_place_all(m: CopyMerge) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    match copy_place(m.folder, OTHER_MOUNT, m.saved.files.clone(), true, false) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(copy_unfinished_err(m.saved, e)),
+    }
+}
+
+pub fn merge_begin_again(mut m: CopyMerge) -> Result<CopyMerge, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    m.saved.copied = false
+    m.saved.cleared = false
+    m.saved.programs_done = false
+    copy_store(m.folder, m.saved.clone())?
+    .Ok(m.clone())
+}
+
+fn copy_unfinished_err(s: SavedCopy, e: AbErr) -> AbErr {
+    match e.class {
+        .Some(.PartialUpdate) => e,
+        .Some(.Stopped) => e,
+        _ => err_classified(.PartialUpdate, "Root ${s.into.as_str()} does not have everything yet and cannot be started. Its changes are saved, and root ${s.from.as_str()} is as it was. Run the command again to finish: ${e.message}"),
+    }
+}
+
+fn copy_not_put_back_err(s: SavedCopy, e: AbErr) -> AbErr {
+    if e.class is .Some(.Stopped) { return e.clone() }
+    err_classified(.PartialUpdate, "Not every program of root ${s.into.as_str()} could be put back:\n${e.message}\nRoot ${s.into.as_str()} cannot be started yet; its changes are saved. Run the command again to finish, or leave a program out with '--take ${s.from.as_str()} package:NAME'.")
+}
+
+fn copy_replay(lock: Lock, folder: str, events: bool) -> Result<(), AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let program = update_resolve("recipe", "ab copy")?
+    let sslot = match spawn_stream(program, [
+        "replay",
+        "--receipt", path_join(folder, COPY_RECEIPT_FILE),
+        "--plan", path_join(folder, COPY_RECIPE_PLAN_FILE),
+        "--machine-events",
+    ], lock_passed_fd(lock), false, true) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_io("cannot run recipe replay", e)),
+    }
+    let said: Vec<str> = []
+    loop {
+        match stream_read_line(sslot) {
+            .Ok(.Some(line)) => {
+                if !line.is_empty() && line.byte(0u64) == 123u8 { continue }
+                if events { stop_line(line) } else { stop_emit(line) }
+                said.push(line)
+            },
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+    }
+    let rc = AbSys.rab_stream_wait(sslot)
+    if rc == 0i32 { return .Ok(()) }
+    stop_check()?
+    let why_lines: Vec<str> = []
+    for l in said {
+        if str_contains(l, " was not carried over: ") { why_lines.push(l.clone()) }
+    }
+    if why_lines.is_empty() {
+        let start = sat_sub_u64(said.len(), 12u64)
+        for i in start..said.len() { why_lines.push(said[i].clone()) }
+    }
+    .Err(err_generic("${str_vec_join(why_lines, "\n").trim()} (recipe replay: exit status: $rc)"))
+}
+
+fn copy_clear(point: str, given_up: Vec<GivenUp>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    if given_up.is_empty() { return .Ok(()) }
+    let root = root_open(point)?
+    let text = match receipt_text(point) { .Ok(t) => t ?? "".clone(), .Err(e) => { root_close(root); return .Err(e) } }
+    let rec = match receipt_read(.Some(text.clone())) { .Ok(r) => r, .Err(e) => { root_close(root); return .Err(e) } }
+    let disowned: std.Map<str, std.Set<str>> = std.Map.new()
+    for g in given_up {
+        if g.folder is .Some(folder_n) {
+            let e = match root_entry(root.clone(), g.path, false) { .Ok(ent) => ent, .Err(err) => { root_close(root); return .Err(err) } }
+            let rep = sync_report_default()
+            let mr = sync_metadata(folder_n, e.clone(), mut rep)
+            entry_close(e)
+            if mr is .Err(err) { root_close(root); return .Err(err) }
+            continue
+        }
+        let shared = false
+        for o in receipt_owners(rec.clone(), g.path) {
+            if o.package != g.program { shared = true; break }
+        }
+        if !shared {
+            if root_file_type(root.clone(), g.path) is .Ok(.Some(_)) {
+                if root_entry(root.clone(), g.path, false) is .Ok(e) {
+                    let rr = entry_remove(e.clone())
+                    entry_close(e)
+                    if rr is .Err(err) { root_close(root); return .Err(err_context(err, "removing '/${g.path}'")) }
+                }
+            }
+        }
+        let pset = std.Map.get_cloned_str(disowned, g.program) ?? std.Set.new()
+        let _ = std.Set.insert(mut pset, g.path.clone())
+        std.Map.insert(mut disowned, g.program.clone(), pset)
+    }
+    let new_text = match receipt_without(text, disowned) { .Ok(t) => t, .Err(e) => { root_close(root); return .Err(e) } }
+    let wr = tr_write_durable(path_join(point, RECEIPT_PATH), new_text, .Some(0o644u32))
+    if wr is .Err(e) { root_close(root); return .Err(e) }
+    let fl = fs_flush(root.clone())
+    root_close(root)
+    fl
+}
+
+fn copy_place(folder: str, point: str, files: Vec<SavedFile>, all: bool, only_pre_etc: bool) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let root = root_open(point)?
+    let selected: Vec<SavedFile> = []
+    for f in files {
+        let want = all || (only_pre_etc && !f.after_programs && f.node.path_str.starts_with("etc/"))
+        if want { selected.push(f.clone()) }
+    }
+    let ri = selected.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let f = selected[ri].clone()
+        if f.is_there { continue }
+        let kind_opt = root_file_type(root.clone(), f.node.path_str)
+        let .Ok(.Some(kind)) = kind_opt else { continue }
+        let e = match root_entry(root.clone(), f.node.path_str, false) {
+            .Ok(ent) => ent,
+            .Err(err) => { root_close(root); return .Err(err) },
+        }
+        if kind != S_IFDIR {
+            let rr = entry_remove_file(e.clone())
+            entry_close(e)
+            if rr is .Err(err) { root_close(root); return .Err(err) }
+        } else {
+            if cstr_of(entry_path(e.clone())) is .Some(cs) {
+                let rc = AbSys.rab_remove_dir(cs)
+                entry_close(e)
+                if rc < 0i32 && -rc != ENOTEMPTY {
+                    root_close(root); return .Err(err_io("rmdir '${f.node.path_str}'", -rc))
+                }
+            } else {
+                entry_close(e)
+            }
+        }
+    }
+    let rep = sync_report_default()
+    for f in selected {
+        if !f.is_there { continue }
+        let aboves = changes_above(f.node.path_str)
+        let ai = aboves.len()
+        while ai > 0u64 {
+            ai -= 1u64
+            let ap = aboves[ai].clone()
+            if ap.is_empty() { continue }
+            if root_file_type(root.clone(), ap) is .Ok(.Some(ak)) {
+                if ak != S_IFDIR {
+                    if root_entry(root.clone(), ap, false) is .Ok(ae) {
+                        let _ = entry_remove_file(ae.clone())
+                        entry_close(ae)
+                    }
+                }
+            }
+        }
+        let e = match root_entry(root.clone(), f.node.path_str, true) {
+            .Ok(ent) => ent,
+            .Err(err) => { root_close(root); return .Err(err_context(err, "putting '${changes_shown(f.node.path_str)}' back")) },
+        }
+        let is_folder = match entry_file_type(e.clone()) { .Ok(.Some(k)) => k == S_IFDIR, _ => false }
+        let pr: Result<(), AbErr> = if f.node.kind == "dir" {
+            if is_folder { .Ok(()) } else {
+                let _ = entry_remove(e.clone())
+                match cstr_of(entry_path(e.clone())) {
+                    .Some(cs) => {
+                        let rc = AbSys.rab_mkdir_mode(cs, 0o755u32)
+                        if rc < 0i32 { .Err(err_io("mkdir '${f.node.path_str}'", -rc)) } else { .Ok(()) }
+                    },
+                    .None => .Err(err_generic("invalid dir path".clone())),
+                }
+            }
+        } else if f.node.kind == "link" {
+            let _ = entry_remove(e.clone())
+            match f.node.link {
+                .Some(tgt) => entry_symlink(e.clone(), utf8_lossy(tgt.view_of())),
+                .None => .Err(err_generic("a saved link has no target".clone())),
+            }
+        } else {
+            match f.content {
+                .Some(cname) => {
+                    let src_p = path_join(path_join(folder, COPY_FILES_DIR), cname)
+                    match cstr_of(src_p) {
+                        .Some(cs_src) => {
+                            let in_fd = AbSys.rab_open_ro(cs_src)
+                            if in_fd < 0i32 { .Err(err_io("opening saved file '$src_p'", -in_fd)) }
+                            else {
+                                let _ = entry_remove(e.clone())
+                                match cstr_of(entry_path(e.clone())) {
+                                    .Some(cs_dst) => {
+                                        let out_fd = AbSys.rab_open_write_create_new(cs_dst, 0o600u32)
+                                        if out_fd < 0i32 {
+                                            let _ = AbSys.rab_close(in_fd)
+                                            .Err(err_io("creating '${f.node.path_str}'", -out_fd))
+                                        } else {
+                                            let cp = AbSys.rab_copy_file_fd(in_fd, out_fd)
+                                            let _ = AbSys.rab_close(in_fd)
+                                            let _ = AbSys.rab_close(out_fd)
+                                            if cp < 0i32 { .Err(err_io("restoring '${f.node.path_str}'", -cp)) } else { .Ok(()) }
+                                        }
+                                    },
+                                    .None => { let _ = AbSys.rab_close(in_fd); .Err(err_generic("invalid dst".clone())) },
+                                }
+                            }
+                        },
+                        .None => .Err(err_generic("invalid src".clone())),
+                    }
+                },
+                .None => .Err(err_generic("a saved file has no content".clone())),
+            }
+        }
+        if pr is .Err(err) { entry_close(e); root_close(root); return .Err(err_context(err, "putting '${changes_shown(f.node.path_str)}' back")) }
+        let mr = sync_metadata(f.node, e.clone(), mut rep)
+        entry_close(e)
+        if mr is .Err(err) { root_close(root); return .Err(err_context(err, "putting '${changes_shown(f.node.path_str)}' back")) }
+    }
+    let fl = fs_flush(root.clone())
+    root_close(root)
+    fl
+}
+
+pub fn copy_fill(
+    r: Running,
+    lock: Lock,
+    prep: CopyPrepared,
+    quiet: bool,
+    events: bool,
+) -> Result<(Copied, bool, Option<CopyMerge>), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let rel_note = prep.release.clone()
+    let seen = prep.seen.clone()
+    let looked = prep.looked.clone()
+    let .Some(saved) = prep.saved else {
+        let (copied, changed) = copy_locked(r, false, quiet, events, false, seen, looked)?
+        if rel_note is .Some(rn) { copied.notes.push(rn) }
+        return .Ok((copied, changed, .None))
+    }
+    if prep.checked is .Some(chk) {
+        if events { stop_step("save", "running") }
+        let sr = copy_save_step(copy_dir(r.clone()), chk.other.root, saved.clone())
+        checked_release_mount(chk)
+        if sr is .Err(e) {
+            let _ = copy_forget(r)
+            return .Err(e)
+        }
+        if events { stop_step("save", "done") }
+    }
+    let folder = copy_dir(r.clone())
+    let pb_res = copy_put_back_step(r.clone(), lock, folder, mut saved.clone(), quiet, events, seen, looked)
+    let copied = match pb_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            let rec: Option<OtherRec> = match other_rec_read(r.target.state_dir, r.booted.other()) { .Ok(x) => x, .Err(_) => Option.None }
+            if changes_half_written(rec) is .Some(.Merge) {
+                return .Err(copy_unfinished_err(saved, e))
+            }
+            return .Err(e)
+        },
+    }
+    copied.put_back = saved.put_back.clone()
+    copied.given_up = saved.gone.clone()
+    if rel_note is .Some(rn) { copied.notes.push(rn) }
+    .Ok((copied, true, .Some(CopyMerge { folder, saved: saved.clone() })))
+}
+
+pub fn copy_cmd(opts: CopyOptions, quiet: bool, events: bool, cmdline: str) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("copy")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = copy_locked_cmd(r, lock.clone(), opts, quiet, events)
+    lock_release(lock)
+    res
+}
+
+fn copy_locked_cmd(r: Running, lock: Lock, opts: CopyOptions, quiet: bool, events: bool) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if events {
+        stop_plan([
+            ("check", "Look at both roots"),
+            ("copy", "Copy the booted root"),
+            ("boot", "Make the copy ready to start"),
+        ])
+    }
+    if events { stop_step("check", "running") }
+    let prep = copy_prepare(r.clone(), opts.clone())?
+    if events && copy_prepared_puts_back(prep.clone()) {
+        stop_plan([
+            ("check", "Look at both roots"),
+            ("save", "Save the changes of the other root"),
+            ("copy", "Copy the booted root"),
+            ("files", "Put changed files back"),
+            ("programs", "Put programs back"),
+            ("boot", "Make it ready to start"),
+        ])
+    }
+    if events { stop_step("check", "done") }
+    let (copied, changed, merge) = copy_fill(r.clone(), lock, prep, quiet, events)?
+    if events { stop_step("boot", "running") }
+    let from = r.booted
+    let into = r.booted.other()
+    if merge is .Some(m) { merge_place_all(m)? }
+    let boot_res = copy_write_boot(r.esp.clone(), from, into, inst_uuid(r.record.clone(), into))
+    if boot_res is .Err(e) {
+        return .Err(err_classified(.PartialUpdate, "root ${into.as_str()} holds the copy, but its boot entries could not be written; run 'ab copy' again: ${e.message}"))
+    }
+    if other_rec_record_written(r.clone(), .Copy, .None) is .Err(e) {
+        return .Err(err_classified(.PartialUpdate, "root ${into.as_str()} holds the copy and its boot entries, but recording it failed: ${e.message}"))
+    }
+    if merge is .Some(_) {
+        copy_forget(r.clone())?
+        if changes_check(r, false) is .Ok(chk) { checked_release_mount(chk) }
+    } else if !changed {
+        let mark = mark_take(OTHER_MOUNT)
+        changes_keep_same(r, mark)?
+    }
+    if events { stop_step("boot", "done"); stop_done() }
+    .Ok(copied)
+}
+
+fn copy_save_step(folder: str, other_root: str, saved: SavedCopy) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    stop_check()?
+    copy_save_files(folder, other_root, saved)?
+    stop_check()
+}
+
+fn copy_put_back_step(
+    r: Running,
+    lock: Lock,
+    folder: str,
+    mut saved: SavedCopy,
+    quiet: bool,
+    events: bool,
+    seen: Option<Inventory>,
+    looked: Option<Inventory>,
+) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let copied = copied_new(saved.from)
+    if !saved.copied {
+        let (c, _) = copy_locked(r.clone(), false, quiet, events, true, seen, looked)?
+        copied = c
+        saved.copied = true
+        copy_store(folder, saved.clone())?
+    } else if running_other_mount(r.clone())? is .None {
+        let dev = other_device(inst_uuid(r.record.clone(), saved.into))?
+        let fsdev = luks_open_other(dev, "root ${saved.into.as_str()}")?
+        other_unlock(fsdev)?
+        other_mount(fsdev, OTHER_MOUNT)?
+    }
+    stop_check()?
+    if !saved.programs_done {
+        if events { stop_step("files", "running") }
+        if !saved.cleared {
+            copy_clear(OTHER_MOUNT, saved.given_up.clone())?
+            saved.cleared = true
+            copy_store(folder, saved.clone())?
+        }
+        copy_place(folder, OTHER_MOUNT, saved.files.clone(), false, true)?
+        if events { stop_step("files", "done"); stop_step("programs", "running") }
+        if !copy_programs_empty(saved.programs.clone()) {
+            stop_check()?
+            match copy_replay(lock, folder, events) {
+                .Ok(()) => (),
+                .Err(e) => return .Err(copy_not_put_back_err(saved.clone(), e)),
+            }
+        }
+        saved.programs_done = true
+        copy_store(folder, saved.clone())?
+        if events { stop_step("programs", "done") }
+    }
+    .Ok(copied)
+}
+
+fn copy_write_boot(esp: Esp, from: Slot, into: Slot, into_uuid: str) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    esp_copy_slot(esp.clone(), from, into, into_uuid)?
+    esp_require_bootable(esp.clone(), into)?
+    let _ = esp_reconcile_trial(esp)?
+    .Ok(())
+}

@@ -1,0 +1,153 @@
+/// ab init: set up boot layout of a freshly installed A/B or mutable system.
+/// Ported from tools/recab/src/init.rs.
+namespace ab
+
+pub fn init_cmd(req: InitRequest, cmdline: str) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("init")?
+    let t = target_installed(req.root)?
+    let lock = target_lock(t.clone(), cmdline)?
+    fs_private_mounts()?
+    let res = init_run(t, req)
+    lock_release(lock)
+    res
+}
+
+pub fn init_run(t: Target, req: InitRequest) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    match req.layout {
+        .Ab { slot_a, slot_b, slot_b_erase } => inst_run(t, req, slot_a, slot_b, slot_b_erase),
+        .Mutable { root_device } => {
+            let uuid = target_partuuid(root_device)?
+            init_check_mounts(t.clone(), req.layout.clone(), uuid)?
+            if luks_is_luks(root_device)? && !req.allow_initramfs_without_unlock {
+                let .Some(initrd) = req.initrd else {
+                    return .Err(err_refuse("the root partition is encrypted, but no initramfs was given (--initrd); the system would not boot".clone()))
+                }
+                if init_check_luks_unlock_initramfs(initrd) is .Err(why) {
+                    return .Err(err_refuse(
+                        "The root partition is encrypted, but '$initrd' has no unlock step ($why); the system would not boot. Build the initramfs with a recinit that carries '$LUKS_INIT_MARKER'. Override: --allow-initramfs-without-unlock (for a person who will replace the initramfs before the first boot)"
+                    ))
+                }
+            }
+            let esp = esp_new(t.clone())?
+            let (part, _) = esp_partition(esp.clone(), req.esp_type_any)?
+            let loader = init_loader_precheck(t.clone(), req.clone(), part.clone())?
+            let lfiles = init_loader_files(t.clone(), req.clone(), loader.clone())?
+            esp_require_init_room(esp.clone(), [.None], req.kernel, req.initrd, lfiles)?
+            esp_write_slot(esp.clone(), .None, uuid, req.kernel, req.initrd, req.options, false)?
+            let id = "${target_entry_prefix(t)?}.conf"
+            esp_write_loader_default(esp, id.clone())?
+            init_install_loader(t, req, loader, part)?
+            init_point_firmware(id)
+        },
+    }
+}
+
+pub fn init_loader_precheck(t: Target, req: InitRequest, part: EspPartition) -> Result<BootLayout, AbErr> needs { AbSys, std.mem.Arena } {
+    let layout = boot_layout_new(t.esp, t.root)?
+    let host = efi_system()
+    let cannot_write: Option<str> = match efi_can_write(host) {
+        .Ok(()) => Option.None,
+        .Err(why) => Option.Some(why),
+    }
+    let fix = if cannot_write is .Some(_) { "Fix efivarfs, or pass" } else { "Pass" }
+    let reason: Option<str> = match cannot_write {
+        .Some(w) => .Some(w),
+        .None => fw_cannot_name(part),
+    }
+    if reason is .Some(why) {
+        let fb = boot_layout_fallback_rel(layout.clone())
+        if !req.take_fallback && (boot_layout_owner(layout.clone(), fb)? is .Foreign) {
+            return .Err(err_refuse(
+                "the firmware entry cannot be written ($why) and $fb belongs to another system, so nothing would start ${layout.name}. $fix $TAKE_FALLBACK_FLAG to move the other file to $fb.${layout.id}-saved and put ${layout.name}'s loader there"
+            ))
+        }
+    }
+    .Ok(layout)
+}
+
+pub fn init_loader_files(t: Target, req: InitRequest, layout: BootLayout) -> Result<Vec<(str, str)>, AbErr> needs { AbSys, std.mem.Arena } {
+    let src = boot_layout_source(layout.clone(), t.root)
+    let fb = boot_layout_fallback_rel(layout.clone())
+    let files: Vec<(str, str)> = [(src.clone(), boot_layout_loader_rel(layout.clone()))]
+    if req.take_fallback || !(boot_layout_owner(layout, fb.clone())? is .Foreign) {
+        files.push((src, fb))
+    }
+    .Ok(files)
+}
+
+pub fn init_install_loader(t: Target, req: InitRequest, layout: BootLayout, part: EspPartition) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let host = efi_system()
+    let notes = boot_layout_install(layout.clone(), t.root, host.clone(), part.clone(), req.take_fallback)?
+    for n in notes { eprintln_err("ab: $n") }
+    let first = match inst_read(target_running()?)? {
+        .Some(_) => false,
+        .None => true,
+    }
+    match boot_layout_firmware(layout.clone(), host, part, first) {
+        .Ok(.Ok) if !first => eprintln_err(
+            "ab: note: the firmware entry '${layout.name}' was added last in this machine's boot order, because this machine runs its own A/B installation; choose it in the firmware's boot menu ($FIRMWARE_MENU_KEYS) or move it first in the firmware settings"
+        ),
+        .Ok(.Ok) => (),
+        .Ok(.CannotWrite(why)) => {
+            eprintln_err("ab: warning: ${boot_menu_text(layout.name, boot_layout_fallback_rel(layout), why)}")
+        },
+        .Err(e) if e.is_unavailable => {
+            eprintln_err("ab: warning: ${boot_menu_text(layout.name, boot_layout_fallback_rel(layout), e.message)}")
+        },
+        .Err(e) => return .Err(err_context(e, "writing the firmware boot entry")),
+    }
+    .Ok(())
+}
+
+pub fn init_point_firmware(default_entry: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let running = target_running()?
+    let host = esp_new(running.clone())?
+    if inst_read(running)? is .Some(_) {
+        eprintln_err("ab: note: this machine runs its own A/B installation, so its firmware variables were left as they are; the installed system boots '$default_entry' from its own loader.conf")
+    } else if esp_firmware_unwritable(host.clone()) is .None {
+        match esp_point_firmware_at(host, default_entry.clone()) {
+            .Ok(()) => (),
+            .Err(e) if e.is_unavailable => {
+                eprintln_err("ab: warning: the firmware refused the write (${e.message}), so systemd-boot's LoaderEntryDefault and LoaderEntryOneShot left by an earlier install could not be reset to '$default_entry'")
+            },
+            .Err(e) => return .Err(err_context(e, "pointing systemd-boot's firmware variables at '$default_entry'")),
+        }
+    } else {
+        eprintln_err("ab: warning: EFI variables are not available here (no efivarfs), so systemd-boot's LoaderEntryDefault and LoaderEntryOneShot left by an earlier install could not be reset to '$default_entry'")
+    }
+    .Ok(())
+}
+
+pub fn init_check_mounts(t: Target, layout: InitLayout, installed_pu: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let table = target_mount_table(t.clone())?
+    let root_m: Option<Mount> = .None
+    let i = table.len()
+    while i > 0u64 {
+        i -= 1u64
+        if table[i].mount_point == t.root {
+            root_m = .Some(table[i].clone())
+            break
+        }
+    }
+    let .Some(rm) = root_m else {
+        return .Err(err_refuse("'${t.root}' is not a mount point; mount the installed root there"))
+    }
+    if target_partuuid(rm.source)? != installed_pu {
+        let which = match layout { .Ab { .. } => "--slot-a", .Mutable { .. } => "--root-device" }
+        return .Err(err_refuse("$which is not the partition mounted at '${t.root}' (${rm.source})"))
+    }
+    let needed: Vec<str> = [t.esp.clone()]
+    if layout is .Ab { .. } {
+        needed.push(path_join(t.root, trim_start_char(STATE_MOUNT, 47u8)))
+    }
+    for pt in needed {
+        let found = false
+        for m in table {
+            if m.mount_point == pt { found = true; break }
+        }
+        if !found {
+            return .Err(err_refuse("'$pt' is not a mount point; mount the installed system's partition there"))
+        }
+    }
+    .Ok(())
+}

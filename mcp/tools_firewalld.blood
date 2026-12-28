@@ -1,0 +1,217 @@
+// Ported from tools/recmcp/src/tools/firewalld.rs
+// The tool `firewall`, on a system without recfirewall.
+
+namespace mcp;
+
+pub fn fwd_network(caller: Caller, standing: Standing) -> Result<JVal, Stop> needs { McpSys, std.sys.Fs } {
+    let own = tools_read(caller, "network.read", jval_empty_obj())?
+    let fw = jval_get(own, "firewall") ?? jval_null()
+    if jval_get_bool(fw, "available") == .Some(false) && level_ge(standing.level, .Change) {
+        match helper_read(caller.app, "network.read") {
+            .Ok(v) => return .Ok(v),
+            .Err(_) => return .Ok(own),
+        }
+    }
+    .Ok(own)
+}
+
+pub fn fwd_told(network: JVal, standing: Standing, exe_path: str, mut lines: Vec<str>) needs { McpSys } {
+    let firewall = jval_get(network, "firewall") ?? jval_null()
+    if jval_get_bool(firewall, "available") == .Some(true) {
+        let open_parts: Vec<str> = []
+        for entry in jval_as_arr(jval_get(firewall, "open") ?? jval_null()) ?? [] {
+            let nm = tools_word(tools_text_of(entry, "name"), 40u64)
+            let ps = str_join(tools_texts_of(entry, "ports"), " ")
+            open_parts.push("$nm ($ps)")
+        }
+        let open_s = if open_parts.len() == 0u64 { "nothing" } else { str_join(open_parts, ", ") }
+        lines.push("Firewall, zone ${tools_word(tools_text_of(firewall, "zone"), 40u64)}: lets in $open_s.")
+    } else {
+        let why = tools_text_of(firewall, "why")
+        if why == FIREWALLD_UNREAD {
+            let rest = if level_ge(standing.level, .Change) {
+                "Root's helper could not read them either."
+            } else {
+                grant_naming_this(exe_path, "With the level `change` (`sudo mcp allow change`) root's helper reads them for this account.")
+            }
+            lines.push("Firewall: $why $rest")
+        } else {
+            lines.push("Firewall: ${tools_sentence(why, 200u64)}")
+        }
+    }
+}
+
+fn fwd_parse_port_u16(s: str) -> Option<u16> {
+    let n = std.num.parse_u64(s) catch { _ => return .None }
+    if n <= 65535u64 { .Some(n.to_u16()) } else { .None }
+}
+
+fn fwd_holds(entry: str, port: u16, protocol: str) -> bool {
+    let .Some((numbers, said)) = split_once(entry, 47u8) else { return false }
+    if said != protocol { return false }
+    let (from_s, to_s) = match split_once(numbers.clone(), 45u8) {
+        .Some((a, b)) => (a, b),
+        .None => (numbers.clone(), numbers.clone()),
+    }
+    match (fwd_parse_port_u16(from_s), fwd_parse_port_u16(to_s)) {
+        (.Some(f), .Some(t)) => f <= port && port <= t,
+        _ => false,
+    }
+}
+
+fn fwd_change_obj(open: bool, zone: str, key: str, name: str) -> JVal {
+    jval_obj([
+        ("open", jval_bool(open)),
+        ("zone", jval_str(zone)),
+        (key.clone(), jval_str(name)),
+    ])
+}
+
+fn fwd_half_done(stop: Stop) -> Stop {
+    match stop {
+        .Failed(f) => {
+            if f.command is .Some(cmd) {
+                if cmd.contains("--permanent") {
+                    return .Failed(Failure {
+                        kind: f.kind.clone(),
+                        text: "${f.text}\nThe change holds now, and not after a restart of the firewall or the computer: only writing it down went wrong.",
+                        command: .Some(cmd.clone()),
+                        code: f.code.clone(),
+                    })
+                }
+            }
+            .Failed(f.clone())
+        },
+        other => other.clone(),
+    }
+}
+
+pub fn tool_firewall(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "firewall", ["action", "port", "service", "zone"])?
+    let open = match args_need(a, "action")? {
+        "open" => true,
+        "close" => false,
+        _ => return .Err(tools_bad("`action` is `open` or `close`.")),
+    }
+    let (kind, name) = match (args_text(a, "port")?, args_text(a, "service")?) {
+        (.Some(p), .None) => ("port", p),
+        (.None, .Some(s)) => ("service", s),
+        _ => return .Err(tools_bad("Name a `port`, as `8443/tcp`, or a `service` of the firewall, as `https`: one of the two.")),
+    }
+    let named = args_text(a, "zone")?
+    let (op, key) = if kind == "port" { ("network.port", "port") } else { ("network.service", "name") }
+    let _ = change_may(caller, op, fwd_change_obj(open, named ?? "public", key, name))?
+
+    let net = fwd_network(caller, grant_standing(caller.app.exe_path))?
+    let firewall = jval_get(net, "firewall") ?? jval_null()
+    let zone = match named {
+        .Some(z) => z,
+        .None => match jval_get_str(firewall, "zone") {
+            .Some(z) => z,
+            .None => return .Err(tools_refused(
+                "Nothing was changed: the firewall did not say which zone the network is in: ${tools_sentence(tools_text_of(firewall, "why"), 300u64)} Name the `zone` to go on without that."
+            )),
+        },
+    }
+    let plan = change_may(caller, op, fwd_change_obj(open, zone, key, name))?
+    let now_opt: Option<Vec<JVal>> = .None
+    for z in jval_as_arr(jval_get(firewall, "zones") ?? jval_null()) ?? [] {
+        if jval_get_str(z, "zone") == .Some(zone.clone()) {
+            now_opt = jval_as_arr(jval_get(z, "open") ?? jval_null())
+            break
+        }
+    }
+    let entry_opt: Option<JVal> = .None
+    if now_opt is .Some(now) {
+        for e in now {
+            if jval_get_str(e, "kind") == .Some(kind.clone()) && jval_get_str(e, "name") == .Some(name.clone()) {
+                entry_opt = .Some(jval_clone(e))
+                break
+            }
+        }
+    }
+    let port_pair: Option<(u16, str)> = match split_once(name, 47u8) {
+        .Some((p_s, proto)) => match fwd_parse_port_u16(p_s) {
+            .Some(p) => .Some((p, proto)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if !open && now_opt.is_some() && entry_opt.is_none() {
+        if port_pair is .Some((p, proto)) {
+            if now_opt is .Some(now) {
+                for e in now {
+                    for ep in tools_texts_of(e, "ports") {
+                        if fwd_holds(ep, p, proto) {
+                            let what_k = if jval_get_str(e, "kind") == .Some("service") { "the service" } else { "the ports" }
+                            return .Err(tools_refused(
+                                "Nothing was changed: zone $zone lets $name in through $what_k `${tools_word(tools_text_of(e, "name"), 60u64)}`, so closing the port alone would close nothing. Close that instead."
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        return change_nothing("Zone $zone does not let the $kind `$name` in.")
+    }
+    let verb_t = if open { "Open a" } else { "Close a" }
+    let told = "$verb_t $kind of the firewall of ${mcp_system_name()}:\n$name, in zone $zone\n"
+    let ports: Vec<str> = match entry_opt {
+        .Some(e) => tools_texts_of(e, "ports"),
+        .None => [],
+    }
+    if !open && kind == "service" && ports.len() > 0u64 {
+        let pwords: Vec<str> = []
+        for p in ports {
+            pwords.push(tools_plain_word(p, 30u64))
+        }
+        told = "${told}It is open now, with ${str_join(pwords, ", ")}.\n"
+    }
+    if now_opt.is_none() {
+        told = "${told}What this zone lets in now could not be read.\n"
+    }
+    told = "$told${if open {
+        "Whoever reaches this computer over a network in that zone can then reach what listens there. It holds at once and after a restart."
+    } else {
+        "Nobody can reach it over a network in that zone any more. It holds at once and after a restart."
+    }}"
+    let touches_ssh = (name == "ssh")
+    if !touches_ssh {
+        match port_pair {
+            .Some((p, proto)) => {
+                if proto == "tcp" && p == 22u16 { touches_ssh = true }
+                if app_connection(caller.app) is .Some(mp) {
+                    if proto == "tcp" && p == mp { touches_ssh = true }
+                }
+            },
+            .None => {
+                for ep in ports {
+                    if fwd_holds(ep, 22u16, "tcp") { touches_ssh = true }
+                    if app_connection(caller.app) is .Some(mp) {
+                        if fwd_holds(ep, mp, "tcp") { touches_ssh = true }
+                    }
+                }
+            },
+        }
+    }
+    if touches_ssh && open {
+        told = "$told\nThis is the way in over SSH."
+    } else if touches_ssh {
+        told = "$told\nThis is the way in over SSH: nobody can sign in over the network after it."
+        if app_connection(caller.app).is_some() {
+            told = "$told The agent that asks this is itself connected that way, and can lose its connection."
+        }
+    }
+    let yes = if open { "Open it" } else { "Close it" }
+    let no = if open { "Do not open it" } else { "Do not close it" }
+    let (_, confirmed) = match change_ask_and_do(mut caller, "firewall", mut plan, told, yes, no) {
+        .Ok(r) => r,
+        .Err(s) => return .Err(fwd_half_done(s)),
+    }
+    let state_w = if open { "open" } else { "closed" }
+    change_done(
+        ["The $kind `$name` is $state_w in zone $zone, now and after a restart."],
+        confirmed,
+        if open { "open" } else { "close" },
+    )
+}

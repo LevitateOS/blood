@@ -1,0 +1,177 @@
+/// Locked-boot fstab, slot marker, and /var state partition checks.
+/// Ported from tools/recab/src/immutable.rs.
+namespace ab
+
+pub fn is_slot_file(path: str) -> bool {
+    path == "etc/fstab" || path == IMMUTABLE_CONFIG
+}
+
+pub fn slot_marker(slot: Slot, state: str, other: str) -> str {
+    "${slot.as_str()} $state PARTUUID=$other\n"
+}
+
+pub fn immutable_state_partition(t: Target) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    let mounts = target_mount_table(t.clone())?
+    let point = path_join(t.root, "var")
+    let state: Option<Mount> = .None
+    let i = mounts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if mounts[i].mount_point == point {
+            state = .Some(mounts[i].clone())
+            break
+        }
+    }
+    let .Some(st_m) = state else {
+        return .Err(err_refuse("A/B needs its shared /var partition mounted at '$point'"))
+    }
+    let pt_st = match sys_stat(point) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_io("stat '$point'", e)),
+    }
+    let mdev = AbSys.rab_makedev(st_m.dev_major, st_m.dev_minor)
+    if st_m.fstype != "ext4" || st_m.root != "/" || pt_st.dev != mdev {
+        return .Err(err_refuse("A/B needs an ext4 partition at /var".clone()))
+    }
+    let state_id = target_partuuid(st_m.source)?
+    let j = mounts.len()
+    while j > 0u64 {
+        j -= 1u64
+        if mounts[j].mount_point == t.root {
+            if target_partuuid(mounts[j].source)? == state_id {
+                return .Err(err_refuse("A/B needs different root and /var partitions".clone()))
+            }
+            break
+        }
+    }
+    .Ok(state_id)
+}
+
+pub fn render_fstab(fstab: str, var_spec: str) -> Result<str, AbErr> {
+    let roots = 0u64
+    let lines: Vec<str> = []
+    for line in fstab.lines() {
+        let fields = split_ws(line)
+        let trimmed = line.trim()
+        if (!trimmed.is_empty() && trimmed.byte(0u64) == 35u8) || fields.is_empty() {
+            lines.push(line.clone())
+            continue
+        }
+        if fields.len() < 4u64 {
+            return .Err(err_refuse("malformed fstab entry".clone()))
+        }
+        let mp = fields[1].clone()
+        if mp == "/" {
+            roots += 1u64
+            let opts: Vec<str> = []
+            for o in split_by(fields[3], 44u8) {
+                if o != "rw" && o != "ro" && o != "defaults" { opts.push(o.clone()) }
+            }
+            opts.push("ro".clone())
+            fields[3] = str_vec_join(opts, ",")
+            while fields.len() < 6u64 { fields.push("0".clone()) }
+            fields[5] = "0".clone()
+            lines.push(str_vec_join(fields, "\t"))
+        } else if mp == "/var" || mp == "/root" || mp == "/tmp" {
+            continue
+        } else if path_starts_with(mp, "/etc") || path_starts_with(mp, "/usr") || path_starts_with(mp, "/opt") {
+            return .Err(err_refuse("A/B cannot mount over system path $mp"))
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    if roots != 1u64 {
+        return .Err(err_refuse("fstab must have exactly one root entry".clone()))
+    }
+    lines.push("$var_spec\t/var\text4\tdefaults\t0\t0")
+    lines.push("/var/roothome\t/root\tnone\tbind\t0\t0".clone())
+    lines.push("tmpfs\t/tmp\ttmpfs\tmode=1777,nosuid,nodev\t0\t0".clone())
+    .Ok("${str_vec_join(lines, "\n")}\n")
+}
+
+pub fn immutable_check(root: str, fstab: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let dirs = ["etc", "usr", "usr/lib", "usr/lib/ab", "var", "root", "run", "tmp"]
+    for rel in dirs {
+        if root_metadata(opened.clone(), rel) is .Ok(.Some(m)) {
+            if !m.is_dir() {
+                root_close(opened)
+                return .Err(err_refuse("A/B needs '$rel' to be a real directory"))
+            }
+        }
+    }
+    let files = ["etc/fstab", IMMUTABLE_CONFIG]
+    for rel in files {
+        if root_metadata(opened.clone(), rel) is .Ok(.Some(m)) {
+            if !m.is_file() {
+                root_close(opened)
+                return .Err(err_refuse("A/B needs '$rel' to be a regular file"))
+            }
+        }
+    }
+    root_close(opened)
+    let _ = render_fstab(fstab, "preflight")?
+    .Ok(())
+}
+
+fn immutable_var_spec(state: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    let partition = other_device(state)?
+    if luks_is_luks(partition)? {
+        .Ok(luks_mapper_device(state))
+    } else {
+        .Ok("PARTUUID=$state")
+    }
+}
+
+pub fn immutable_prepare(root: str, slot: Slot, state: str, other: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let opened = root_open(root)?
+    let fstab = match root_optional_text(opened.clone(), "etc/fstab") {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => { root_close(opened); return .Err(err_generic("the slot has no fstab".clone())) },
+        .Err(e) => { root_close(opened); return .Err(e) },
+    }
+    if immutable_check(root, fstab) is .Err(e) {
+        root_close(opened); return .Err(e)
+    }
+    let vspec = match immutable_var_spec(state) {
+        .Ok(v) => v,
+        .Err(e) => { root_close(opened); return .Err(e) },
+    }
+    let new_fstab = match render_fstab(fstab, vspec) {
+        .Ok(f) => f,
+        .Err(e) => { root_close(opened); return .Err(e) },
+    }
+    let e1 = match root_entry(opened.clone(), "etc/fstab", true) {
+        .Ok(e) => e,
+        .Err(err) => { root_close(opened); return .Err(err) },
+    }
+    let fbs = std.bytes.of_str(new_fstab)
+    let wr1 = entry_write(e1.clone(), fbs.view_of(), 0o644u32)
+    entry_close(e1)
+    if wr1 is .Err(err) { root_close(opened); return .Err(err) }
+
+    let e2 = match root_entry(opened.clone(), IMMUTABLE_CONFIG, true) {
+        .Ok(e) => e,
+        .Err(err) => { root_close(opened); return .Err(err) },
+    }
+    let mk_bs = std.bytes.of_str(slot_marker(slot, "PARTUUID=$state", other))
+    let wr2 = entry_write(e2.clone(), mk_bs.view_of(), 0o644u32)
+    entry_close(e2)
+    if wr2 is .Err(err) { root_close(opened); return .Err(err) }
+
+    let release = match root_optional_text(opened.clone(), "etc/os-release") {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => { root_close(opened); return .Err(err_generic("missing os-release".clone())) },
+        .Err(e) => { root_close(opened); return .Err(e) },
+    }
+    root_close(opened)
+    let init = match os_release_init(release) {
+        .Ok(i) => i,
+        .Err(m) => return .Err(err_generic(m)),
+    }
+    let policy = policy_check(root, init)?
+    for note in policy.notes {
+        eprintln_err("ab: $note")
+    }
+    policy_apply(policy, root)
+}

@@ -1,0 +1,371 @@
+/// Policy limits enforced by both the server and `root-helper`
+/// (ported from tools/recmcp/src/limits.rs).
+namespace mcp
+
+pub const LIMITS_BEFORE_RESTART_SECS: u64 = 5u64
+const LIMITS_SETTLED_SECS: u64 = 120u64
+const LIMITS_RECAB_LOCK: str = "/run/lock/recab.lock"
+const LIMITS_RECUPDATE_LOCK: str = "/run/lock/recupdate-apply.lock"
+const LIMITS_SHIPPED: str = "/run/recab/booted/etc"
+const LIMITS_BOOTED: str = "/run/recab/booted"
+const LIMITS_CHANGED: str = "/var/lib/recab/etc/upper"
+
+pub struct LimitService {
+    unit: str,
+    description: str,
+    active: str,
+    enabled: str,
+    crashed: bool,
+}
+
+pub fn limits_check(op: str, args: JVal, caller_uid: u32) -> Result<(), Failure> needs { McpSys, std.sys.Fs } {
+    match op {
+        "services.do" => {
+            let _ = limits_service(jval_get_str(args, "action") ?? "", jval_get_str(args, "unit") ?? "", caller_uid)?
+            .Ok(())
+        },
+        "recab.settings-reset" => {
+            limits_setting(jval_get_str(args, "path") ?? "")?
+            let fd = limits_nobody_writes()?
+            if fd >= 0i32 { let _ = McpSys.rm_close(fd) }
+            .Ok(())
+        },
+        "system.restart" => limits_restart(),
+        "recab.boot-other" | "recab.keep" => {
+            let fd = limits_nobody_writes()?
+            if fd >= 0i32 { let _ = McpSys.rm_close(fd) }
+            .Ok(())
+        },
+        _ => .Ok(()),
+    }
+}
+
+fn limits_match_glob(pat: str, unit: str) -> bool {
+    if strip_prefix(pat, "*") is .Some(end) {
+        unit.ends_with(end)
+    } else if strip_suffix(pat, "*") is .Some(start) {
+        unit.starts_with(start)
+    } else {
+        unit == pat
+    }
+}
+
+fn limits_kept(unit: str) -> Option<str> {
+    let rules: Vec<(str, str)> = [
+        ("systemd-*", "it is a part of the system manager, which holds mcp to its grant, keeps the log and starts and ends the system"),
+        ("run-*", "it is one that a program started for itself, as mcp's own helper is"),
+        ("rec*", "it belongs to the programs that run this system: its roots, its updates, its sign-in and mcp itself"),
+        ("mcp*", "it belongs to mcp itself"),
+        ("nftables*", "it throws away the rules of the firewall"),
+        ("iptables*", "it throws away the rules of the firewall"),
+        ("ip6tables*", "it throws away the rules of the firewall"),
+        ("ebtables*", "it throws away the rules of the firewall"),
+        ("ipset*", "it throws away the rules of the firewall"),
+        ("ufw*", "it throws away the rules of the firewall"),
+        ("dbus.*", "the system manager is reached through it"),
+        ("dbus-broker*", "the system manager is reached through it"),
+        ("dbus-daemon*", "the system manager is reached through it"),
+        ("messagebus*", "the system manager is reached through it"),
+        ("polkit*", "it decides who may change what"),
+        ("sssd*", "it decides who is who"),
+        ("nslcd*", "it decides who is who"),
+        ("winbind*", "it decides who is who"),
+        ("audit*", "it keeps the record of what is done on this system"),
+        ("rsyslog*", "it keeps the log"),
+        ("syslog*", "it keeps the log"),
+        ("selinux*", "it decides what programs may do"),
+        ("apparmor*", "it decides what programs may do"),
+        ("debug-shell*", "it opens a shell of root's"),
+        ("emergency*", "it ends the running system"),
+        ("rescue*", "it ends the running system"),
+        ("initrd*", "it ends the running system"),
+        ("kexec*", "it ends the running system"),
+        ("*-offline-update.service", "it changes software and restarts the system"),
+        ("*-system-upgrade.service", "it changes software and restarts the system"),
+        ("*getty.service", "it is the sign-in of a terminal"),
+        ("user*", "it holds the sessions of the people signed in"),
+    ]
+    for r in rules {
+        if limits_match_glob(r.0, unit) { return .Some(r.1.clone()) }
+    }
+    .None
+}
+
+fn limits_kept_openrc(name: str) -> Option<str> needs { McpSys, std.sys.Fs } {
+    let rules: Vec<(str, str)> = [
+        ("syslog", "it keeps the log"),
+        ("klogd", "it keeps the kernel's part of the log"),
+        ("dbus", "the programs of the system reach each other through it"),
+        ("elogind", "it holds the sessions of the people signed in"),
+        ("polkit", "it decides who may change what"),
+        ("auditd", "it keeps the record of what is done on this system"),
+        ("crond", "it starts the timed work of this system as root"),
+        ("local", "it runs the scripts in /etc/local.d as root"),
+        ("udev*", "it makes the devices of this computer"),
+        ("user*", "it holds the services of the people signed in"),
+        ("rec*", "it belongs to the programs that run this system: its roots, its updates, its sign-in and mcp itself"),
+        ("mcp*", "it belongs to mcp itself"),
+    ]
+    for r in rules {
+        if limits_match_glob(r.0, name) { return .Some(r.1.clone()) }
+    }
+    if limits_kept("$name.service") is .Some(w) { return .Some(w) }
+    let lvs = openrc_runlevels(name)
+    for lv in ["sysinit", "boot", "shutdown"] {
+        if std.Set.contains_str(lvs, lv) {
+            let what = if lv == "shutdown" { "ends the system" } else { "makes the system ready" }
+            return .Some("it is in the runlevel `$lv`, which $what")
+        }
+    }
+    .None
+}
+
+fn limits_show_unit(unit: str) -> Result<std.Map<str, Vec<str>>, Failure> needs { McpSys } {
+    let props = "Id,Names,Description,LoadState,ActiveState,UnitFileState,Transient,FragmentPath,DropInPaths,User,Group,SupplementaryGroups,AmbientCapabilities,Environment,EnvironmentFiles,WorkingDirectory,RootDirectory,RootImage,Conflicts,ConflictedBy,ExecCondition,ExecStartPre,ExecStart,ExecStartPost,ExecReload,ExecStop,ExecStopPost,RequiredBy,RequisiteOf,BoundBy,ConsistsOf,Requires,Wants,BindsTo,Upholds,Triggers,OnSuccess,OnFailure"
+    let cmd: Vec<str> = [ops_tool("systemctl"), "show", "--no-pager", "--property=$props", "--", unit.clone()]
+    let dl = McpSys.rm_now_boottime_ms() + OPS_READ_LIMIT_SECS * 1000u64
+    let out = match ops_exec(cmd, dl) {
+        .Ok(o) => o,
+        .Err((_, f)) => return .Err(f),
+    }
+    if !exec_out_ok(out) {
+        return .Err(ops_with_cmd(ops_failed("Nothing was changed: ${out.stderr.trim()}"), out.argv))
+    }
+    let m: std.Map<str, Vec<str>> = std.Map.new()
+    for line in split_by(out.stdout, 10u8) {
+        if split_once(line, 61u8) is .Some((k, v)) {
+            let list = std.Map.get_cloned_str(m, k) ?? []
+            list.push(v)
+            std.Map.insert(mut m, k, move list)
+        }
+    }
+    .Ok(move m)
+}
+
+fn limits_unit_one(m: std.Map<str, Vec<str>>, k: str) -> str {
+    match std.Map.get_cloned_str(m, k) {
+        .Some(xs) if !xs.is_empty() => xs[0].clone(),
+        _ => "",
+    }
+}
+
+pub fn limits_service(action: str, unit: str, _caller_uid: u32) -> Result<LimitService, Failure> needs { McpSys, std.sys.Fs } {
+    if detect_init() == .Openrc {
+        let .Some(nm) = openrc_name_of(unit) else {
+            return .Err(failure_new(.Refused, "Nothing was changed: `${chars_take(unit, 128u64)}` is no name of a service that a grant reaches."))
+        }
+        let crashed = false
+        if action == "start" {
+            if sys_crashed_now() is .Ok(cr) {
+                if std.Set.contains_str(cr, nm) { crashed = true }
+            }
+        }
+        let act = if crashed { "restart" } else { action }
+        let term = "The person can do it in a terminal: `${as_admin(service_command(act, nm))}`."
+        let .Some(sc) = openrc_script(nm) else {
+            return .Err(ops_bad_request("There is no service `$nm` here. `system` with `part` `services` lists them."))
+        }
+        if limits_kept_openrc(nm) is .Some(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: a grant does not reach `$nm`, because $why. $term"))
+        }
+        if (act == "stop" || act == "disable") && firewalld_keeps(nm) {
+            return .Err(failure_new(.Refused, "Nothing was changed: without the firewall every port is open at once. `firewall` opens one of them. $term"))
+        }
+        if root_alone(sc) is .Err(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: $why. $term"))
+        }
+        let (act_s, _) = openrc_state(nm, openrc_failures_default())
+        if crashed { act_s = "failed" }
+        return .Ok(LimitService {
+            unit: nm,
+            description: openrc_description(nm),
+            active: act_s,
+            enabled: openrc_enabled(nm),
+            crashed,
+        })
+    }
+    let term = "The person can do it in a terminal: `${as_admin(service_command(action, unit))}`."
+    if unit.contains("@") {
+        return .Err(failure_new(.Refused, "Nothing was changed: `$unit` is an instance of a template, and what stands after the `@` becomes a part of a command of root's. $term"))
+    }
+    for suf in [".target", ".socket", ".timer", ".path", ".mount", ".automount", ".swap", ".slice", ".scope", ".device", ".snapshot"] {
+        if unit.ends_with(suf) {
+            return .Err(failure_new(.Refused, "Nothing was changed: `$unit` is not a service, and an agent's grant covers services only. $term"))
+        }
+    }
+    let name = if unit.ends_with(".service") { unit.clone() } else { "$unit.service" }
+    let info = limits_show_unit(name)?
+    let load = limits_unit_one(info, "LoadState")
+    if load == "not-found" {
+        return .Err(ops_bad_request("There is no service `$name` here. `system` with `part` `services` lists them."))
+    }
+    if load == "masked" {
+        return .Err(failure_new(.Refused, "Nothing was changed: somebody masked `$name`, so that nothing starts it. The person can take that back in a terminal: `${as_admin("systemctl unmask $name")}`."))
+    }
+    if load != "loaded" {
+        return .Err(failure_new(.Refused, "Nothing was changed: systemd could not read `$name` (it says `$load`). $term"))
+    }
+    let id = limits_unit_one(info, "Id")
+    let all_names: Vec<str> = [id.clone()]
+    for w in split_ws(limits_unit_one(info, "Names")) { all_names.push(w.clone()) }
+    for each in all_names {
+        if each.contains("@") {
+            return .Err(failure_new(.Refused, "Nothing was changed: `$name` is `$each`, an instance of a template. $term"))
+        }
+        if limits_kept(each) is .Some(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: a grant does not reach `$each`, because $why. $term"))
+        }
+    }
+    if limits_unit_one(info, "Transient") == "yes" {
+        return .Err(failure_new(.Refused, "Nothing was changed: `$id` is one that a program started for itself, as mcp's own helper is. $term"))
+    }
+    if (action == "stop" || action == "disable") && firewalld_keeps(id) {
+        return .Err(failure_new(.Refused, "Nothing was changed: without the firewall every port is open at once. `firewall` opens one of them. $term"))
+    }
+    let frag = limits_unit_one(info, "FragmentPath")
+    if frag.is_empty() {
+        return .Err(failure_new(.Refused, "Nothing was changed: `$id` has no unit file that could be looked at. $term"))
+    }
+    if root_alone(frag) is .Err(why) {
+        return .Err(failure_new(.Refused, "Nothing was changed: `$id` runs with root's rights, and $why. $term"))
+    }
+    .Ok(LimitService {
+        unit: id,
+        description: limits_unit_one(info, "Description"),
+        active: limits_unit_one(info, "ActiveState"),
+        enabled: limits_unit_one(info, "UnitFileState"),
+        crashed: false,
+    })
+}
+
+fn limits_open_etc(parts: Vec<str>) -> bool {
+    let open_list: Vec<str> = [
+        "adjtime", "chrony.conf", "chrony/chrony.conf", "conf.d/loadkeys",
+        "locale.conf", "localtime", "timezone", "vconsole.conf",
+        "X11/xorg.conf.d/00-keyboard.conf", "xdg/kcminputrc", "xdg/kxkbrc",
+        "hostname", "machine-info", "issue", "motd", "motd.d",
+        "alsa", "asound.conf", "fonts", "gtk-3.0", "gtk-4.0",
+        "openal", "paperspecs", "papersize", "DIR_COLORS*", "GREP_COLORS",
+        "groff", "inputrc", "man_db.conf", "mke2fs.conf", "nanorc", "vimrc", "virc",
+        "UPower", "sane.d/airscan.conf", "sane.d/dll.conf", "sane.d/epsonds.conf",
+        "xdg/mimeapps.list", "xdg/user-dirs.conf", "xdg/user-dirs.defaults",
+    ]
+    for pat in open_list {
+        let pparts = split_by(pat, 47u8)
+        if pparts.len() <= parts.len() {
+            let ok = true
+            for i in 0..pparts.len() {
+                let want = pparts[i]
+                let got = parts[i]
+                if strip_suffix(want, "*") is .Some(pre) {
+                    if !got.starts_with(pre) { ok = false; break }
+                } else if want != got {
+                    ok = false; break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+pub fn limits_setting(path: str) -> Result<(), Failure> needs { McpSys } {
+    let shown = chars_take(path, 200u64)
+    let term = "The person can do it in a terminal: `${as_admin("recab settings reset $shown")}`."
+    let .Some(rest) = strip_prefix(path, "/etc/") else {
+        return .Err(ops_bad_request("`path` is the whole path of one file in /etc, as /etc/hostname."))
+    }
+    if path.len() > 1024u64 || !ops_readable(path, 1024u64) {
+        return .Err(ops_bad_request("`path` is the whole path of one file in /etc, as /etc/hostname."))
+    }
+    let parts = split_by(rest, 47u8)
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." {
+            return .Err(ops_bad_request("`path` is the whole path of one file in /etc, as /etc/hostname."))
+        }
+    }
+    if !limits_open_etc(parts) {
+        return .Err(failure_new(.Refused, "Nothing was changed: a grant sets back the looks, language, keyboard, sound and time of this system, and not $shown. $term"))
+    }
+    let is_root = euid() == 0u32
+    if !path_is_dir(LIMITS_SHIPPED) {
+        if is_root {
+            return .Err(failure_new(.Refused, "Nothing was changed: $LIMITS_SHIPPED is not there, so it cannot be seen what the system ships. $term"))
+        }
+        return .Ok(())
+    }
+    let shipped_p = path_join(LIMITS_SHIPPED, rest)
+    match lstat_path(shipped_p) {
+        .Ok(st) => {
+            if stat_is_chr(st) {
+                return .Err(failure_new(.Refused, "Nothing was changed: the system ships no such file, so going back would delete it. $term"))
+            }
+        },
+        _ => return .Err(failure_new(.Refused, "Nothing was changed: the system ships no such file, so going back would delete it. $term")),
+    }
+    let changed_p = path_join(LIMITS_CHANGED, rest)
+    match lstat_path(changed_p) {
+        .Ok(_) => .Ok(()),
+        .Err(e) if e == ENOENT => .Err(failure_new(.Refused, "Nothing was changed: $shown is as the system ships it, so there is nothing to undo.")),
+        .Err(_) if !is_root => .Ok(()),
+        .Err(e) => .Err(ops_failed("Nothing was changed: $changed_p cannot be read (${errno_text(e)}).")),
+    }
+}
+
+pub fn limits_restart() -> Result<(), Failure> needs { McpSys, std.sys.Fs } {
+    let up: u64 = match read_file_text("/proc/uptime", 4096u64) {
+        .Some(t) => {
+            let p0 = match split_once(t, 46u8) { .Some((a, _)) => a, .None => t }
+            std.num.parse_u64(p0.trim()) catch { _ => LIMITS_SETTLED_SECS }
+        },
+        .None => LIMITS_SETTLED_SECS,
+    }
+    if up < LIMITS_SETTLED_SECS {
+        return .Err(failure_new(.Refused, "Nothing was changed: this system started $up seconds ago, and an agent may restart it after $LIMITS_SETTLED_SECS. Ask again in ${LIMITS_SETTLED_SECS - up} seconds."))
+    }
+    for r in run_list() {
+        if r.running && path_is_dir(path_join(ROOT_RUNS, r.record.id)) {
+            return .Err(failure_new(.Refused, "Nothing was changed: run ${r.record.id} (${r.record.title}) writes to this system and has not ended. Follow it with `run_status`, and then ask again."))
+        }
+    }
+    .Ok(())
+}
+
+pub fn limits_nobody_writes() -> Result<i32, Failure> needs { McpSys } {
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(LIMITS_RECAB_LOCK) {
+            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 {
+        let e = McpSys.rm_errno()
+        if e == ENOENT { return .Ok(-1i32) }
+        return .Err(ops_failed("Nothing was changed: $LIMITS_RECAB_LOCK cannot be opened (${errno_text(e)})."))
+    }
+    if McpSys.rm_flock_ex_nb(fd) == 0i32 { return .Ok(fd) }
+    let _ = McpSys.rm_close(fd)
+    .Err(failure_new(.Refused, "Nothing was changed: recab or Recipe is writing to the other root, started in a terminal or by the system. Ask again when it has ended."))
+}
+
+pub fn limits_all_rests() -> Result<Vec<i32>, Failure> needs { McpSys } {
+    let held: Vec<i32> = []
+    let ru_fd = provide { std.mem.Arena } {
+        match cstr_of(LIMITS_RECUPDATE_LOCK) {
+            .Some(cs) => McpSys.rm_open(cs, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o644u32),
+            .None => -1i32,
+        }
+    }
+    if ru_fd < 0i32 { return .Err(ops_failed("Nothing was changed: $LIMITS_RECUPDATE_LOCK: ${errno_text(McpSys.rm_errno())}.")) }
+    if McpSys.rm_flock_ex_nb(ru_fd) != 0i32 {
+        let _ = McpSys.rm_close(ru_fd)
+        return .Err(failure_new(.Refused, "Nothing was changed: `recupdate apply` is installing a release. Ask again when it has ended."))
+    }
+    held.push(ru_fd)
+    let recab_fd = match limits_nobody_writes() {
+        .Ok(fd) => fd,
+        .Err(f) => { for h in held { let _ = McpSys.rm_close(h) }; return .Err(f) },
+    }
+    if recab_fd >= 0i32 { held.push(recab_fd) }
+    .Ok(held)
+}

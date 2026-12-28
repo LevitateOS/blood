@@ -1,0 +1,262 @@
+// Ported from tools/recmcp/src/tools/firewall.rs
+// `firewall_state`, `firewall_check`, `firewall_change` wrapping `recfirewall`.
+
+namespace mcp;
+
+fn fw_given(arguments: JVal, names: Vec<str>) -> JVal {
+    let fields: Vec<(str, JVal)> = []
+    for name in names {
+        match jval_get(arguments, name) {
+            .Some(v) => {
+                if !jval_is_null(v) {
+                    fields.push((name.clone(), jval_clone(v)))
+                }
+            },
+            .None => {},
+        }
+    }
+    jval_obj(fields)
+}
+
+pub fn fw_state(caller: Caller, standing: Standing) -> Result<JVal, Stop> needs { McpSys, std.sys.Fs } {
+    let own = tools_read(caller, "firewall.read", jval_empty_obj())?
+    if jval_get_str(own, "active") == .Some("unknown") && level_ge(standing.level, .Change) {
+        match helper_read(caller.app, "firewall.read") {
+            .Ok(v) => return .Ok(v),
+            .Err(_) => return .Ok(own),
+        }
+    }
+    .Ok(own)
+}
+
+pub fn tool_firewall_state(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let _ = tools_args(arguments, "firewall_state", [])?
+    let standing = grant_standing(caller.app.exe_path)
+    let answer = fw_state(caller, standing)?
+    let unseen = jval_get_str(answer, "active") == .Some("unknown") && level_lt(standing.level, .Change)
+    let after: Option<str> = if unseen {
+        .Some(grant_naming_this(caller.app.exe_path, "With the level `change` (`sudo mcp allow change`) root's helper looks at what this account cannot."))
+    } else {
+        .None
+    }
+    fw_answered(mut answer, after)
+}
+
+pub fn tool_firewall_check(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let _ = tools_args(arguments, "firewall_check", ["port", "from"])?
+    let asked = fw_given(arguments, ["port", "from"])
+    let own = tools_read(caller, "firewall.check", jval_clone(asked))?
+    let has_err = jval_get(own, "error").is_some()
+    let refused_null = match jval_get(own, "refused_lately") {
+        .Some(v) => jval_is_null(v),
+        .None => true,
+    }
+    let answer = if !has_err && refused_null && level_ge(grant_standing(caller.app.exe_path).level, .Change) {
+        match helper_read_with(caller.app, "firewall.check", asked) {
+            .Ok(v) => v,
+            .Err(_) => own,
+        }
+    } else {
+        own
+    }
+    fw_answered(mut answer, .None)
+}
+
+pub fn tool_firewall_change(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "firewall_change", ["action", "port", "from", "why", "preview"])?
+    let preview = args_flag(a, "preview")?
+    let change = fw_given(arguments, ["action", "port", "from", "why"])
+    let would = tools_read(caller, "firewall.preview", jval_clone(change))?
+    if preview || jval_get(would, "error").is_some() {
+        return fw_answered(mut would, .None)
+    }
+    let plan = change_may(caller, "firewall.change", jval_clone(change))?
+    let open = jval_get_str(change, "action") == .Some("open")
+    let told = "${if open { "Open" } else { "Close" }} a port in the firewall of ${mcp_system_name()}:\n${tools_word(tools_text_of(would, "message"), 900u64)}"
+    if jval_get_str(change, "why") is .Some(why) {
+        told = "$told\nWhat it is for: ${tools_word(why, 200u64)}"
+    }
+    let yes = if open { "Open it" } else { "Close it" }
+    let no = if open { "Do not open it" } else { "Do not close it" }
+    let (ans, confirmed) = change_ask_and_do(mut caller, "firewall_change", mut plan, told, yes, no)?
+    if jval_get(ans, "error").is_some() {
+        return fw_answered(mut ans, .None)
+    }
+    let ans2 = jval_set(ans, "confirmed_by", jval_str(tools_confirmed_name(confirmed)))
+    fw_answered(mut ans2, .Some(tools_confirmed_words(confirmed)))
+}
+
+fn fw_trim_list(answer: JVal, key: str, most: u64) -> (JVal, Option<str>) {
+    match jval_get(answer, key) {
+        .Some(.Arr(items)) => {
+            if items.len() > most {
+                let left = items.len() - most
+                let kept: Vec<JVal> = []
+                let i = 0u64
+                while i < most {
+                    kept.push(jval_clone(items[i]))
+                    i += 1u64
+                }
+                (jval_set(answer, key, .Arr(move kept)), .Some("$left more in `$key` are left out."))
+            } else {
+                (answer.clone(), .None)
+            }
+        },
+        _ => (answer.clone(), .None),
+    }
+}
+
+fn fw_answered(mut answer: JVal, after: Option<str>) -> Result<Reply, Stop> {
+    let left: Vec<str> = []
+    let (a1, l1) = fw_trim_list(answer, "refused_lately", 40u64)
+    answer = a1
+    if l1 is .Some(s) { left.push(s) }
+    let (a2, l2) = fw_trim_list(answer, "listening_but_closed", 60u64)
+    answer = a2
+    if l2 is .Some(s) { left.push(s) }
+    let is_failed = jval_get(answer, "error").is_some()
+    let doc = doc_new()
+    for line in fw_words(answer) {
+        doc_line(mut doc, line)
+    }
+    for line in left {
+        doc_line(mut doc, line)
+    }
+    if after is .Some(s) {
+        doc_line(mut doc, s)
+    }
+    let rep = tools_reply(doc, answer)?
+    if is_failed {
+        .Err(.Answered(rep))
+    } else {
+        .Ok(rep)
+    }
+}
+
+fn fw_part(v: JVal, key: str) -> str {
+    tools_word(tools_text_of(v, key), 300u64)
+}
+
+fn fw_list(v: JVal, key: str) -> Vec<JVal> {
+    jval_as_arr(jval_get(v, key) ?? jval_null()) ?? []
+}
+
+fn fw_from_words(from: JVal) -> str {
+    match from {
+        .Arr(items) => {
+            let parts: Vec<str> = []
+            for each in items {
+                if jval_as_str(each) is .Some(s) {
+                    parts.push(tools_word(s, 60u64))
+                }
+            }
+            str_join(parts, ", ")
+        },
+        _ => tools_word(jval_as_str(from) ?? "", 60u64),
+    }
+}
+
+fn fw_opening(each: JVal) -> str {
+    let from = jval_get(each, "from") ?? jval_null()
+    let line = "- ${fw_part(each, "port")}, from ${fw_from_words(from)}: ${fw_part(each, "why")}"
+    match jval_get(each, "listening") {
+        .Some(.Null) => "$line (nothing listens)",
+        .Some(.Str("unknown")) => "$line (a program listens)",
+        .Some(_) => "$line (${fw_part(each, "listening")} listens)",
+        .None => line,
+    }
+}
+
+fn fw_next_words(next: Vec<JVal>, mut lines: Vec<str>) {
+    if next.len() == 0u64 { return }
+    lines.push("Next:")
+    for step in next {
+        let line = "- ${tools_word(tools_text_of(step, "say"), 500u64)}"
+        if jval_get(step, "call") is .Some(call) {
+            if jval_get_str(call, "tool") is .Some(tool) {
+                let args_s = jval_to_compact(jval_get(call, "arguments") ?? jval_null())
+                line = "$line Call: ${tools_word(tool, 40u64)} ${tools_word(args_s, 400u64)}"
+            }
+        }
+        if jval_get_str(step, "command").is_some() {
+            line = "$line Command: `${fw_part(step, "command")}`"
+        }
+        lines.push(line)
+    }
+}
+
+fn fw_words(answer: JVal) -> Vec<str> {
+    let lines: Vec<str> = []
+    match jval_get(answer, "error") {
+        .Some(err) => {
+            if jval_is_obj(err) {
+                lines.push(tools_word(tools_text_of(err, "message"), 1000u64))
+                fw_next_words(fw_list(err, "next"), mut lines)
+                return lines
+            }
+        },
+        .None => {},
+    }
+    lines.push(tools_word(tools_text_of(answer, "message"), 2000u64))
+    if jval_get_str(answer, "cause") is .Some(cause) {
+        lines.push("Cause: ${tools_word(cause, 40u64)}.")
+    }
+    if jval_get_str(answer, "reason").is_some() {
+        lines.push("Why not `matches`: ${fw_part(answer, "reason")}")
+    }
+    if jval_get(answer, "file_mistake") is .Some(fm) {
+        if jval_get_str(fm, "message") is .Some(mistake) {
+            lines.push("The file: ${tools_sentence(mistake, 300u64)}")
+        }
+    }
+    for (key, title) in [("open", "Open:"), ("after", "The openings after it:")] {
+        let items = fw_list(answer, key)
+        if items.len() > 0u64 {
+            lines.push(title.clone())
+            for each in items {
+                lines.push(fw_opening(each))
+            }
+        }
+    }
+    let lbc = fw_list(answer, "listening_but_closed")
+    if lbc.len() > 0u64 {
+        lines.push("Listening, but closed to the network:")
+        for each in lbc {
+            let prog = match jval_get_str(each, "program") {
+                .Some("unknown") => "a program",
+                _ => fw_part(each, "program"),
+            }
+            lines.push("- ${fw_part(each, "port")}: $prog")
+        }
+    }
+    let others = fw_list(answer, "other_rules")
+    if others.len() > 0u64 {
+        lines.push("Rules of other programs:")
+        for each in others {
+            let prog = match jval_get_str(each, "program") {
+                .Some(p) => tools_word(p, 60u64),
+                .None => "unknown",
+            }
+            let ports = fw_from_words(jval_get(each, "ports") ?? jval_null())
+            let ps = if ports.is_empty() { "no ports open past the file" } else { "open past the file: $ports" }
+            lines.push("- ${fw_part(each, "table")} ($prog): $ps")
+        }
+    }
+    let refused_l = fw_list(answer, "refused_lately")
+    if refused_l.len() > 0u64 {
+        lines.push("Refused in the last hour:")
+        for each in refused_l {
+            let times = jval_get_u64(each, "times") ?? 0u64
+            lines.push("- ${fw_part(each, "address")} on ${fw_part(each, "port")}, $times times")
+        }
+    }
+    let left_fwd = fw_list(answer, "left_from_firewalld")
+    if left_fwd.len() > 0u64 {
+        lines.push("Not taken over from firewalld:")
+        for each in left_fwd {
+            lines.push("- ${tools_word(jval_as_str(each) ?? "", 300u64)}")
+        }
+    }
+    fw_next_words(fw_list(answer, "next"), mut lines)
+    lines
+}

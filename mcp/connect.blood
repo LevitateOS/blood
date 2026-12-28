@@ -1,0 +1,409 @@
+/// `mcp connect`: registers/removes this MCP server in installed AI agent programs
+/// (ported from tools/recmcp/src/connect.rs). Own state dir: `$XDG_STATE_HOME/mcp/connect`.
+namespace mcp
+
+const CONNECT_LARGEST: u64 = 8388608u64 // 8 MiB
+const CONNECT_PATIENCE_MS: u64 = 30000u64
+const CONNECT_CLAUDE_PATIENCE_MS: u64 = 90000u64
+const CONNECT_CODEX_SYSTEM_FILE: str = "/etc/codex/config.toml"
+
+pub struct ConnectArgs {
+    programs: Vec<str>,
+    list: bool,
+    remove: bool,
+    again: bool,
+    quiet: bool,
+}
+
+@derive(Copy, Eq)
+enum CShape {
+    Bare,
+    Stdio,
+    Copilot,
+    List,
+}
+
+struct PlainAgent {
+    id: str,
+    binaries: Vec<str>,
+    env_var_opt: Option<str>,
+    folder: str,
+    files: Vec<str>,
+    table: str,
+    shape: CShape,
+}
+
+fn connect_all_ids() -> Vec<str> {
+    [
+        "claude", "codex", "opencode", "pi", "muse", "antigravity", "gemini",
+        "cursor", "copilot", "zed", "windsurf", "claude-desktop", "cline",
+        "kiro", "amp", "droid", "qwen", "crush", "kilo",
+    ]
+}
+
+fn connect_plain_def(id: str) -> Option<PlainAgent> {
+    match id {
+        "antigravity" => .Some(PlainAgent { id: id.clone(), binaries: ["antigravity", "antigravity-ide", "agy"], env_var_opt: .None, folder: ".gemini/config", files: ["mcp_config.json"], table: "mcpServers", shape: .Bare }),
+        "gemini" => .Some(PlainAgent { id: id.clone(), binaries: ["gemini"], env_var_opt: .None, folder: ".gemini", files: ["settings.json"], table: "mcpServers", shape: .Bare }),
+        "cursor" => .Some(PlainAgent { id: id.clone(), binaries: ["cursor", "cursor-agent", "grok"], env_var_opt: .None, folder: ".cursor", files: ["mcp.json"], table: "mcpServers", shape: .Stdio }),
+        "copilot" => .Some(PlainAgent { id: id.clone(), binaries: ["copilot", "code"], env_var_opt: .Some("COPILOT_HOME"), folder: ".copilot", files: ["mcp-config.json"], table: "mcpServers", shape: .Copilot }),
+        "zed" => .Some(PlainAgent { id: id.clone(), binaries: ["zed", "zeditor"], env_var_opt: .None, folder: "CONFIG/zed", files: ["settings.json"], table: "context_servers", shape: .Bare }),
+        "windsurf" => .Some(PlainAgent { id: id.clone(), binaries: ["windsurf", "devin"], env_var_opt: .None, folder: "CONFIG/devin", files: ["mcp_config.json"], table: "mcpServers", shape: .Bare }),
+        "claude-desktop" => .Some(PlainAgent { id: id.clone(), binaries: ["claude-desktop"], env_var_opt: .None, folder: "CONFIG/Claude", files: ["claude_desktop_config.json"], table: "mcpServers", shape: .Bare }),
+        "cline" => .Some(PlainAgent { id: id.clone(), binaries: ["cline"], env_var_opt: .None, folder: ".cline/data/settings", files: ["cline_mcp_settings.json"], table: "mcpServers", shape: .Bare }),
+        "kiro" => .Some(PlainAgent { id: id.clone(), binaries: ["kiro", "kiro-cli"], env_var_opt: .None, folder: ".kiro/settings", files: ["mcp.json"], table: "mcpServers", shape: .Bare }),
+        "amp" => .Some(PlainAgent { id: id.clone(), binaries: ["amp"], env_var_opt: .None, folder: ".config/amp", files: ["settings.json", "settings.jsonc"], table: "amp.mcpServers", shape: .Bare }),
+        "droid" => .Some(PlainAgent { id: id.clone(), binaries: ["droid"], env_var_opt: .None, folder: ".factory", files: ["mcp.json"], table: "mcpServers", shape: .Bare }),
+        "qwen" => .Some(PlainAgent { id: id.clone(), binaries: ["qwen"], env_var_opt: .Some("QWEN_HOME"), folder: ".qwen", files: ["settings.json"], table: "mcpServers", shape: .Bare }),
+        "crush" => .Some(PlainAgent { id: id.clone(), binaries: ["crush"], env_var_opt: .Some("CRUSH_GLOBAL_CONFIG"), folder: "CONFIG/crush", files: ["crush.json"], table: "mcp", shape: .Stdio }),
+        "kilo" => .Some(PlainAgent { id: id.clone(), binaries: ["kilo"], env_var_opt: .Some("KILO_CONFIG_DIR"), folder: "CONFIG/kilo", files: ["kilo.json", "kilo.jsonc"], table: "mcp", shape: .List }),
+        _ => .None,
+    }
+}
+
+fn connect_binaries(id: str) -> Vec<str> {
+    match id {
+        "claude" => ["claude"],
+        "codex" => ["codex"],
+        "opencode" => ["opencode"],
+        "pi" => ["pi"],
+        "muse" => ["muse"],
+        _ => match connect_plain_def(id) { .Some(p) => p.binaries, .None => [] },
+    }
+}
+
+fn connect_shape_entry(shape: CShape, server: str) -> JVal {
+    match shape {
+        .Bare => .Obj([("command", jval_str(server)), ("args", jval_empty_arr())]),
+        .Stdio => .Obj([("type", jval_str("stdio")), ("command", jval_str(server)), ("args", jval_empty_arr())]),
+        .Copilot => .Obj([("type", jval_str("local")), ("command", jval_str(server)), ("args", jval_empty_arr()), ("tools", .Arr([jval_str("*")]))]),
+        .List => .Obj([("type", jval_str("local")), ("command", .Arr([jval_str(server)])), ("enabled", jval_bool(true))]),
+    }
+}
+
+fn connect_home() -> Result<str, str> needs { McpSys } {
+    match env_var("HOME") {
+        .Some(h) if h.starts_with("/") => .Ok(h),
+        _ => match user_info(euid()) {
+            .Some(i) if i.home.starts_with("/") => .Ok(i.home),
+            _ => .Err("This account has no home."),
+        },
+    }
+}
+
+fn connect_config_home(home: str) -> str needs { McpSys } {
+    match env_var("XDG_CONFIG_HOME") {
+        .Some(d) if d.starts_with("/") => d,
+        _ => path_join(home, ".config"),
+    }
+}
+
+fn connect_state_dir() -> str needs { McpSys } {
+    let base = match env_var("XDG_STATE_HOME") {
+        .Some(d) if d.starts_with("/") => d,
+        _ => match env_var("HOME") {
+            .Some(h) if !h.is_empty() => path_join(h, ".local/state"),
+            _ => ".",
+        },
+    }
+    path_join(base, "mcp/connect")
+}
+
+fn connect_server_name() -> str needs { McpSys } {
+    let os_rel = read_file_text("/etc/os-release", 16384u64) ?? ""
+    for l in split_by(os_rel, 10u8) {
+        if strip_prefix(l, "NAME=") is .Some(v) {
+            let low = ascii_lower(v)
+            if low.contains("levitate") { return "levitate" }
+            if low.contains("ember") { return "ember" }
+            if low.contains("acorn") { return "acorn" }
+        }
+    }
+    "mcp"
+}
+
+fn connect_plain_path(p: PlainAgent, home: str) -> str needs { McpSys } {
+    let dir = match p.env_var_opt {
+        .Some(vn) => match env_var(vn) {
+            .Some(d) if d.starts_with("/") => d,
+            _ => if strip_prefix(p.folder, "CONFIG/") is .Some(r) { path_join(connect_config_home(home), r) } else { path_join(home, p.folder) },
+        },
+        .None => if strip_prefix(p.folder, "CONFIG/") is .Some(r) { path_join(connect_config_home(home), r) } else { path_join(home, p.folder) },
+    }
+    for f in p.files {
+        let full = path_join(dir, f)
+        if lstat_path(full).is_ok() { return full }
+    }
+    path_join(dir, p.files[0])
+}
+
+fn connect_search_dirs(home: str) -> Vec<str> needs { McpSys } {
+    let out: Vec<str> = []
+    if env_var("PATH") is .Some(p) {
+        for seg in split_by(p, 58u8) {
+            if seg.starts_with("/") { out.push(seg.clone()) }
+        }
+    }
+    for rel in [".local/share/recipe/profile/bin", ".local/bin", ".cargo/bin", ".npm-global/bin", ".opencode/bin"] {
+        out.push(path_join(home, rel))
+    }
+    for sysd in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        if !str_vec_contains(out, sysd) { out.push(sysd.clone()) }
+    }
+    out
+}
+
+fn connect_find_binary(dirs: Vec<str>, id: str) -> Option<str> needs { McpSys } {
+    let bins = connect_binaries(id)
+    for d in dirs {
+        for b in bins {
+            let full = path_join(d, b)
+            if path_is_file(full) {
+                let is_x = provide { std.mem.Arena } {
+                    match cstr_of(full) {
+                        .Some(cs) => McpSys.rm_access(cs, X_OK) == 0i32,
+                        .None => false,
+                    }
+                }
+                if is_x { return .Some(full) }
+            }
+        }
+    }
+    .None
+}
+
+fn connect_state_read() -> (std.Set<str>, std.Set<str>) needs { McpSys } {
+    let connected: std.Set<str> = std.Set.new()
+    let removed: std.Set<str> = std.Set.new()
+    let p = path_join(connect_state_dir(), "state.json")
+    let .Some(txt) = read_file_text(p, 1048576u64) else { return (connected, removed) }
+    let .Some(jv) = jval_parse(txt) else { return (connected, removed) }
+    if jval_get(jv, "connected") is .Some(cv) {
+        if jval_as_arr(cv) is .Some(items) {
+            for it in items { if jval_as_str(it) is .Some(s) { let _ = std.Set.insert(mut connected, s) } }
+        }
+    }
+    if jval_get(jv, "removed") is .Some(rv) {
+        if jval_as_arr(rv) is .Some(items) {
+            for it in items { if jval_as_str(it) is .Some(s) { let _ = std.Set.insert(mut removed, s) } }
+        }
+    }
+    (connected, removed)
+}
+
+fn connect_state_write(connected: std.Set<str>, removed: std.Set<str>) -> Result<(), str> needs { McpSys } {
+    let dir = connect_state_dir()
+    make_dir_all_mode(dir, 0o700u32)?
+    let cj: Vec<JVal> = []
+    for x in connected.items_view() { cj.push(jval_str(x.clone())) }
+    let rj: Vec<JVal> = []
+    for x in removed.items_view() { rj.push(jval_str(x.clone())) }
+    let txt = "${jval_to_pretty(.Obj([("connected", .Arr(move cj)), ("removed", .Arr(move rj))]))}\n"
+    let bs = std.bytes.of_str(txt)
+    write_atomic_mode(path_join(dir, "state.json"), bs.view_of(), 0o600u32)
+}
+
+fn connect_agent_path(id: str, home: str) -> str needs { McpSys } {
+    match id {
+        "claude" => path_join(home, ".claude.json"),
+        "codex" => path_join(home, ".codex/config.toml"),
+        "opencode" => path_join(connect_config_home(home), "opencode/opencode.json"),
+        "pi" => path_join(home, ".pi/agent/mcp.json"),
+        "muse" => path_join(home, ".muse/mcp.json"),
+        _ => match connect_plain_def(id) {
+            .Some(p) => connect_plain_path(p, home),
+            .None => "",
+        },
+    }
+}
+
+fn connect_agent_table(id: str) -> str {
+    match id {
+        "opencode" => "mcp",
+        "claude" | "pi" | "muse" => "mcpServers",
+        _ => match connect_plain_def(id) { .Some(p) => p.table, .None => "mcpServers" },
+    }
+}
+
+fn connect_agent_entry(id: str, srv: str) -> JVal {
+    match id {
+        "opencode" => .Obj([("type", jval_str("local")), ("command", .Arr([jval_str(srv)])), ("enabled", jval_bool(true))]),
+        "claude" | "pi" | "muse" => .Obj([("type", jval_str("stdio")), ("command", jval_str(srv)), ("args", jval_empty_arr())]),
+        _ => match connect_plain_def(id) { .Some(p) => connect_shape_entry(p.shape, srv), .None => jval_empty_obj() },
+    }
+}
+
+enum CEntry {
+    Absent,
+    NoFile,
+    There { off: bool, by_system: bool },
+}
+
+fn connect_read_entry(id: str, home: str, srv: str) -> Result<CEntry, str> needs { McpSys } {
+    if id == "codex" {
+        let user_p = path_join(home, ".codex/config.toml")
+        let has_user_entry = false
+        let user_off = false
+        if read_file_text(user_p, CONNECT_LARGEST) is .Some(utxt) {
+            match toml_parse_table(utxt) {
+                .Ok(tbl) => {
+                    if jval_get_path(tbl, ["mcp_servers", srv.clone()]) is .Some(ev) {
+                        has_user_entry = true
+                        user_off = jval_get_bool(ev, "enabled") == .Some(false)
+                    }
+                },
+                .Err(e) => return .Err("$user_p could not be read ($e)"),
+            }
+        }
+        if has_user_entry { return .Ok(.There { off: user_off, by_system: false }) }
+        if read_file_text(CONNECT_CODEX_SYSTEM_FILE, CONNECT_LARGEST) is .Some(stxt) {
+            if toml_parse_table(stxt) is .Ok(stbl) {
+                if jval_get_path(stbl, ["mcp_servers", srv.clone()]).is_some() {
+                    return .Ok(.There { off: false, by_system: true })
+                }
+            }
+        }
+        return .Ok(if path_exists(user_p) { .Absent } else { .NoFile })
+    }
+    let path = connect_agent_path(id, home)
+    if !path_exists(path) { return .Ok(.NoFile) }
+    let .Some(text) = read_file_text(path, CONNECT_LARGEST) else {
+        return .Err("$path could not be read")
+    }
+    let doc = cj_parse(text)?
+    let tbl = connect_agent_table(id)
+    match cj_get(doc, [tbl.clone(), srv.clone()]) {
+        .Some(_) => {
+            let off = cj_scalar(doc, [tbl.clone(), srv.clone(), "enabled"]) == .Some("false")
+            .Ok(.There { off, by_system: false })
+        },
+        .None => .Ok(.Absent),
+    }
+}
+
+fn connect_add_one(id: str, binary: str, home: str, srv: str, exe_path: str) -> Result<(), str> needs { McpSys } {
+    if id == "claude" {
+        let env_v: Vec<str> = ["CLAUDE_CODE_CONFIG_LOCK_WAIT_MS=60000"]
+        let empty_in: Vec<u8> = []
+        let res = run_cmd_full(binary, ["mcp", "add", "--scope", "user", srv.clone(), "--", exe_path.clone()], env_v, false, home, empty_in.view_of(), CONNECT_CLAUDE_PATIENCE_MS, false)
+        if res.ok() { return .Ok(()) }
+        return .Err(res.stderr_lossy().trim())
+    }
+    if id == "codex" {
+        let empty_in: Vec<u8> = []
+        let res = run_cmd_full(binary, ["mcp", "add", srv.clone(), "--", exe_path.clone()], [], false, home, empty_in.view_of(), CONNECT_PATIENCE_MS, false)
+        if res.ok() { return .Ok(()) }
+        return .Err(res.stderr_lossy().trim())
+    }
+    let path = connect_agent_path(id, home)
+    let parent = path_parent(path)
+    make_dir_all_mode(parent, 0o700u32)?
+    let existing = read_file_text(path, CONNECT_LARGEST) ?? "{}\n"
+    let doc = cj_parse(existing)?
+    let tbl = connect_agent_table(id)
+    let updated = cj_with_member(doc, [tbl, srv.clone()], connect_agent_entry(id, exe_path))?
+    let bs = std.bytes.of_str(updated)
+    write_atomic_mode(path, bs.view_of(), 0o600u32)
+}
+
+fn connect_remove_one(id: str, binary: str, home: str, srv: str) -> Result<(), str> needs { McpSys } {
+    if id == "claude" {
+        let env_v: Vec<str> = ["CLAUDE_CODE_CONFIG_LOCK_WAIT_MS=60000"]
+        let empty_in: Vec<u8> = []
+        let res = run_cmd_full(binary, ["mcp", "remove", "--scope", "user", srv.clone()], env_v, false, home, empty_in.view_of(), CONNECT_CLAUDE_PATIENCE_MS, false)
+        if res.ok() { return .Ok(()) }
+        return .Err(res.stderr_lossy().trim())
+    }
+    if id == "codex" {
+        let empty_in: Vec<u8> = []
+        let res = run_cmd_full(binary, ["mcp", "remove", srv.clone()], [], false, home, empty_in.view_of(), CONNECT_PATIENCE_MS, false)
+        if res.ok() { return .Ok(()) }
+        return .Err(res.stderr_lossy().trim())
+    }
+    let path = connect_agent_path(id, home)
+    let .Some(existing) = read_file_text(path, CONNECT_LARGEST) else { return .Ok(()) }
+    let doc = cj_parse(existing)?
+    let tbl = connect_agent_table(id)
+    match cj_without_member(doc, [tbl, srv.clone()])? {
+        .Some(updated) => {
+            let bs = std.bytes.of_str(updated)
+            write_atomic_mode(path, bs.view_of(), 0o600u32)
+        },
+        .None => .Ok(()),
+    }
+}
+
+pub fn connect_main_cli(exe_path: str, asked: ConnectArgs) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let home = connect_home()?
+    let dirs = connect_search_dirs(home)
+    let srv = connect_server_name()
+    let targets: Vec<str> = if asked.programs.is_empty() {
+        connect_all_ids()
+    } else {
+        for p in asked.programs {
+            if !str_vec_contains(connect_all_ids(), p) {
+                return .Err("Unknown agent program `$p`.")
+            }
+        }
+        asked.programs
+    }
+    let sdir = connect_state_dir()
+    make_dir_all_mode(sdir, 0o700u32)?
+    let lock_fd = grant_lock(path_join(sdir, "lock"), 120000u64)?
+    defer { if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) } }
+    let (connected, removed) = connect_state_read()
+
+    for id in targets {
+        let bin_opt = connect_find_binary(dirs, id)
+        if asked.list {
+            let .Some(_) = bin_opt else {
+                if !asked.programs.is_empty() { println_out("$id: not installed") }
+                continue
+            }
+            match connect_read_entry(id, home, srv) {
+                .Ok(.There { off: true, .. }) => println_out("$id: off"),
+                .Ok(.There { by_system: true, .. }) => println_out("$id: connected (system)"),
+                .Ok(.There { .. }) => println_out("$id: connected"),
+                .Ok(.Absent) | .Ok(.NoFile) => println_out("$id: not connected"),
+                .Err(e) => println_out("$id: error ($e)"),
+            }
+            continue
+        }
+        let .Some(bin) = bin_opt else { continue }
+        if asked.remove {
+            match connect_remove_one(id, bin, home, srv) {
+                .Ok(()) => {
+                    let _ = std.Set.remove(mut connected, id)
+                    let _ = std.Set.insert(mut removed, id.clone())
+                    println_out("$id: removed")
+                },
+                .Err(e) => eprintln_err("$id: $e"),
+            }
+            continue
+        }
+        if !asked.again && std.Set.contains_str(removed, id) {
+            if !asked.quiet { println_out("$id: left out (use --again to reconnect)") }
+            continue
+        }
+        match connect_read_entry(id, home, srv) {
+            .Ok(.There { .. }) => {
+                if !asked.quiet { println_out("$id: already connected") }
+            },
+            .Ok(.Absent) | .Ok(.NoFile) => {
+                match connect_add_one(id, bin, home, srv, exe_path) {
+                    .Ok(()) => {
+                        let _ = std.Set.insert(mut connected, id.clone())
+                        let _ = std.Set.remove(mut removed, id)
+                        println_out("$id: connected")
+                    },
+                    .Err(e) => eprintln_err("$id: $e"),
+                }
+            },
+            .Err(e) => eprintln_err("$id: $e"),
+        }
+    }
+    if !asked.list {
+        connect_state_write(connected, removed)?
+    }
+    .Ok(())
+}

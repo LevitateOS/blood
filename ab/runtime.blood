@@ -1,0 +1,305 @@
+/// Runtime policy for a locked read-only root.
+/// Ported from tools/recab/src/runtime.rs.
+namespace ab
+
+pub const POLICY_FILE: str = "90-ab-immutable.conf"
+pub const NM_RESOLV: str = "/run/NetworkManager/resolv.conf"
+const DROPIN: str = "[Unit]\nConditionKernelCommandLine=!recab.immutable\n"
+const NM_DYNAMIC: str = "[main]\nrc-manager=symlink\n"
+const NM_STATIC: str = "[main]\nrc-manager=unmanaged\n"
+const RETIRED_CLOCK: str = "# ab immutable clock\nclock_adjfile=\"NO\"\n"
+const RETIRED_CLOCK_MARK: str = "# ab immutable clock"
+pub const HWCLOCK_PATH: str = "etc/conf.d/hwclock"
+
+fn policy_skip_units() -> [str; 5] {
+    [
+        "systemd-remount-fs.service",
+        "systemd-update-done.service",
+        "systemd-firstboot.service",
+        "ldconfig.service",
+        "systemd-hwdb-update.service",
+    ]
+}
+
+fn policy_retired_dropins() -> [str; 2] {
+    ["systemd-sysusers.service", "sshd-keygen@.service"]
+}
+
+fn policy_dropin_path(unit: str) -> str {
+    "etc/systemd/system/$unit.d/$POLICY_FILE"
+}
+
+enum PolicyAction {
+    Write(str),
+    Link(str),
+    Remove,
+}
+
+struct PolicyChange {
+    path: str,
+    action: PolicyAction,
+}
+
+pub struct Policy {
+    changes: Vec<PolicyChange>,
+    notes: Vec<str>,
+}
+
+fn names_target(link: str, dir: str, wanted: str) -> bool {
+    let combined = if !link.is_empty() && link.byte(0u64) == 47u8 { link.clone() } else { "$dir/$link" }
+    let parts: Vec<str> = []
+    for seg in split_by(combined, 47u8) {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() { let _ = parts.pop() catch { _ => "" } }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    let wparts: Vec<str> = []
+    for seg in split_by(wanted, 47u8) {
+        if !seg.is_empty() && seg != "." { wparts.push(seg.clone()) }
+    }
+    if parts.len() != wparts.len() { return false }
+    for i in 0..parts.len() {
+        if parts[i] != wparts[i] { return false }
+    }
+    true
+}
+
+fn policy_add(opened: Root, mut changes: Vec<PolicyChange>, p: str, wanted: str, known: Vec<str>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    if root_file_type(opened.clone(), p)? is .Some(m) {
+        if m != S_IFREG { return .Err(err_refuse("runtime policy must be a regular file".clone())) }
+    }
+    let cur = root_optional_text(opened, p)?
+    if cur is .Some(ct) {
+        if ct == wanted { return .Ok(()) }
+        if !str_vec_contains(known, ct) {
+            return .Err(err_refuse("runtime policy '$p' conflicts with the root's configuration"))
+        }
+    }
+    changes.push(PolicyChange { path: p.clone(), action: .Write(wanted.clone()) })
+    .Ok(())
+}
+
+pub fn policy_check(root: str, init: InitSystem) -> Result<Policy, AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let changes: Vec<PolicyChange> = []
+    let has_nm = false
+    let nm_progs = ["usr/sbin/NetworkManager", "usr/bin/NetworkManager"]
+    for prog in nm_progs {
+        match root_file_type(opened.clone(), prog) {
+            .Ok(.Some(_)) => has_nm = true,
+            .Ok(.None) => (),
+            .Err(e) => {
+                match e.os_errno {
+                    .Some(c) if c == ENOTDIR || c == ELOOP => (),
+                    _ => { root_close(opened); return .Err(e.clone()) },
+                }
+            },
+        }
+    }
+    let check_links = ["etc/mtab", "etc/resolv.conf"]
+    for p in check_links {
+        if p == "etc/resolv.conf" && !has_nm { continue }
+        let meta = match root_file_type(opened.clone(), p) {
+            .Ok(m) => m,
+            .Err(e) => { root_close(opened); return .Err(err_context(e, "checking runtime policy $p")) },
+        }
+        let target = if p == "etc/mtab" { "/proc/self/mounts" } else { NM_RESOLV }
+        match meta {
+            .Some(m) if m == S_IFLNK => {
+                let e = match root_entry(opened.clone(), p, false) {
+                    .Ok(ent) => ent,
+                    .Err(err) => { root_close(opened); return .Err(err) },
+                }
+                let link_res = entry_read_link(e.clone())
+                entry_close(e)
+                let link = match link_res {
+                    .Ok(l) => l,
+                    .Err(err) => { root_close(opened); return .Err(err) },
+                }
+                let ok_t = names_target(link.clone(), "/etc", target)
+                    || (p == "etc/mtab" && names_target(link, "/etc", "/proc/mounts"))
+                if !ok_t {
+                    root_close(opened)
+                    return .Err(err_refuse("$p does not use the supported runtime target"))
+                }
+            },
+            .Some(m) if m == S_IFREG && p == "etc/resolv.conf" => (),
+            .Some(m) if m != S_IFREG => {
+                root_close(opened)
+                return .Err(err_refuse("runtime path has an unsupported type".clone()))
+            },
+            _ => changes.push(PolicyChange { path: p.clone(), action: .Link(target.clone()) }),
+        }
+    }
+    if has_nm {
+        let static_dns = match root_file_type(opened.clone(), "etc/resolv.conf") {
+            .Ok(.Some(m)) => m == S_IFREG,
+            _ => false,
+        }
+        let want = if static_dns { NM_STATIC } else { NM_DYNAMIC }
+        let r = policy_add(opened.clone(), mut changes, "etc/NetworkManager/conf.d/$POLICY_FILE", want, [NM_STATIC.clone(), NM_DYNAMIC.clone()])
+        if r is .Err(e) { root_close(opened); return .Err(e) }
+    }
+    if init is .Systemd {
+        for unit in policy_skip_units() {
+            let r = policy_add(opened.clone(), mut changes, policy_dropin_path(unit), DROPIN, [DROPIN.clone()])
+            if r is .Err(e) { root_close(opened); return .Err(e) }
+        }
+    }
+    let notes: Vec<str> = []
+    for unit in policy_retired_dropins() {
+        let p = policy_dropin_path(unit)
+        match root_file_type(opened.clone(), p) {
+            .Ok(.Some(m)) if m == S_IFREG => {
+                match root_optional_text(opened.clone(), p) {
+                    .Ok(.Some(t)) if t == DROPIN => changes.push(PolicyChange { path: p, action: .Remove }),
+                    _ => notes.push("/$p is not the text ab wrote, so it was left as it is; ab no longer skips $unit on a locked root. Remove the file if you did not make it."),
+                }
+            },
+            .Ok(.Some(_)) => notes.push("/$p is not a regular file, so it was left as it is; ab no longer skips $unit on a locked root."),
+            _ => (),
+        }
+    }
+    if root_optional_text(opened.clone(), HWCLOCK_PATH) is .Ok(.Some(text)) {
+        if str_contains(text, RETIRED_CLOCK_MARK) {
+            if str_contains(text, RETIRED_CLOCK) {
+                changes.push(PolicyChange { path: HWCLOCK_PATH.clone(), action: .Write(replace_once(text, RETIRED_CLOCK, "")) })
+            } else {
+                notes.push("/$HWCLOCK_PATH holds a changed '$RETIRED_CLOCK_MARK' block, so it was left as it is; ab no longer turns the clock's drift file off. Remove the block if you did not make it.")
+            }
+        }
+    }
+    root_close(opened)
+    .Ok(Policy { changes, notes })
+}
+
+pub fn policy_apply(policy: Policy, root: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    for ch in policy.changes {
+        let e = match root_entry(opened.clone(), ch.path, true) {
+            .Ok(ent) => ent,
+            .Err(err) => { root_close(opened); return .Err(err_context(err, "opening runtime policy ${ch.path}")) },
+        }
+        let ft = entry_file_type(e.clone())
+        if ft is .Ok(.Some(m)) {
+            if m != S_IFREG {
+                entry_close(e); root_close(opened)
+                return .Err(err_refuse("runtime policy target changed type".clone()))
+            }
+            let rm = entry_remove_file(e.clone())
+            if rm is .Err(err) { entry_close(e); root_close(opened); return .Err(err) }
+        }
+        let res = match ch.action {
+            .Write(text) => {
+                let bs = std.bytes.of_str(text)
+                entry_write(e.clone(), bs.view_of(), 0o644u32)
+            },
+            .Link(tgt) => entry_symlink(e.clone(), tgt),
+            .Remove => {
+                let parent = path_parent(ch.path)
+                if !parent.is_empty() {
+                    if root_names(opened.clone(), parent) is .Ok(ns) {
+                        if ns.is_empty() {
+                            if root_entry(opened.clone(), parent, false) is .Ok(pe) {
+                                if cstr_of(entry_path(pe.clone())) is .Some(cs) {
+                                    let _ = AbSys.rab_remove_dir(cs)
+                                }
+                                entry_close(pe)
+                            }
+                        }
+                    }
+                }
+                Result.Ok<(), AbErr>(())
+            },
+        }
+        entry_close(e)
+        if res is .Err(err) { root_close(opened); return .Err(err) }
+    }
+    root_close(opened)
+    .Ok(())
+}
+
+fn runtime_init_of(root: str) -> Result<InitSystem, AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let files = ["etc/os-release", "usr/lib/os-release"]
+    for f in files {
+        if root_optional_text(opened.clone(), f) is .Ok(.Some(text)) {
+            root_close(opened)
+            return match os_release_init(text) {
+                .Ok(i) => .Ok(i),
+                .Err(m) => .Err(err_generic(m)),
+            }
+        }
+    }
+    root_close(opened)
+    .Err(err_refuse("'$root' has no os-release"))
+}
+
+pub fn runtime_clock_without_block(root: str) -> Result<Option<str>, AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let res = root_optional_text(opened.clone(), HWCLOCK_PATH)
+    root_close(opened)
+    match res? {
+        .Some(text) if str_contains(text, RETIRED_CLOCK) => {
+            .Ok(.Some(sha256_hex_str(replace_once(text, RETIRED_CLOCK, ""))))
+        },
+        _ => .Ok(.None),
+    }
+}
+
+pub fn runtime_apply_to_other(root: str) -> Vec<str> needs { AbSys, std.mem.Arena } {
+    let notes: Vec<str> = []
+    match runtime_init_of(root) {
+        .Ok(init) => {
+            match policy_check(root, init) {
+                .Ok(p) => {
+                    for n in p.notes { notes.push(n.clone()) }
+                    if policy_apply(p, root) is .Err(e) {
+                        notes.push("warning: the locked root's runtime policy could not be applied to $root: ${e.message}. That root keeps the policy files it has; fix the file named and run 'ab copy' again.")
+                    }
+                },
+                .Err(e) => {
+                    notes.push("warning: the locked root's runtime policy could not be applied to $root: ${e.message}. That root keeps the policy files it has; fix the file named and run 'ab copy' again.")
+                },
+            }
+            if pkg_place(root, init, AB_BIN) is .Err(e) {
+                notes.push("warning: ab's services could not be written to $root: ${e.message}. Fix the file named and run 'ab copy' again.")
+            }
+        },
+        .Err(e) => {
+            notes.push("warning: the locked root's runtime policy could not be applied to $root: ${e.message}.")
+        },
+    }
+    notes
+}
+
+pub fn runtime_apply_by_its_own(root: str) -> Vec<str> needs { AbSys, std.mem.Arena } {
+    match runtime_init_of(root) {
+        .Ok(init) => {
+            let prog = path_join(root, trim_start_char(AB_BIN, 47u8))
+            let out = run_capture(prog, ["install-unit", "--init", init.as_str(), "--root", root.clone()])
+            if out.spawn_err is .None && out.ok {
+                let notes: Vec<str> = []
+                for l in out.stderr.lines() {
+                    notes.push(strip_prefix(l, "ab: ") ?? l.clone())
+                }
+                return notes
+            }
+            let why = match out.spawn_err {
+                .Some(e) => errno_text(e),
+                .None => "${out.status_text()}: ${out.stderr.trim()}",
+            }
+            let notes: Vec<str> = ["warning: the new release's ab could not write its services into the other root, so this one wrote its own: $why"]
+            for n in runtime_apply_to_other(root) { notes.push(n.clone()) }
+            notes
+        },
+        .Err(e) => {
+            let notes: Vec<str> = ["warning: the new release's ab could not write its services into the other root, so this one wrote its own: ${e.message}"]
+            for n in runtime_apply_to_other(root) { notes.push(n.clone()) }
+            notes
+        },
+    }
+}

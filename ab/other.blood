@@ -1,0 +1,212 @@
+/// The other root's partition: finding, unlocking, mounting, creating ext4.
+/// Ported from tools/recab/src/other.rs.
+namespace ab
+
+pub const OTHER_MOUNT: str = "/run/ab/other"
+
+fn kernel_partitions(uuid: str) -> Vec<str> needs { AbSys, std.mem.Arena } {
+    let blocks = match sys_readdir_path("/sys/class/block") {
+        .Ok(xs) => xs,
+        .Err(_) => return [],
+    }
+    let out: Vec<str> = []
+    for block in blocks {
+        let uevent = match tr_read_optional("/sys/class/block/$block/uevent") {
+            .Ok(.Some(u)) => u,
+            _ => continue,
+        }
+        let pu: Option<str> = .None
+        let devname: Option<str> = .None
+        for line in uevent.lines() {
+            if strip_prefix(line, "PARTUUID=") is .Some(v) { pu = .Some(v) }
+            if strip_prefix(line, "DEVNAME=") is .Some(v) { devname = .Some(v) }
+        }
+        if pu is .Some(p) {
+            if eq_ignore_ascii_case(p, uuid) {
+                out.push(path_join("/dev", devname ?? "".clone()))
+            }
+        }
+    }
+    out
+}
+
+pub fn other_device(uuid: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    let named = kernel_partitions(uuid)
+    if named.len() == 1u64 {
+        if sys_stat(named[0]) is .Ok(st) {
+            if st.is_block_device() { return .Ok(named[0].clone()) }
+        }
+    }
+    let out = run_capture("blkid", ["-c", "/dev/null", "-o", "device", "-t", "PARTUUID=$uuid"])
+    if out.spawn_err is .Some(e) {
+        return .Err(err_io("running blkid", e))
+    }
+    let devices: Vec<str> = []
+    for l in out.stdout.lines() {
+        let t = l.trim()
+        if !t.is_empty() { devices.push(t.clone()) }
+    }
+    if devices.is_empty() {
+        return .Err(err_refuse("no partition has PARTUUID $uuid"))
+    }
+    if devices.len() > 1u64 {
+        return .Err(err_refuse("more than one partition has PARTUUID $uuid; detach the cloned disk"))
+    }
+    let dev = sys_canonicalize(devices[0]) ?? devices[0].clone()
+    let st = match sys_stat(dev) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_io("stat '$dev'", e)),
+    }
+    if !st.is_block_device() {
+        return .Err(err_refuse("'$dev' is not a block device"))
+    }
+    .Ok(dev)
+}
+
+pub fn other_mounted(device: str) -> Result<Option<(str, bool)>, AbErr> needs { AbSys, std.mem.Arena } {
+    let st = match sys_stat(device) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_io("stat '$device'", e)),
+    }
+    let table = tr_mount_table()?
+    let i = table.len()
+    while i > 0u64 {
+        i -= 1u64
+        let m = table[i].clone()
+        let mdev = AbSys.rab_makedev(m.dev_major, m.dev_minor)
+        if mdev == st.rdev {
+            let ro = str_vec_contains(split_by(m.options, 44u8), "ro")
+            return .Ok(.Some((m.mount_point, ro)))
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn other_unlock(device: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(device) else { return .Err(err_generic("invalid device '$device'")) }
+    let rc = AbSys.rab_blk_set_ro(cs, 0i32)
+    if rc < 0i32 { return .Err(err_io("making '$device' writable", -rc)) }
+    .Ok(())
+}
+
+pub fn other_mount(device: str, point: str) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    match sys_mkdir_all(point) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(err_io("creating '$point'", e)),
+    }
+    tr_run("mount", ["-t", "ext4", "-o", "rw,nosuid,nodev,noatime", device.clone(), point.clone()])
+}
+
+pub fn other_mount_to_read(device: str, point: str) -> Result<bool, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    match sys_mkdir_all(point) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(err_io("creating '$point'", e)),
+    }
+    let out = run_capture("mount", ["-t", "ext4", "-o", "ro,nosuid,nodev", device.clone(), point.clone()])
+    if out.spawn_err is .Some(e) { return .Err(err_io("running mount", e)) }
+    if out.exited && out.code == 0i32 { return .Ok(true) }
+    if out.exited && out.code == 32i32 { return .Ok(false) }
+    .Err(err_refuse("mounting '$device' at '$point' failed (${out.status_text()}): ${out.stderr.trim()}"))
+}
+
+pub fn other_remount_writable(point: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    tr_run("mount", ["-o", "remount,rw", point.clone()])
+}
+
+pub fn other_unmount(point: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    tr_run("umount", [point.clone()])
+}
+
+pub fn other_make_filesystem(device: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    if luks_is_luks(device)? {
+        return .Err(err_refuse(
+            "'$device' is a LUKS container, not a filesystem; ab makes the filesystem inside its open mapping"
+        ))
+    }
+    let label: Option<str> = match tr_blkid_tag(device, "LABEL") {
+        .Ok(l) => l,
+        .Err(_) => Option.None,
+    }
+    let args: Vec<str> = ["-F", "-q"]
+    if label is .Some(l) {
+        args.push("-L".clone())
+        args.push(l)
+    }
+    args.push(device.clone())
+    match tr_run("mkfs.ext4", args) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(err_context(e, "creating a filesystem on '$device'")),
+    }
+}
+
+pub fn other_filesystem_type(device: str) -> (Option<str>, Option<str>) needs { AbSys, std.mem.Arena } {
+    let fs: Option<str> = match tr_blkid_tag(device, "TYPE") {
+        .Ok(.Some(t)) => Option.Some(ascii_lower(t)),
+        _ => Option.None,
+    }
+    let label: Option<str> = match tr_blkid_tag(device, "LABEL") {
+        .Ok(l) => l,
+        _ => Option.None,
+    }
+    (fs, label)
+}
+
+pub fn other_require_fresh_or_ext4(device: str, slot: Slot) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let (fs, label) = other_filesystem_type(device)
+    match fs {
+        .None => .Ok(()),
+        .Some(t) if t == "ext4" => .Ok(()),
+        .Some(other) => {
+            let lbl = match label {
+                .Some(l) => " labelled '$l'",
+                .None => "",
+            }
+            .Err(err_refuse(
+                "root ${slot.as_str()} ('$device') holds a $other filesystem$lbl, not the ext4 filesystem of this installation. 'ab copy' and 'ab update' make the other root a copy of the booted root, erasing that filesystem. Back up anything you keep there, then pass --fresh to create its filesystem anew"
+            ))
+        },
+    }
+}
+
+pub fn other_require_not_in_use(device: str, slot: Slot) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(device) else { return .Ok(()) }
+    let fd = AbSys.rab_open_excl_ro(cs)
+    if fd >= 0i32 {
+        let _ = AbSys.rab_close(fd)
+        return .Ok(())
+    }
+    if -fd == EBUSY {
+        let num = match sys_stat(device) {
+            .Ok(m) => "${AbSys.rab_major(m.rdev)}:${AbSys.rab_minor(m.rdev)}",
+            .Err(_) => device.clone(),
+        }
+        return .Err(err_refuse(
+            "root ${slot.as_str()} ('$device') is in use, though it is not mounted here: another mount namespace (a container or a service) may have it mounted, so its filesystem cannot be created anew; nothing was changed. Stop what uses it ('grep -lw $num /proc/*/mountinfo' finds it), then run the command again"
+        ))
+    }
+    .Ok(())
+}
+
+pub struct Mounted {
+    point: str,
+}
+
+pub fn mounted_new(device: str, point: str, options: str) -> Result<Mounted, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    match sys_mkdir_all(point) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(err_io("creating '$point'", e)),
+    }
+    tr_run("mount", ["-t", "ext4", "-o", options.clone(), device.clone(), point.clone()])?
+    .Ok(Mounted { point: point.clone() })
+}
+
+pub fn mounted_drop(m: Mounted) needs { AbSys, std.sys.Stdio, std.mem.Arena } {
+    match other_unmount(m.point) {
+        .Ok(()) => {
+            if cstr_of(m.point) is .Some(cs) {
+                let _ = AbSys.rab_remove_dir(cs)
+            }
+        },
+        .Err(e) => stop_emit("ab: warning: ${e.message}"),
+    }
+}

@@ -1,0 +1,260 @@
+/// Account identity and privilege dropping (ported from tools/recmcp/src/account.rs).
+namespace mcp
+
+pub const USUAL_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+pub const OWN_PROGRAMS: str = ".local/share/recipe/profile/bin"
+pub const CONTAINERS_ACCOUNT: str = "acorn"
+const ACCOUNT_PATIENCE_MS: u64 = 10000u64
+
+pub struct UserInfo {
+    name: str,
+    home: str,
+    shell: str,
+}
+
+pub struct Account {
+    name: str,
+    uid: u32,
+    gid: u32,
+    home: str,
+    shell: str,
+}
+
+pub fn euid() -> u32 needs { McpSys } {
+    McpSys.rm_geteuid()
+}
+
+pub fn keep_to_itself() -> Result<(), str> needs { McpSys } {
+    if McpSys.rm_prctl_dumpable(0i32) < 0i32 {
+        return .Err("could not close this process to other programs: ${errno_text(McpSys.rm_errno())}")
+    }
+    .Ok(())
+}
+
+fn parse_packed_passwd(raw: str) -> Option<Account> {
+    let lines = split_by(raw, 10u8)
+    if lines.len() < 5u64 { return .None }
+    let uid = (std.num.parse_u64(lines[1]) catch { _ => return .None }).to_u32()
+    let gid = (std.num.parse_u64(lines[2]) catch { _ => return .None }).to_u32()
+    .Some(Account {
+        name: lines[0].clone(),
+        uid,
+        gid,
+        home: lines[3].clone(),
+        shell: lines[4].clone(),
+    })
+}
+
+pub fn account_named(name: str) -> Result<Option<Account>, str> needs { McpSys } {
+    provide { std.mem.Arena } {
+        let .Some(cn) = cstr_of(name) else { return .Err("account name contains NUL") }
+        let h = [0u64; 1]
+        let n = [0u64; 1]
+        if McpSys.rm_getpwnam_dyn(cn, mut h, mut n) < 0i32 {
+            return .Ok(.None)
+        }
+        let raw = from_utf8_lossy(take_dyn_bytes(h[0], n[0]))
+        .Ok(parse_packed_passwd(raw))
+    }
+}
+
+fn local_account(uid: u32) -> Option<UserInfo> needs { McpSys } {
+    let h = [0u64; 1]
+    let n = [0u64; 1]
+    if McpSys.rm_getpwuid_dyn(uid, mut h, mut n) < 0i32 {
+        return .None
+    }
+    let raw = from_utf8_lossy(take_dyn_bytes(h[0], n[0]))
+    let .Some(acc) = parse_packed_passwd(raw) else { return .None }
+    .Some(UserInfo { name: acc.name, home: acc.home, shell: acc.shell })
+}
+
+fn system_account(uid: u32) -> Option<UserInfo> needs { McpSys } {
+    let getent = if path_is_file("/usr/bin/getent") { "/usr/bin/getent" }
+        else if path_is_file("/bin/getent") { "/bin/getent" }
+        else { return .None }
+    let args: Vec<str> = ["passwd", "$uid"]
+    let env_vars: Vec<str> = ["LC_ALL=C"]
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(getent, args, env_vars, false, "/", empty_in.view_of(), ACCOUNT_PATIENCE_MS, false)
+    if !res.ok() { return .None }
+    let out = res.stdout_lossy()
+    let line = match split_once(out, 10u8) { .Some((l, _)) => l, .None => out }
+    let fields = split_by(line, 58u8)
+    if fields.len() != 7u64 { return .None }
+    if fields[2] != "$uid" { return .None }
+    .Some(UserInfo {
+        name: fields[0].clone(),
+        home: fields[5].clone(),
+        shell: fields[6].clone(),
+    })
+}
+
+pub fn user_info(uid: u32) -> Option<UserInfo> needs { McpSys } {
+    match local_account(uid) {
+        .Some(info) => .Some(info),
+        .None => system_account(uid),
+    }
+}
+
+pub fn groups_of(acc: Account) -> Result<Vec<u32>, str> needs { McpSys } {
+    provide { std.mem.Arena } {
+        let .Some(cn) = cstr_of(acc.name) else { return .Err("invalid account name") }
+        let h = [0u64; 1]
+        let c = [0u64; 1]
+        if McpSys.rm_getgrouplist_dyn(cn, acc.gid, mut h, mut c) < 0i32 {
+            return .Err("could not read the groups of this account")
+        }
+        .Ok(take_dyn_u32(h[0], c[0]))
+    }
+}
+
+pub fn no_administrator() -> Option<str> needs { McpSys } {
+    let gid = provide { std.mem.Arena } {
+        match cstr_of("wheel") {
+            .Some(cw) => McpSys.rm_getgrnam_gid(cw),
+            .None => -1i32,
+        }
+    }
+    if gid < 0i32 { return .None }
+    let wheel = gid.to_u32()
+    if McpSys.rm_getegid() == wheel || McpSys.rm_getgroups_has(wheel) == 1i32 {
+        return .None
+    }
+    match user_info(euid()) {
+        .Some(info) => .Some(info.name),
+        .None => .None,
+    }
+}
+
+pub fn become_account(name: str) -> Result<(), str> needs { McpSys } {
+    let .Some(acc) = account_named(name)? else {
+        return .Err("There is no account `$name` here to run as.")
+    }
+    if acc.uid == 0u32 || acc.gid == 0u32 || !acc.home.starts_with("/") {
+        return .Err("The account `$name` is not an ordinary one with a home of its own.")
+    }
+    let raw_groups = groups_of(acc.clone())?
+    let groups: Vec<u32> = []
+    for g in raw_groups {
+        if g != 0u32 { groups.push(g) }
+    }
+    if McpSys.rm_prctl_no_new_privs() < 0i32 {
+        return .Err("could not give up new rights for good: ${errno_text(McpSys.rm_errno())}")
+    }
+    if McpSys.rm_setgroups(groups.view_of(), groups.len()) < 0i32
+        || McpSys.rm_setresgid(acc.gid, acc.gid, acc.gid) < 0i32
+        || McpSys.rm_setresuid(acc.uid, acc.uid, acc.uid) < 0i32
+    {
+        let err = errno_text(McpSys.rm_errno())
+        return .Err("mcp does not run as root, and this container does not let it become the account `$name` ($err).\nNothing was started. One of these helps:\n- The container was made without some rights, as with `--cap-drop`: start mcp as that account, with `exec -i -u $name` in place of `exec -i`.\n- A rootless engine gave the container one account only: give your own account a range of ids in /etc/subuid and /etc/subgid on the computer, then make the container again.")
+    }
+    if McpSys.rm_drop_all_caps() < 0i32 {
+        return .Err("could not give up root's rights")
+    }
+    keep_to_itself()?
+    verify_ordinary(acc.uid, acc.gid, groups.len())?
+    env_set("HOME", acc.home)
+    .Ok(())
+}
+
+fn verify_ordinary(uid: u32, gid: u32, max_groups: u64) -> Result<(), str> needs { McpSys } {
+    let ru = [0u32; 1]; let eu = [0u32; 1]; let su = [0u32; 1]
+    let rg = [0u32; 1]; let eg = [0u32; 1]; let sg = [0u32; 1]
+    let uids_ok = McpSys.rm_getresuid(mut ru, mut eu, mut su) == 0i32
+        && ru[0] == uid && eu[0] == uid && su[0] == uid
+    let gids_ok = McpSys.rm_getresgid(mut rg, mut eg, mut sg) == 0i32
+        && rg[0] == gid && eg[0] == gid && sg[0] == gid
+    let h = [0u64; 1]; let c = [0u64; 1]
+    let g_rc = McpSys.rm_getgroups_dyn(mut h, mut c)
+    let gs = take_dyn_u32(h[0], c[0])
+    let has_zero = false
+    for g in gs { if g == 0u32 { has_zero = true } }
+    let ok = uids_ok && gids_ok
+        && McpSys.rm_caps_are_empty() == 1i32
+        && g_rc >= 0i32 && !has_zero && gs.len() <= max_groups
+        && McpSys.rm_prctl_get_no_new_privs() == 1i32
+        && McpSys.rm_prctl_get_dumpable() == 0i32
+        && McpSys.rm_setresuid(0u32, 0u32, 0u32) < 0i32
+        && McpSys.rm_setresgid(0u32, 0u32, 0u32) < 0i32
+    if !ok {
+        return .Err("mcp could not give up root's rights completely, and does not run with some of them.")
+    }
+    .Ok(())
+}
+
+pub fn close_from(first: u32) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    if McpSys.rm_close_range_from(first) == 0i32 {
+        return .Ok(())
+    }
+    let names = list_dir_names("/proc/self/fd")?
+    for nm in names {
+        let fd = std.num.parse_u64(nm) catch { _ => continue }
+        if fd >= first.to_u64() {
+            let _ = McpSys.rm_close(fd.to_i32())
+        }
+    }
+    .Ok(())
+}
+
+fn is_proxy_var(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == "http_proxy" || low == "https_proxy" || low == "ftp_proxy" || low == "all_proxy" || low == "no_proxy"
+}
+
+pub fn own_path(home: str, inherited: Option<str>) -> str {
+    let own = path_join(home, OWN_PROGRAMS)
+    let raw = match inherited {
+        .Some(s) if !s.is_empty() => s,
+        _ => USUAL_PATH,
+    }
+    let parts: Vec<str> = [own.clone()]
+    for seg in split_by(raw, 58u8) {
+        if seg.starts_with("/") && seg != own {
+            parts.push(seg.clone())
+        }
+    }
+    std.text.join(parts, ":")
+}
+
+pub fn settle(program: str, pass_env: Vec<str>, dev: bool) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let home = match env_var("HOME") {
+        .Some(h) if h.starts_with("/") => h,
+        _ => match user_info(euid()) {
+            .Some(info) if info.home.starts_with("/") => info.home,
+            _ => return .Err("This account has no home."),
+        },
+    }
+    let path = own_path(home, env_var("PATH"))
+    let own_prefix = "${ascii_upper(program)}_"
+    let passed: std.Set<str> = std.Set.new()
+    for p in pass_env { let _ = std.Set.insert(mut passed, p.clone()) }
+
+    let vars = read_environ()
+    for pair in vars {
+        let k = pair.0
+        let stays = k == "LANG" || k == "TZ"
+            || (is_proxy_var(k) && (k == ascii_lower(k) || k == ascii_upper(k)))
+            || std.Set.contains_str(passed, k)
+            || (dev && k.starts_with(own_prefix))
+        if !stays {
+            env_unset(k)
+        }
+    }
+    env_set("HOME", home)
+    env_set("PATH", path)
+    if env_var("LANG").is_none() {
+        env_set("LANG", "C.UTF-8")
+    }
+    let _ = McpSys.rm_umask(0o022u32)
+    let rc = provide { std.mem.Arena } {
+        match cstr_of("/") {
+            .Some(cr) => McpSys.rm_chdir(cr),
+            .None => -1i32,
+        }
+    }
+    if rc < 0i32 {
+        return .Err("could not go to /: ${errno_text(McpSys.rm_errno())}")
+    }
+    close_from(3u32)
+}

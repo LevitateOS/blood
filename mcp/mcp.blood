@@ -1,0 +1,1004 @@
+// Ported from tools/recmcp/src/mcp.rs
+// JSON-RPC 2.0 MCP server on stdio (2026-07-28 modern + 2025-11-25 / 2025-06-18).
+// Note: Single-threaded dispatch; `elicitation/create` in older-protocol mode
+// reads responses synchronously from the owned stdin fd while ignoring/handling
+// unrelated notifications.
+
+namespace mcp;
+
+const MCP_MODERN: str = "2026-07-28"
+const MCP_VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const MCP_ABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+const MCP_SERVER_KEY: str = "io.modelcontextprotocol/serverInfo"
+const MCP_PAGES_KEY: str = "io.modelcontextprotocol/ui"
+const MCP_PAGES: str = "ui://mcp/app"
+const MCP_PAGES_TYPE: str = "text/html;profile=mcp-app"
+
+const MCP_LONGEST_LINE: u64 = 1048576u64
+const MCP_LONGEST_TEXT: u64 = 12288u64
+const MCP_LONGEST_REASON: u64 = 8192u64
+const MCP_KEEP_MILLIS: u64 = 3600000u64
+
+const NOT_JSON: i64 = -32700i64
+const NOT_A_REQUEST: i64 = -32600i64
+const NO_SUCH_METHOD: i64 = -32601i64
+pub const BAD_PARAMETERS: i64 = -32602i64
+const INTERNAL_ERR: i64 = -32603i64
+const NO_SUCH_RESOURCE_OLDER: i64 = -32002i64
+const NEEDS_ABILITY: i64 = -32021i64
+const OTHER_VERSION: i64 = -32022i64
+
+const MCP_SAID_NO: str = "declined"
+const MCP_NOT_SHOWN: str = "not_shown"
+const MCP_MESSAGE: str = "message"
+const MCP_REQUIRES_PERSON: str = "anthropic/requiresUserInteraction"
+
+pub struct McpOptions {
+    pub strict: bool,
+    pub pass_env: Vec<str>,
+    pub dev: bool,
+    pub admin_at: Option<str>,
+}
+
+pub struct McpWrong {
+    pub code: i64,
+    pub text: str,
+    pub data: Option<JVal>,
+}
+
+pub fn wrong_new(code: i64, text: str) -> McpWrong {
+    McpWrong { code, text: text.clone(), data: .None }
+}
+
+pub fn wrong_with_data(code: i64, text: str, data: JVal) -> McpWrong {
+    McpWrong { code, text: text.clone(), data: .Some(data.clone()) }
+}
+
+pub enum Heard {
+    Answer(JVal),
+    Error,
+    Nothing,
+    TakenBack,
+}
+
+@derive(Copy, Eq)
+pub struct Speaks {
+    pub modern: bool,
+    pub forms: bool,
+    pub tasks: bool,
+}
+
+fn speaks_new(modern: bool, abilities: JVal) -> Speaks {
+    let forms = match jval_get(abilities, "elicitation") {
+        .Some(.Obj(modes)) => modes.len() == 0u64 || jval_get(abilities, "elicitation") is .Some(.Obj(_)) && jval_get(jval_get(abilities, "elicitation") ?? jval_null(), "form").is_some(),
+        _ => false,
+    }
+    let ext_tasks = jval_get_path(abilities, ["extensions", TASKS_KEY])
+    let tasks = modern && match ext_tasks {
+        .Some(v) => jval_is_obj(v),
+        .None => false,
+    }
+    Speaks { modern, forms, tasks }
+}
+
+fn mcp_versions_json() -> JVal {
+    .Arr([jval_str(MCP_MODERN), jval_str("2025-11-25"), jval_str("2025-06-18")])
+}
+
+fn speaks_of(params: JVal, older: Option<Speaks>) -> Result<Speaks, McpWrong> {
+    let meta = jval_get(params, "_meta") ?? jval_null()
+    let ver_opt = jval_get(meta, MCP_VERSION_KEY)
+    let ab_opt = jval_get(meta, MCP_ABILITIES_KEY)
+    let .Some(ver_v) = ver_opt else {
+        if ab_opt.is_none() {
+            if older is .Some(o) { return .Ok(o) }
+        }
+        return .Err(wrong_new(
+            BAD_PARAMETERS,
+            "The request does not say its version: `_meta` needs `$MCP_VERSION_KEY`, or the connection begins with `initialize`.",
+        ))
+    }
+    let .Some(ver_s) = jval_as_str(ver_v) else {
+        return .Err(wrong_new(BAD_PARAMETERS, "`$MCP_VERSION_KEY` must be text."))
+    }
+    if ver_s == MCP_MODERN {
+        match ab_opt {
+            .Some(ab) => {
+                if jval_is_obj(ab) { return .Ok(speaks_new(true, ab)) }
+            },
+            .None => {},
+        }
+        return .Err(wrong_new(BAD_PARAMETERS, "The request does not say what the host can do: `_meta` needs `$MCP_ABILITIES_KEY`."))
+    }
+    if ver_s == "2025-11-25" || ver_s == "2025-06-18" {
+        if older is .Some(o) { return .Ok(o) }
+        return .Err(wrong_new(BAD_PARAMETERS, "A connection with version $ver_s begins with `initialize`."))
+    }
+    .Err(wrong_with_data(
+        OTHER_VERSION,
+        "Unsupported protocol version",
+        jval_obj([("supported", mcp_versions_json()), ("requested", ver_v)]),
+    ))
+}
+
+pub struct McpHost {
+    pub called: str,
+    pub arguments: JVal,
+    pub can_ask: bool,
+    pub leaves_asking: bool,
+    pub asks_by_answer: bool,
+    pub taken_back: bool,
+    pub brought: Option<(str, JVal)>,
+    pub answers: Answers,
+    pub speaks_tasks: bool,
+    pub task_id: Option<str>,
+    pub in_fd: i32,
+    pub out_fd: i32,
+    pub pending_lines: Vec<Vec<u8>>,
+    pub line_buf: Vec<u8>,
+    pub line_eof: bool,
+    pub closed: bool,
+}
+
+pub fn mcp_host_gives_task(mut h: McpHost, id: str) -> bool {
+    if !h.speaks_tasks { return false }
+    match h.task_id {
+        .Some(existing) => existing == id,
+        .None => {
+            h.task_id = .Some(id.clone())
+            true
+        },
+    }
+}
+
+pub fn mcp_system_name() -> str needs { McpSys } {
+    let raw = read_to_string_opt("/proc/sys/kernel/hostname") ?? ""
+    let trimmed = raw.trim()
+    let bs = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = 0u64
+    while i < bs.len() && n < 64u64 {
+        let b = bs[i]
+        if (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 {
+            out.push_byte(b)
+            n += 1u64
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 { "this system" } else { from_utf8_lossy_slice(out.view_of()) }
+}
+
+fn mcp_send_fd(fd: i32, msg: JVal) -> bool needs { McpSys } {
+    let buf = std.bytes.Bytes.new()
+    jval_write_compact(mut buf, msg)
+    buf.push_byte(10u8)
+    let n = McpSys.rm_write_all(fd, buf.view_of(), buf.len())
+    n == 0
+}
+
+fn mcp_read_next_line_fd(
+    in_fd: i32,
+    mut read_buf: Vec<u8>,
+    mut eof: bool,
+    timeout_ms: i32,
+) -> (Option<Option<Vec<u8>>>, Vec<u8>, bool) needs { McpSys } {
+    // Returns:
+    //   .Some(.Some(line)) -> got a non-empty line
+    //   .Some(.None)       -> got a line > 1 MiB (too long)
+    //   .None              -> EOF or timeout
+    let too_long = false
+    while true {
+        let i = 0u64
+        while i < read_buf.len() {
+            if read_buf[i] == 10u8 {
+                let line: Vec<u8> = []
+                let k = 0u64
+                while k < i {
+                    line.push(read_buf[k])
+                    k += 1u64
+                }
+                let rest: Vec<u8> = []
+                let r = i + 1u64
+                while r < read_buf.len() {
+                    rest.push(read_buf[r])
+                    r += 1u64
+                }
+                read_buf = rest
+                if too_long || line.len() > MCP_LONGEST_LINE {
+                    return (.Some(.None), read_buf.clone(), eof)
+                }
+                let trimmed = trim_ascii_bytes(line.view_of())
+                if trimmed.len() > 0u64 {
+                    return (.Some(.Some(trimmed)), read_buf.clone(), eof)
+                }
+                too_long = false
+                i = 0u64
+                continue
+            }
+            i += 1u64
+        }
+        if read_buf.len() > MCP_LONGEST_LINE {
+            too_long = true
+            read_buf = []
+        }
+        if eof {
+            let rem = read_buf.clone()
+            read_buf = []
+            if too_long || rem.len() > MCP_LONGEST_LINE {
+                return (.Some(.None), read_buf.clone(), eof)
+            }
+            let trimmed = trim_ascii_bytes(rem.view_of())
+            if trimmed.len() > 0u64 {
+                return (.Some(.Some(trimmed)), read_buf.clone(), eof)
+            }
+            return (.None, read_buf.clone(), eof)
+        }
+        let fds = [in_fd]
+        let evs = [1i16]
+        let revs = [0i16]
+        let pr = McpSys.rm_poll(fds, evs, mut revs, 1u64, timeout_ms)
+        if pr == 0i32 {
+            return (.None, read_buf.clone(), eof)
+        }
+        if pr < 0i32 {
+            continue
+        }
+        let tmp = vec_zero_u8(65536u64)
+        let nread = McpSys.rm_read(in_fd, mut tmp, 65536u64)
+        if nread <= 0i64 {
+            eof = true
+            continue
+        }
+        let ri = 0u64
+        let nread_u = nread.to_u64()
+        while ri < nread_u {
+            read_buf.push(tmp[ri])
+            ri += 1u64
+        }
+    }
+    (.None, read_buf.clone(), eof)
+}
+
+fn trim_ascii_bytes(bs: [u8]) -> Vec<u8> {
+    let start = 0u64
+    let end = bs.len()
+    while start < end && (bs[start] == 32u8 || bs[start] == 9u8 || bs[start] == 13u8 || bs[start] == 10u8) {
+        start += 1u64
+    }
+    while end > start && (bs[end - 1u64] == 32u8 || bs[end - 1u64] == 9u8 || bs[end - 1u64] == 13u8 || bs[end - 1u64] == 10u8) {
+        end -= 1u64
+    }
+    let out: Vec<u8> = []
+    let i = start
+    while i < end {
+        out.push(bs[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn mcp_host_ask(mut h: McpHost, request: JVal, until_ms: u64) -> Heard needs { McpSys } {
+    let id = match random_hex(16u64) {
+        .Ok(s) => s,
+        .Err(_) => return .Error,
+    }
+    let sent_ok = mcp_send_fd(h.out_fd, jval_obj([
+        ("jsonrpc", jval_str("2.0")),
+        ("id", jval_str(id)),
+        ("method", jval_str("elicitation/create")),
+        ("params", jval_clone(request)),
+    ]))
+    if !sent_ok {
+        h.closed = true
+        return .TakenBack
+    }
+    while true {
+        let now = McpSys.rm_now_boottime_ms()
+        if now >= until_ms {
+            let _ = mcp_send_fd(h.out_fd, jval_obj([
+                ("jsonrpc", jval_str("2.0")),
+                ("method", jval_str("notifications/cancelled")),
+                ("params", jval_obj([
+                    ("requestId", jval_str(id)),
+                    ("reason", jval_str("The question is no longer open.")),
+                ])),
+            ]))
+            return .Nothing
+        }
+        let rem = until_ms - now
+        let wait_ms = if rem > 100u64 { 100i32 } else { rem.to_i32() }
+        let (got, new_buf, new_eof) = mcp_read_next_line_fd(h.in_fd, mut h.line_buf, mut h.line_eof, wait_ms)
+        h.line_buf = new_buf
+        h.line_eof = new_eof
+        match got {
+            .None => {
+                if h.line_eof { return .TakenBack }
+                continue
+            },
+            .Some(.None) => continue,
+            .Some(.Some(line)) => {
+                let .Some(msg) = jval_parse_bytes(line.view_of()) else { continue }
+                if !jval_is_obj(msg) { continue }
+                let msg_id = jval_get(msg, "id")
+                let method_o = jval_get_str(msg, "method")
+                if method_o is .None && msg_id is .Some(.Str(rid)) && rid == id {
+                    let res = jval_get(msg, "result")
+                    let err = jval_get(msg, "error")
+                    if res is .Some(rv) {
+                        if err.is_none() { return .Answer(rv) }
+                    }
+                    return .Error
+                }
+                if method_o == .Some("notifications/cancelled") {
+                    h.taken_back = true
+                    let _ = mcp_send_fd(h.out_fd, jval_obj([
+                        ("jsonrpc", jval_str("2.0")),
+                        ("method", jval_str("notifications/cancelled")),
+                        ("params", jval_obj([
+                            ("requestId", jval_str(id)),
+                            ("reason", jval_str("The question is no longer open.")),
+                        ])),
+                    ]))
+                    return .TakenBack
+                }
+                h.pending_lines.push(line)
+            },
+        }
+    }
+    .Nothing
+}
+
+// ----------------------------------------------------------------- responses
+
+fn mcp_wrong_answer(id: JVal, w: McpWrong) -> JVal {
+    let err = jval_obj([
+        ("code", jval_i64(w.code)),
+        ("message", jval_str(w.text)),
+    ])
+    if w.data is .Some(d) {
+        err = jval_set(err, "data", d)
+    }
+    jval_obj([
+        ("jsonrpc", jval_str("2.0")),
+        ("id", id.clone()),
+        ("error", err),
+    ])
+}
+
+fn mcp_error(id: JVal, code: i64, text: str) -> JVal {
+    mcp_wrong_answer(id, wrong_new(code, text))
+}
+
+fn mcp_abilities_here() -> JVal {
+    jval_obj([
+        ("tools", jval_empty_obj()),
+        ("resources", jval_empty_obj()),
+        ("prompts", jval_empty_obj()),
+        ("extensions", jval_obj([
+            (MCP_PAGES_KEY, jval_obj([("mimeTypes", .Arr([jval_str(MCP_PAGES_TYPE)]))])),
+        ])),
+    ])
+}
+
+fn mcp_abilities_modern() -> JVal {
+    let ab = mcp_abilities_here()
+    let ext = jval_get(ab, "extensions") ?? jval_empty_obj()
+    ext = jval_set(ext, TASKS_KEY, jval_empty_obj())
+    ext = jval_set(ext, SKILLS_KEY, jval_obj([("directoryRead", jval_bool(true))]))
+    ext = jval_set(ext, EVENTS_KEY, jval_empty_obj())
+    jval_set(ab, "extensions", ext)
+}
+
+fn mcp_who(surface: Surface, icon: bool) -> JVal needs { McpSys } {
+    let who = jval_obj([
+        ("name", jval_str(surface.program)),
+        ("title", jval_str(mcp_system_name())),
+        ("version", jval_str(surface.version)),
+    ])
+    if icon {
+        let icons = skills_icons(true)
+        if icons is JVal.Arr(arr) {
+            if arr.len() > 0u64 {
+                who = jval_set(who, "icons", .Arr(arr))
+            }
+        }
+    }
+    who
+}
+
+fn mcp_whole(surface: Surface, modern: bool, result: JVal) -> JVal needs { McpSys } {
+    if !modern { return result.clone() }
+    let r = result.clone()
+    if jval_get(r, "resultType").is_none() {
+        r = jval_set(r, "resultType", jval_str("complete"))
+    }
+    jval_set(r, "_meta", jval_obj([(MCP_SERVER_KEY, mcp_who(surface, false))]))
+}
+
+fn mcp_kept(surface: Surface, modern: bool, result: JVal) -> JVal needs { McpSys } {
+    let r = result.clone()
+    if modern {
+        r = jval_set(r, "ttlMs", jval_u64(MCP_KEEP_MILLIS))
+        r = jval_set(r, "cacheScope", jval_str("private"))
+    }
+    mcp_whole(surface, modern, r)
+}
+
+fn mcp_clean_all(v: JVal) -> JVal {
+    match v {
+        .Str(s) => .Str(plain(s)),
+        .Arr(items) => {
+            let out: Vec<JVal> = []
+            for it in items { out.push(mcp_clean_all(jval_clone(it))) }
+            .Arr(move out)
+        },
+        .Obj(fields) => {
+            let out: Vec<(str, JVal)> = []
+            for (k, val) in fields {
+                out.push((k.clone(), mcp_clean_all(jval_clone(val))))
+            }
+            .Obj(move out)
+        },
+        other => jval_clone(other),
+    }
+}
+
+fn mcp_answer_schema(tool: ToolSpec) -> JVal {
+    let schema = tools_output_schema(tool.name)
+    if tool.side == .Agent {
+        let props = jval_get(schema, "properties") ?? jval_empty_obj()
+        props = jval_set(props, MCP_MESSAGE, jval_obj([
+            ("type", jval_str("string")),
+            ("description", jval_str("The same words as the text of the answer.")),
+        ]))
+        schema = jval_set(schema, "properties", props)
+        if jval_get(schema, "required") is .Some(.Arr(req)) {
+            let req2: Vec<JVal> = []
+            for r in req { req2.push(jval_clone(r)) }
+            req2.push(jval_str(MCP_MESSAGE))
+            schema = jval_set(schema, "required", .Arr(move req2))
+        }
+    }
+    if !tool.read_only {
+        schema = jval_remove(schema, "required")
+        let props = jval_get(schema, "properties") ?? jval_empty_obj()
+        props = jval_set(props, MCP_SAID_NO, jval_obj([
+            ("type", jval_str("boolean")),
+            ("description", jval_str("The person was asked and did not say yes: nothing was changed.")),
+        ]))
+        props = jval_set(props, MCP_NOT_SHOWN, jval_obj([
+            ("type", jval_str("boolean")),
+            ("description", jval_str("With `declined`: the no came too fast for a person to have read the question, so the chat program most likely never showed it.")),
+        ]))
+        schema = jval_set(schema, "properties", props)
+    }
+    schema
+}
+
+fn mcp_listed(exe_path: str, tool: ToolSpec, host_asks: bool) -> JVal needs { McpSys } {
+    let sides: Vec<JVal> = []
+    for s in tool.visible_to {
+        sides.push(jval_str(if s == .Agent { "model" } else { "app" }))
+    }
+    let pages = jval_obj([("visibility", .Arr(move sides))])
+    if tool.shows {
+        pages = jval_set(pages, "resourceUri", jval_str(MCP_PAGES))
+    }
+    let meta = jval_obj([("ui", pages)])
+    if tool.name == "show" {
+        let sys_n = mcp_system_name()
+        meta = jval_set(meta, "com.google.antigravity/ui", jval_obj([
+            ("entrypoints", .Arr([
+                jval_obj([("type", jval_str("aux_pane")), ("title", jval_str(sys_n))]),
+                jval_obj([("type", jval_str("global")), ("title", jval_str(sys_n))]),
+            ])),
+        ]))
+    }
+    if host_asks && ask_may_need_yes(tool.name, tool.side == .Agent, tool.read_only) {
+        meta = jval_set(meta, MCP_REQUIRES_PERSON, jval_bool(true))
+    }
+    jval_obj([
+        ("name", jval_str(tool.name)),
+        ("title", jval_str(tool.title)),
+        ("description", jval_str(grant_naming_this(exe_path, tool.description))),
+        ("inputSchema", tools_input_schema(tool.name)),
+        ("outputSchema", mcp_answer_schema(tool)),
+        ("annotations", jval_obj([
+            ("title", jval_str(tool.title)),
+            ("readOnlyHint", jval_bool(tool.read_only)),
+            ("destructiveHint", jval_bool(tool.destructive)),
+            ("idempotentHint", jval_bool(tool.idempotent)),
+            ("openWorldHint", jval_bool(tool.open_world)),
+        ])),
+        ("_meta", meta),
+    ])
+}
+
+fn mcp_replied(tool: ToolSpec, rep: Reply, declined: bool) -> JVal {
+    let structured = mcp_clean_all(rep.structured)
+    let text = clean(rep.text, MCP_LONGEST_TEXT)
+    if tool.side == .Agent || declined {
+        if jval_is_obj(structured) {
+            structured = jval_set(structured, MCP_MESSAGE, jval_str(text))
+        }
+    }
+    jval_obj([
+        ("content", .Arr([jval_obj([("type", jval_str("text")), ("text", jval_str(text))])])),
+        ("structuredContent", structured),
+        ("isError", jval_bool(false)),
+    ])
+}
+
+pub fn mcp_for_agent(rep: Reply) -> JVal {
+    let dummy = ToolSpec {
+        name: "run_status",
+        title: "Follow a run",
+        description: "",
+        side: .Agent,
+        visible_to: [.Agent, .Page],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    }
+    mcp_replied(dummy, rep, false)
+}
+
+fn mcp_refused(tool: ToolSpec, f: Failure) -> JVal needs { McpSys } {
+    let text = match f.command {
+        .Some(cmd) => {
+            let cw = clean(cmd, 400u64).replace("\n", " ")
+            let ended = match f.code {
+                .Some(c) => "`$cw` ended with exit code $c.",
+                .None => "`$cw` did not end well.",
+            }
+            "$ended\n${quoted("that command", f.text, MCP_LONGEST_REASON)}"
+        },
+        .None => match f.kind {
+            .AskAgent => "Nothing was changed. This host cannot show the person a question, and a page may not change anything without one. Do it with your own tools, where your host asks: ${clean(f.text, MCP_LONGEST_REASON)}",
+            _ => clean(f.text, MCP_LONGEST_REASON),
+        },
+    }
+    let next = match f.kind {
+        .BadRequest => "Nothing was started. Correct the call and try again.",
+        .Refused | .Failed => if f.command.is_some() {
+            if tool.read_only { "Nothing was changed." } else { "`run_status` shows what was started and how it ended." }
+        } else { "" },
+        .Gone => "`run_status` without a run lists the ones there are.",
+        _ => "",
+    }
+    if !next.is_empty() {
+        text = "$text\n$next"
+    }
+    let structured = mcp_clean_all(failure_to_json(f))
+    let ctext = clean(text, MCP_LONGEST_TEXT)
+    if tool.side == .Agent && jval_is_obj(structured) {
+        structured = jval_set(structured, MCP_MESSAGE, jval_str(ctext))
+    }
+    jval_obj([
+        ("content", .Arr([jval_obj([("type", jval_str("text")), ("text", jval_str(ctext))])])),
+        ("structuredContent", structured),
+        ("isError", jval_bool(true)),
+    ])
+}
+
+// ------------------------------------------------------------------ server
+
+fn mcp_own_streams() -> Result<(i32, i32), str> needs { McpSys } {
+    let in_fd = McpSys.rm_dup_cloexec(0i32)
+    if in_fd < 0i32 { return .Err("standard input is not open") }
+    let out_fd = McpSys.rm_dup_cloexec(1i32)
+    if out_fd < 0 {
+        let _ = McpSys.rm_close(in_fd)
+        return .Err("standard output is not open")
+    }
+    let null_fd = provide { std.mem.Arena } {
+        match cstr_of("/dev/null") {
+            .Some(cs) => McpSys.rm_open(cs, 0i32, 0u32),
+            .None => -1i32,
+        }
+    }
+    if null_fd < 0 {
+        let _ = McpSys.rm_close(in_fd)
+        let _ = McpSys.rm_close(out_fd)
+        return .Err("could not open /dev/null")
+    }
+    let d0 = McpSys.rm_dup2(null_fd, 0)
+    let _ = McpSys.rm_close(null_fd)
+    let d1 = McpSys.rm_dup2(2, 1)
+    if d0 < 0 || d1 < 0 {
+        let _ = McpSys.rm_close(in_fd)
+        let _ = McpSys.rm_close(out_fd)
+        return .Err("could not set the streams aside")
+    }
+    .Ok((in_fd, out_fd))
+}
+
+struct ServerState {
+    surface: Surface,
+    app: AppState,
+    options: McpOptions,
+    host_asks: bool,
+    answers: Answers,
+    pages: str,
+    begun: TasksBegun,
+    in_fd: i32,
+    out_fd: i32,
+    older: Option<Speaks>,
+    line_buf: Vec<u8>,
+    line_eof: bool,
+    pending_lines: Vec<Vec<u8>>,
+    closed: bool,
+}
+
+fn srv_page(st: ServerState, params: JVal, modern: bool) -> Result<JVal, McpWrong> needs { McpSys } {
+    let uri_opt = jval_get_str(params, "uri")
+    if uri_opt is .Some(u) {
+        if skills_read(u) is .Some(file) {
+            return .Ok(file)
+        }
+    }
+    if uri_opt != .Some(MCP_PAGES) {
+        let code = if modern { BAD_PARAMETERS } else { NO_SUCH_RESOURCE_OLDER }
+        let msg = "There is one resource here: `$MCP_PAGES`, and the files of the skills, `skills/list` names them."
+        return match uri_opt {
+            .Some(u) => .Err(wrong_with_data(code, msg, jval_obj([("uri", jval_str(u))]))),
+            .None => .Err(wrong_new(code, msg)),
+        }
+    }
+    .Ok(jval_obj([
+        ("contents", .Arr([
+            jval_obj([
+                ("uri", jval_str(MCP_PAGES)),
+                ("mimeType", jval_str(MCP_PAGES_TYPE)),
+                ("text", jval_str(st.pages)),
+                ("_meta", jval_obj([
+                    ("ui", jval_obj([
+                        ("prefersBorder", jval_bool(true)),
+                        ("permissions", jval_obj([("clipboardWrite", jval_empty_obj())])),
+                    ])),
+                ])),
+            ]),
+        ])),
+    ]))
+}
+
+fn srv_answer(
+    mut st: ServerState,
+    id: JVal,
+    method: str,
+    params: JVal,
+) -> Result<Option<JVal>, McpWrong> needs { McpSys, std.sys.Fs } {
+    let _ = id
+    let meta = jval_get(params, "_meta") ?? jval_null()
+    let says_modern = jval_get_str(meta, MCP_VERSION_KEY) == .Some(MCP_MODERN)
+    if method == "initialize" && !says_modern {
+        let wanted = jval_get_str(params, "protocolVersion")
+        let version = match wanted {
+            .Some("2025-11-25") => "2025-11-25",
+            .Some("2025-06-18") => "2025-06-18",
+            _ => "2025-11-25",
+        }
+        let ab = jval_get(params, "capabilities") ?? jval_null()
+        st.older = .Some(speaks_new(false, ab))
+        return .Ok(.Some(jval_obj([
+            ("protocolVersion", jval_str(version)),
+            ("capabilities", mcp_abilities_here()),
+            ("serverInfo", mcp_who(st.surface, true)),
+            ("instructions", jval_str(instructions_text(mcp_system_name(), st.app.exe_path))),
+        ])))
+    }
+    if method == "ping" && !says_modern {
+        return .Ok(.Some(jval_empty_obj()))
+    }
+    let speaks = speaks_of(params, st.older)?
+    let modern = speaks.modern
+    let result = match method {
+        "server/discover" => {
+            let res = mcp_kept(st.surface, modern, jval_obj([
+                ("supportedVersions", mcp_versions_json()),
+                ("capabilities", mcp_abilities_modern()),
+                ("instructions", jval_str(instructions_text(mcp_system_name(), st.app.exe_path))),
+            ]))
+            let rmeta = jval_get(res, "_meta") ?? jval_empty_obj()
+            rmeta = jval_set(rmeta, MCP_SERVER_KEY, mcp_who(st.surface, true))
+            jval_set(res, "_meta", rmeta)
+        },
+        "tools/list" => {
+            let tools_jv: Vec<JVal> = []
+            for t in tools_offered(st.app) {
+                tools_jv.push(mcp_listed(st.app.exe_path, t, st.host_asks))
+            }
+            mcp_kept(st.surface, modern, jval_obj([("tools", .Arr(move tools_jv))]))
+        },
+        "resources/list" => {
+            let resources: Vec<JVal> = [
+                jval_obj([
+                    ("uri", jval_str(MCP_PAGES)),
+                    ("name", jval_str("app")),
+                    ("title", jval_str(mcp_system_name())),
+                    ("description", jval_str("The pages of ${mcp_system_name()}: its software, runs, storage and sources.")),
+                    ("mimeType", jval_str(MCP_PAGES_TYPE)),
+                ]),
+            ]
+            for r in skills_resources() {
+                resources.push(r.clone())
+            }
+            mcp_kept(st.surface, modern, jval_obj([("resources", .Arr(move resources))]))
+        },
+        "resources/read" => mcp_kept(st.surface, modern, srv_page(st, params, modern)?),
+        "resources/templates/list" => mcp_kept(st.surface, modern, jval_obj([("resourceTemplates", jval_empty_arr())])),
+        "resources/directory/read" => {
+            if !modern { return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$method` here.")) }
+            mcp_kept(st.surface, modern, skills_directory(params)?)
+        },
+        "skills/list" => {
+            if !modern { return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$method` here.")) }
+            mcp_kept(st.surface, modern, skills_list())
+        },
+        "skills/get" => {
+            if !modern { return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$method` here.")) }
+            mcp_kept(st.surface, modern, skills_get(params)?)
+        },
+        "prompts/list" => mcp_kept(st.surface, modern, skills_prompts()),
+        "prompts/get" => mcp_kept(st.surface, modern, skills_prompt(params)?),
+        "tools/call" => {
+            let .Some(tname) = jval_get_str(params, "name") else {
+                return .Err(wrong_new(BAD_PARAMETERS, "There is no tool of that name here."))
+            }
+            let .Some(tool) = tools_find_spec(st.app, tname) else {
+                return .Err(wrong_new(BAD_PARAMETERS, "There is no tool of that name here."))
+            }
+            let arguments = match jval_get(params, "arguments") {
+                .None | .Some(.Null) => jval_empty_obj(),
+                .Some(a) => {
+                    if !jval_is_obj(a) { return .Err(wrong_new(BAD_PARAMETERS, "`arguments` must be an object.")) }
+                    a
+                },
+            }
+            let brought: Option<(str, JVal)> = if speaks.modern {
+                let responses = jval_get(params, "inputResponses")
+                let state = jval_get(params, "requestState")
+                if responses is .Some(rv) {
+                    if !jval_is_obj(rv) {
+                        return .Err(wrong_new(BAD_PARAMETERS, "`inputResponses` must be an object and `requestState` text."))
+                    }
+                }
+                match state {
+                    .Some(.Str(ss)) => .Some((ss, responses ?? jval_empty_obj())),
+                    .Some(_) => return .Err(wrong_new(BAD_PARAMETERS, "`inputResponses` must be an object and `requestState` text.")),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let host = McpHost {
+                called: tool.name.clone(),
+                arguments: jval_clone(arguments),
+                can_ask: speaks.forms,
+                leaves_asking: st.host_asks,
+                asks_by_answer: speaks.modern,
+                taken_back: false,
+                brought,
+                answers: st.answers.clone(),
+                speaks_tasks: speaks.tasks,
+                task_id: .None,
+                in_fd: st.in_fd,
+                out_fd: st.out_fd,
+                pending_lines: st.pending_lines.clone(),
+                line_buf: st.line_buf.clone(),
+                line_eof: st.line_eof,
+                closed: st.closed,
+            }
+            let caller = Caller {
+                side: tool.side,
+                surface: st.surface.clone(),
+                app: st.app.clone(),
+                options: st.options.clone(),
+                host,
+            }
+            let out_val = match tools_call(tool.name, arguments, mut caller) {
+                .Ok(rep) => mcp_replied(tool, rep, false),
+                .Err(.Failed(f)) => mcp_refused(tool, f),
+                .Err(.Answered(rep)) => jval_set(mcp_replied(tool, rep, false), "isError", jval_bool(true)),
+                .Err(.No(txt)) => mcp_replied(tool, Reply { text: txt, structured: jval_obj([(MCP_SAID_NO, jval_bool(true))]) }, true),
+                .Err(.Unseen(txt)) => mcp_replied(tool, Reply { text: txt, structured: jval_obj([(MCP_SAID_NO, jval_bool(true)), (MCP_NOT_SHOWN, jval_bool(true))]) }, true),
+                .Err(.Asking(qval)) => qval,
+            }
+            st.answers = caller.host.answers
+            st.pending_lines = caller.host.pending_lines
+            st.line_buf = caller.host.line_buf
+            st.line_eof = caller.host.line_eof
+            st.closed = caller.host.closed
+            if caller.host.task_id is .Some(tid) {
+                if jval_get_bool(out_val, "isError") == .Some(false) {
+                    if tasks_instead(mut st.begun, tid, jval_clone(out_val)) is .Some(task_res) {
+                        out_val = task_res
+                    }
+                }
+            }
+            mcp_whole(st.surface, modern, out_val)
+        },
+        "tasks/get" | "tasks/update" | "tasks/cancel" => {
+            if !modern { return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$method` here.")) }
+            if !speaks.tasks {
+                return .Err(wrong_with_data(
+                    NEEDS_ABILITY,
+                    "This needs a client that declares `$TASKS_KEY`.",
+                    jval_obj([("requiredCapabilities", jval_obj([("extensions", jval_obj([(TASKS_KEY, jval_empty_obj())]))]))]),
+                ))
+            }
+            let .Some(task_id) = jval_get_str(params, "taskId") else {
+                return .Err(wrong_new(BAD_PARAMETERS, "`taskId` must be text."))
+            }
+            let found: Option<JVal> = match method {
+                "tasks/get" => tasks_get(st.begun, task_id),
+                "tasks/cancel" => if tasks_cancel(st.app, task_id) { .Some(jval_empty_obj()) } else { .None },
+                _ => if tasks_known(task_id) { .Some(jval_empty_obj()) } else { .None },
+            }
+            match found {
+                .Some(fv) => mcp_whole(st.surface, true, fv),
+                .None => return .Err(wrong_new(BAD_PARAMETERS, "There is no task of that name here.")),
+            }
+        },
+        "events/list" => {
+            if !modern { return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$method` here.")) }
+            let ctx = ops_context_new(st.surface, st.app, st.options.dev, .Agent)
+            mcp_whole(st.surface, true, events_list(ctx))
+        },
+        "events/stream" => {
+            if !modern { return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$method` here.")) }
+            return .Err(wrong_new(NO_SUCH_METHOD, "Event streaming is not supported in this single-threaded build; use `events/list` or `mcp events`."))
+        },
+        other => {
+            let clean_m = clean(other, 64u64).replace("\n", " ")
+            return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$clean_m` here."))
+        },
+    }
+    .Ok(.Some(result))
+}
+
+fn srv_hear(mut st: ServerState, line: [u8]) needs { McpSys, std.sys.Fs } {
+    let .Some(msg) = jval_parse_bytes(line) else {
+        if !mcp_send_fd(st.out_fd, mcp_error(jval_null(), NOT_JSON, "That line is not JSON.")) {
+            st.closed = true
+        }
+        return
+    }
+    if !jval_is_obj(msg) {
+        if !mcp_send_fd(st.out_fd, mcp_error(jval_null(), NOT_A_REQUEST, "A message is one JSON object on one line.")) {
+            st.closed = true
+        }
+        return
+    }
+    let id_opt = jval_get(msg, "id")
+    let usable = match id_opt {
+        .Some(.Str(_)) => true,
+        .Some(.Num(ns)) => !ns.contains(".") && !ns.contains("e") && !ns.contains("E"),
+        _ => false,
+    }
+    let method_opt = jval_get_str(msg, "method")
+    let .Some(method) = method_opt else {
+        if jval_get(msg, "result").is_some() || jval_get(msg, "error").is_some() {
+            return
+        }
+        let eid = if usable { id_opt ?? jval_null() } else { jval_null() }
+        if !mcp_send_fd(st.out_fd, mcp_error(eid, NOT_A_REQUEST, "That is not a request.")) {
+            st.closed = true
+        }
+        return
+    }
+    let params_res: Option<JVal> = match jval_get(msg, "params") {
+        .None => .Some(jval_empty_obj()),
+        .Some(p) => if jval_is_obj(p) { .Some(p) } else { .None },
+    }
+    let .Some(id) = id_opt else {
+        // Notification: never answered.
+        return
+    }
+    if !usable {
+        if !mcp_send_fd(st.out_fd, mcp_error(jval_null(), NOT_A_REQUEST, "A request needs an id that is text or a whole number.")) {
+            st.closed = true
+        }
+        return
+    }
+    if jval_get_str(msg, "jsonrpc") != .Some("2.0") {
+        if !mcp_send_fd(st.out_fd, mcp_error(id, NOT_A_REQUEST, "A request says `jsonrpc` 2.0.")) {
+            st.closed = true
+        }
+        return
+    }
+    let .Some(params) = params_res else {
+        if !mcp_send_fd(st.out_fd, mcp_error(id, BAD_PARAMETERS, "`params` must be an object.")) {
+            st.closed = true
+        }
+        return
+    }
+    match srv_answer(mut st, jval_clone(id), method, params) {
+        .Ok(.Some(res)) => {
+            if !mcp_send_fd(st.out_fd, jval_obj([("jsonrpc", jval_str("2.0")), ("id", id), ("result", res)])) {
+                st.closed = true
+            }
+        },
+        .Ok(.None) => {},
+        .Err(w) => {
+            if !mcp_send_fd(st.out_fd, mcp_wrong_answer(id, w)) {
+                st.closed = true
+            }
+        },
+    }
+}
+
+pub fn mcp_serve_with(
+    surface: Surface,
+    app: AppState,
+    options: McpOptions,
+    host_asks: bool,
+) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    if euid() == 0u32 && !options.dev {
+        return .Err("${surface.program} does not serve an agent as root. Start it as an ordinary account.")
+    }
+    settle(surface.program, options.pass_env.clone(), options.dev)?
+    let pages = match web_document(surface) {
+        .Ok(p) => p,
+        .Err(why) => return .Err("The pages could not be made: $why"),
+    }
+    let _ = tools_has_rules_with(app)
+    let _ = firewalld_instead_with(app)
+    let answers = answers_new()?
+    let (in_fd, out_fd) = mcp_own_streams()?
+    defer {
+        let _ = McpSys.rm_close(in_fd)
+        let _ = McpSys.rm_close(out_fd)
+    }
+    let st = ServerState {
+        surface: surface.clone(),
+        app: app.clone(),
+        options: options.clone(),
+        host_asks,
+        answers,
+        pages,
+        begun: tasks_begun_new(),
+        in_fd,
+        out_fd,
+        older: .None,
+        line_buf: [],
+        line_eof: false,
+        pending_lines: [],
+        closed: false,
+    }
+    while !st.closed {
+        if st.pending_lines.len() > 0u64 {
+            let line = st.pending_lines[0].clone()
+            let rest: Vec<Vec<u8>> = []
+            let i = 1u64
+            while i < st.pending_lines.len() {
+                rest.push(st.pending_lines[i].clone())
+                i += 1u64
+            }
+            st.pending_lines = rest
+            srv_hear(mut st, line.view_of())
+            continue
+        }
+        let (got, new_buf, new_eof) = mcp_read_next_line_fd(st.in_fd, mut st.line_buf, mut st.line_eof, 1000i32)
+        st.line_buf = new_buf
+        st.line_eof = new_eof
+        match got {
+            .None => {
+                if st.line_eof { break }
+                continue
+            },
+            .Some(.None) => {
+                if !mcp_send_fd(st.out_fd, mcp_error(jval_null(), NOT_A_REQUEST, "That line is longer than 1 MiB and was not read.")) {
+                    st.closed = true
+                }
+            },
+            .Some(.Some(line)) => {
+                srv_hear(mut st, line.view_of())
+            },
+        }
+    }
+    .Ok(())
+}

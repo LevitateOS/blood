@@ -1,0 +1,1920 @@
+/* Thin Linux syscall/ABI shim for blood/ab (rab_*).
+ * Zero business logic; only syscalls, dynamic heap capture buffers,
+ * EINTR retry loops, O_CLOEXEC exec-error pipes, flock, openat2, xattrs,
+ * termios, inotify, mounts, and streaming subprocess I/O.
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <linux/mount.h>
+#include <linux/openat2.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef SYS_mount_setattr
+#define SYS_mount_setattr 442
+#endif
+#ifndef SYS_ioprio_set
+#define SYS_ioprio_set 251
+#endif
+#ifndef BLKROSET
+#define BLKROSET _IO(0x12, 93)
+#endif
+#ifndef BLKROGET
+#define BLKROGET _IO(0x12, 94)
+#endif
+#ifndef RAMFS_MAGIC
+#define RAMFS_MAGIC 0x858458f6
+#endif
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994
+#endif
+#ifndef MSDOS_SUPER_MAGIC
+#define MSDOS_SUPER_MAGIC 0x4d44
+#endif
+#ifndef FALLOC_FL_KEEP_SIZE
+#define FALLOC_FL_KEEP_SIZE 0x01
+#endif
+#ifndef FALLOC_FL_PUNCH_HOLE
+#define FALLOC_FL_PUNCH_HOLE 0x02
+#endif
+#ifndef MS_PRIVATE
+#define MS_PRIVATE (1UL << 18)
+#endif
+#ifndef MS_REC
+#define MS_REC 16384
+#endif
+#ifndef MNT_DETACH
+#define MNT_DETACH 2
+#endif
+#ifndef MOUNT_ATTR_NOATIME
+#define MOUNT_ATTR_NOATIME 0x00000010
+#endif
+#ifndef MOUNT_ATTR__ATIME
+#define MOUNT_ATTR__ATIME 0x00000070
+#endif
+
+/* ---- Dynamic heap buffer pool ---- */
+
+typedef struct {
+    uint8_t *data;
+    uint64_t len;
+    int used;
+} RabBuf;
+
+#define RAB_MAX_BUFS 256
+static RabBuf g_bufs[RAB_MAX_BUFS];
+static pthread_mutex_t g_bufs_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int32_t rab_buf_alloc_take(uint8_t *data, uint64_t len) {
+    pthread_mutex_lock(&g_bufs_mu);
+    for (int i = 0; i < RAB_MAX_BUFS; i++) {
+        if (!g_bufs[i].used) {
+            g_bufs[i].data = data;
+            g_bufs[i].len = len;
+            g_bufs[i].used = 1;
+            pthread_mutex_unlock(&g_bufs_mu);
+            return i;
+        }
+    }
+    pthread_mutex_unlock(&g_bufs_mu);
+    free(data);
+    return -ENOMEM;
+}
+
+uint64_t rab_buf_len(int32_t slot) {
+    if (slot < 0 || slot >= RAB_MAX_BUFS) return 0;
+    pthread_mutex_lock(&g_bufs_mu);
+    uint64_t n = g_bufs[slot].used ? g_bufs[slot].len : 0;
+    pthread_mutex_unlock(&g_bufs_mu);
+    return n;
+}
+
+int64_t rab_buf_copy_slice(int32_t slot, uint64_t off, uint8_t *dst, uint64_t cap) {
+    if (slot < 0 || slot >= RAB_MAX_BUFS || !dst) return -EINVAL;
+    pthread_mutex_lock(&g_bufs_mu);
+    if (!g_bufs[slot].used) {
+        pthread_mutex_unlock(&g_bufs_mu);
+        return -EINVAL;
+    }
+    uint64_t len = g_bufs[slot].len;
+    if (off >= len) {
+        pthread_mutex_unlock(&g_bufs_mu);
+        return 0;
+    }
+    uint64_t n = len - off;
+    if (n > cap) n = cap;
+    if (n > 0 && g_bufs[slot].data) {
+        memcpy(dst, g_bufs[slot].data + off, (size_t)n);
+    }
+    pthread_mutex_unlock(&g_bufs_mu);
+    return (int64_t)n;
+}
+
+void rab_buf_free(int32_t slot) {
+    if (slot < 0 || slot >= RAB_MAX_BUFS) return;
+    pthread_mutex_lock(&g_bufs_mu);
+    if (g_bufs[slot].used) {
+        free(g_bufs[slot].data);
+        g_bufs[slot].data = NULL;
+        g_bufs[slot].len = 0;
+        g_bufs[slot].used = 0;
+    }
+    pthread_mutex_unlock(&g_bufs_mu);
+}
+
+static int rab_append(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, size_t n) {
+    if (n == 0) return 0;
+    if (*len + n > *cap) {
+        uint64_t ncap = (*cap == 0) ? 4096 : *cap;
+        while (ncap < *len + n) {
+            if (ncap > (UINT64_MAX / 2)) return -ENOMEM;
+            ncap *= 2;
+        }
+        uint8_t *p = (uint8_t *)realloc(*buf, (size_t)ncap);
+        if (!p) return -ENOMEM;
+        *buf = p;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    return 0;
+}
+
+/* ---- Basic process / time / errno ---- */
+
+uint32_t rab_geteuid(void) { return (uint32_t)geteuid(); }
+int32_t rab_getpid(void) { return (int32_t)getpid(); }
+int32_t rab_getppid(void) { return (int32_t)getppid(); }
+int32_t rab_errno(void) { return errno; }
+
+int32_t rab_errno_msg(int32_t code, uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) return 0;
+    const char *s = strerror(code < 0 ? -code : code);
+    if (!s) s = "unknown error";
+    size_t n = strlen(s);
+    if (n > cap) n = (size_t)cap;
+    memcpy(buf, s, n);
+    return (int32_t)n;
+}
+
+void rab_sleep_ms(uint32_t ms) {
+    struct timespec req;
+    req.tv_sec = ms / 1000U;
+    req.tv_nsec = (long)(ms % 1000U) * 1000000L;
+    while (nanosleep(&req, &req) == -1 && errno == EINTR) {}
+}
+
+void rab_sleep_us(uint32_t us) {
+    struct timespec req;
+    req.tv_sec = us / 1000000U;
+    req.tv_nsec = (long)(us % 1000000U) * 1000L;
+    while (nanosleep(&req, &req) == -1 && errno == EINTR) {}
+}
+
+uint64_t rab_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+int64_t rab_now_unix_secs(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec;
+}
+
+int32_t rab_localtime_hms(int64_t unix_secs, int32_t *out3) {
+    if (!out3) return -EINVAL;
+    time_t t = (time_t)unix_secs;
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    if (!localtime_r(&t, &tm)) return -EINVAL;
+    out3[0] = (int32_t)tm.tm_hour;
+    out3[1] = (int32_t)tm.tm_min;
+    out3[2] = (int32_t)tm.tm_sec;
+    return 0;
+}
+
+void rab_step_back(void) {
+    (void)setpriority(PRIO_PROCESS, 0, 19);
+    (void)syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, 3 << 13 /* IOPRIO_IDLE */);
+}
+
+int32_t rab_random_bytes(uint8_t *buf, uint64_t len) {
+    if (!buf) return -EINVAL;
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = getrandom(buf + done, (size_t)(len - done), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOSYS) break;
+            return -errno;
+        }
+        done += (uint64_t)n;
+    }
+    if (done == len) return 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    while (done < len) {
+        ssize_t n = read(fd, buf + done, (size_t)(len - done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        if (n == 0) {
+            close(fd);
+            return -EIO;
+        }
+        done += (uint64_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+/* ---- Stop latch & signal handling ---- */
+
+static volatile sig_atomic_t g_stopped = 0;
+static volatile sig_atomic_t g_child_pid = 0;
+static int g_stdin_armed = 0;
+static pthread_mutex_t g_stop_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void rab_latch_stop(void) {
+    g_stopped = 1;
+    pid_t pid = (pid_t)g_child_pid;
+    if (pid > 0) {
+        (void)kill(pid, SIGTERM);
+    }
+}
+
+static void rab_stop_handler(int sig) {
+    (void)sig;
+    rab_latch_stop();
+}
+
+void rab_signal_install_stop(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rab_stop_handler;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
+static void *rab_stdin_watcher(void *arg) {
+    (void)arg;
+    uint8_t buf[256];
+    for (;;) {
+        ssize_t n = read(0, buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+    }
+    rab_latch_stop();
+    return NULL;
+}
+
+void rab_stop_arm_stdin(void) {
+    pthread_mutex_lock(&g_stop_mu);
+    if (g_stdin_armed) {
+        pthread_mutex_unlock(&g_stop_mu);
+        return;
+    }
+    g_stdin_armed = 1;
+    pthread_mutex_unlock(&g_stop_mu);
+    rab_signal_install_stop();
+    pthread_t th;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&th, &attr, rab_stdin_watcher, NULL);
+        (void)pthread_attr_destroy(&attr);
+    }
+}
+
+int32_t rab_stop_requested(void) { return g_stopped ? 1 : 0; }
+void rab_stop_set(void) { rab_latch_stop(); }
+void rab_stop_set_child(int32_t pid) { g_child_pid = (sig_atomic_t)pid; }
+
+/* ---- Health assessment cancel signals & self-pipe ---- */
+
+static volatile sig_atomic_t g_assess_cancelled = 0;
+static int g_assess_pipe[2] = {-1, -1};
+static struct sigaction g_assess_old[3];
+static int g_assess_saved = 0;
+static const int g_assess_sigs[3] = {SIGTERM, SIGINT, SIGHUP};
+
+static void rab_assess_handler(int sig) {
+    (void)sig;
+    g_assess_cancelled = 1;
+    int fd = g_assess_pipe[1];
+    if (fd >= 0) {
+        uint8_t b = 1;
+        ssize_t r = write(fd, &b, 1);
+        (void)r;
+    }
+}
+
+int32_t rab_assess_sig_init(void) {
+    g_assess_cancelled = 0;
+    if (g_assess_pipe[0] >= 0) close(g_assess_pipe[0]);
+    if (g_assess_pipe[1] >= 0) close(g_assess_pipe[1]);
+    g_assess_pipe[0] = -1;
+    g_assess_pipe[1] = -1;
+    if (pipe2(g_assess_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        return -errno;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rab_assess_handler;
+    sigemptyset(&sa.sa_mask);
+    g_assess_saved = 1;
+    for (int i = 0; i < 3; i++) {
+        if (sigaction(g_assess_sigs[i], &sa, &g_assess_old[i]) != 0) {
+            int e = errno;
+            for (int j = 0; j < i; j++) {
+                (void)sigaction(g_assess_sigs[j], &g_assess_old[j], NULL);
+            }
+            g_assess_saved = 0;
+            close(g_assess_pipe[0]);
+            close(g_assess_pipe[1]);
+            g_assess_pipe[0] = -1;
+            g_assess_pipe[1] = -1;
+            return -e;
+        }
+    }
+    return 0;
+}
+
+void rab_assess_sig_restore(void) {
+    if (g_assess_saved) {
+        for (int i = 0; i < 3; i++) {
+            (void)sigaction(g_assess_sigs[i], &g_assess_old[i], NULL);
+        }
+        g_assess_saved = 0;
+    }
+    if (g_assess_pipe[0] >= 0) { close(g_assess_pipe[0]); g_assess_pipe[0] = -1; }
+    if (g_assess_pipe[1] >= 0) { close(g_assess_pipe[1]); g_assess_pipe[1] = -1; }
+}
+
+int32_t rab_assess_cancelled(void) { return g_assess_cancelled ? 1 : 0; }
+int32_t rab_assess_cancel_fd(void) { return g_assess_pipe[0]; }
+
+/* ---- Exec error pipe helpers ---- */
+
+static void rab_send_exec_err(int fd, int err) {
+    ssize_t r;
+    do { r = write(fd, &err, sizeof(err)); } while (r < 0 && errno == EINTR);
+}
+
+static int rab_recv_exec_err(int fd, int *out_err) {
+    size_t got = 0;
+    uint8_t *p = (uint8_t *)out_err;
+    while (got < sizeof(*out_err)) {
+        ssize_t r = read(fd, p + got, sizeof(*out_err) - got);
+        if (r == 0) return (got == 0) ? 0 : -EIO;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+static int32_t rab_decode_status(int st) {
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return 1;
+}
+
+/* Unpack NUL-delimited buffer of `count` strings into a malloc'd NULL-terminated argv array. */
+static char **rab_unpack_strs(const uint8_t *buf, uint64_t len, uint64_t count, const char *argv0) {
+    uint64_t extra = argv0 ? 1 : 0;
+    char **arr = (char **)calloc((size_t)(count + extra + 1), sizeof(char *));
+    if (!arr) return NULL;
+    uint64_t idx = 0;
+    if (argv0) {
+        arr[idx++] = strdup(argv0);
+        if (!arr[0]) { free(arr); return NULL; }
+    }
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        if (off >= len) { arr[idx++] = strdup(""); continue; }
+        uint64_t start = off;
+        while (off < len && buf[off] != 0) off++;
+        size_t slen = (size_t)(off - start);
+        char *s = (char *)malloc(slen + 1);
+        if (!s) {
+            for (uint64_t j = 0; j < idx; j++) free(arr[j]);
+            free(arr);
+            return NULL;
+        }
+        if (slen > 0) memcpy(s, buf + start, slen);
+        s[slen] = '\0';
+        arr[idx++] = s;
+        if (off < len && buf[off] == 0) off++;
+    }
+    arr[idx] = NULL;
+    return arr;
+}
+
+static void rab_free_strv(char **arr) {
+    if (!arr) return;
+    for (size_t i = 0; arr[i]; i++) free(arr[i]);
+    free(arr);
+}
+
+/* Duplicate lock fd to fd 9 (clearing CLOEXEC) and set AB_LOCK_FD=9 in child. */
+static int rab_child_pass_lock(int32_t lock_fd) {
+    if (lock_fd < 0) return 0;
+    const int target_fd = 9;
+    if (lock_fd != target_fd) {
+        if (dup2(lock_fd, target_fd) < 0) return -errno;
+    }
+    int flags = fcntl(target_fd, F_GETFD);
+    if (flags < 0 || fcntl(target_fd, F_SETFD, flags & ~FD_CLOEXEC) < 0) return -errno;
+    if (setenv("AB_LOCK_FD", "9", 1) != 0) return -errno;
+    return 0;
+}
+
+/* out_meta5: [0]=stdout_slot, [1]=stdout_len, [2]=stderr_slot, [3]=stderr_len, [4]=child_status_or_flags
+ * flags:
+ *   bit 0: has_stdin
+ *   bit 1: stream_stderr (also write stderr to parent stderr)
+ *   bit 2: stop_track (record child pid in g_child_pid)
+ *   bit 3: remove_lock_env (unsetenv AB_LOCK_FD)
+ *   bit 4: new_pgrp_pdeath (setpgid(0,0) + PR_SET_PDEATHSIG(SIGKILL), check g_assess_cancelled)
+ *   bit 5: stdin_null
+ *   bit 6: inherit_stderr
+ * Returns:
+ *   >= 0: decoded exit code (or signal+128)
+ *   -ETIMEDOUT: timeout exceeded
+ *   -ECANCELED: assessment cancel pipe fired
+ *   < 0: -errno for spawn/fork failure
+ */
+int32_t rab_exec_capture_dyn(
+    const char *exe,
+    const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+    const uint8_t *stdin_buf, uint64_t stdin_len,
+    int32_t pass_lock_fd,
+    int32_t timeout_ms,
+    int32_t flags,
+    uint64_t *out_meta5
+) {
+    if (!exe || !out_meta5) return -EINVAL;
+    memset(out_meta5, 0, 5 * sizeof(uint64_t));
+    int has_stdin = (flags & 1) != 0;
+    int stream_stderr = (flags & 2) != 0;
+    int stop_track = (flags & 4) != 0;
+    int remove_lock_env = (flags & 8) != 0;
+    int new_pgrp = (flags & 16) != 0;
+    int stdin_null = (flags & 32) != 0;
+    int inherit_stderr = (flags & 64) != 0;
+
+    char **argv = rab_unpack_strs(args_buf, args_len, args_n, exe);
+    if (!argv) return -ENOMEM;
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
+
+    if (pipe2(out_pipe, O_CLOEXEC | O_NONBLOCK) != 0) { int e = errno; rab_free_strv(argv); return -e; }
+    if (!inherit_stderr) {
+        if (pipe2(err_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+            int e = errno;
+            close(out_pipe[0]); close(out_pipe[1]);
+            rab_free_strv(argv);
+            return -e;
+        }
+    }
+    if (pipe2(exec_pipe, O_CLOEXEC) != 0) {
+        int e = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        rab_free_strv(argv);
+        return -e;
+    }
+    if (has_stdin && pipe2(in_pipe, O_CLOEXEC) != 0) {
+        int e = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        rab_free_strv(argv);
+        return -e;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        rab_free_strv(argv);
+        return -e;
+    }
+
+    if (pid == 0) {
+        /* Child */
+        close(exec_pipe[0]);
+        close(out_pipe[0]);
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
+        if (in_pipe[1] >= 0) close(in_pipe[1]);
+
+        if (new_pgrp) {
+            if (setpgid(0, 0) != 0 || prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
+                rab_send_exec_err(exec_pipe[1], errno);
+                _exit(127);
+            }
+        }
+        /* Clear O_NONBLOCK on child stdout/stderr */
+        int fl = fcntl(out_pipe[1], F_GETFL);
+        if (fl >= 0) (void)fcntl(out_pipe[1], F_SETFL, fl & ~O_NONBLOCK);
+        if (dup2(out_pipe[1], 1) < 0) { rab_send_exec_err(exec_pipe[1], errno); _exit(127); }
+        close(out_pipe[1]);
+
+        if (!inherit_stderr) {
+            fl = fcntl(err_pipe[1], F_GETFL);
+            if (fl >= 0) (void)fcntl(err_pipe[1], F_SETFL, fl & ~O_NONBLOCK);
+            if (dup2(err_pipe[1], 2) < 0) { rab_send_exec_err(exec_pipe[1], errno); _exit(127); }
+            close(err_pipe[1]);
+        }
+
+        if (has_stdin) {
+            if (dup2(in_pipe[0], 0) < 0) { rab_send_exec_err(exec_pipe[1], errno); _exit(127); }
+            close(in_pipe[0]);
+        } else if (stdin_null) {
+            int nfd = open("/dev/null", O_RDONLY);
+            if (nfd >= 0) {
+                (void)dup2(nfd, 0);
+                if (nfd > 0) close(nfd);
+            }
+        }
+
+        if (remove_lock_env) (void)unsetenv("AB_LOCK_FD");
+        if (pass_lock_fd >= 0) {
+            int lrc = rab_child_pass_lock(pass_lock_fd);
+            if (lrc < 0) { rab_send_exec_err(exec_pipe[1], -lrc); _exit(127); }
+        }
+
+        execvp(exe, argv);
+        rab_send_exec_err(exec_pipe[1], errno);
+        _exit(127);
+    }
+
+    /* Parent */
+    rab_free_strv(argv);
+    close(exec_pipe[1]);
+    close(out_pipe[1]);
+    if (err_pipe[1] >= 0) close(err_pipe[1]);
+    if (in_pipe[0] >= 0) close(in_pipe[0]);
+
+    int exec_err = 0;
+    int er = rab_recv_exec_err(exec_pipe[0], &exec_err);
+    close(exec_pipe[0]);
+    if (er > 0) {
+        close(out_pipe[0]);
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
+        if (in_pipe[1] >= 0) close(in_pipe[1]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return -(exec_err > 0 ? exec_err : ENOENT);
+    }
+
+    if (stop_track) g_child_pid = (sig_atomic_t)pid;
+
+    if (has_stdin && in_pipe[1] >= 0) {
+        uint64_t off = 0;
+        while (off < stdin_len && stdin_buf) {
+            ssize_t w = write(in_pipe[1], stdin_buf + off, (size_t)(stdin_len - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            off += (uint64_t)w;
+        }
+        close(in_pipe[1]);
+        in_pipe[1] = -1;
+    }
+
+    uint8_t *o_buf = NULL, *e_buf = NULL;
+    uint64_t o_len = 0, o_cap = 0, e_len = 0, e_cap = 0;
+    int o_closed = 0, e_closed = (inherit_stderr ? 1 : 0);
+    int waited = 0, status = 0;
+    int timed_out = 0, cancelled = 0;
+    uint64_t deadline_ms = (timeout_ms > 0) ? (rab_mono_ms() + (uint64_t)timeout_ms) : 0;
+
+    while (!o_closed || !e_closed || !waited) {
+        if (new_pgrp && g_assess_cancelled) {
+            cancelled = 1;
+            break;
+        }
+        if (deadline_ms > 0 && rab_mono_ms() >= deadline_ms) {
+            timed_out = 1;
+            break;
+        }
+
+        uint8_t tmp[8192];
+        if (!o_closed) {
+            for (int k = 0; k < 16; k++) {
+                ssize_t n = read(out_pipe[0], tmp, sizeof(tmp));
+                if (n > 0) {
+                    if (rab_append(&o_buf, &o_len, &o_cap, tmp, (size_t)n) < 0) {
+                        timed_out = -ENOMEM;
+                        break;
+                    }
+                } else if (n == 0) {
+                    o_closed = 1;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (!e_closed && timed_out == 0) {
+            for (int k = 0; k < 16; k++) {
+                ssize_t n = read(err_pipe[0], tmp, sizeof(tmp));
+                if (n > 0) {
+                    if (stream_stderr) {
+                        size_t wo = 0;
+                        while (wo < (size_t)n) {
+                            ssize_t wr = write(2, tmp + wo, (size_t)n - wo);
+                            if (wr < 0) { if (errno == EINTR) continue; break; }
+                            wo += (size_t)wr;
+                        }
+                    }
+                    if (rab_append(&e_buf, &e_len, &e_cap, tmp, (size_t)n) < 0) {
+                        timed_out = -ENOMEM;
+                        break;
+                    }
+                } else if (n == 0) {
+                    e_closed = 1;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (timed_out < 0) break;
+
+        if (!waited) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) waited = 1;
+            else if (w < 0 && errno != EINTR) waited = 1;
+        }
+        if (o_closed && e_closed && waited) break;
+
+        int wait_ms = (o_closed && e_closed) ? 10 : 250;
+        if (deadline_ms > 0) {
+            uint64_t now = rab_mono_ms();
+            if (now >= deadline_ms) { timed_out = 1; break; }
+            uint64_t rem = deadline_ms - now;
+            if (rem < (uint64_t)wait_ms) wait_ms = (int)rem;
+            if (wait_ms < 1) wait_ms = 1;
+        }
+        struct pollfd pfds[3];
+        pfds[0].fd = o_closed ? -1 : out_pipe[0];
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = e_closed ? -1 : err_pipe[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        pfds[2].fd = new_pgrp ? g_assess_pipe[0] : -1;
+        pfds[2].events = POLLIN;
+        pfds[2].revents = 0;
+        (void)poll(pfds, 3, wait_ms);
+    }
+
+    if (stop_track) g_child_pid = 0;
+    close(out_pipe[0]);
+    if (err_pipe[0] >= 0) close(err_pipe[0]);
+
+    if (cancelled || timed_out != 0) {
+        if (new_pgrp) (void)kill(-pid, SIGKILL);
+        else (void)kill(pid, SIGKILL);
+        if (!waited) {
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        free(o_buf);
+        free(e_buf);
+        if (timed_out < 0) return timed_out;
+        return cancelled ? -ECANCELED : -ETIMEDOUT;
+    }
+
+    if (!waited) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+
+    int32_t o_slot = rab_buf_alloc_take(o_buf, o_len);
+    int32_t e_slot = rab_buf_alloc_take(e_buf, e_len);
+    if (o_slot < 0 || e_slot < 0) {
+        if (o_slot >= 0) rab_buf_free(o_slot);
+        if (e_slot >= 0) rab_buf_free(e_slot);
+        return -ENOMEM;
+    }
+    out_meta5[0] = (uint64_t)o_slot;
+    out_meta5[1] = o_len;
+    out_meta5[2] = (uint64_t)e_slot;
+    out_meta5[3] = e_len;
+    out_meta5[4] = WIFEXITED(status) ? 0ULL : 1ULL;
+    return rab_decode_status(status);
+}
+
+int32_t rab_exec_status(
+    const char *exe,
+    const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+    int32_t pass_lock_fd,
+    int32_t timeout_ms,
+    int32_t quiet
+) {
+    if (!exe) return -EINVAL;
+    char **argv = rab_unpack_strs(args_buf, args_len, args_n, exe);
+    if (!argv) return -ENOMEM;
+    int exec_pipe[2] = {-1, -1};
+    if (pipe2(exec_pipe, O_CLOEXEC) != 0) {
+        int e = errno;
+        rab_free_strv(argv);
+        return -e;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        rab_free_strv(argv);
+        return -e;
+    }
+    if (pid == 0) {
+        close(exec_pipe[0]);
+        if (quiet) {
+            int nfd = open("/dev/null", O_RDWR);
+            if (nfd >= 0) {
+                (void)dup2(nfd, 0);
+                (void)dup2(nfd, 1);
+                (void)dup2(nfd, 2);
+                if (nfd > 2) close(nfd);
+            }
+        }
+        if (pass_lock_fd >= 0) {
+            int lrc = rab_child_pass_lock(pass_lock_fd);
+            if (lrc < 0) { rab_send_exec_err(exec_pipe[1], -lrc); _exit(127); }
+        }
+        execvp(exe, argv);
+        rab_send_exec_err(exec_pipe[1], errno);
+        _exit(127);
+    }
+    rab_free_strv(argv);
+    close(exec_pipe[1]);
+    int exec_err = 0;
+    int er = rab_recv_exec_err(exec_pipe[0], &exec_err);
+    close(exec_pipe[0]);
+    if (er > 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return -(exec_err > 0 ? exec_err : ENOENT);
+    }
+    int status = 0;
+    if (timeout_ms <= 0) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return rab_decode_status(status);
+    }
+    uint64_t deadline = rab_mono_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) return rab_decode_status(status);
+        if (w < 0 && errno != EINTR) return -errno;
+        if (rab_mono_ms() >= deadline) {
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            return -ETIMEDOUT;
+        }
+        rab_sleep_ms(25);
+    }
+}
+
+/* ---- Streaming subprocess (line-by-line stdout or stderr) ---- */
+
+typedef struct {
+    pid_t pid;
+    int fd;
+    uint8_t *buf;
+    uint64_t len;
+    uint64_t cap;
+    uint64_t pos;
+    int eof;
+    int used;
+} RabStream;
+
+#define RAB_MAX_STREAMS 16
+static RabStream g_streams[RAB_MAX_STREAMS];
+static pthread_mutex_t g_streams_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* which: 1 = pipe stdout (stdin=/dev/null, inherit stderr), 2 = pipe stderr (stdin=/dev/null, stdout=/dev/null) */
+int32_t rab_spawn_stream(
+    const char *exe,
+    const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+    int32_t pass_lock_fd,
+    int32_t remove_lock_env,
+    int32_t which
+) {
+    if (!exe) return -EINVAL;
+    int slot = -1;
+    pthread_mutex_lock(&g_streams_mu);
+    for (int i = 0; i < RAB_MAX_STREAMS; i++) {
+        if (!g_streams[i].used) {
+            g_streams[i].used = 1;
+            slot = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_streams_mu);
+    if (slot < 0) return -EMFILE;
+
+    char **argv = rab_unpack_strs(args_buf, args_len, args_n, exe);
+    if (!argv) {
+        pthread_mutex_lock(&g_streams_mu); g_streams[slot].used = 0; pthread_mutex_unlock(&g_streams_mu);
+        return -ENOMEM;
+    }
+    int pfd[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
+    if (pipe2(pfd, O_CLOEXEC) != 0 || pipe2(exec_pipe, O_CLOEXEC) != 0) {
+        int e = errno;
+        if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); }
+        if (exec_pipe[0] >= 0) { close(exec_pipe[0]); close(exec_pipe[1]); }
+        rab_free_strv(argv);
+        pthread_mutex_lock(&g_streams_mu); g_streams[slot].used = 0; pthread_mutex_unlock(&g_streams_mu);
+        return -e;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(pfd[0]); close(pfd[1]);
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        rab_free_strv(argv);
+        pthread_mutex_lock(&g_streams_mu); g_streams[slot].used = 0; pthread_mutex_unlock(&g_streams_mu);
+        return -e;
+    }
+    if (pid == 0) {
+        close(exec_pipe[0]);
+        close(pfd[0]);
+        int nfd = open("/dev/null", O_RDWR);
+        if (nfd >= 0) {
+            (void)dup2(nfd, 0);
+            if (which == 2) (void)dup2(nfd, 1);
+            if (nfd > 2) close(nfd);
+        }
+        int dst = (which == 2) ? 2 : 1;
+        if (dup2(pfd[1], dst) < 0) { rab_send_exec_err(exec_pipe[1], errno); _exit(127); }
+        close(pfd[1]);
+        if (remove_lock_env) (void)unsetenv("AB_LOCK_FD");
+        if (pass_lock_fd >= 0) {
+            int lrc = rab_child_pass_lock(pass_lock_fd);
+            if (lrc < 0) { rab_send_exec_err(exec_pipe[1], -lrc); _exit(127); }
+        }
+        execvp(exe, argv);
+        rab_send_exec_err(exec_pipe[1], errno);
+        _exit(127);
+    }
+    rab_free_strv(argv);
+    close(exec_pipe[1]);
+    close(pfd[1]);
+    int exec_err = 0;
+    int er = rab_recv_exec_err(exec_pipe[0], &exec_err);
+    close(exec_pipe[0]);
+    if (er > 0) {
+        close(pfd[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        pthread_mutex_lock(&g_streams_mu); g_streams[slot].used = 0; pthread_mutex_unlock(&g_streams_mu);
+        return -(exec_err > 0 ? exec_err : ENOENT);
+    }
+    g_streams[slot].pid = pid;
+    g_streams[slot].fd = pfd[0];
+    g_streams[slot].buf = NULL;
+    g_streams[slot].len = 0;
+    g_streams[slot].cap = 0;
+    g_streams[slot].pos = 0;
+    g_streams[slot].eof = 0;
+    g_child_pid = (sig_atomic_t)pid;
+    if (g_stopped) (void)kill(pid, SIGTERM);
+    return slot;
+}
+
+/* Read one line (without trailing \n, \r) into a dynamic buffer slot.
+ * Returns: 1 (got line, out_buf2=[slot,len]), 0 (EOF), <0 (-errno). */
+int32_t rab_stream_read_line(int32_t sslot, uint64_t *out_buf2) {
+    if (sslot < 0 || sslot >= RAB_MAX_STREAMS || !g_streams[sslot].used || !out_buf2) return -EINVAL;
+    RabStream *s = &g_streams[sslot];
+    out_buf2[0] = 0; out_buf2[1] = 0;
+    for (;;) {
+        for (uint64_t i = s->pos; i < s->len; i++) {
+            if (s->buf[i] == '\n') {
+                uint64_t end = i;
+                while (end > s->pos && s->buf[end - 1] == '\r') end--;
+                uint64_t llen = end - s->pos;
+                uint8_t *line = (uint8_t *)malloc(llen > 0 ? (size_t)llen : 1);
+                if (!line) return -ENOMEM;
+                if (llen > 0) memcpy(line, s->buf + s->pos, (size_t)llen);
+                s->pos = i + 1;
+                if (s->pos == s->len) { s->pos = 0; s->len = 0; }
+                int32_t bslot = rab_buf_alloc_take(line, llen);
+                if (bslot < 0) return bslot;
+                out_buf2[0] = (uint64_t)bslot;
+                out_buf2[1] = llen;
+                return 1;
+            }
+        }
+        if (s->eof) {
+            if (s->pos < s->len) {
+                uint64_t end = s->len;
+                while (end > s->pos && s->buf[end - 1] == '\r') end--;
+                uint64_t llen = end - s->pos;
+                uint8_t *line = (uint8_t *)malloc(llen > 0 ? (size_t)llen : 1);
+                if (!line) return -ENOMEM;
+                if (llen > 0) memcpy(line, s->buf + s->pos, (size_t)llen);
+                s->pos = 0; s->len = 0;
+                int32_t bslot = rab_buf_alloc_take(line, llen);
+                if (bslot < 0) return bslot;
+                out_buf2[0] = (uint64_t)bslot;
+                out_buf2[1] = llen;
+                return 1;
+            }
+            return 0;
+        }
+        if (s->pos > 0 && s->len > s->pos) {
+            memmove(s->buf, s->buf + s->pos, (size_t)(s->len - s->pos));
+            s->len -= s->pos;
+            s->pos = 0;
+        } else if (s->pos == s->len) {
+            s->pos = 0;
+            s->len = 0;
+        }
+        uint8_t tmp[8192];
+        ssize_t n = read(s->fd, tmp, sizeof(tmp));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n == 0) {
+            s->eof = 1;
+            continue;
+        }
+        if (rab_append(&s->buf, &s->len, &s->cap, tmp, (size_t)n) < 0) return -ENOMEM;
+    }
+}
+
+int32_t rab_stream_wait(int32_t sslot) {
+    if (sslot < 0 || sslot >= RAB_MAX_STREAMS || !g_streams[sslot].used) return -EINVAL;
+    RabStream *s = &g_streams[sslot];
+    g_child_pid = 0;
+    if (s->fd >= 0) { close(s->fd); s->fd = -1; }
+    int st = 0;
+    while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
+    free(s->buf);
+    s->buf = NULL; s->len = 0; s->cap = 0; s->pos = 0;
+    pthread_mutex_lock(&g_streams_mu); s->used = 0; pthread_mutex_unlock(&g_streams_mu);
+    return rab_decode_status(st);
+}
+
+void rab_stream_kill_and_close(int32_t sslot) {
+    if (sslot < 0 || sslot >= RAB_MAX_STREAMS || !g_streams[sslot].used) return;
+    RabStream *s = &g_streams[sslot];
+    g_child_pid = 0;
+    if (s->pid > 0) (void)kill(s->pid, SIGTERM);
+    if (s->fd >= 0) { close(s->fd); s->fd = -1; }
+    int st = 0;
+    while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
+    free(s->buf);
+    s->buf = NULL; s->len = 0; s->cap = 0; s->pos = 0;
+    pthread_mutex_lock(&g_streams_mu); s->used = 0; pthread_mutex_unlock(&g_streams_mu);
+}
+
+/* ---- Stat / fd / file / directory syscalls ---- */
+
+static void rab_pack_stat(const struct stat *st, uint64_t *out10) {
+    out10[0] = (uint64_t)st->st_dev;
+    out10[1] = (uint64_t)st->st_ino;
+    out10[2] = (uint64_t)st->st_mode;
+    out10[3] = (uint64_t)st->st_nlink;
+    out10[4] = (uint64_t)st->st_uid;
+    out10[5] = (uint64_t)st->st_gid;
+    out10[6] = (uint64_t)st->st_rdev;
+    out10[7] = (uint64_t)st->st_size;
+    out10[8] = (uint64_t)st->st_mtim.tv_sec;
+    out10[9] = (uint64_t)st->st_mtim.tv_nsec;
+}
+
+static void rab_pack_stat_ext(const struct stat *st, uint64_t *out13) {
+    rab_pack_stat(st, out13);
+    out13[10] = (uint64_t)st->st_ctim.tv_sec;
+    out13[11] = (uint64_t)st->st_ctim.tv_nsec;
+    out13[12] = (uint64_t)st->st_blocks;
+}
+
+int32_t rab_stat_ext(const char *path, uint64_t *out13) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -errno;
+    rab_pack_stat_ext(&st, out13);
+    return 0;
+}
+
+int32_t rab_lstat_ext(const char *path, uint64_t *out13) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    rab_pack_stat_ext(&st, out13);
+    return 0;
+}
+
+int32_t rab_fstat_ext(int32_t fd, uint64_t *out13) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -errno;
+    rab_pack_stat_ext(&st, out13);
+    return 0;
+}
+
+int32_t rab_fstatat_ext(int32_t dirfd, const char *name, uint64_t *out13) {
+    struct stat st;
+    if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -errno;
+    rab_pack_stat_ext(&st, out13);
+    return 0;
+}
+
+int32_t rab_stat_blksize(const char *path, uint64_t *out_blk) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -errno;
+    *out_blk = (uint64_t)st.st_blksize;
+    return 0;
+}
+
+int32_t rab_lstat_atime(const char *path, int64_t *out2) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    out2[0] = (int64_t)st.st_atim.tv_sec;
+    out2[1] = (int64_t)st.st_atim.tv_nsec;
+    return 0;
+}
+
+int32_t rab_statvfs_info(const char *path, uint64_t *out6) {
+    struct statvfs s;
+    if (statvfs(path, &s) != 0) return -errno;
+    out6[0] = (uint64_t)s.f_frsize;
+    out6[1] = (uint64_t)s.f_blocks;
+    out6[2] = (uint64_t)s.f_bfree;
+    out6[3] = (uint64_t)s.f_bavail;
+    out6[4] = (uint64_t)s.f_files;
+    out6[5] = (uint64_t)s.f_favail;
+    return 0;
+}
+
+int32_t rab_fstatvfs_info(int32_t fd, uint64_t *out7) {
+    struct statvfs s;
+    if (fstatvfs(fd, &s) != 0) return -errno;
+    out7[0] = (uint64_t)s.f_frsize;
+    out7[1] = (uint64_t)s.f_blocks;
+    out7[2] = (uint64_t)s.f_bfree;
+    out7[3] = (uint64_t)s.f_bavail;
+    out7[4] = (uint64_t)s.f_files;
+    out7[5] = (uint64_t)s.f_ffree;
+    out7[6] = (uint64_t)s.f_favail;
+    return 0;
+}
+
+int32_t rab_statfs_type(const char *path, uint64_t *out_type) {
+    struct statfs s;
+    if (statfs(path, &s) != 0) return -errno;
+    *out_type = (uint64_t)s.f_type;
+    return 0;
+}
+
+int32_t rab_on_memory_fs(const char *path) {
+    struct statfs s;
+    if (statfs(path, &s) != 0) return -1;
+    return (s.f_type == TMPFS_MAGIC || s.f_type == RAMFS_MAGIC) ? 1 : 0;
+}
+
+uint32_t rab_major(uint64_t rdev) { return (uint32_t)major((dev_t)rdev); }
+uint32_t rab_minor(uint64_t rdev) { return (uint32_t)minor((dev_t)rdev); }
+uint64_t rab_makedev(uint32_t maj, uint32_t min) { return (uint64_t)makedev(maj, min); }
+
+int32_t rab_open_ro(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_open_excl_ro(const char *path) {
+    int fd = open(path, O_RDONLY | O_EXCL | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_open_dir_nofollow(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_open_at_nofollow(int32_t dirfd, const char *name, int32_t flags, uint32_t mode) {
+    int fd = openat(dirfd, name, flags | O_NOFOLLOW | O_CLOEXEC, (mode_t)mode);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_open_dir_at(int32_t dirfd, const char *name) {
+    int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_open_file_at(int32_t dirfd, const char *name) {
+    int fd = openat(dirfd, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_open_write_create_new(const char *path, uint32_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)mode);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_open_rw_nofollow(const char *path, int32_t create_new, uint32_t mode) {
+    int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    if (create_new) flags |= O_CREAT | O_EXCL;
+    int fd = open(path, flags, (mode_t)mode);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_open_lock_ex_nb(const char *path, uint64_t *out_stat13) {
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    if (out_stat13) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) { int e = errno; close(fd); return -e; }
+        rab_pack_stat_ext(&st, out_stat13);
+    }
+    return fd;
+}
+
+int32_t rab_open_account_lock(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_fcntl_wrlck_nb(int32_t fd) {
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &fl) == 0) return 0;
+    return -errno;
+}
+
+int32_t rab_flock_ex_nb(int32_t fd) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+    return -errno;
+}
+
+int32_t rab_set_cloexec(int32_t fd, int32_t on) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0) return -errno;
+    int next = on ? (flags | FD_CLOEXEC) : (flags & ~FD_CLOEXEC);
+    if (fcntl(fd, F_SETFD, next) < 0) return -errno;
+    return 0;
+}
+
+int32_t rab_dup_fd(int32_t fd) {
+    int n = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    return n < 0 ? -errno : n;
+}
+
+int32_t rab_open_resolved_in_root(int32_t rootfd, const char *rel) {
+    struct open_how how;
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    how.mode = 0;
+    how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        long fd = syscall(SYS_openat2, rootfd, rel, &how, sizeof(how));
+        if (fd >= 0) return (int32_t)fd;
+        if (errno != EAGAIN) return -errno;
+        if (attempt < 31) sched_yield();
+    }
+    return -EAGAIN;
+}
+
+int32_t rab_close(int32_t fd) {
+    if (fd < 0) return 0;
+    return close(fd) == 0 ? 0 : -errno;
+}
+
+int64_t rab_read_fd(int32_t fd, uint8_t *buf, uint64_t len) {
+    for (;;) {
+        ssize_t n = read(fd, buf, (size_t)len);
+        if (n >= 0) return (int64_t)n;
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+}
+
+int64_t rab_pread(int32_t fd, uint8_t *buf, uint64_t len, uint64_t offset) {
+    for (;;) {
+        ssize_t n = pread(fd, buf, (size_t)len, (off_t)offset);
+        if (n >= 0) return (int64_t)n;
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+}
+
+int64_t rab_pwrite(int32_t fd, const uint8_t *buf, uint64_t len, uint64_t offset) {
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, buf + done, (size_t)(len - done), (off_t)(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        done += (uint64_t)n;
+    }
+    return (int64_t)done;
+}
+
+int64_t rab_write_fd(int32_t fd, const uint8_t *buf, uint64_t len) {
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, buf + done, (size_t)(len - done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        done += (uint64_t)n;
+    }
+    return (int64_t)done;
+}
+
+int32_t rab_ftruncate(int32_t fd, uint64_t size) {
+    while (ftruncate(fd, (off_t)size) != 0) {
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t rab_fsync(int32_t fd) {
+    while (fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t rab_syncfs_fd(int32_t fd) {
+    return syncfs(fd) == 0 ? 0 : -errno;
+}
+
+/* Sync the filesystem of `fd` in a forked child, waiting at most `patience_ms`. */
+int32_t rab_syncfs_child(int32_t fd, uint32_t patience_ms) {
+    if (fd < 0) return 0;
+    pid_t child = fork();
+    if (child == 0) {
+        unsigned int ufd = (unsigned int)fd;
+        int below = (ufd == 0) || (syscall(SYS_close_range, 0U, ufd - 1U, 0U) == 0);
+        int above = (syscall(SYS_close_range, ufd + 1U, ~0U, 0U) == 0);
+        int done = below && above && (syncfs(fd) == 0);
+        _exit(done ? 0 : 1);
+    }
+    if (child < 0) return 0;
+    uint64_t deadline = rab_mono_ms() + (uint64_t)patience_ms;
+    for (;;) {
+        int st = 0;
+        pid_t w = waitpid(child, &st, WNOHANG);
+        if (w == child) return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 1 : 0;
+        if (w < 0 && errno != EINTR) return 0;
+        if (rab_mono_ms() >= deadline) return 0;
+        rab_sleep_us(500);
+    }
+}
+
+int64_t rab_seek_data(int32_t fd, uint64_t offset) {
+    off_t r = lseek(fd, (off_t)offset, SEEK_DATA);
+    return r < 0 ? -errno : (int64_t)r;
+}
+
+int64_t rab_seek_hole(int32_t fd, uint64_t offset) {
+    off_t r = lseek(fd, (off_t)offset, SEEK_HOLE);
+    return r < 0 ? -errno : (int64_t)r;
+}
+
+int32_t rab_fallocate_punch(int32_t fd, uint64_t offset, uint64_t len) {
+    return fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)offset, (off_t)len) == 0 ? 0 : -errno;
+}
+
+int32_t rab_mkdirat(int32_t dirfd, const char *name, uint32_t mode) {
+    return mkdirat(dirfd, name, (mode_t)mode) == 0 ? 0 : -errno;
+}
+
+int32_t rab_mkdir_mode(const char *path, uint32_t mode) {
+    return mkdir(path, (mode_t)mode) == 0 ? 0 : -errno;
+}
+
+int32_t rab_chmod(const char *path, uint32_t mode) {
+    return chmod(path, (mode_t)mode) == 0 ? 0 : -errno;
+}
+
+int32_t rab_fchmod(int32_t fd, uint32_t mode) {
+    return fchmod(fd, (mode_t)mode) == 0 ? 0 : -errno;
+}
+
+int32_t rab_lchown(const char *path, uint32_t uid, uint32_t gid) {
+    return lchown(path, (uid_t)uid, (gid_t)gid) == 0 ? 0 : -errno;
+}
+
+int32_t rab_fchown(int32_t fd, uint32_t uid, uint32_t gid) {
+    return fchown(fd, (uid_t)uid, (gid_t)gid) == 0 ? 0 : -errno;
+}
+
+int32_t rab_utimensat_nofollow(const char *path, int64_t asec, int64_t ansec, int64_t msec, int64_t mnsec) {
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)asec;
+    ts[0].tv_nsec = (long)ansec;
+    ts[1].tv_sec = (time_t)msec;
+    ts[1].tv_nsec = (long)mnsec;
+    return utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -errno;
+}
+
+int32_t rab_futimens(int32_t fd, int64_t asec, int64_t ansec, int64_t msec, int64_t mnsec) {
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)asec;
+    ts[0].tv_nsec = (long)ansec;
+    ts[1].tv_sec = (time_t)msec;
+    ts[1].tv_nsec = (long)mnsec;
+    return futimens(fd, ts) == 0 ? 0 : -errno;
+}
+
+int32_t rab_mknod(const char *path, uint32_t mode, uint64_t rdev) {
+    return mknod(path, (mode_t)mode, (dev_t)rdev) == 0 ? 0 : -errno;
+}
+
+int32_t rab_symlinkat(const char *target, int32_t dirfd, const char *name) {
+    return symlinkat(target, dirfd, name) == 0 ? 0 : -errno;
+}
+
+int32_t rab_symlink(const char *target, const char *linkpath) {
+    return symlink(target, linkpath) == 0 ? 0 : -errno;
+}
+
+int32_t rab_hard_link(const char *oldp, const char *newp) {
+    return link(oldp, newp) == 0 ? 0 : -errno;
+}
+
+int32_t rab_unlinkat(int32_t dirfd, const char *name, int32_t flags) {
+    return unlinkat(dirfd, name, flags) == 0 ? 0 : -errno;
+}
+
+int32_t rab_remove_file(const char *path) {
+    return unlink(path) == 0 ? 0 : -errno;
+}
+
+int32_t rab_remove_dir(const char *path) {
+    return rmdir(path) == 0 ? 0 : -errno;
+}
+
+static int rab_rm_rf_at(int parent_fd, const char *name) {
+    struct stat st;
+    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -errno;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return unlinkat(parent_fd, name, 0) == 0 ? 0 : -errno;
+    }
+    int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    DIR *d = fdopendir(fd);
+    if (!d) { int e = errno; close(fd); return -e; }
+    struct dirent *ent;
+    int err = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        int rc = rab_rm_rf_at(dirfd(d), ent->d_name);
+        if (rc < 0 && err == 0) err = rc;
+    }
+    closedir(d);
+    if (err < 0) return err;
+    return unlinkat(parent_fd, name, AT_REMOVEDIR) == 0 ? 0 : -errno;
+}
+
+int32_t rab_remove_dir_all(const char *path) {
+    return rab_rm_rf_at(AT_FDCWD, path);
+}
+
+int32_t rab_rename(const char *oldp, const char *newp) {
+    return rename(oldp, newp) == 0 ? 0 : -errno;
+}
+
+int32_t rab_readlink(const char *path, uint8_t *buf, uint64_t cap) {
+    ssize_t n = readlink(path, (char *)buf, (size_t)cap);
+    if (n < 0) return -errno;
+    if ((uint64_t)n >= cap) return -ENAMETOOLONG;
+    return (int32_t)n;
+}
+
+int32_t rab_readlinkat(int32_t dirfd, const char *name, uint8_t *buf, uint64_t cap) {
+    ssize_t n = readlinkat(dirfd, name, (char *)buf, (size_t)cap);
+    if (n < 0) return -errno;
+    if ((uint64_t)n >= cap) return -ENAMETOOLONG;
+    return (int32_t)n;
+}
+
+int32_t rab_canonicalize(const char *path, uint8_t *buf, uint64_t cap) {
+    char *r = realpath(path, NULL);
+    if (!r) return -errno;
+    size_t n = strlen(r);
+    if (n >= cap) { free(r); return -ENAMETOOLONG; }
+    memcpy(buf, r, n);
+    free(r);
+    return (int32_t)n;
+}
+
+/* ---- Dynamic directory listing (NUL-separated names in dynamic buf pool) ---- */
+
+static int32_t rab_readdir_common(DIR *d, uint64_t *out_len) {
+    uint8_t *buf = NULL;
+    uint64_t len = 0, cap = 0;
+    struct dirent *ent;
+    errno = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        size_t n = strlen(ent->d_name);
+        if (rab_append(&buf, &len, &cap, (const uint8_t *)ent->d_name, n + 1) < 0) {
+            free(buf);
+            return -ENOMEM;
+        }
+    }
+    int e = errno;
+    if (e != 0) {
+        free(buf);
+        return -e;
+    }
+    int32_t slot = rab_buf_alloc_take(buf, len);
+    if (slot < 0) return slot;
+    *out_len = len;
+    return slot;
+}
+
+int32_t rab_readdir_fd_dyn(int32_t fd, uint64_t *out_len) {
+    if (!out_len) return -EINVAL;
+    *out_len = 0;
+    int dupfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (dupfd < 0) return -errno;
+    (void)lseek(dupfd, 0, SEEK_SET);
+    DIR *d = fdopendir(dupfd);
+    if (!d) { int e = errno; close(dupfd); return -e; }
+    int32_t slot = rab_readdir_common(d, out_len);
+    closedir(d);
+    return slot;
+}
+
+int32_t rab_readdir_path_dyn(const char *path, uint64_t *out_len) {
+    if (!out_len) return -EINVAL;
+    *out_len = 0;
+    DIR *d = opendir(path);
+    if (!d) return -errno;
+    int32_t slot = rab_readdir_common(d, out_len);
+    closedir(d);
+    return slot;
+}
+
+/* ---- Dynamic extended attributes ---- */
+
+int32_t rab_llistxattr_dyn(const char *path, uint64_t *out_len) {
+    if (!out_len) return -EINVAL;
+    *out_len = 0;
+    ssize_t sz = llistxattr(path, NULL, 0);
+    if (sz < 0) {
+        if (errno == ENOTSUP || errno == EOPNOTSUPP) return rab_buf_alloc_take(NULL, 0);
+        return -errno;
+    }
+    if (sz == 0) return rab_buf_alloc_take(NULL, 0);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) return -ENOMEM;
+    ssize_t actual = llistxattr(path, (char *)buf, (size_t)sz);
+    if (actual < 0) {
+        int e = errno;
+        free(buf);
+        if (e == ENOTSUP || e == EOPNOTSUPP) return rab_buf_alloc_take(NULL, 0);
+        return -e;
+    }
+    int32_t slot = rab_buf_alloc_take(buf, (uint64_t)actual);
+    if (slot < 0) return slot;
+    *out_len = (uint64_t)actual;
+    return slot;
+}
+
+int32_t rab_lgetxattr_dyn(const char *path, const char *name, uint64_t *out_len) {
+    if (!out_len) return -EINVAL;
+    *out_len = 0;
+    ssize_t sz = lgetxattr(path, name, NULL, 0);
+    if (sz < 0) return -errno;
+    if (sz == 0) return rab_buf_alloc_take(NULL, 0);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) return -ENOMEM;
+    ssize_t actual = lgetxattr(path, name, buf, (size_t)sz);
+    if (actual < 0) {
+        int e = errno;
+        free(buf);
+        return -e;
+    }
+    int32_t slot = rab_buf_alloc_take(buf, (uint64_t)actual);
+    if (slot < 0) return slot;
+    *out_len = (uint64_t)actual;
+    return slot;
+}
+
+int32_t rab_lsetxattr(const char *path, const char *name, const uint8_t *val, uint64_t len) {
+    const void *p = (len > 0) ? (const void *)val : (const void *)"";
+    return lsetxattr(path, name, p, (size_t)len, 0) == 0 ? 0 : -errno;
+}
+
+int32_t rab_lremovexattr(const char *path, const char *name) {
+    return lremovexattr(path, name) == 0 ? 0 : -errno;
+}
+
+int32_t rab_fsetxattr(int32_t fd, const char *name, const uint8_t *val, uint64_t len) {
+    const void *p = (len > 0) ? (const void *)val : (const void *)"";
+    return fsetxattr(fd, name, p, (size_t)len, 0) == 0 ? 0 : -errno;
+}
+
+/* ---- Mount / namespace / block device ---- */
+
+int32_t rab_mount(const char *src, const char *tgt, const char *fstype, uint64_t flags, const char *data) {
+    const char *s = (src && src[0] != '\0') ? src : NULL;
+    const char *fs = (fstype && fstype[0] != '\0') ? fstype : NULL;
+    const char *d = (data && data[0] != '\0') ? data : NULL;
+    return mount(s, tgt, fs, (unsigned long)flags, d) == 0 ? 0 : -errno;
+}
+
+int32_t rab_umount(const char *tgt) { return umount(tgt) == 0 ? 0 : -errno; }
+int32_t rab_umount2(const char *tgt, int32_t flags) { return umount2(tgt, flags) == 0 ? 0 : -errno; }
+int32_t rab_unshare_mount_ns(void) { return unshare(CLONE_NEWNS) == 0 ? 0 : -errno; }
+int32_t rab_mount_private_root(void) { return mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 ? 0 : -errno; }
+
+int32_t rab_mount_setattr_noatime(int32_t fd) {
+    struct mount_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.attr_set = MOUNT_ATTR_NOATIME;
+    attr.attr_clr = MOUNT_ATTR__ATIME;
+    return syscall(SYS_mount_setattr, fd, "", AT_EMPTY_PATH, &attr, sizeof(attr)) == 0 ? 0 : -errno;
+}
+
+int32_t rab_blk_set_ro(const char *dev, int32_t ro) {
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int v = ro ? 1 : 0;
+    int rc = ioctl(fd, BLKROSET, &v);
+    int e = errno;
+    close(fd);
+    return rc == 0 ? 0 : -e;
+}
+
+int32_t rab_clear_immutable(const char *path) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int attrs = 0;
+    if (ioctl(fd, FS_IOC_GETFLAGS, &attrs) == 0 && (attrs & FS_IMMUTABLE_FL)) {
+        attrs &= ~FS_IMMUTABLE_FL;
+        if (ioctl(fd, FS_IOC_SETFLAGS, &attrs) != 0) {
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+/* ---- Terminal / secret prompt ---- */
+
+int32_t rab_isatty(int32_t fd) { return isatty(fd) ? 1 : 0; }
+
+/* Read a line from /dev/tty without echo. Returns slot >= 0 (with length in *out_len),
+ * or -ECANCELED if interrupted with Ctrl-C, or -errno. */
+int32_t rab_read_secret_dyn(const char *prompt, uint64_t *out_len) {
+    if (!out_len) return -EINVAL;
+    *out_len = 0;
+    int fd = open("/dev/tty", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    if (prompt && prompt[0] != '\0') {
+        size_t plen = strlen(prompt);
+        size_t off = 0;
+        while (off < plen) {
+            ssize_t w = write(fd, prompt + off, plen - off);
+            if (w < 0) { if (errno == EINTR) continue; break; }
+            off += (size_t)w;
+        }
+    }
+    struct termios saved, cur;
+    if (tcgetattr(fd, &saved) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    cur = saved;
+    cur.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ISIG);
+    cur.c_cc[VEOL] = saved.c_cc[VINTR];
+    (void)tcsetattr(fd, TCSANOW, &cur);
+
+    uint8_t *buf = NULL;
+    uint64_t len = 0, cap = 0;
+    int err = 0;
+    uint8_t ch = 0;
+    for (;;) {
+        ssize_t n = read(fd, &ch, 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            err = -errno;
+            break;
+        }
+        if (n == 0 || ch == '\n') break;
+        if (ch != 0 && ch == saved.c_cc[VINTR]) {
+            err = -ECANCELED;
+            break;
+        }
+        if (rab_append(&buf, &len, &cap, &ch, 1) < 0) {
+            err = -ENOMEM;
+            break;
+        }
+    }
+    (void)tcsetattr(fd, TCSANOW, &saved);
+    ssize_t nl = write(fd, "\n", 1);
+    (void)nl;
+    close(fd);
+    if (err < 0) {
+        free(buf);
+        return err;
+    }
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
+    int32_t slot = rab_buf_alloc_take(buf, len);
+    if (slot < 0) return slot;
+    *out_len = len;
+    return slot;
+}
+
+/* ---- Inotify / poll (for OpenRC startup wait) ---- */
+
+int32_t rab_inotify_open(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_inotify_add_watch(int32_t ifd, const char *path, uint32_t mask) {
+    int wd = inotify_add_watch(ifd, path, mask);
+    return wd < 0 ? -errno : wd;
+}
+
+void rab_drain_fd(int32_t fd) {
+    uint8_t tmp[512];
+    for (;;) {
+        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (n <= 0) break;
+    }
+}
+
+int32_t rab_poll2(int32_t fd0, int32_t fd1, int32_t timeout_ms) {
+    struct pollfd pfds[2];
+    pfds[0].fd = fd0;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    pfds[1].fd = fd1;
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+    int rc = poll(pfds, 2, timeout_ms);
+    if (rc < 0) return -errno;
+    int mask = 0;
+    if (pfds[0].revents & POLLIN) mask |= 1;
+    if (pfds[1].revents & POLLIN) mask |= 2;
+    return mask;
+}
+
+int32_t rab_read_stdin_dyn(uint64_t *out_len) {
+    if (!out_len) return -EINVAL;
+    *out_len = 0;
+    uint8_t *buf = NULL;
+    uint64_t len = 0, cap = 0;
+    uint8_t tmp[4096];
+    for (;;) {
+        ssize_t n = read(0, tmp, sizeof(tmp));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return -errno;
+        }
+        if (n == 0) break;
+        if (rab_append(&buf, &len, &cap, tmp, (size_t)n) < 0) {
+            free(buf);
+            return -ENOMEM;
+        }
+    }
+    int32_t slot = rab_buf_alloc_take(buf, len);
+    if (slot < 0) return slot;
+    *out_len = len;
+    return slot;
+}
+
+int32_t rab_read_stdin_line_dyn(uint64_t *out_len) {
+    if (!out_len) return -EINVAL;
+    *out_len = 0;
+    uint8_t *buf = NULL;
+    uint64_t len = 0, cap = 0;
+    uint8_t ch = 0;
+    for (;;) {
+        ssize_t n = read(0, &ch, 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return -errno;
+        }
+        if (n == 0 || ch == '\n') break;
+        if (rab_append(&buf, &len, &cap, &ch, 1) < 0) {
+            free(buf);
+            return -ENOMEM;
+        }
+    }
+    int32_t slot = rab_buf_alloc_take(buf, len);
+    if (slot < 0) return slot;
+    *out_len = len;
+    return slot;
+}
+
+int32_t rab_write_efivar(const char *path, const uint8_t *data, uint64_t len) {
+    (void)rab_clear_immutable(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -errno;
+    int64_t w = rab_write_fd(fd, data, len);
+    int e = (w < 0) ? (int)(-w) : 0;
+    if (close(fd) != 0 && e == 0) e = errno;
+    return e == 0 ? 0 : -e;
+}
+
+int32_t rab_remove_efivar(const char *path) {
+    (void)rab_clear_immutable(path);
+    return unlink(path) == 0 ? 0 : -errno;
+}
+
+int32_t rab_read_all_fd_dyn(int32_t fd, uint64_t max_bytes, uint64_t *out_len) {
+    if (!out_len) return -EINVAL;
+    *out_len = 0;
+    uint8_t *buf = NULL;
+    uint64_t len = 0, cap = 0;
+    uint8_t tmp[16384];
+    for (;;) {
+        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return -errno;
+        }
+        if (n == 0) break;
+        if (max_bytes > 0 && len + (uint64_t)n > max_bytes) {
+            free(buf);
+            return -EFBIG;
+        }
+        if (rab_append(&buf, &len, &cap, tmp, (size_t)n) < 0) {
+            free(buf);
+            return -ENOMEM;
+        }
+    }
+    int32_t slot = rab_buf_alloc_take(buf, len);
+    if (slot < 0) return slot;
+    *out_len = len;
+    return slot;
+}
+
+int32_t rab_read_file_dyn(const char *path, uint64_t max_bytes, uint64_t *out_len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int32_t slot = rab_read_all_fd_dyn(fd, max_bytes, out_len);
+    close(fd);
+    return slot;
+}
+
+int32_t rab_fchmod_path_nofollow(const char *path, uint32_t mode) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    if (S_ISLNK(st.st_mode)) return 0;
+    return chmod(path, (mode_t)mode) == 0 ? 0 : -errno;
+}
+
+int32_t rab_copy_file_fd(int32_t src_fd, int32_t dst_fd) {
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = read(src_fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n == 0) return 0;
+        int64_t w = rab_write_fd(dst_fd, buf, (uint64_t)n);
+        if (w < 0) return (int32_t)w;
+    }
+}
+
+int32_t rab_get_env_dyn(const char *name, uint64_t *out_len) {
+    if (!name || !out_len) return -EINVAL;
+    *out_len = 0;
+    const char *v = getenv(name);
+    if (!v) return -ENOENT;
+    size_t n = strlen(v);
+    uint8_t *buf = (uint8_t *)malloc(n > 0 ? n : 1);
+    if (!buf) return -ENOMEM;
+    if (n > 0) memcpy(buf, v, n);
+    int32_t slot = rab_buf_alloc_take(buf, (uint64_t)n);
+    if (slot < 0) return slot;
+    *out_len = (uint64_t)n;
+    return slot;
+}
+
+int32_t rab_stat_is_exec_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return (S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0) ? 1 : 0;
+}
+
+int32_t rab_open_write_trunc(const char *path, uint32_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, (mode_t)mode);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_stat_dev_ino_ctim(const char *path, uint64_t *out4) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    out4[0] = (uint64_t)st.st_dev;
+    out4[1] = (uint64_t)st.st_ino;
+    out4[2] = (uint64_t)st.st_ctim.tv_sec;
+    out4[3] = (uint64_t)st.st_ctim.tv_nsec;
+    return 0;
+}
+
+int32_t rab_open_write_create_new_nofollow(int32_t dirfd, const char *name, uint32_t mode) {
+    int fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)mode);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rab_fstat_is_file(int32_t fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return 0;
+    return S_ISREG(st.st_mode) ? 1 : 0;
+}
+
+int32_t rab_lseek_set(int32_t fd, uint64_t offset) {
+    off_t r = lseek(fd, (off_t)offset, SEEK_SET);
+    return r < 0 ? -errno : 0;
+}
+
+int32_t rab_get_uid_gid(const char *path, uint32_t *out2) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    out2[0] = (uint32_t)st.st_uid;
+    out2[1] = (uint32_t)st.st_gid;
+    return 0;
+}

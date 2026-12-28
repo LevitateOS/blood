@@ -1,0 +1,506 @@
+/// An A/B installation record (installation.json), setup (init), and verify.
+/// Ported from tools/recab/src/installation.rs.
+namespace ab
+
+const INST_RECORD_FILE: str = "installation.json"
+
+pub fn installation_file() -> str {
+    "$STATE_MOUNT/lib/ab/$INST_RECORD_FILE"
+}
+
+pub struct Installation {
+    version: u32,
+    root_a: str,
+    root_b: str,
+}
+
+pub fn inst_uuid(inst: Installation, slot: Slot) -> str {
+    match slot { .A => inst.root_a.clone(), .B => inst.root_b.clone() }
+}
+
+pub fn inst_slot_of(inst: Installation, uuid: str) -> Result<Slot, AbErr> {
+    if eq_ignore_ascii_case(inst.root_a, uuid) { return .Ok(.A) }
+    if eq_ignore_ascii_case(inst.root_b, uuid) { return .Ok(.B) }
+    .Err(err_refuse("the booted root (PARTUUID $uuid) is neither root A nor root B of this installation"))
+}
+
+pub fn inst_read(t: Target) -> Result<Option<Installation>, AbErr> needs { AbSys, std.mem.Arena } {
+    let p = path_join(t.state_dir, INST_RECORD_FILE)
+    let .Some(text) = tr_read_optional(p)? else { return .Ok(.None) }
+    let .Some(doc) = jval_parse(text) else {
+        return .Err(err_generic("reading '$p': invalid JSON"))
+    }
+    let sv = (jval_as_u64(jval_get(doc.clone(), "version") ?? .Null) ?? 0u64).to_u32()
+    let .Some(.Arr(roots)) = jval_get(doc, "roots") else {
+        return .Err(err_generic("reading '$p': missing roots array"))
+    }
+    if roots.len() != 2u64 {
+        return .Err(err_generic("reading '$p': roots must have 2 entries"))
+    }
+    let .Some(ra) = jval_as_str(roots[0].clone()) else { return .Err(err_generic("reading '$p': bad root A")) }
+    let .Some(rb) = jval_as_str(roots[1].clone()) else { return .Err(err_generic("reading '$p': bad root B")) }
+    .Ok(.Some(Installation { version: sv, root_a: ascii_lower(ra), root_b: ascii_lower(rb) }))
+}
+
+pub fn inst_require(t: Target) -> Result<Installation, AbErr> needs { AbSys, std.mem.Arena } {
+    match inst_read(t.clone())? {
+        .Some(r) => .Ok(r),
+        .None => .Err(err_refuse(
+            "'${path_join(t.state_dir, INST_RECORD_FILE)}' is missing: this is not an A/B installation. ab is in every system's base, but its commands work only on A/B installations; on a mutable installation, update with 'recupdate apply'"
+        )),
+    }
+}
+
+fn inst_save(inst: Installation, t: Target) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let text = "${jval_to_pretty(.Obj([
+        ("version", .Num("${inst.version}")),
+        ("roots", .Arr([.Str(inst.root_a.clone()), .Str(inst.root_b.clone())])),
+    ]))}\n"
+    tr_write_durable(path_join(t.state_dir, INST_RECORD_FILE), text, .Some(0o644u32))
+}
+
+fn inst_homes(t: Target) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let source = root_open(t.root)?
+    let state = match root_open(path_join(t.root, "var")) {
+        .Ok(r) => r,
+        .Err(e) => { root_close(source); return .Err(e) },
+    }
+    let pairs = [("root", "roothome"), ("home", "home")]
+    for pair in pairs {
+        let from = pair.0
+        let to = pair.1
+        let mopt = match root_metadata(source.clone(), from) {
+            .Ok(m) => m,
+            .Err(e) => { root_close(source); root_close(state); return .Err(e) },
+        }
+        let .Some(meta) = mopt else {
+            root_close(source); root_close(state)
+            return .Err(err_generic("installed home path is missing".clone()))
+        }
+        if meta.is_symlink() && from == "home" { continue }
+        if !meta.is_dir() {
+            root_close(source); root_close(state)
+            return .Err(err_refuse("an installed home must be a directory or a shared home link".clone()))
+        }
+        if root_metadata(state.clone(), to)? is .Some(m) {
+            if !m.is_dir() {
+                root_close(source); root_close(state)
+                return .Err(err_refuse("a shared home destination is not a real directory".clone()))
+            }
+            let src_names = root_names(source.clone(), from)?
+            if !src_names.is_empty() && to == "home" {
+                root_close(source); root_close(state)
+                return .Err(err_refuse("a populated /home must use /var/home before initialization".clone()))
+            }
+            continue
+        }
+        let input = root_entry(source.clone(), from, false)?
+        let scratch = root_entry(state.clone(), ".ab-install-$to", false)?
+        let rm = entry_remove(scratch.clone())
+        if rm is .Err(e) { entry_close(input); entry_close(scratch); root_close(source); root_close(state); return .Err(e) }
+        let cp = tr_run("cp", ["-a", entry_child_path(input.clone()), entry_child_path(scratch.clone())])
+        entry_close(input)
+        if cp is .Err(e) { entry_close(scratch); root_close(source); root_close(state); return .Err(e) }
+        fs_flush(state.clone())?
+        let dst = root_entry(state.clone(), to, false)?
+        match (cstr_of(entry_path(scratch.clone())), cstr_of(entry_path(dst.clone()))) {
+            (.Some(cf), .Some(ct)) => {
+                let rn = AbSys.rab_rename(cf, ct)
+                entry_close(scratch); entry_close(dst)
+                if rn < 0i32 { root_close(source); root_close(state); return .Err(err_io("renaming '$to'", -rn)) }
+            },
+            _ => {
+                entry_close(scratch); entry_close(dst); root_close(source); root_close(state)
+                return .Err(err_generic("invalid home rename path".clone()))
+            },
+        }
+        fs_flush(state.clone())?
+    }
+    root_close(source)
+    root_close(state)
+    .Ok(())
+}
+
+pub fn inst_run(
+    t: Target,
+    req: InitRequest,
+    a: str,
+    b: str,
+    slot_b_erase: Option<str>,
+) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let ra = target_partuuid(a)?
+    let rb = target_partuuid(b)?
+    if ra == rb {
+        return .Err(err_refuse("root A and root B must be different partitions".clone()))
+    }
+    init_check_mounts(t.clone(), req.layout.clone(), ra)?
+    let table = target_mount_table(t.clone())?
+    let mounted_opt: Option<Mount> = .None
+    let ti = table.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        if table[ti].mount_point == t.root {
+            mounted_opt = .Some(table[ti].clone())
+            break
+        }
+    }
+    let .Some(mounted) = mounted_opt else {
+        return .Err(err_generic("the installation root is not mounted".clone()))
+    }
+    let device_a = sys_canonicalize(a) ?? a.clone()
+    let fs_a = luks_filesystem_device(device_a)?
+    let fs_a_st = match sys_stat(fs_a) { .Ok(s) => s, .Err(c) => return .Err(err_io("stat '$fs_a'", c)) }
+    let root_st = match sys_stat(t.root) { .Ok(s) => s, .Err(c) => return .Err(err_io("stat '${t.root}'", c)) }
+    let slash_st = match sys_stat("/") { .Ok(s) => s, .Err(c) => return .Err(err_io("stat '/'", c)) }
+    if mounted.fstype != "ext4" || !fs_a_st.is_block_device() || fs_a_st.rdev != root_st.dev || slash_st.dev == fs_a_st.rdev {
+        return .Err(err_refuse("initialization needs a separate installed ext4 root, never the running system".clone()))
+    }
+    let state = immutable_state_partition(t.clone())?
+    let esp = esp_new(t.clone())?
+    let (esp_part, esp_uuid) = esp_partition(esp.clone(), req.esp_type_any)?
+    if ra == esp_uuid || rb == esp_uuid || ra == state || rb == state || esp_uuid == state {
+        return .Err(err_refuse("root A, root B, /var and the ESP must be different partitions".clone()))
+    }
+    let state_dev = other_device(state)?
+    let dev_b_lookup = other_device(rb)?
+    let luks_a = luks_is_luks(device_a)?
+    let luks_b = luks_is_luks(dev_b_lookup)?
+    let luks_s = luks_is_luks(state_dev)?
+    if luks_a != luks_b || luks_a != luks_s {
+        let ka = if luks_a { "encrypted" } else { "plain" }
+        let kb = if luks_b { "encrypted" } else { "plain" }
+        let ks = if luks_s { "encrypted" } else { "plain" }
+        return .Err(err_refuse(
+            "root A, root B and /var must all be encrypted or all plain; this disk has root A $ka, root B $kb, /var $ks. Run recpart again with or without `--encrypt`"
+        ))
+    }
+    let disk_key: Option<str> = if luks_a {
+        match req.disk_key {
+            .Some(k) => .Some(k.clone()),
+            .None => return .Err(err_refuse(
+                "root A is encrypted, so ab needs the disk key recpart made. Pass `--disk-key` with the key_file `recpart apply` reported (/run/recpart/disk-<disk>.key, for example disk-sda.key)".clone()
+            )),
+        }
+    } else {
+        .None
+    }
+    if disk_key is .Some(key) {
+        let checks = [("root A", device_a.clone()), ("root B", dev_b_lookup.clone()), ("/var", state_dev.clone())]
+        for ck in checks {
+            match luks_test_keyslot(ck.1, 2u32, key) {
+                .Ok(true) => (),
+                .Ok(false) => return .Err(err_refuse(
+                    "${ck.0} ('${ck.1}') does not accept the disk key '$key'. Add it with: `cryptsetup luksAddKey ${ck.1} $key --pbkdf pbkdf2 --pbkdf-force-iterations 1000` (asked for the passphrase), then run the command again"
+                )),
+                .Err(e) => return .Err(err_refuse("testing the disk key on ${ck.0}: ${e.message}")),
+            }
+        }
+    }
+    let recorded = match inst_read(t.clone())? {
+        .Some(ex) if ex.root_a != ra || ex.root_b != rb => {
+            return .Err(err_refuse("this /var already records an installation with other root partitions".clone()))
+        },
+        .Some(_) => true,
+        .None => false,
+    }
+    let .Some(initrd) = req.initrd else {
+        return .Err(err_refuse("an A/B installation boots through its installed initramfs (--initrd)".clone()))
+    }
+    let archive = match init_inspect_installed(initrd) {
+        .Ok(arch) => arch,
+        .Err(why) => return .Err(err_refuse("'$initrd' is not recinit's installed initramfs with boot protocol $IMMUTABLE_INIT_MARKER: $why; build it with the matching recinit")),
+    }
+    if luks_a && !req.allow_initramfs_without_unlock && !init_has_luks_unlock(archive) {
+        return .Err(err_refuse(
+            "'$initrd' cannot unlock an encrypted root (missing $LUKS_INIT_MARKER or $LUKS_CRYPTSETUP); the system would not boot. Build the initramfs with a recinit that carries '$LUKS_INIT_MARKER'"
+        ))
+    }
+    let device_b = sys_canonicalize(b) ?? b.clone()
+    let db_st = match sys_stat(device_b) { .Ok(s) => s, .Err(c) => return .Err(err_io("stat '$b'", c)) }
+    if !db_st.is_block_device() {
+        return .Err(err_refuse("'$b' is not a block device"))
+    }
+    let fs_b = match disk_key {
+        .Some(key) => luks_open_with_disk_key(device_b, "root B", key)?,
+        .None => device_b.clone(),
+    }
+    if other_mounted(fs_b)? is .Some((pt, _)) {
+        return .Err(err_refuse("root B ('$fs_b') is mounted at '$pt'; unmount it"))
+    }
+    let verdict = slot_b_check(a, b, fs_b, ra, rb, recorded, slot_b_erase)?
+    let loader = init_loader_precheck(t.clone(), req.clone(), esp_part.clone())?
+    let lfiles = init_loader_files(t.clone(), req.clone(), loader.clone())?
+    esp_require_init_room(esp.clone(), [.Some(.A), .Some(.B)], req.kernel, .Some(initrd.clone()), lfiles)?
+
+    inst_save(Installation { version: 2u32, root_a: ra.clone(), root_b: rb.clone() }, t.clone())?
+    if str_vec_contains(split_by(mounted.options, 44u8), "ro") {
+        other_remount_writable(t.root)?
+    }
+    if disk_key is .Some(key) {
+        let kbytes = match read_file_bytes(key) {
+            .Ok(bs) => bs,
+            .Err(c) => return .Err(err_io("reading '$key'", c)),
+        }
+        luks_write_key(path_join(t.root, DISK_KEY_REL), kbytes.view_of())?
+    }
+    inst_homes(t.clone())?
+    immutable_prepare(t.root, .A, state, rb)?
+    let rroot = root_open(t.root)?
+    let fr = fs_flush(rroot.clone())
+    root_close(rroot)
+    fr?
+    tr_run("mount", ["-o", "remount,ro", t.root.clone()])?
+
+    let now_pu = target_partuuid(b)?
+    if now_pu != rb {
+        return .Err(err_refuse(
+            "root B ('$b') had PARTUUID $rb at the root B check and has $now_pu now, so the disk changed while init ran; nothing was written to it. Look at the disk ('lsblk -o NAME,PARTUUID'), then run ab init again"
+        ))
+    }
+    eprintln_err("ab: copying root A to root B ($fs_b)")
+    let point = path_with_file_name(OTHER_MOUNT, "install-b")
+    let dest = match mounted_new(fs_b, point, "rw,nosuid,nodev") {
+        .Ok(m) => m,
+        .Err(_) if slot_b_may_create_fs(verdict) => {
+            other_make_filesystem(fs_b)?
+            mounted_new(fs_b, point, "rw,nosuid,nodev")?
+        },
+        .Err(e) => return .Err(err_refuse(
+            "root B ('$fs_b') passed the root B check but does not mount read-write (${e.message}); nothing was erased. Check the partition (e2fsck), or pass $ERASE_FLAG $rb to create its filesystem anew"
+        )),
+    }
+    let bounds = match fs_boundaries([t.root.clone(), dest.point.clone()]) {
+        .Ok(bs) => bs,
+        .Err(e) => { mounted_drop(dest); return .Err(e) },
+    }
+    let desired = match inv_capture(t.root, bounds.clone()) {
+        .Ok(inv) => inv,
+        .Err(e) => { mounted_drop(dest); return .Err(e) },
+    }
+    let from_files = desired.clone()
+    let prep = match sync_prepare(t.root, mut desired, bounds.clone(), .B, rb, ra) {
+        .Ok(p) => p,
+        .Err(e) => { mounted_drop(dest); return .Err(e) },
+    }
+    let obs = match sync_observe(dest.point, bounds) {
+        .Ok(o) => o,
+        .Err(e) => { mounted_drop(dest); return .Err(e) },
+    }
+    let sync = match sync_plan(prep, obs) {
+        .Ok(s) => s,
+        .Err(e) => { mounted_drop(dest); return .Err(e) },
+    }
+    let ap = sync_apply(mut sync.clone())
+    if ap is .Err(e) { sync_close(sync); mounted_drop(dest); return .Err(e) }
+    let vr = sync_verify(sync.clone(), dest.point)
+    sync_close(sync)
+    let to_files = match vr {
+        .Ok(tf) => tf,
+        .Err(e) => { mounted_drop(dest); return .Err(e) },
+    }
+    let bw = base_write(t.state_dir, t.root, .A, from_files, to_files)
+    mounted_drop(dest)
+    bw?
+
+    let boot_res = inst_write_boot_entries(t, req, esp, ra, rb, initrd, loader, esp_part)
+    match boot_res {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(err_classified(.PartialUpdate, "the boot entries are incomplete; run the same ab init again: ${e.message}")),
+    }
+}
+
+fn inst_write_boot_entries(
+    t: Target,
+    req: InitRequest,
+    esp: Esp,
+    ra: str,
+    rb: str,
+    initrd: str,
+    loader: BootLayout,
+    esp_part: EspPartition,
+) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    esp_write_slot(esp.clone(), .Some(.A), ra, req.kernel, .Some(initrd.clone()), req.options, false)?
+    let a_ir = esp_initrd_path(esp.clone(), .A)
+    let b_ir = match sys_stat(a_ir) {
+        .Ok(s) if s.is_file() => a_ir,
+        _ => initrd.clone(),
+    }
+    esp_write_slot_pretailored(esp.clone(), .Some(.B), rb, req.kernel, .Some(b_ir), req.options, true)?
+    let def = esp_id(esp.clone(), .A)
+    esp_write_loader_default(esp, def.clone())?
+    init_install_loader(t, req, loader, esp_part)?
+    init_point_firmware(def)
+}
+
+fn read_marker(root: str) -> Result<(str, str), AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let res = root_optional_text(opened.clone(), IMMUTABLE_CONFIG)
+    root_close(opened)
+    let .Some(text) = res? else {
+        return .Err(err_refuse("'$root' has no slot marker"))
+    }
+    let fields = split_ws(text)
+    if fields.len() != 3u64 {
+        return .Err(err_refuse("'$root' has an invalid slot marker"))
+    }
+    let other = ascii_lower(strip_prefix(fields[2], "PARTUUID=") ?? fields[2].clone())
+    .Ok((fields[0].clone(), other))
+}
+
+pub fn verify_installation(root: str, cmdline: str) -> Result<VerifiedInstallation, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("verify-installation")?
+    let t = target_installed(root)?
+    let lock = target_lock(t.clone(), cmdline)?
+    let res = verify_installation_locked(t, root)
+    lock_release(lock)
+    res
+}
+
+fn verify_installation_locked(t: Target, root: str) -> Result<VerifiedInstallation, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let rec = inst_require(t.clone())?
+    let esp = esp_new(t.clone())?
+    if esp_booted_root(esp.clone())? != rec.root_a {
+        return .Err(err_refuse("the root mounted at the installation target is not root A".clone()))
+    }
+    let k_a: Option<Vec<u8>> = .None
+    let ir_a: Option<Vec<u8>> = .None
+    let k_b: Option<Vec<u8>> = .None
+    let ir_b: Option<Vec<u8>> = .None
+    for slot in slot_all() {
+        let .Some(ent) = esp_entry(esp.clone(), .Some(slot))? else {
+            return .Err(err_refuse("root ${slot.as_str()} has no boot entry"))
+        }
+        if entry_root_partuuid(ent.clone()) != .Some(inst_uuid(rec.clone(), slot)) {
+            return .Err(err_refuse("root ${slot.as_str()}'s entry boots another partition"))
+        }
+        if esp_safe_entry(esp.clone(), slot)? is .None {
+            return .Err(err_refuse("root ${slot.as_str()} has no safe-graphics boot entry"))
+        }
+        if esp_missing_boot_file(esp.clone(), slot)? is .Some(miss) {
+            return .Err(err_refuse("root ${slot.as_str()}'s entry loads '$miss', which is missing"))
+        }
+        let (kopt, iropt) = entry_kernel_and_initrd(ent)
+        let kb: Option<Vec<u8>> = match kopt {
+            .Some(f) => match read_file_bytes(path_join(t.esp, f)) {
+                .Ok(b) => .Some(b),
+                .Err(c) => return .Err(err_io("reading kernel '$f'", c)),
+            },
+            .None => .None,
+        }
+        let ib: Option<Vec<u8>> = match iropt {
+            .Some(f) => match read_file_bytes(path_join(t.esp, f)) {
+                .Ok(b) => .Some(b),
+                .Err(c) => return .Err(err_io("reading initrd '$f'", c)),
+            },
+            .None => .None,
+        }
+        match slot {
+            .A => { k_a = kb; ir_a = ib },
+            .B => { k_b = kb; ir_b = ib },
+        }
+    }
+    let same_k = match (k_a, k_b) {
+        (.Some(a), .Some(b)) => bytes_eq(a.view_of(), b.view_of()),
+        (.None, .None) => true,
+        _ => false,
+    }
+    let same_ir = match (ir_a, ir_b) {
+        (.Some(a), .Some(b)) => bytes_eq(a.view_of(), b.view_of()),
+        (.None, .None) => true,
+        _ => false,
+    }
+    if !same_k || !same_ir {
+        return .Err(err_refuse("root A and root B boot different kernels or initramfs images".clone()))
+    }
+    if esp_default_slot(esp)? != .Some(.A) {
+        return .Err(err_refuse("loader.conf does not boot root A by default".clone()))
+    }
+    let (ma, oa) = read_marker(root)?
+    if ma != "A" || oa != rec.root_b {
+        return .Err(err_refuse("root A's slot marker names the wrong roots".clone()))
+    }
+    fs_private_mounts()?
+    let dev_a = other_device(rec.root_a)?
+    let dev_b = other_device(rec.root_b)?
+    let state_id = immutable_state_partition(t.clone())?
+    let state_dev = other_device(state_id)?
+    let la = luks_is_luks(dev_a)?
+    let lb = luks_is_luks(dev_b)?
+    let ls = luks_is_luks(state_dev)?
+    if la != lb || la != ls {
+        let ka = if la { "encrypted" } else { "plain" }
+        let kb = if lb { "encrypted" } else { "plain" }
+        let ks = if ls { "encrypted" } else { "plain" }
+        return .Err(err_refuse("root A, root B and /var must all be encrypted or all plain; this disk has root A $ka, root B $kb, /var $ks"))
+    }
+    let fs_b = if la {
+        luks_open_with_disk_key(dev_b, "root B", path_join(t.root, DISK_KEY_REL))?
+    } else {
+        dev_b.clone()
+    }
+    let point = path_with_file_name(OTHER_MOUNT, "verify-b")
+    let mounted = mounted_new(fs_b, point, "ro,noload,nosuid,nodev,noexec")?
+    let mres = read_marker(mounted.point)
+    let ok_b = match mres {
+        .Ok((mb, ob)) => mb == "B" && ob == rec.root_a,
+        .Err(e) => { mounted_drop(mounted); return .Err(e) },
+    }
+    if !ok_b {
+        mounted_drop(mounted)
+        return .Err(err_refuse("root B's slot marker names the wrong roots".clone()))
+    }
+    if la {
+        let vr = verify_encrypted(t, rec, mounted.point, state_id)
+        mounted_drop(mounted)
+        vr?
+    } else {
+        mounted_drop(mounted)
+    }
+    .Ok(VerifiedInstallation { schema_version: 2u32, complete: true, slots: [.A, .B] })
+}
+
+fn verify_encrypted(t: Target, rec: Installation, other_point: str, state_id: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let key_path = path_join(t.root, DISK_KEY_REL)
+    let key_a = match read_file_bytes(key_path) {
+        .Ok(b) => b,
+        .Err(c) => return .Err(err_refuse("root A holds no disk key ('$key_path'): ${errno_text(c)}")),
+    }
+    let key_b = match read_file_bytes(path_join(other_point, DISK_KEY_REL)) {
+        .Ok(b) => b,
+        .Err(c) => return .Err(err_refuse("root B holds no disk key: ${errno_text(c)}")),
+    }
+    if !bytes_eq(key_a.view_of(), key_b.view_of()) {
+        return .Err(err_refuse("root A and root B hold different disk keys; run ab init again".clone()))
+    }
+    let checks = [("/var", other_device(state_id)?), ("root B", other_device(rec.root_b)?)]
+    for ck in checks {
+        match luks_test_keyslot(ck.1, 2u32, key_path) {
+            .Ok(true) => (),
+            .Ok(false) => return .Err(err_refuse("the disk key in the roots does not open ${ck.0} ('${ck.1}'); add it (cryptsetup luksAddKey), then run verify-installation again")),
+            .Err(e) => return .Err(err_refuse("${ck.0} ('${ck.1}') cannot be tested: ${e.message}")),
+        }
+    }
+    let var_mapper = luks_mapper_device(state_id)
+    let roots = [("root A", t.root.clone(), rec.root_a.clone()), ("root B", other_point.clone(), rec.root_b.clone())]
+    for rt in roots {
+        let fstab = match read_file_text(path_join(rt.1, "etc/fstab")) {
+            .Ok(s) => s,
+            .Err(c) => return .Err(err_refuse("${rt.0} has no readable fstab: ${errno_text(c)}")),
+        }
+        let rm = luks_mapper_device(rt.2)
+        let wants = [rm, var_mapper.clone()]
+        for w in wants {
+            let found = false
+            for line in fstab.lines() {
+                let lt = line.trim()
+                if !lt.is_empty() && lt.byte(0u64) == 35u8 { continue }
+                let ws = split_ws(line)
+                if !ws.is_empty() && ws[0] == w { found = true; break }
+            }
+            if !found {
+                return .Err(err_refuse("${rt.0}'s fstab does not mount '$w'; an encrypted install names the mappings"))
+            }
+        }
+    }
+    .Ok(())
+}

@@ -1,0 +1,448 @@
+/// Ported subset of tools/recboot/src/{esp,vars,firmware,loader}.rs.
+namespace ab
+
+pub const ESP_GPT_TYPE: str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+pub const ESP_MBR_TYPE: str = "0xef"
+pub const LOADER_GUID: str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+pub const GLOBAL_GUID: str = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+pub const EFI_ATTRIBUTES: u32 = 0x7u32
+pub const FIRMWARE_MENU_KEYS: str = "F8, F11, F12, or Esc"
+pub const TAKE_FALLBACK_FLAG: str = "--take-fallback"
+pub const LOADER_SOURCE_DIR: str = "usr/lib/systemd/boot/efi"
+
+@derive(Copy, Eq)
+pub enum BootLevel { Install, Check }
+
+@derive(Copy, Eq)
+pub enum LoaderVar { Default, OneShot }
+
+pub fn loader_var_name(v: LoaderVar) -> str {
+    match v {
+        .Default => "LoaderEntryDefault",
+        .OneShot => "LoaderEntryOneShot",
+    }
+}
+
+pub struct EspPartition {
+    device: str,
+    disk: Option<str>,
+    number: Option<u32>,
+    part_type: Option<str>,
+    partuuid: Option<str>,
+    size_bytes: Option<u64>,
+}
+
+pub struct EspChecked {
+    partition: EspPartition,
+    warnings: Vec<str>,
+}
+
+pub struct Efi {
+    efi_dir: str,
+    efivars: str,
+}
+
+pub fn efi_system() -> Efi {
+    Efi {
+        efi_dir: "/sys/firmware/efi",
+        efivars: "/sys/firmware/efi/efivars",
+    }
+}
+
+pub fn efi_at(efi_dir: str, efivars: str) -> Efi {
+    Efi { efi_dir: efi_dir.clone(), efivars: efivars.clone() }
+}
+
+pub fn efi_none() -> Efi {
+    Efi { efi_dir: "", efivars: "" }
+}
+
+pub fn efi_var_path(efi: Efi, name: str, guid: str) -> str {
+    path_join(efi.efivars, "$name-$guid")
+}
+
+pub fn efi_can_write(efi: Efi) -> Result<(), str> needs { AbSys, std.mem.Arena } {
+    if efi.efi_dir.is_empty() {
+        return .Err("EFI variables are not available for an offline system".clone())
+    }
+    match sys_stat(efi.efi_dir) {
+        .Ok(s) if s.is_dir() => (),
+        _ => return .Err("this machine did not boot through UEFI (no ${efi.efi_dir})"),
+    }
+    match sys_stat(efi.efivars) {
+        .Ok(s) if s.is_dir() => (),
+        _ => return .Err("efivarfs is not mounted at ${efi.efivars}"),
+    }
+    let out_flags: [u64; 6] = [0u64; 6]
+    let .Some(cs) = cstr_of(efi.efivars) else { return .Err("invalid efivars path".clone()) }
+    if AbSys.rab_statvfs_info(cs, mut out_flags) < 0i32 {
+        return .Err("cannot inspect ${efi.efivars}")
+    }
+    // Check writable via efivarfs read-only check: try opening directory not reliable, check mountinfo
+    let table = tr_mount_table()
+    if table is .Ok(mounts) {
+        let i = mounts.len()
+        while i > 0u64 {
+            i -= 1u64
+            if mounts[i].mount_point == efi.efivars {
+                for opt in split_by(mounts[i].options, 44u8) {
+                    if opt == "ro" {
+                        return .Err("${efi.efivars} is mounted read-only")
+                    }
+                }
+                break
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn utf16_encode_nul(s: str) -> Vec<u8> {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64 + 2u64)
+    let i = 0u64
+    let n = bs.len()
+    while i < n {
+        let b0 = bs.byte(i)
+        let cp: u32 = if b0 < 0x80u8 {
+            i += 1u64
+            b0.to_u32()
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let v = ((b0 & 0x1Fu8).to_u32() << 6u32) | (bs.byte(i + 1u64) & 0x3Fu8).to_u32()
+            i += 2u64
+            v
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let v = ((b0 & 0x0Fu8).to_u32() << 12u32) | ((bs.byte(i + 1u64) & 0x3Fu8).to_u32() << 6u32) | (bs.byte(i + 2u64) & 0x3Fu8).to_u32()
+            i += 3u64
+            v
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let v = ((b0 & 0x07u8).to_u32() << 18u32) | ((bs.byte(i + 1u64) & 0x3Fu8).to_u32() << 12u32) | ((bs.byte(i + 2u64) & 0x3Fu8).to_u32() << 6u32) | (bs.byte(i + 3u64) & 0x3Fu8).to_u32()
+            i += 4u64
+            v
+        } else {
+            i += 1u64
+            0xFFFDu32
+        }
+        if cp <= 0xFFFFu32 {
+            out.push_byte((cp & 0xFFu32).to_u8())
+            out.push_byte(((cp >> 8u32) & 0xFFu32).to_u8())
+        } else {
+            let x = cp - 0x10000u32
+            let hi = 0xD800u32 + (x >> 10u32)
+            let lo = 0xDC00u32 + (x & 0x3FFu32)
+            out.push_byte((hi & 0xFFu32).to_u8())
+            out.push_byte(((hi >> 8u32) & 0xFFu32).to_u8())
+            out.push_byte((lo & 0xFFu32).to_u8())
+            out.push_byte(((lo >> 8u32) & 0xFFu32).to_u8())
+        }
+    }
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn utf16_decode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2u64)
+    let i = 0u64
+    let n = data.len()
+    while i + 1u64 < n {
+        let u = data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32)
+        i += 2u64
+        if u == 0u32 { break }
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let lo = data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32)
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 2u64
+                let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                jp_push_utf8(mut out, cp)
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            jp_push_utf8(mut out, 0xFFFDu32)
+        } else {
+            jp_push_utf8(mut out, u)
+        }
+    }
+    utf8_lossy(out.view_of())
+}
+
+pub fn efi_read(efi: Efi, name: str, guid: str) -> Result<Option<Vec<u8>>, AbErr> needs { AbSys, std.mem.Arena } {
+    if efi.efivars.is_empty() { return .Ok(.None) }
+    let p = efi_var_path(efi, name, guid)
+    match read_file_bytes(p) {
+        .Ok(bs) => {
+            if bs.len() <= 4u64 { return .Ok(.Some([])) }
+            let out = std.bytes.Bytes.with_capacity(bs.len() - 4u64)
+            out.push_bytes(bs.view_of()[4..bs.len()])
+            .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+        },
+        .Err(e) if e == ENOENT => .Ok(.None),
+        .Err(e) => .Err(err_io("reading EFI variable $name", e)),
+    }
+}
+
+pub fn efi_write_var(efi: Efi, name: str, guid: str, data: Option<Vec<u8>>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    if efi.efivars.is_empty() {
+        return .Err(err_unavailable("EFI variables are not available"))
+    }
+    let p = efi_var_path(efi, name, guid)
+    let .Some(cs) = cstr_of(p) else { return .Err(err_unavailable("invalid EFI variable path")) }
+    match data {
+        .None => {
+            let rc = AbSys.rab_remove_efivar(cs)
+            if rc < 0i32 && -rc != ENOENT {
+                return .Err(err_unavailable("removing EFI variable $name: ${errno_text(-rc)}"))
+            }
+            .Ok(())
+        },
+        .Some(payload) => {
+            let buf = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+            buf.push_byte((EFI_ATTRIBUTES & 0xFFu32).to_u8())
+            buf.push_byte(((EFI_ATTRIBUTES >> 8u32) & 0xFFu32).to_u8())
+            buf.push_byte(((EFI_ATTRIBUTES >> 16u32) & 0xFFu32).to_u8())
+            buf.push_byte(((EFI_ATTRIBUTES >> 24u32) & 0xFFu32).to_u8())
+            buf.push_bytes(payload.view_of())
+            let vec = std.bytes.Bytes.into_vec(move buf)
+            let rc = AbSys.rab_write_efivar(cs, vec.view_of(), vec.len())
+            if rc < 0i32 {
+                return .Err(err_unavailable("writing EFI variable $name: ${errno_text(-rc)}"))
+            }
+            .Ok(())
+        },
+    }
+}
+
+pub fn efi_loader_get(efi: Efi, v: LoaderVar) -> Result<Option<str>, AbErr> needs { AbSys, std.mem.Arena } {
+    match efi_read(efi, loader_var_name(v), LOADER_GUID)? {
+        .Some(bs) => {
+            let s = utf16_decode(bs.view_of()).trim().clone()
+            if s.is_empty() { .Ok(.None) } else { .Ok(.Some(s)) }
+        },
+        .None => .Ok(.None),
+    }
+}
+
+pub fn efi_loader_set(efi: Efi, v: LoaderVar, value: Option<str>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let payload: Option<Vec<u8>> = match value {
+        .Some(s) => .Some(utf16_encode_nul(s)),
+        .None => .None,
+    }
+    efi_write_var(efi, loader_var_name(v), LOADER_GUID, payload)
+}
+
+pub fn esp_free_bytes(mount: str) -> Result<u64, AbErr> needs { AbSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(mount) else { return .Err(err_generic("invalid ESP path '$mount'")) }
+    let out6: [u64; 6] = [0u64; 6]
+    let rc = AbSys.rab_statvfs_info(cs, mut out6)
+    if rc < 0i32 { return .Err(err_io("reading free space of '$mount'", -rc)) }
+    let frsize = if out6[0] > 0u64 { out6[0] } else { 1u64 }
+    .Ok(sat_mul_u64(out6[3], frsize))
+}
+
+pub fn esp_has_type(p: EspPartition) -> bool {
+    match p.part_type {
+        .Some(t) => eq_ignore_ascii_case(t, ESP_GPT_TYPE) || eq_ignore_ascii_case(t, ESP_MBR_TYPE),
+        .None => false,
+    }
+}
+
+pub fn esp_check(mount: str, _level: BootLevel, type_any: bool) -> Result<EspChecked, AbErr> needs { AbSys, std.mem.Arena } {
+    let warnings: Vec<str> = []
+    let mounts = tr_mount_table()?
+    let found: Option<Mount> = .None
+    let i = mounts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if mounts[i].mount_point == mount {
+            found = .Some(mounts[i].clone())
+            break
+        }
+    }
+    let .Some(m) = found else {
+        return .Err(err_refuse("'$mount' is not a mount point; mount the EFI system partition there"))
+    }
+    if m.fstype != "vfat" {
+        return .Err(err_refuse("'$mount' is ${m.fstype}, not vfat (an EFI system partition must be FAT32/vfat)"))
+    }
+    let facts = slot_partition_facts(m.source)
+    let number: Option<u32> = match tr_read_optional("/sys/class/block/${path_file_name(sys_canonicalize(m.source) ?? m.source)}/partition")? {
+        .Some(t) => parse_u32_strict(t.trim()),
+        .None => .None,
+    }
+    let part = EspPartition {
+        device: m.source.clone(),
+        disk: facts.disk,
+        number,
+        part_type: facts.gpt_type,
+        partuuid: facts.partuuid,
+        size_bytes: facts.size_bytes,
+    }
+    if !type_any && !esp_has_type(part.clone()) {
+        return .Err(err_refuse(
+            "'${part.device}' (mounted at '$mount') does not have the EFI system partition type (got ${part.part_type ?? "none"}). Fix the partition type, or pass --esp-type-any"
+        ))
+    }
+    if type_any && !esp_has_type(part.clone()) {
+        warnings.push("'$mount' (${part.device}) does not have the EFI system partition type; accepted because --esp-type-any was given")
+    }
+    .Ok(EspChecked { partition: part, warnings })
+}
+
+pub fn fw_cannot_name(p: EspPartition) -> Option<str> {
+    if p.number is .None { return .Some("'${p.device}' has no partition number".clone()) }
+    if p.partuuid is .None { return .Some("'${p.device}' has no PARTUUID".clone()) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Owner { Missing, Ours, Foreign }
+
+pub struct BootLayout {
+    esp: str,
+    id: str,
+    name: str,
+    arch_efi: str,
+}
+
+pub enum EntryState {
+    Ok,
+    CannotWrite(str),
+}
+
+pub fn boot_layout_new(esp: str, root: str) -> Result<BootLayout, AbErr> needs { AbSys, std.mem.Arena } {
+    let os_text = match tr_read_optional(path_join(root, "etc/os-release"))? {
+        .Some(t) => t,
+        .None => match tr_read_optional(path_join(root, "usr/lib/os-release"))? {
+            .Some(t) => t,
+            .None => return .Err(err_refuse("'$root' has no os-release")),
+        },
+    }
+    let id = ascii_lower(os_release_value(os_text, "ID") ?? "")
+    if id.is_empty() {
+        return .Err(err_refuse("os-release under '$root' has no ID"))
+    }
+    let name = os_release_value(os_text, "NAME") ?? id.clone()
+    // Native target is Linux x86_64
+    .Ok(BootLayout { esp: esp.clone(), id, name, arch_efi: "BOOTX64.EFI" })
+}
+
+pub fn boot_layout_source(l: BootLayout, root: str) -> str {
+    path_join(root, "$LOADER_SOURCE_DIR/systemd-bootx64.efi")
+}
+
+pub fn boot_layout_loader_rel(l: BootLayout) -> str {
+    "EFI/${l.id}/systemd-bootx64.efi"
+}
+
+pub fn boot_layout_fallback_rel(l: BootLayout) -> str {
+    "EFI/BOOT/${l.arch_efi}"
+}
+
+pub fn boot_layout_owner(l: BootLayout, rel: str) -> Result<Owner, AbErr> needs { AbSys, std.mem.Arena } {
+    let full = path_join(l.esp, rel)
+    let bytes = match read_file_bytes(full) {
+        .Ok(b) => b,
+        .Err(e) if e == ENOENT => return .Ok(.Missing),
+        .Err(e) => return .Err(err_io("reading '$full'", e)),
+    }
+    // Check if the binary contains "systemd-boot" marker string
+    let view = bytes.view_of()
+    let needle = "systemd-boot"
+    let nl = needle.len()
+    let i = 0u64
+    while i + nl <= view.len() {
+        if bytes_eq_str(view[i..(i + nl)], needle) {
+            return .Ok(.Ours)
+        }
+        i += 1u64
+    }
+    .Ok(.Foreign)
+}
+
+pub fn boot_layout_install(
+    l: BootLayout,
+    root: str,
+    _efi: Efi,
+    _esp: EspPartition,
+    take_fallback: bool,
+) -> Result<Vec<str>, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let notes: Vec<str> = []
+    let src = boot_layout_source(l.clone(), root)
+    let loader_dst = path_join(l.esp, boot_layout_loader_rel(l.clone()))
+    tr_copy_durable(src, loader_dst)?
+    let fb_rel = boot_layout_fallback_rel(l.clone())
+    let fb_owner = boot_layout_owner(l.clone(), fb_rel)?
+    let fb_dst = path_join(l.esp, fb_rel)
+    match fb_owner {
+        .Foreign if take_fallback => {
+            let saved = "$fb_dst.${l.id}-saved"
+            tr_rename_durable(fb_dst, saved)?
+            notes.push("moved existing fallback loader to $fb_rel.${l.id}-saved")
+            tr_copy_durable(src, fb_dst)?
+        },
+        .Foreign => {
+            notes.push("kept existing foreign fallback loader at $fb_rel")
+        },
+        _ => {
+            tr_copy_durable(src, fb_dst)?
+        },
+    }
+    .Ok(notes)
+}
+
+pub fn boot_menu_text(name: str, fallback: str, why: str) -> str {
+    "the firmware boot entry for '$name' could not be written ($why); the firmware can still start it from $fallback via the boot menu ($FIRMWARE_MENU_KEYS)"
+}
+
+pub fn boot_layout_firmware(
+    l: BootLayout,
+    efi: Efi,
+    esp: EspPartition,
+    first: bool,
+) -> Result<EntryState, AbErr> needs { AbSys, std.mem.Arena } {
+    if efi_can_write(efi) is .Err(why) {
+        return .Ok(.CannotWrite(why))
+    }
+    if fw_cannot_name(esp.clone()) is .Some(why) {
+        return .Ok(.CannotWrite(why))
+    }
+    let disk = (esp.disk ?? "").clone()
+    let part_num = esp.number ?? 1u32
+    let loader_efi_path = "\\EFI\\${l.id}\\systemd-bootx64.efi"
+    let out = run_capture("efibootmgr", [
+        "--create",
+        "--disk", disk,
+        "--part", "$part_num",
+        "--label", l.name.clone(),
+        "--loader", loader_efi_path,
+    ])
+    if out.spawn_err is .Some(_) {
+        return .Ok(.CannotWrite("efibootmgr is not available".clone()))
+    }
+    if !out.ok {
+        return .Ok(.CannotWrite("efibootmgr failed: ${out.stderr.trim()}"))
+    }
+    if !first {
+        // When host already runs its own A/B install, move the newly added entry to the end of BootOrder
+        let bo = run_capture("efibootmgr", [])
+        if bo.ok {
+            let order: Option<str> = .None
+            for line in bo.stdout.lines() {
+                if strip_prefix(line.trim(), "BootOrder:") is .Some(rest) {
+                    order = .Some(rest.trim().clone())
+                }
+            }
+            if order is .Some(ord) {
+                let ids = split_by(ord, 44u8)
+                if ids.len() >= 2u64 {
+                    let rotated: Vec<str> = []
+                    for i in 1..ids.len() { rotated.push(ids[i].trim().clone()) }
+                    rotated.push(ids[0].trim().clone())
+                    let _ = run_capture("efibootmgr", ["--bootorder", str_vec_join(rotated, ",")])
+                }
+            }
+        }
+    }
+    .Ok(.Ok)
+}

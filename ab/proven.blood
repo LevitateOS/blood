@@ -1,0 +1,355 @@
+/// Startup verdict, baseline, fallback record, and cached other-root health.
+/// Ported from tools/recab/src/proven.rs.
+namespace ab
+
+const STARTED_FILE: str = "/run/ab/started.json"
+const HEALTH_FILE: str = "/run/ab/other-health.json"
+const LAST_GOOD_FILE: str = "last-good.json"
+const FELL_BACK_FILE: str = "fell-back.json"
+const OTHER_FSCK_SECS: i32 = 30i32
+
+pub fn proven_boot_id(t: Target) -> str needs { AbSys, std.mem.Arena } {
+    match read_file_text(path_join(t.proc_dir, "sys/kernel/random/boot_id")) {
+        .Ok(s) => s.trim().clone(),
+        .Err(_) => "".clone(),
+    }
+}
+
+pub fn proven_write_json(path: str, v: JVal) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let parent = path_parent(path)
+    if !parent.is_empty() {
+        match sys_mkdir_all(parent) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(err_io("creating '$parent'", e)),
+        }
+    }
+    tr_write_durable(path, "${jval_to_pretty(v)}\n", .Some(0o644u32))
+}
+
+pub fn proven_read_json(path: str) -> Option<JVal> needs { AbSys, std.mem.Arena } {
+    match tr_read_optional(path) {
+        .Ok(.Some(text)) => jval_parse(text),
+        _ => .None,
+    }
+}
+
+pub struct StartedState {
+    schema_version: u32,
+    boot_id: str,
+    verdict: str,
+    new_failures: Vec<str>,
+    baseline_slot: Option<Slot>,
+    kept: bool,
+    failed: Vec<str>,
+    failed_unlisted: Option<str>,
+    init: Option<str>,
+}
+
+pub fn started_state_default(boot_id: str, verdict: str) -> StartedState {
+    StartedState {
+        schema_version: 1u32,
+        boot_id: boot_id.clone(),
+        verdict: verdict.clone(),
+        new_failures: [],
+        baseline_slot: .None,
+        kept: false,
+        failed: [],
+        failed_unlisted: .None,
+        init: .None,
+    }
+}
+
+fn started_state_to_json(s: StartedState) -> JVal {
+    let nf: Vec<JVal> = []
+    for x in s.new_failures { nf.push(.Str(x.clone())) }
+    let fl: Vec<JVal> = []
+    for x in s.failed { fl.push(.Str(x.clone())) }
+    .Obj([
+        ("schema_version", .Num("${s.schema_version}")),
+        ("boot_id", .Str(s.boot_id.clone())),
+        ("verdict", .Str(s.verdict.clone())),
+        ("new_failures", .Arr(move nf)),
+        ("baseline_slot", match s.baseline_slot { .Some(sl) => .Str(sl.as_str()), .None => .Null }),
+        ("kept", .Bool(s.kept)),
+        ("failed", .Arr(move fl)),
+        ("failed_unlisted", jval_opt_str(s.failed_unlisted)),
+        ("init", jval_opt_str(s.init)),
+    ])
+}
+
+fn started_state_from_json(v: JVal) -> Option<StartedState> {
+    let sv = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    let bid = jval_as_str(jval_get(v.clone(), "boot_id")?)?
+    let verdict = jval_as_str(jval_get(v.clone(), "verdict")?)?
+    let nf: Vec<str> = []
+    if jval_get(v.clone(), "new_failures") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { nf.push(s) } }
+    }
+    let baseline_slot: Option<Slot> = match jval_get(v.clone(), "baseline_slot") {
+        .Some(.Str(s)) => match slot_parse(s) { .Ok(sl) => .Some(sl), .Err(_) => .None },
+        _ => .None,
+    }
+    let kept = match jval_get(v.clone(), "kept") { .Some(x) => jval_as_bool(x) ?? false, .None => false }
+    let failed: Vec<str> = []
+    if jval_get(v.clone(), "failed") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { failed.push(s) } }
+    }
+    let failed_unlisted: Option<str> = match jval_get(v.clone(), "failed_unlisted") { .Some(x) => jval_as_str(x), .None => Option.None }
+    let init: Option<str> = match jval_get(v, "init") { .Some(x) => jval_as_str(x), .None => Option.None }
+    .Some(StartedState { schema_version: sv, boot_id: bid, verdict, new_failures: nf, baseline_slot, kept, failed, failed_unlisted, init })
+}
+
+pub fn proven_started_state(t: Target) -> Option<StartedState> needs { AbSys, std.mem.Arena } {
+    let doc = proven_read_json(STARTED_FILE)?
+    let st = started_state_from_json(doc)?
+    if st.boot_id == proven_boot_id(t) { .Some(st) } else { .None }
+}
+
+pub fn proven_started_at() -> Option<(i64, i64)> needs { AbSys, std.mem.Arena } {
+    match sys_stat(STARTED_FILE) {
+        .Ok(st) => .Some((st.mtime, st.mtime_nsec)),
+        .Err(_) => .None,
+    }
+}
+
+pub fn proven_write_started_state(s: StartedState) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    proven_write_json(STARTED_FILE, started_state_to_json(s))
+}
+
+pub struct LastGood {
+    schema_version: u32,
+    slot: Slot,
+    boot_id: str,
+    init: str,
+    failed: Vec<str>,
+    at: str,
+}
+
+pub fn proven_last_good(state_dir: str) -> Option<LastGood> needs { AbSys, std.mem.Arena } {
+    let v = proven_read_json(path_join(state_dir, LAST_GOOD_FILE))?
+    let sv = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    let slot = match slot_parse(jval_as_str(jval_get(v.clone(), "slot")?)?) { .Ok(s) => s, .Err(_) => return .None }
+    let bid = jval_as_str(jval_get(v.clone(), "boot_id")?)?
+    let init = jval_as_str(jval_get(v.clone(), "init")?)?
+    let failed: Vec<str> = []
+    if jval_get(v.clone(), "failed") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { failed.push(s) } }
+    }
+    let at = jval_as_str(jval_get(v, "at")?)?
+    .Some(LastGood { schema_version: sv, slot, boot_id: bid, init, failed, at })
+}
+
+pub fn proven_write_last_good(r: Running, init: str, failed: Vec<str>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let fl: Vec<JVal> = []
+    for f in failed { fl.push(.Str(f.clone())) }
+    proven_write_json(
+        path_join(r.target.state_dir, LAST_GOOD_FILE),
+        .Obj([
+            ("schema_version", .Num("1")),
+            ("slot", .Str(r.booted.as_str())),
+            ("boot_id", .Str(proven_boot_id(r.target))),
+            ("init", .Str(init.clone())),
+            ("failed", .Arr(move fl)),
+            ("at", .Str(time_now())),
+        ]),
+    )
+}
+
+pub fn proven_write_fell_back(r: Running, back_to: Option<Slot>, how: str, failures: Vec<str>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let fl: Vec<JVal> = []
+    for f in failures { fl.push(.Str(f.clone())) }
+    proven_write_json(
+        path_join(r.target.state_dir, FELL_BACK_FILE),
+        .Obj([
+            ("schema_version", .Num("1")),
+            ("root", .Str(r.booted.as_str())),
+            ("back_to", match back_to { .Some(s) => .Str(s.as_str()), .None => .Null }),
+            ("how", .Str(how.clone())),
+            ("boot_id", .Str(proven_boot_id(r.target))),
+            ("found_at", .Str(time_now())),
+            ("failures", .Arr(move fl)),
+        ]),
+    )
+}
+
+pub fn proven_forget_fell_back(r: Running) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let p = path_join(r.target.state_dir, FELL_BACK_FILE)
+    let .Some(doc) = proven_read_json(p) else { return .Ok(()) }
+    let root_s: Option<str> = match jval_get(doc.clone(), "root") { .Some(v) => jval_as_str(v), .None => Option.None }
+    let bid_s: Option<str> = match jval_get(doc, "boot_id") { .Some(v) => jval_as_str(v), .None => Option.None }
+    let is_ours = match (root_s, bid_s) {
+        (.Some(rs), .Some(bs)) => rs == r.booted.as_str() && bs == proven_boot_id(r.target.clone()),
+        _ => false,
+    }
+    if !is_ours { return .Ok(()) }
+    if cstr_of(p) is .Some(cs) {
+        let rc = AbSys.rab_remove_file(cs)
+        if rc < 0i32 && -rc != ENOENT { return .Err(err_io("removing '$p'", -rc)) }
+    }
+    tr_sync_dir(r.target.state_dir)
+}
+
+pub fn proven_new_failures(
+    state_dir: str,
+    default_slot: Slot,
+    init: str,
+    failed: Vec<str>,
+    unlisted: Option<str>,
+) -> Option<Vec<str>> needs { AbSys, std.mem.Arena } {
+    let new: Vec<str> = []
+    match proven_last_good(state_dir) {
+        .Some(base) if base.slot == default_slot && base.init == init => {
+            for f in failed {
+                if !str_vec_contains(base.failed.clone(), f) {
+                    new.push(f.clone())
+                }
+            }
+        },
+        _ => {
+            if unlisted is .None { return .None }
+        },
+    }
+    if unlisted is .Some(why) {
+        new.push("(failed services could not be listed: $why)")
+    }
+    .Some(new)
+}
+
+pub fn proven_cached_health(t: Target) -> Option<OtherHealth> needs { AbSys, std.mem.Arena } {
+    let doc = proven_read_json(HEALTH_FILE)?
+    let h = other_health_from_json(doc)?
+    if h.boot_id == proven_boot_id(t) { .Some(h) } else { .None }
+}
+
+pub fn proven_forget_health() needs { AbSys, std.mem.Arena } {
+    if cstr_of(HEALTH_FILE) is .Some(cs) {
+        let _ = AbSys.rab_remove_file(cs)
+    }
+}
+
+fn booted_marker_var(t: Target) -> Option<str> needs { AbSys, std.mem.Arena } {
+    let opened = match root_open(t.root) { .Ok(r) => r, .Err(_) => return .None }
+    let text = root_optional_text(opened.clone(), IMMUTABLE_CONFIG)
+    root_close(opened)
+    match text {
+        .Ok(.Some(s)) => {
+            let fs = split_ws(s)
+            if fs.len() >= 2u64 { .Some(fs[1].clone()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+fn e2fsck_clean(device: str) -> i32 needs { AbSys, std.mem.Arena } {
+    let rc = run_status("e2fsck", ["-n", device.clone()], -1i32, OTHER_FSCK_SECS * 1000i32, true)
+    rc // 0=clean, -ETIMEDOUT=timed out, >0=exit code, <0=error
+}
+
+pub fn proven_check_other(r: Running) -> Result<OtherHealth, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let other = r.booted.other()
+    let problems: Vec<str> = []
+    let notes: Vec<str> = []
+    let dev = other_device(inst_uuid(r.record.clone(), other))?
+    let fsdev = match luks_open_other(dev, "root ${other.as_str()}") {
+        .Ok(d) => d,
+        .Err(e) => {
+            problems.push("${e.message}. 'ab copy --fresh' creates it anew.")
+            let h = OtherHealth { schema_version: 1u32, boot_id: proven_boot_id(r.target), healthy: false, problems, notes }
+            proven_write_json(HEALTH_FILE, other_health_to_json(h.clone()))?
+            return .Ok(h)
+        },
+    }
+    let mounted_pt = running_other_mount(r.clone())?
+    let temp: Option<Mounted> = .None
+    let point: Option<str> = match mounted_pt {
+        .Some(p) => .Some(p),
+        .None => {
+            let fsrc = e2fsck_clean(fsdev)
+            if fsrc == 0i32 {
+                notes.push("root ${other.as_str()} is not mounted; its filesystem is marked clean")
+                let at = path_with_file_name(OTHER_MOUNT, "health")
+                match mounted_new(fsdev, at, "ro,noload,nosuid,nodev,noexec") {
+                    .Ok(m) => {
+                        let p = m.point.clone()
+                        temp = .Some(m)
+                        .Some(p)
+                    },
+                    .Err(e) => {
+                        problems.push("root ${other.as_str()}'s filesystem does not mount (${e.message}). 'ab copy --fresh' creates it anew.")
+                        .None
+                    },
+                }
+            } else if fsrc == -ETIMEDOUT {
+                problems.push("e2fsck -n did not finish within $OTHER_FSCK_SECS s, so the state of root ${other.as_str()}'s filesystem is unknown. 'ab copy --fresh' creates it anew.")
+                .None
+            } else {
+                problems.push("root ${other.as_str()}'s filesystem has errors (e2fsck -n exit $fsrc), so this boot did not mount it. 'ab copy --fresh' creates it anew.")
+                .None
+            }
+        },
+    }
+    if point is .Some(pt) {
+        let opened = root_open(pt)
+        if opened is .Ok(root) {
+            let want_var = booted_marker_var(r.target.clone())
+            match root_optional_text(root.clone(), IMMUTABLE_CONFIG) {
+                .Ok(.None) => problems.push("root ${other.as_str()} has no slot marker (/$IMMUTABLE_CONFIG), so its initramfs would refuse it. 'ab copy' writes it."),
+                .Ok(.Some(text)) => {
+                    let fs = split_ws(text)
+                    let booted_uuid = inst_uuid(r.record.clone(), r.booted)
+                    let ok = fs.len() == 3u64
+                        && fs[0] == other.as_str()
+                        && (match want_var { .Some(wv) => eq_ignore_ascii_case(wv, fs[1]), .None => true })
+                        && eq_ignore_ascii_case(strip_prefix(fs[2], "PARTUUID=") ?? fs[2].clone(), booted_uuid)
+                    if !ok {
+                        problems.push("root ${other.as_str()}'s slot marker says '${text.trim()}', not root ${other.as_str()} of this machine. 'ab copy' writes it.")
+                    }
+                },
+                .Err(e) => problems.push(e.message),
+            }
+            let init_rel = trim_start_char(SWITCH_ROOT_INIT, 47u8)
+            let exec_ok = match root_open_resolved(root.clone(), init_rel) {
+                .Ok(.Some(fd)) => {
+                    let ok = match sys_fstat(fd) {
+                        .Ok(st) => st.is_file() && (st.perm() & 0o111u32) != 0u32,
+                        .Err(_) => false,
+                    }
+                    let _ = AbSys.rab_close(fd)
+                    ok
+                },
+                _ => false,
+            }
+            if !exec_ok {
+                problems.push("its init does not resolve: /$init_rel in root ${other.as_str()} is not an executable file, so root ${other.as_str()} cannot start. 'ab copy --fresh' makes it exactly the booted root.")
+            }
+            root_close(root)
+        }
+    }
+    let rec: Option<OtherRec> = match other_rec_read(r.target.state_dir, other) {
+        .Ok(rc) => rc,
+        .Err(e) => { problems.push(e.message); Option.None },
+    }
+    if changes_half_written(rec.clone()) is .Some(half) {
+        match half {
+            .Copy => problems.push(half_text(half, other)),
+            .Merge => problems.push(half_text(half, other)),
+            .Recipe(_) => (),
+        }
+    }
+    if rec is .Some(rc) {
+        if rc.writing is .Some(w) {
+            let what = match w.by { .Some(b) => "'$b', ", .None => "" }
+            problems.push("a system change into root ${other.as_str()} (${what}process ${w.pid}, started ${local_clock(w.since)}) did not finish. Run the same command again to finish it, or 'ab copy --fresh'.")
+        }
+    }
+    if temp is .Some(m) { mounted_drop(m) }
+    let h = OtherHealth {
+        schema_version: 1u32,
+        boot_id: proven_boot_id(r.target),
+        healthy: problems.is_empty(),
+        problems,
+        notes,
+    }
+    proven_write_json(HEALTH_FILE, other_health_to_json(h.clone()))?
+    .Ok(h)
+}

@@ -1,0 +1,312 @@
+/// Init adapter: wait until startup finished and report health (systemd & OpenRC).
+/// Ported from tools/recab/src/init_system.rs.
+namespace ab
+
+pub const STARTUP_TIMEOUT_SECS: u64 = 1800u64
+const SYSTEMCTL_BIN: str = "systemctl"
+const RC_STATUS_BIN: str = "rc-status"
+const TIMED_OUT_WORD: str = "timed out"
+
+fn health_new(init: InitSystem, startup: Startup, state: str, failed_raw: Vec<str>, unlisted: Option<str>) -> Health {
+    let f_raw = failed_raw.clone()
+    let failed = str_vec_dedup_sorted(mut f_raw)
+    let finished = (startup is .Running) || (startup is .Failed)
+    Health {
+        schema_version: 2u32,
+        init,
+        startup,
+        finished,
+        state: state.clone(),
+        failed,
+        failed_unlisted: unlisted.clone(),
+    }
+}
+
+fn assess_remaining_ms(deadline_ms: u64) -> Result<i32, str> needs { AbSys } {
+    if AbSys.rab_assess_cancelled() != 0i32 {
+        return .Err("cancelled".clone())
+    }
+    let now = AbSys.rab_mono_ms()
+    if now >= deadline_ms {
+        return .Err("timeout".clone())
+    }
+    let rem = deadline_ms - now
+    if rem > 2147483647u64 { .Ok(2147483647i32) } else { .Ok(rem.to_i32()) }
+}
+
+fn assess_run(exe: str, args: Vec<str>, deadline_ms: u64) -> Result<CmdOutput, str> needs { AbSys, std.mem.Arena } {
+    let rem = assess_remaining_ms(deadline_ms)?
+    let out = run_capture_full(exe, args, [], -1i32, rem, EXEC_NEW_PGRP | EXEC_STDIN_NULL)
+    if out.cancelled { return .Err("cancelled".clone()) }
+    if out.timed_out { return .Err("timeout".clone()) }
+    if out.spawn_err is .Some(e) { return .Err("running '$exe': ${errno_text(e)}") }
+    .Ok(out)
+}
+
+fn systemd_failed_units(deadline_ms: u64) -> Result<Vec<str>, str> needs { AbSys, std.mem.Arena } {
+    let out = assess_run(SYSTEMCTL_BIN, ["list-units", "--failed", "--no-legend", "--plain", "--no-pager"], deadline_ms)?
+    if !out.ok {
+        return .Err("systemctl list-units failed (${out.status_text()}): ${out.stderr.trim()}")
+    }
+    let units: Vec<str> = []
+    for line in out.stdout.lines() {
+        let ws = split_ws(line)
+        if !ws.is_empty() { units.push(ws[0].clone()) }
+    }
+    .Ok(units)
+}
+
+fn systemd_startup(deadline_ms: u64) -> Result<Health, str> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let out = assess_run(SYSTEMCTL_BIN, ["is-system-running", "--wait"], deadline_ms)?
+    let answer = out.stdout.trim().clone()
+    let startup: Startup = if answer == "running" && out.ok {
+        .Running
+    } else if answer == "degraded" {
+        .Failed
+    } else if answer == "maintenance" {
+        .Emergency
+    } else if answer == "stopping" {
+        return .Ok(health_new(.Systemd, .Inconclusive, answer, [], .None))
+    } else {
+        return .Err("systemctl health assessment failed (${out.status_text()}): $answer ${out.stderr.trim()}")
+    }
+    let (failed, unlisted): (Vec<str>, Option<str>) = match systemd_failed_units(deadline_ms) {
+        .Ok(fs) => (fs, Option.None),
+        .Err(why) => {
+            if why == "cancelled" || why == "timeout" { return .Err(why) }
+            eprintln_err("ab: warning: listing the failed services failed: $why")
+            ([], Option.Some(why))
+        },
+    }
+    let final_startup: Startup = if (startup is .Running) && (!failed.is_empty() || (unlisted is .Some(_))) {
+        Startup.Failed
+    } else {
+        startup
+    }
+    .Ok(health_new(.Systemd, final_startup, answer, failed, unlisted))
+}
+
+fn openrc_not_local_type(fstype: str) -> bool {
+    fstype == "afs" || fstype == "ceph" || fstype == "cifs" || fstype == "coda"
+        || fstype == "davfs" || fstype == "fuse" || fstype == "fuse.glusterfs"
+        || fstype == "fuse.sshfs" || fstype == "gfs" || fstype == "glusterfs"
+        || fstype == "lustre" || fstype == "ncpfs" || fstype == "nfs"
+        || fstype == "nfs4" || fstype == "ocfs2" || fstype == "shfs"
+        || fstype == "smbfs" || fstype == "swap"
+}
+
+fn openrc_local_mount_missing(t: Target) -> Result<bool, str> needs { AbSys, std.mem.Arena } {
+    let fstab = match tr_read_optional(path_join(t.root, "etc/fstab")) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => "".clone(),
+        .Err(e) => return .Err(e.message),
+    }
+    let table = match target_mount_table(t) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e.message),
+    }
+    for line in fstab.lines() {
+        let fs = split_ws(line)
+        if fs.len() < 3u64 { continue }
+        let spec = fs[0].clone()
+        if !spec.is_empty() && spec.byte(0u64) == 35u8 { continue }
+        let fstype = fs[2].clone()
+        if openrc_not_local_type(fstype) { continue }
+        let optional = false
+        if fs.len() >= 4u64 {
+            for o in split_by(fs[3], 44u8) {
+                if o == "noauto" || o == "nofail" || o == "_netdev" {
+                    optional = true
+                    break
+                }
+            }
+        }
+        if optional { continue }
+        let point = unescape_octal(fs[1])
+        if point.is_empty() || point.byte(0u64) != 47u8 { continue }
+        let canon = sys_canonicalize(point) ?? point.clone()
+        let mounted = false
+        for m in table {
+            if m.mount_point == canon { mounted = true; break }
+        }
+        if !mounted { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+fn openrc_running(t: Target) -> Result<bool, str> needs { AbSys, std.mem.Arena } {
+    let names = match tr_dir_names(t.proc_dir) {
+        .Ok(ns) => ns,
+        .Err(e) => return .Err(e.message),
+    }
+    for name in names {
+        if !all_ascii_digits(name) { continue }
+        let comm_path = path_join(path_join(t.proc_dir, name), "comm")
+        match read_file_text(comm_path) {
+            .Ok(c) if c.trim() == "openrc" => return .Ok(true),
+            .Ok(_) => (),
+            .Err(code) if code == ENOENT || code == ESRCH => (),
+            .Err(code) => return .Err(errno_text(code)),
+        }
+    }
+    .Ok(false)
+}
+
+fn openrc_failed(t: Target, deadline_ms: u64) -> Result<Vec<str>, str> needs { AbSys, std.mem.Arena } {
+    let dir = t.openrc_dir.clone()
+    let up = match tr_dir_names(path_join(dir, "started")) { .Ok(x) => x, .Err(e) => return .Err(e.message) }
+    let inact = match tr_dir_names(path_join(dir, "inactive")) { .Ok(x) => x, .Err(e) => return .Err(e.message) }
+    for n in inact { up.push(n.clone()) }
+    let failed = match tr_dir_names(path_join(dir, "failed")) { .Ok(x) => x, .Err(e) => return .Err(e.message) }
+    let levels = ["sysinit", "boot", "default"]
+    for lvl in levels {
+        let svcs = match tr_dir_names(path_join(t.runlevels_dir, lvl)) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e.message),
+        }
+        for s in svcs {
+            if !str_vec_contains(up.clone(), s) && !str_vec_contains(failed.clone(), s) {
+                failed.push(s.clone())
+            }
+        }
+    }
+    let out = assess_run(RC_STATUS_BIN, ["--crashed"], deadline_ms)?
+    let no_crashes = out.exited && out.code == 1i32 && out.stdout.trim().is_empty() && out.stderr.is_empty()
+    if (!out.ok && !no_crashes) || !out.stderr.is_empty() {
+        return .Err("'$RC_STATUS_BIN --crashed' failed (${out.status_text()}): ${out.stderr.trim()}")
+    }
+    for w in split_ws(out.stdout) { failed.push(w.clone()) }
+    if !str_vec_contains(failed.clone(), "localmount") && openrc_local_mount_missing(t)? {
+        failed.push("localmount".clone())
+    }
+    .Ok(failed)
+}
+
+fn openrc_timed_out(t: Target) -> Health needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let dl = AbSys.rab_mono_ms() + 30000u64
+    let (failed, unlisted): (Vec<str>, Option<str>) = match openrc_failed(t.clone(), dl) {
+        .Ok(fs) => (fs, Option.None),
+        .Err(why) => {
+            eprintln_err("ab: warning: listing the failed services failed: $why")
+            ([], Option.Some(why))
+        },
+    }
+    match tr_dir_names(path_join(t.openrc_dir, "starting")) {
+        .Ok(names) => {
+            for n in names { failed.push(n.clone()) }
+        },
+        .Err(e) => {
+            if unlisted is .None { unlisted = .Some(e.message) }
+        },
+    }
+    health_new(.Openrc, .TimedOut, TIMED_OUT_WORD.clone(), failed, unlisted)
+}
+
+fn openrc_startup(t: Target, deadline_ms: u64) -> Result<Health, str> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let dir = t.openrc_dir.clone()
+    let ifd = AbSys.rab_inotify_open()
+    if ifd >= 0i32 {
+        if cstr_of(dir) is .Some(cs) {
+            let _ = AbSys.rab_inotify_add_watch(ifd, cs, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE)
+        }
+        if cstr_of(path_join(dir, "starting")) is .Some(cs) {
+            let _ = AbSys.rab_inotify_add_watch(ifd, cs, IN_DELETE | IN_MOVED_FROM | IN_CREATE)
+        }
+    }
+    let backoff_ms = 50u32
+    loop {
+        if AbSys.rab_assess_cancelled() == 0i32 && AbSys.rab_mono_ms() >= deadline_ms {
+            if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }
+            return .Ok(openrc_timed_out(t))
+        }
+        if assess_remaining_ms(deadline_ms) is .Err(why) {
+            if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }
+            return .Err(why)
+        }
+        let level = match tr_read_optional(path_join(dir, "softlevel")) {
+            .Ok(.Some(s)) => s.trim().clone(),
+            _ => "".clone(),
+        }
+        if level == "default" {
+            let starting = match tr_dir_names(path_join(dir, "starting")) {
+                .Ok(xs) => xs,
+                .Err(e) => { if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }; return .Err(e.message) },
+            }
+            let running = match openrc_running(t.clone()) {
+                .Ok(r) => r,
+                .Err(why) => { if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }; return .Err(why) },
+            }
+            if starting.is_empty() && !running {
+                let (failed, unlisted): (Vec<str>, Option<str>) = match openrc_failed(t.clone(), deadline_ms) {
+                    .Ok(fs) => (fs, Option.None),
+                    .Err(why) => {
+                        if why == "cancelled" || why == "timeout" {
+                            if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }
+                            return .Err(why)
+                        }
+                        eprintln_err("ab: warning: listing the failed services failed: $why")
+                        ([], Option.Some(why))
+                    },
+                }
+                let st: Startup = if failed.is_empty() && (unlisted is .None) { .Running } else { .Failed }
+                if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }
+                return .Ok(health_new(.Openrc, st, level, failed, unlisted))
+            }
+        } else if level == "single" {
+            let (failed, unlisted): (Vec<str>, Option<str>) = match openrc_failed(t.clone(), deadline_ms) {
+                .Ok(fs) => (fs, Option.None),
+                .Err(why) => {
+                    eprintln_err("ab: warning: listing the failed services failed: $why")
+                    ([], Option.Some(why))
+                },
+            }
+            if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }
+            return .Ok(health_new(.Openrc, .Emergency, level, failed, unlisted))
+        } else if level == "shutdown" || level == "reboot" {
+            if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }
+            return .Ok(health_new(.Openrc, .Inconclusive, level, [], .None))
+        }
+        let step_ms: i32 = if ifd >= 0i32 { 200i32 } else { backoff_ms.to_i32() }
+        let rem = match assess_remaining_ms(deadline_ms) {
+            .Ok(r) => r,
+            .Err(why) => { if ifd >= 0i32 { let _ = AbSys.rab_close(ifd) }; return .Err(why) },
+        }
+        let wait_ms = if rem < step_ms { rem } else { step_ms }
+        if wait_ms < 1i32 { wait_ms = 1i32 }
+        let cfd = AbSys.rab_assess_cancel_fd()
+        if cfd >= 0i32 || ifd >= 0i32 {
+            let mask = AbSys.rab_poll2(cfd, ifd, wait_ms)
+            if ifd >= 0i32 && (mask & 2i32) != 0i32 {
+                AbSys.rab_drain_fd(ifd)
+            }
+        } else {
+            AbSys.rab_sleep_ms(wait_ms.to_u32())
+        }
+        if backoff_ms < 200u32 { backoff_ms = backoff_ms * 2u32; if backoff_ms > 200u32 { backoff_ms = 200u32 } }
+    }
+}
+
+pub fn init_health(t: Target, timeout_secs: u64) -> Result<Health, AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let init = target_init(t.clone())?
+    let sr = AbSys.rab_assess_sig_init()
+    if sr < 0i32 { return .Err(err_io("installing health signal handlers", -sr)) }
+    let deadline_ms = AbSys.rab_mono_ms() + sat_mul_u64(timeout_secs, 1000u64)
+    let res = match init {
+        .Systemd => systemd_startup(deadline_ms),
+        .Openrc => openrc_startup(t, deadline_ms),
+    }
+    AbSys.rab_assess_sig_restore()
+    match res {
+        .Ok(h) => .Ok(h.clone()),
+        .Err(why) if why == "cancelled" => .Ok(health_new(init, .Inconclusive, "assessment stopped for shutdown".clone(), [], .None)),
+        .Err(why) if why == "timeout" => .Ok(health_new(init, .TimedOut, TIMED_OUT_WORD.clone(), [], .None)),
+        .Err(why) => .Err(err_generic(why.clone())),
+    }
+}
+
+pub fn init_reboot(init: InitSystem) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    match init {
+        .Systemd => tr_run(SYSTEMCTL_BIN, ["--no-block", "reboot"]),
+        .Openrc => tr_run("reboot", []),
+    }
+}

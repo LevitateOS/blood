@@ -1,0 +1,384 @@
+// Ported from tools/recmcp/src/main.rs
+// CLI entry point for `mcp` (system feature enabled).
+
+namespace mcp;
+
+const MCP_ABOUT: str = "This system and its software, for an agent in a chat: speaks MCP on standard input and output"
+const MCP_VERSION: str = "0.5.3"
+
+fn eprintln_s(s: str) needs { McpSys } {
+    let line = "$s\n"
+    let bs = std.bytes.of_str(line)
+    let _ = McpSys.rm_write_all(2, bs.view_of(), bs.len())
+}
+
+fn println_s(s: str) needs { McpSys } {
+    let line = "$s\n"
+    let bs = std.bytes.of_str(line)
+    let _ = McpSys.rm_write_all(1, bs.view_of(), bs.len())
+}
+
+fn print_s(s: str) needs { McpSys } {
+    let bs = std.bytes.of_str(s)
+    let _ = McpSys.rm_write_all(1, bs.view_of(), bs.len())
+}
+
+fn print_help() needs { McpSys } {
+    println_s("$MCP_ABOUT
+
+Usage: mcp [OPTIONS] [COMMAND]
+
+Commands:
+  run       One change: reads its task on standard input, makes its folder and detaches
+  allow     What your agent may change in this system: give it, list it, take it back
+  connect   Put this server in the settings of the agent programs of this account, or take it out
+  messages  Messages from your agent to you, away from the chat: set them up, or turn them off
+  events    What happens on this computer, one JSON line each, until standard input closes. agent runs it
+  tell      Send the message on standard input to the person of an account. agent runs it, as root
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --strict           Refuse every change the person cannot be asked about, instead of trusting the host's own question
+      --host-asks        Leave the question to the chat program: for one that cannot show mcp's, and asks before a tool itself
+      --pass-env <NAME>  Pass this variable of the environment on to everything that runs
+      --dev              Outside a container: stay the account this is, and take other programs from MCP_* variables
+  -h, --help             Print help
+  -V, --version          Print version")
+}
+
+fn parse_allow_args(rest: Vec<str>) -> Result<AllowArgs, str> {
+    let level: Option<str> = .None
+    let for_dur: Option<str> = .None
+    let user: Option<str> = .None
+    let revoke = false
+    let list = false
+    let as_json = false
+    let i = 0u64
+    while i < rest.len() {
+        let a = rest[i]
+        match a {
+            "--for" => {
+                i += 1u64
+                if i >= rest.len() { return .Err("`--for` needs a duration such as `1h` or `7d`.") }
+                for_dur = .Some(rest[i].clone())
+            },
+            "--user" => {
+                i += 1u64
+                if i >= rest.len() { return .Err("`--user` needs an account name or number.") }
+                user = .Some(rest[i].clone())
+            },
+            "--revoke" => revoke = true,
+            "--list" => list = true,
+            "--json" => as_json = true,
+            "-h" | "--help" => return .Err("Usage: mcp allow [prepare|change|none] [--time DURATION] [--until-removed] [--account NAME] [--json]"),
+            _ => {
+                if a.starts_with("--for=") {
+                    for_dur = strip_prefix(a, "--for=")
+                } else if a.starts_with("--user=") {
+                    user = strip_prefix(a, "--user=")
+                } else if a.starts_with("-") {
+                    return .Err("Unknown option `$a` for `mcp allow`.")
+                } else if level.is_none() {
+                    level = .Some(a.clone())
+                } else {
+                    return .Err("Unexpected argument `$a` for `mcp allow`.")
+                }
+            },
+        }
+        i += 1u64
+    }
+    let _ = list
+    let parsed_time: Option<u64> = match for_dur {
+        .Some(d) => match grant_parse_duration(d) {
+            .Ok(secs) => .Some(secs),
+            .Err(e) => return .Err(e),
+        },
+        .None => .None,
+    }
+    let eff_level: Option<str> = if revoke { .Some("none") } else { level }
+    .Ok(AllowArgs { level: eff_level, time: parsed_time, until_removed: false, account: user, as_json })
+}
+
+fn parse_connect_args(rest: Vec<str>) -> Result<ConnectArgs, str> {
+    let programs: Vec<str> = []
+    let remove = false
+    let list = false
+    let again = false
+    let quiet = false
+    let i = 0u64
+    while i < rest.len() {
+        let a = rest[i]
+        match a {
+            "--remove" => remove = true,
+            "--list" => list = true,
+            "--again" => again = true,
+            "--quiet" => quiet = true,
+            "-h" | "--help" => return .Err("Usage: mcp connect [AGENT...] [--remove] [--list] [--again] [--quiet]"),
+            _ => {
+                if a.starts_with("-") {
+                    return .Err("Unknown option `$a` for `mcp connect`.")
+                } else {
+                    programs.push(a.clone())
+                }
+            },
+        }
+        i += 1u64
+    }
+    .Ok(ConnectArgs { programs, list, remove, again, quiet })
+}
+
+fn parse_messages_args(rest: Vec<str>) -> Result<MessagesArgs, str> {
+    let sub: Option<str> = .None
+    let server: Option<str> = .None
+    let account: Option<str> = .None
+    let new_topic = false
+    let i = 0u64
+    while i < rest.len() {
+        let a = rest[i]
+        match a {
+            "ntfy" => sub = .Some("ntfy"),
+            "off" | "--off" => sub = .Some("off"),
+            "--status" => sub = .None,
+            "--new-topic" => new_topic = true,
+            "--server" => {
+                i += 1u64
+                if i >= rest.len() { return .Err("`--server` needs an address.") }
+                server = .Some(rest[i].clone())
+            },
+            "--user" | "--account" => {
+                i += 1u64
+                if i >= rest.len() { return .Err("`--user` needs an account name or number.") }
+                account = .Some(rest[i].clone())
+            },
+            "-h" | "--help" => return .Err("Usage: mcp messages [ntfy [--server URL] [--new-topic]|off] [--user NAME]"),
+            _ => {
+                if a.starts_with("--server=") {
+                    server = strip_prefix(a, "--server=")
+                } else if a.starts_with("--user=") {
+                    account = strip_prefix(a, "--user=")
+                } else if a.starts_with("--account=") {
+                    account = strip_prefix(a, "--account=")
+                } else if a.starts_with("-") {
+                    return .Err("Unknown option `$a` for `mcp messages`.")
+                } else if sub.is_none() {
+                    sub = .Some(a.clone())
+                } else {
+                    return .Err("Unexpected argument `$a` for `mcp messages`.")
+                }
+            },
+        }
+        i += 1u64
+    }
+    .Ok(MessagesArgs { sub, server, new_topic, account })
+}
+
+fn parse_tell_user(rest: Vec<str>) -> Result<str, str> {
+    let user: Option<str> = .None
+    let i = 0u64
+    while i < rest.len() {
+        let a = rest[i]
+        match a {
+            "--user" => {
+                i += 1u64
+                if i >= rest.len() { return .Err("`--user` needs an account name or number.") }
+                user = .Some(rest[i].clone())
+            },
+            _ => {
+                if a.starts_with("--user=") {
+                    user = strip_prefix(a, "--user=")
+                } else if a == "-h" || a == "--help" {
+                    return .Err("Usage: mcp tell --user <NAME>")
+                } else {
+                    return .Err("Unknown argument `$a` for `mcp tell`.")
+                }
+            },
+        }
+        i += 1u64
+    }
+    match user {
+        .Some(u) => .Ok(u),
+        .None => .Err("`mcp tell` needs `--user <NAME>`."),
+    }
+}
+
+fn cli_run(args: Vec<str>) -> u8 needs { McpSys, std.sys.Fs } {
+    if keep_to_itself() is .Err(why) {
+        eprintln_s("error: $why")
+        return 1u8
+    }
+    let strict = false
+    let host_asks = false
+    let pass_env: Vec<str> = []
+    let dev = false
+    let subcmd: Option<str> = .None
+    let rest: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if subcmd.is_some() {
+            rest.push(a.clone())
+            i += 1u64
+            continue
+        }
+        match a {
+            "--strict" => strict = true,
+            "--host-asks" => host_asks = true,
+            "--dev" => dev = true,
+            "--pass-env" => {
+                i += 1u64
+                if i >= args.len() {
+                    eprintln_s("error: `--pass-env` needs a variable name.")
+                    return 2u8
+                }
+                pass_env.push(args[i].clone())
+            },
+            "-V" | "--version" => {
+                println_s("mcp $MCP_VERSION")
+                return 0u8
+            },
+            "-h" | "--help" | "help" => {
+                print_help()
+                return 0u8
+            },
+            "run" | "allow" | "connect" | "messages" | "events" | "tell" | "root-helper" | "put-recipe" | "view" => {
+                subcmd = .Some(a.clone())
+            },
+            _ => {
+                if a.starts_with("--pass-env=") {
+                    pass_env.push(strip_prefix(a, "--pass-env=") ?? "")
+                } else {
+                    eprintln_s("error: unexpected argument '$a'")
+                    return 2u8
+                }
+            },
+        }
+        i += 1u64
+    }
+    if strict && host_asks {
+        eprintln_s("error: the argument '--strict' cannot be used with '--host-asks'")
+        return 2u8
+    }
+    let app = match init_app_state(dev) {
+        .Ok(s) => s,
+        .Err(why) => {
+            eprintln_s("error: $why")
+            return 1u8
+        },
+    }
+    let surface = default_surface()
+    match subcmd {
+        .Some("run") => run_main_cli(whose_default()),
+        .Some("allow") => {
+            for a in rest {
+                if a == "-h" || a == "--help" {
+                    println_s("What your agent may change in this system: give it, list it, take it back\n\nUsage: mcp allow [OPTIONS] [LEVEL]\n\nOptions:\n      --for <TIME>      How long, as 30m, 8h or 30d. Without it: 8h\n      --until-removed   Until `mcp allow none`\n      --account <NAME>  The account, when it is not the one that used sudo or doas\n      --json            List as JSON\n  -h, --help            Print help")
+                    return 0u8
+                }
+            }
+            let asked = match parse_allow_args(rest) {
+                .Ok(v) => v,
+                .Err(e) => { eprintln_s("error: $e"); return 2u8 },
+            }
+            match grant_allow_cli(app.exe_path, asked) {
+                .Ok(_) => 0u8,
+                .Err(e) => { eprintln_s("error: $e"); 1u8 },
+            }
+        },
+        .Some("connect") => {
+            for a in rest {
+                if a == "-h" || a == "--help" {
+                    println_s("Put this server in the settings of the agent programs of this account, or take it out\n\nUsage: mcp connect [OPTIONS] [PROGRAMS]...\n\nOptions:\n      --list    Show, for each program, whether this server is connected, instead of connecting it\n      --remove  Take the server out of their settings, and never put it back by itself\n      --again   Connect again where it was taken out\n      --quiet   Say only what was changed and what is wrong\n  -h, --help    Print help")
+                    return 0u8
+                }
+            }
+            let asked = match parse_connect_args(rest) {
+                .Ok(v) => v,
+                .Err(e) => { eprintln_s("error: $e"); return 2u8 },
+            }
+            match connect_main_cli(app.exe_path, asked) {
+                .Ok(_) => 0u8,
+                .Err(e) => { eprintln_s("error: $e"); 1u8 },
+            }
+        },
+        .Some("messages") => {
+            let asked = match parse_messages_args(rest) {
+                .Ok(v) => v,
+                .Err(e) => { eprintln_s("error: $e"); return 2u8 },
+            }
+            match messages_main_cli(app.exe_path, asked) {
+                .Ok(_) => 0u8,
+                .Err(e) => { eprintln_s("error: $e"); 1u8 },
+            }
+        },
+        .Some("events") => {
+            match events_print_cli(app, surface, dev) {
+                .Ok(_) => 0u8,
+                .Err(e) => { eprintln_s("error: $e"); 1u8 },
+            }
+        },
+        .Some("tell") => {
+            let user = match parse_tell_user(rest) {
+                .Ok(u) => u,
+                .Err(e) => { eprintln_s("error: $e"); return 2u8 },
+            }
+            msg_tell_for_cli(app.exe_path, user)
+        },
+        .Some("root-helper") => {
+            let acc: Option<u32> = if rest.len() > 0u64 {
+                let n = std.num.parse_u64(rest[0]) catch {
+                    _ => { eprintln_s("error: invalid account id '${rest[0]}'"); return 2u8 }
+                }
+                if n > 4294967295u64 {
+                    eprintln_s("error: invalid account id '${rest[0]}'")
+                    return 2u8
+                }
+                .Some(n.to_u32())
+            } else {
+                .None
+            }
+            helper_main_cli(app, acc)
+        },
+        .Some("put-recipe") => {
+            if rest.len() != 2u64 {
+                eprintln_s("error: `mcp put-recipe` needs NAME and TEXT")
+                return 2u8
+            }
+            match helper_put_recipe_cli(rest[0], rest[1]) {
+                .Ok(_) => 0u8,
+                .Err(e) => { eprintln_s("error: $e"); 1u8 },
+            }
+        },
+        .Some("view") => {
+            match web_document(surface) {
+                .Ok(doc) => { print_s(doc); 0u8 },
+                .Err(e) => { eprintln_s("error: $e"); 1u8 },
+            }
+        },
+        .None => {
+            if euid() == 0u32 {
+                let allow_cmd = grant_allow_command(app.exe_path, level_str(grant_least()))
+                eprintln_s("error: mcp does not serve an agent as root. Start it as the account whose agent it is; `$allow_cmd` is how that agent may change the system.")
+                return 1u8
+            }
+            let opts = McpOptions { strict, pass_env, dev, admin_at: .None }
+            match mcp_serve_with(surface, app, opts, host_asks) {
+                .Ok(_) => 0u8,
+                .Err(e) => { eprintln_s("error: $e"); 1u8 },
+            }
+        },
+        _ => 1u8,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { McpSys } {
+        let raw_args = std.os.args()
+        let args: Vec<str> = []
+        let i = 0u64
+        while i < raw_args.len() {
+            args.push(raw_args[i].clone())
+            i += 1u64
+        }
+        cli_run(args)
+    }
+}

@@ -1,0 +1,135 @@
+/// LUKS2 handling: encrypted roots and /var are one container per partition.
+/// Ported from tools/recab/src/luks.rs.
+namespace ab
+
+pub const DISK_KEY_REL: str = "usr/lib/ab/disk.key"
+
+pub fn luks_mapper_name(uuid: str) -> str {
+    "luks-${ascii_lower(uuid)}"
+}
+
+pub fn luks_mapper_device(uuid: str) -> str {
+    "/dev/mapper/${luks_mapper_name(uuid)}"
+}
+
+pub fn luks_is_luks(partition: str) -> Result<bool, AbErr> needs { AbSys, std.mem.Arena } {
+    if cstr_of(partition) is .Some(cs) {
+        let fd = AbSys.rab_open_ro(cs)
+        if fd >= 0i32 {
+            let magic = [0u8; 6]
+            let n = AbSys.rab_read_fd(fd, mut magic, 6u64)
+            let _ = AbSys.rab_close(fd)
+            if n == 6i64 {
+                return .Ok(
+                    magic[0] == 76u8 && magic[1] == 85u8 && magic[2] == 75u8
+                        && magic[3] == 83u8 && magic[4] == 0xBAu8 && magic[5] == 0xBEu8
+                )
+            }
+        }
+    }
+    let kind = match tr_blkid_tag(partition, "TYPE") {
+        .Ok(k) => k,
+        .Err(e) => return .Err(err_context(e, "reading the filesystem type of '$partition'")),
+    }
+    match kind {
+        .Some(k) => .Ok(k == "crypto_LUKS"),
+        .None => .Ok(false),
+    }
+}
+
+pub fn luks_filesystem_device(partition: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    match tr_filesystem_device(partition) {
+        .Ok(d) => .Ok(d),
+        .Err(e) => .Err(err_context(e, "reading the open mapping of '$partition'")),
+    }
+}
+
+pub fn luks_open_with_key(partition: str, mapper: str, key_file: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let out = run_capture("cryptsetup", [
+        "open", "--key-slot", "2", "--key-file", key_file.clone(), partition.clone(), mapper.clone(),
+    ])
+    if out.spawn_err is .Some(e) {
+        return .Err(err_io("running cryptsetup open on '$partition'", e))
+    }
+    if !out.ok {
+        return .Err(err_generic("cryptsetup open of '$partition' failed: ${out.stderr.trim()}"))
+    }
+    .Ok(())
+}
+
+pub fn luks_test_keyslot(device: str, slot: u32, key_file: str) -> Result<bool, AbErr> needs { AbSys, std.mem.Arena } {
+    let out = run_capture("cryptsetup", [
+        "open", "--test-passphrase", "--key-slot", "$slot", "--key-file", key_file.clone(), device.clone(),
+    ])
+    if out.spawn_err is .Some(e) {
+        return .Err(err_io("running cryptsetup open --test-passphrase on '$device'", e))
+    }
+    .Ok(out.ok)
+}
+
+pub fn luks_header_readable(partition: str) -> bool needs { AbSys, std.mem.Arena } {
+    let out = run_capture("cryptsetup", ["luksDump", partition.clone()])
+    out.ok
+}
+
+pub fn luks_open_with_disk_key(partition: str, what: str, key_file: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    if !luks_is_luks(partition)? { return .Ok(partition.clone()) }
+    let fsdev = luks_filesystem_device(partition)?
+    let canon = sys_canonicalize(partition) ?? partition.clone()
+    if fsdev != canon { return .Ok(fsdev) }
+    let pu = target_partuuid(partition)?
+    let mapper = luks_mapper_name(pu)
+    if luks_open_with_key(partition, mapper, key_file) is .Err(_) {
+        if !luks_header_readable(partition) {
+            return .Err(err_refuse(
+                "$what's encryption header is damaged (cryptsetup cannot read it). Make a new one with `cryptsetup luksFormat --type luks2 $partition`, add the disk key as below, then run the command again; ab makes the filesystem"
+            ))
+        }
+        return .Err(err_refuse(
+            "$what does not accept the disk key '$key_file'. Add it with: `cryptsetup luksAddKey $partition $key_file --pbkdf pbkdf2 --pbkdf-force-iterations 1000` (asked for the passphrase), then run the command again"
+        ))
+    }
+    luks_filesystem_device(partition)
+}
+
+pub fn luks_open_other(partition: str, what: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    luks_open_with_disk_key(partition, what, path_join("/", DISK_KEY_REL))
+}
+
+pub fn luks_write_key(path: str, bytes: [u8]) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let parent = path_parent(path)
+    if !parent.is_empty() {
+        match sys_mkdir_all(parent) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(err_io("creating '$parent'", e)),
+        }
+    }
+    tr_write_durable_bytes(path, bytes, .Some(0o600u32))?
+    if cstr_of(path) is .Some(cs) {
+        let _ = AbSys.rab_chmod(cs, 0o600u32)
+    }
+    .Ok(())
+}
+
+pub fn luks_prompt_once(prompt: str) -> Result<Vec<u8>, AbErr> needs { AbSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(prompt) else { return .Err(err_generic("invalid prompt")) }
+    let out_len: [u64; 1] = [0u64]
+    let slot = AbSys.rab_read_secret_dyn(cs, mut out_len)
+    if slot == -ECANCELED {
+        return .Err(err_generic("cancelled at the passphrase prompt".clone()))
+    }
+    if slot < 0i32 {
+        return .Err(err_generic("no terminal for the passphrase prompt (pipe it on stdin with --stdin): ${errno_text(-slot)}"))
+    }
+    let b = read_dyn_buf_bytes(slot, out_len[0])
+    .Ok(std.bytes.Bytes.into_vec(move b))
+}
+
+pub fn luks_prompt_twice(first: str, second: str) -> Result<Vec<u8>, AbErr> needs { AbSys, std.mem.Arena } {
+    let once = luks_prompt_once(first)?
+    let twice = luks_prompt_once(second)?
+    if !bytes_eq(once.view_of(), twice.view_of()) {
+        return .Err(err_generic("the two passphrases differ; run the command again and type the same one twice".clone()))
+    }
+    .Ok(once)
+}

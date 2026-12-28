@@ -1,0 +1,306 @@
+/// The base: what both roots were right after the last finished copy
+/// (/var/lib/ab/base.json), with a zstd-compressed manifest beside it.
+/// Uses pure Blood std.compress.zstd and std.crypto.Sha256.
+/// Ported from tools/recab/src/base.rs.
+namespace ab
+
+const BASE_FILE: str = "base.json"
+const BASE_SCHEMA_VERSION: u32 = 1u32
+pub const RELEASE_FILE: str = "usr/lib/levitate/release.json"
+const BASE_SETTLED_SECS: i64 = 2i64
+const MAX_MANIFEST_BYTES: u64 = 536870912u64 // 512 MiB
+
+pub fn account_files() -> [str; 4] {
+    ["etc/passwd", "etc/group", "etc/shadow", "etc/gshadow"]
+}
+
+pub struct Base {
+    schema_version: u32,
+    id: str,
+    time: str,
+    packages: std.Map<str, PkgVersion>,
+    release: Option<u64>,
+    program: Option<str>,
+}
+
+pub struct Manifest {
+    id: str,
+    receipt: Option<str>,
+    accounts: std.Map<str, std.Map<str, str>>,
+    root_a: Option<Inventory>,
+    root_b: Option<Inventory>,
+}
+
+pub fn manifest_slot(m: Manifest, slot: Slot) -> Option<Inventory> {
+    match slot { .A => m.root_a.clone(), .B => m.root_b.clone() }
+}
+
+pub fn manifest_known(m: Manifest, base: Base, slot: Slot) -> Option<std.Map<str, KnownEntry>> {
+    let settled = time_parse(base.time)? - BASE_SETTLED_SECS
+    let mine = manifest_slot(m.clone(), slot)?
+    let beside = manifest_slot(m, slot.other())?
+    let bmap = inv_known(beside)
+    let mmap = inv_known(mine)
+    let out: std.Map<str, KnownEntry> = std.Map.new()
+    for p in std.Map.keys(mmap) {
+        if std.Map.get_cloned_str(mmap, p) is .Some(ke) {
+            if ke.ctime < settled {
+                if std.Map.get_cloned_str(bmap, p) is .Some(be) {
+                    if be.content == ke.content {
+                        std.Map.insert(mut out, p.clone(), ke)
+                    }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub fn base_accounts(root: str) -> Result<std.Map<str, std.Map<str, str>>, AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let all: std.Map<str, std.Map<str, str>> = std.Map.new()
+    for file in account_files() {
+        let text = match root_optional_text(opened.clone(), file) {
+            .Ok(.Some(t)) => t,
+            .Ok(.None) => "".clone(),
+            .Err(e) => { root_close(opened); return .Err(e) },
+        }
+        let lines: std.Map<str, str> = std.Map.new()
+        for line in text.lines() {
+            let name = match split_once(line, 58u8) {
+                .Some((n, _)) => n,
+                .None => line.clone(),
+            }
+            std.Map.insert(mut lines, name, sha256_hex_str(line))
+        }
+        std.Map.insert(mut all, file.clone(), lines)
+    }
+    root_close(opened)
+    .Ok(all)
+}
+
+pub fn base_release(root: str) -> Result<Option<u64>, AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let res = root_optional_text(opened.clone(), RELEASE_FILE)
+    root_close(opened)
+    match res? {
+        .Some(text) => {
+            match jval_parse(text) {
+                .Some(doc) => match jval_get(doc, "serial") {
+                    .Some(s) => .Ok(jval_as_u64(s)),
+                    .None => .Ok(.None),
+                },
+                .None => .Ok(.None),
+            }
+        },
+        .None => .Ok(.None),
+    }
+}
+
+fn manifest_name(id: str) -> str {
+    "base-$id.json.zst"
+}
+
+fn base_to_json(b: Base) -> JVal {
+    let fs: Vec<(str, JVal)> = [
+        ("schema_version", .Num("${b.schema_version}")),
+        ("id", .Str(b.id.clone())),
+        ("time", .Str(b.time.clone())),
+        ("packages", versions_to_json(b.packages)),
+        ("release", jval_opt_u64(b.release)),
+    ]
+    if b.program is .Some(p) { fs.push(("program", .Str(p.clone()))) }
+    .Obj(move fs)
+}
+
+fn base_from_json(v: JVal) -> Option<Base> {
+    let sv = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    if sv != BASE_SCHEMA_VERSION { return .None }
+    let id = jval_as_str(jval_get(v.clone(), "id")?)?
+    let time = jval_as_str(jval_get(v.clone(), "time")?)?
+    let packages = versions_from_json(jval_get(v.clone(), "packages")?)?
+    let release: Option<u64> = match jval_get(v.clone(), "release") { .Some(r) => jval_as_u64(r), .None => Option.None }
+    let program: Option<str> = match jval_get(v, "program") { .Some(p) => jval_as_str(p), .None => Option.None }
+    .Some(Base { schema_version: sv, id, time, packages, release, program })
+}
+
+fn manifest_to_json(m: Manifest) -> JVal {
+    let acc_fs: Vec<(str, JVal)> = []
+    let akeys = std.Map.keys(m.accounts)
+    akeys.sort()
+    for file in akeys {
+        if std.Map.get_cloned_str(m.accounts, file) is .Some(lines) {
+            let lfs: Vec<(str, JVal)> = []
+            let lkeys = std.Map.keys(lines)
+            lkeys.sort()
+            for name in lkeys {
+                if std.Map.get_cloned_str(lines, name) is .Some(dig) {
+                    lfs.push((name.clone(), .Str(dig)))
+                }
+            }
+            acc_fs.push((file.clone(), .Obj(move lfs)))
+        }
+    }
+    let root_fs: Vec<(str, JVal)> = []
+    if m.root_a is .Some(ra) { root_fs.push(("A", inv_to_json(ra))) }
+    if m.root_b is .Some(rb) { root_fs.push(("B", inv_to_json(rb))) }
+    .Obj([
+        ("id", .Str(m.id.clone())),
+        ("receipt", jval_opt_str(m.receipt)),
+        ("accounts", .Obj(move acc_fs)),
+        ("roots", .Obj(move root_fs)),
+    ])
+}
+
+fn manifest_from_json(v: JVal) -> Option<Manifest> {
+    let id = jval_as_str(jval_get(v.clone(), "id")?)?
+    let receipt: Option<str> = match jval_get(v.clone(), "receipt") { .Some(r) => jval_as_str(r), .None => Option.None }
+    let accounts: std.Map<str, std.Map<str, str>> = std.Map.new()
+    if jval_get(v.clone(), "accounts") is .Some(.Obj(afs)) {
+        for af in afs {
+            let lines: std.Map<str, str> = std.Map.new()
+            if af.1 is .Obj(lfs) {
+                for lf in lfs {
+                    if jval_as_str(lf.1.clone()) is .Some(dig) {
+                        std.Map.insert(mut lines, lf.0.clone(), dig)
+                    }
+                }
+            }
+            std.Map.insert(mut accounts, af.0.clone(), lines)
+        }
+    }
+    let root_a: Option<Inventory> = .None
+    let root_b: Option<Inventory> = .None
+    if jval_get(v, "roots") is .Some(.Obj(rfs)) {
+        for rf in rfs {
+            if rf.0 == "A" { root_a = inv_from_json(rf.1.clone()) }
+            if rf.0 == "B" { root_b = inv_from_json(rf.1.clone()) }
+        }
+    }
+    .Some(Manifest { id, receipt, accounts, root_a, root_b })
+}
+
+fn base_stored(state_dir: str) -> Result<Option<Base>, AbErr> needs { AbSys, std.mem.Arena } {
+    match tr_read_optional(path_join(state_dir, BASE_FILE))? {
+        .Some(text) => match jval_parse(text) {
+            .Some(doc) => .Ok(base_from_json(doc)),
+            .None => .Ok(.None),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+pub fn base_program_id(root: str) -> Option<str> needs { AbSys, std.mem.Arena } {
+    let p = path_join(root, trim_start_char(AB_BIN, 47u8))
+    let Ok(m) = sys_lstat(p) else { return .None }
+    .Some("${m.ino}:${m.ctime}.${m.ctime_nsec}")
+}
+
+fn base_outdated(booted: Slot, booted_root: str, base: Base, last: OtherRec) -> bool needs { AbSys, std.mem.Arena } {
+    if rec_of_this_ab(last.clone()) { return false }
+    if !(last.holds is .Some(.Previous)) { return true }
+    last.slot == booted && ((base.program is .None) || base.program != base_program_id(booted_root))
+}
+
+pub fn base_read(state_dir: str, booted: Slot, booted_root: str) -> Result<Option<Base>, AbErr> needs { AbSys, std.mem.Arena } {
+    let .Some(base) = base_stored(state_dir)? else { return .Ok(.None) }
+    let last = other_rec_last_at(state_dir)?
+    match last {
+        .Some(lr) => {
+            if base_outdated(booted, booted_root, base.clone(), lr) {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(base))
+            }
+        },
+        _ => .Ok(.Some(base)),
+    }
+}
+
+pub fn base_give_up_outdated(state_dir: str, booted: Slot, booted_root: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    if (base_stored(state_dir)? is .Some(_)) && (base_read(state_dir, booted, booted_root)? is .None) {
+        let p = path_join(state_dir, BASE_FILE)
+        if cstr_of(p) is .Some(cs) {
+            let rc = AbSys.rab_remove_file(cs)
+            if rc < 0i32 && -rc != ENOENT {
+                return .Err(err_io("removing '$p'", -rc))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn base_manifest(state_dir: str, base: Base) -> Result<Option<Manifest>, AbErr> needs { AbSys, std.mem.Arena } {
+    let p = path_join(state_dir, manifest_name(base.id))
+    let raw = match read_file_bytes(p) {
+        .Ok(b) => b,
+        .Err(e) if e == ENOENT => return .Ok(.None),
+        .Err(e) => return .Err(err_io("opening '$p'", e)),
+    }
+    let decomp = std.compress.zstd.decompress(raw.view_of(), MAX_MANIFEST_BYTES) catch {
+        _ => return .Ok(.None),
+    }
+    let text = std.text.from_utf8_slice(decomp.view_of()) catch { _ => return .Ok(.None) }
+    let .Some(doc) = jval_parse(text) else { return .Ok(.None) }
+    match manifest_from_json(doc) {
+        .Some(m) if m.id == base.id => .Ok(.Some(m)),
+        _ => .Ok(.None),
+    }
+}
+
+pub fn base_write_with(
+    state_dir: str,
+    source: str,
+    from: Slot,
+    from_files: Inventory,
+    to_files: Inventory,
+    program: Option<str>,
+) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let receipt = receipt_text(source)?
+    let now_secs = time_now_secs()
+    let digest = inv_digest(to_files.clone())
+    let id = "${time_digits_from_secs(now_secs)}-${digest[0u64..8u64]}"
+    let base = Base {
+        schema_version: BASE_SCHEMA_VERSION,
+        id: id.clone(),
+        time: rfc3339_from_secs(now_secs),
+        packages: receipt_versions(receipt.clone())?,
+        release: base_release(source)?,
+        program: program.clone(),
+    }
+    let (ra, rb): (Option<Inventory>, Option<Inventory>) = match from {
+        .A => (Option.Some(from_files.clone()), Option.Some(to_files.clone())),
+        .B => (Option.Some(to_files.clone()), Option.Some(from_files.clone())),
+    }
+    let manifest = Manifest {
+        id: id.clone(),
+        receipt,
+        accounts: base_accounts(source)?,
+        root_a: ra,
+        root_b: rb,
+    }
+    let mpath = path_join(state_dir, manifest_name(id))
+    let mjson = jval_to_compact(manifest_to_json(manifest))
+    let mbytes = std.bytes.of_str(mjson)
+    let compressed = std.compress.zstd.compress(mbytes.view_of())
+    tr_write_durable_bytes(mpath, compressed.view_of(), .Some(0o600u32))?
+
+    let btext = "${jval_to_pretty(base_to_json(base))}\n"
+    tr_write_durable(path_join(state_dir, BASE_FILE), btext, .Some(0o644u32))?
+
+    let keep_name = manifest_name(id)
+    if sys_readdir_path(state_dir) is .Ok(names) {
+        for n in names {
+            if n != keep_name && n.starts_with("base-") && n.ends_with(".json.zst") {
+                if cstr_of(path_join(state_dir, n)) is .Some(cs) {
+                    let _ = AbSys.rab_remove_file(cs)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn base_write(state_dir: str, source: str, from: Slot, from_files: Inventory, to_files: Inventory) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    base_write_with(state_dir, source, from, from_files, to_files, .None)
+}

@@ -1,0 +1,209 @@
+/// Ported subset of tools/recinit/src/{installed,microcode}.rs.
+/// Uses pure Blood std.compress.zstd and std.compress.gzip for initramfs inspection.
+namespace ab
+
+// External initramfs / cmdline contracts shared with recinit & initramfs.
+pub const IMMUTABLE_OPTION: str = "recab.immutable"
+pub const IMMUTABLE_CONFIG: str = "usr/lib/ab/immutable"
+pub const IMMUTABLE_INIT_MARKER: str = "# recab-immutable-v4"
+pub const LUKS_INIT_MARKER: str = "# recinit-luks2-v1"
+pub const LUKS_CRYPTSETUP: str = "usr/sbin/cryptsetup"
+pub const FAIL_REBOOT_OPTION: str = "rd.emergency=reboot"
+pub const SWITCH_ROOT_INIT: str = "/sbin/init"
+
+pub const SETTINGS_TEMPORARY_OPTION: str = "recab.settings=temporary"
+pub const SETTINGS_DIR: str = "var/lib/ab/etc"
+pub const SETTINGS_UPPER: str = "upper"
+pub const SETTINGS_SET_ASIDE_DIR: str = "set-aside"
+pub const SETTINGS_MOVED_LIST: str = ".ab-moved"
+pub const SETTINGS_REQUESTS: str = "requests"
+pub const SETTINGS_SAVED_PREFIX: str = "before-"
+pub const SETTINGS_SAVE_POINT_PREFIX: str = "saved-"
+pub const BOOTED_BIND: str = "/run/ab/booted"
+pub const SETTINGS_FILE: str = "/run/ab/settings"
+pub const SETTINGS_SHARED: str = "shared"
+pub const SETTINGS_TEMPORARY: str = "temporary"
+pub const SETTINGS_LOCKED: str = "locked"
+
+pub fn settings_account_files() -> [str; 6] {
+    ["passwd", "group", "shadow", "gshadow", "subuid", "subgid"]
+}
+
+const MAX_INSPECT_OUT: u64 = 536870912u64 // 512 MiB
+
+pub struct InstalledArchive {
+    kernel_release: str,
+    files: std.Set<str>,
+    init_text: str,
+}
+
+fn parse_hex_u64_bytes(bs: [u8]) -> Option<u64> {
+    let v = 0u64
+    for b in bs {
+        let .Some(d) = hex_digit_val(b) else { return .None }
+        v = (v << 4u64) | d.to_u64()
+    }
+    .Some(v)
+}
+
+fn cpio_skip_prefix(data: [u8]) -> u64 {
+    let pos = 0u64
+    let n = data.len()
+    while pos + 110u64 <= n && bytes_eq_str(data[pos..(pos + 6u64)], "070701") {
+        let .Some(count) = parse_hex_u64_bytes(data[(pos + 94u64)..(pos + 102u64)]) else { break }
+        let .Some(size) = parse_hex_u64_bytes(data[(pos + 54u64)..(pos + 62u64)]) else { break }
+        let name_start = pos + 110u64
+        if name_start + count > n || count == 0u64 { break }
+        let name_pad = (4u64 - ((110u64 + count) % 4u64)) % 4u64
+        let is_trailer = bytes_eq_str(data[name_start..(name_start + count - 1u64)], "TRAILER!!!")
+        let data_start = name_start + count + name_pad
+        let data_pad = (4u64 - (size % 4u64)) % 4u64
+        let next = data_start + size + data_pad
+        if next > n { break }
+        pos = next
+        if is_trailer {
+            // Skip alignment NUL bytes before next concatenated cpio or compressed stream
+            while pos < n && data[pos] == 0u8 { pos += 1u64 }
+            if pos + 6u64 > n || !bytes_eq_str(data[pos..(pos + 6u64)], "070701") {
+                return pos
+            }
+        }
+    }
+    pos
+}
+
+fn decompress_initramfs(data: [u8]) -> Result<Vec<u8>, str> {
+    if data.len() >= 4u64 && data[0] == 0x28u8 && data[1] == 0xB5u8 && data[2] == 0x2Fu8 && data[3] == 0xFDu8 {
+        let pos = 0u64
+        while pos < data.len() {
+            let (_info, frame_len) = std.compress.zstd.scan_frame(data[pos..data.len()]) catch {
+                _ => return .Err("invalid or trailing bytes in zstd initramfs stream".clone()),
+            }
+            if frame_len == 0u64 || frame_len > data.len() - pos {
+                return .Err("invalid zstd initramfs frame length".clone())
+            }
+            pos += frame_len
+        }
+        let out = std.compress.zstd.decompress(data, MAX_INSPECT_OUT) catch {
+            _ => return .Err("invalid zstd initramfs stream".clone()),
+        }
+        return .Ok(out)
+    }
+    if data.len() >= 2u64 && data[0] == 0x1Fu8 && data[1] == 0x8Bu8 {
+        let out = std.compress.gzip.decompress(data, MAX_INSPECT_OUT) catch {
+            _ => return .Err("invalid gzip initramfs stream".clone()),
+        }
+        return .Ok(out)
+    }
+    .Err("unsupported initramfs compression (expected gzip or zstd)".clone())
+}
+
+pub fn init_inspect_installed(path: str) -> Result<InstalledArchive, str> needs { AbSys, std.mem.Arena } {
+    let raw = match read_file_bytes(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("reading '$path': ${errno_text(e)}"),
+    }
+    let view = raw.view_of()
+    if view.len() < 6u64 { return .Err("initramfs is too short".clone()) }
+    let start = if bytes_eq_str(view[0..6], "070701") { cpio_skip_prefix(view) } else { 0u64 }
+    let uncomp = decompress_initramfs(view[start..view.len()])?
+    let arch = uncomp.view_of()
+    let pos = 0u64
+    let n = arch.len()
+    let files: std.Set<str> = std.Set.new()
+    let init_text = "".clone()
+    let has_exec_init = false
+    let has_marker = false
+    let release: Option<str> = .None
+
+    while pos + 110u64 <= n {
+        if !bytes_eq_str(arch[pos..(pos + 6u64)], "070701") {
+            return .Err("invalid cpio header in initramfs".clone())
+        }
+        let .Some(mode) = parse_hex_u64_bytes(arch[(pos + 14u64)..(pos + 22u64)]) else { return .Err("bad cpio mode".clone()) }
+        let .Some(size) = parse_hex_u64_bytes(arch[(pos + 54u64)..(pos + 62u64)]) else { return .Err("bad cpio size".clone()) }
+        let .Some(count) = parse_hex_u64_bytes(arch[(pos + 94u64)..(pos + 102u64)]) else { return .Err("bad cpio namesize".clone()) }
+        if count == 0u64 || count > 4096u64 { return .Err("bad cpio namesize".clone()) }
+        let name_start = pos + 110u64
+        let name_pad = (4u64 - ((110u64 + count) % 4u64)) % 4u64
+        let data_start = name_start + count + name_pad
+        let data_pad = (4u64 - (size % 4u64)) % 4u64
+        if data_start + size + data_pad > n { return .Err("truncated cpio entry".clone()) }
+        let name_bytes = arch[name_start..(name_start + count - 1u64)]
+        if bytes_eq_str(name_bytes, "TRAILER!!!") { break }
+        let raw_name = utf8_lossy(name_bytes)
+        let name = trim_start_char(raw_name, 46u8)
+        name = trim_start_char(name, 47u8)
+        if strip_prefix(raw_name, "./") is .Some(r) { name = r }
+        let ftype = mode & 0o170000u64
+        if ftype == 0o100000u64 {
+            let _ = std.Set.insert(mut files, name.clone())
+        }
+        if name == "init" && ftype == 0o100000u64 && (mode & 0o111u64) != 0u64 && size <= 1048576u64 {
+            has_exec_init = true
+            init_text = utf8_lossy(arch[data_start..(data_start + size)])
+            for line in init_text.lines() {
+                if line == IMMUTABLE_INIT_MARKER { has_marker = true }
+            }
+        }
+        if strip_prefix(name, "lib/modules/") is .Some(rest) {
+            if split_once(rest, 47u8) is .Some((rel, _)) {
+                if !rel.is_empty() { release = .Some(rel) }
+            }
+        } else if strip_prefix(name, "usr/lib/modules/") is .Some(rest) {
+            if split_once(rest, 47u8) is .Some((rel, _)) {
+                if !rel.is_empty() { release = .Some(rel) }
+            }
+        }
+        pos = data_start + size + data_pad
+    }
+    if !has_exec_init || !has_marker {
+        return .Err("missing executable /init with $IMMUTABLE_INIT_MARKER".clone())
+    }
+    .Ok(InstalledArchive {
+        kernel_release: release ?? "".clone(),
+        files: move files,
+        init_text: move init_text,
+    })
+}
+
+pub fn init_has_luks_unlock(arch: InstalledArchive) -> bool {
+    let has_marker = false
+    for line in arch.init_text.lines() {
+        if line == LUKS_INIT_MARKER {
+            has_marker = true
+            break
+        }
+    }
+    has_marker && std.Set.contains_str(arch.files, LUKS_CRYPTSETUP)
+}
+
+pub fn init_check_luks_unlock_initramfs(path: str) -> Result<(), str> needs { AbSys, std.mem.Arena } {
+    let arch = init_inspect_installed(path)?
+    if !init_has_luks_unlock(arch) {
+        return .Err("missing $LUKS_INIT_MARKER or $LUKS_CRYPTSETUP".clone())
+    }
+    .Ok(())
+}
+
+pub fn init_configured_keymap(root: str) -> str needs { AbSys, std.mem.Arena } {
+    match tr_read_optional(path_join(root, "etc/vconsole.conf")) {
+        .Ok(.Some(text)) => {
+            for line in text.lines() {
+                let lt = line.trim()
+                if strip_prefix(lt, "KEYMAP=") is .Some(v) {
+                    let k = trim_quotes(v.trim()).trim()
+                    if !k.is_empty() { return k.clone() }
+                }
+            }
+            "".clone()
+        },
+        _ => "".clone(),
+    }
+}
+
+/// Optional host-tailoring hook: returns Ok(false) when no tailoring is needed
+/// (caller copies the prebuilt initramfs verbatim, matching tools/recab fallback).
+pub fn init_tailor_initramfs_for_host(_src: str, _dst: str, _keymap: Option<str>) -> Result<bool, str> {
+    .Ok(false)
+}

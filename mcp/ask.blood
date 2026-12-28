@@ -1,0 +1,641 @@
+/// The question before a change, and `Allowed` (ported from tools/recmcp/src/ask.rs).
+///
+/// CAVEAT (Blood v0.0.25 pre-alpha): Local approval-token MACs and 1-hour passes use
+/// `std.crypto.hmac_sha256` from Blood v0.0.25's standard library, which is pre-alpha
+/// and UNAUDITED. Do not treat these tokens as independently audited cryptography.
+namespace mcp
+
+const ASK_OPEN_MS: u64 = 600000u64 // 10 minutes
+const ASK_PASS_MS: u64 = 3600000u64 // 1 hour
+const ASK_LONGEST_BYTES: u64 = 2048u64
+const ASK_MOST_PASSES: u64 = 64u64
+const ASK_FASTEST_MS: u64 = 1000u64
+
+const EVERY_COMMAND_TEXT: str = "Run every command for one hour (they can also install and remove software)"
+const EVERY_FILE_TEXT: str = "Write every file and run every command for one hour (they can also install and remove software)"
+const ASK_QUESTION_KEY: str = "question"
+const ASK_CHOICE_KEY: str = "choice"
+
+const ASK_NO: str = "The person said no. Nothing was changed. Do not ask again unless they bring it up."
+const ASK_SILENCE: str = "Nobody answered in ten minutes, and that is a no. Nothing was changed. Do not ask again unless the person brings it up."
+const ASK_NOT_SHOWN: str = "The host did not show the question, so nobody said yes. Nothing was changed."
+const ASK_UNSEEN: str = "Nothing was changed. The question was turned down faster than a person can read it, so this chat program most likely never showed it. Do not call this again in this chat. Tell the person: they can let the chat program ask instead, by adding mcp with `--host-asks`."
+const ASK_TAKEN_BACK: str = "The host took the call back before anybody said yes. Nothing was changed."
+
+pub struct Question {
+    text: str,
+    yes: str,
+    no: str,
+}
+
+pub struct Binding {
+    tool: str,
+    op: Op,
+    args: JVal,
+    approvals: Vec<(str, str)>,
+    pass: Option<str>,
+}
+
+@derive(Copy, Eq)
+pub enum ConfirmedBy {
+    Person,
+    Host,
+    Nobody,
+}
+
+pub fn confirmed_by_str(c: ConfirmedBy) -> str {
+    match c { .Person => "person", .Host => "host", .Nobody => "nobody" }
+}
+
+pub fn confirmed_by_kept(c: ConfirmedBy) -> Option<str> {
+    match c {
+        .Person => .Some("person"),
+        .Host => .Some("host"),
+        .Nobody => .None,
+    }
+}
+
+pub struct Allowed {
+    prepared: Prepared,
+    confirmed_by: ConfirmedBy,
+    new_pass: Option<str>,
+    through_helper: Option<HelperDo>,
+}
+
+pub enum AskDone {
+    Run(str),
+    Answer(JVal),
+}
+
+pub enum Stop {
+    Failed(Failure),
+    Answered(Reply),
+    No(str),
+    Unseen(str),
+    Asking(JVal),
+}
+
+pub fn stop_failed(f: Failure) -> Stop { .Failed(f.clone()) }
+
+pub fn ask_unasked(b: Binding) -> bool {
+    let op_nm = b.op.name
+    let everyone = jval_get_str(b.args, "place") == .Some("everyone")
+    let base = op_nm == "recipe.cleanup" || op_nm == "recipe.cleanup-logs" || op_nm == "recipe.refresh"
+    if !base { return false }
+    if op_nm == "recipe.cleanup" {
+        if jval_get(b.args, "name") is .Some(v) {
+            if !jval_is_null(v) { return false }
+        }
+    }
+    if op_nm == "recipe.refresh" && everyone { return false }
+    true
+}
+
+pub fn ask_may_need_yes(tool_name: str, is_agent: bool, read_only: bool) -> bool {
+    is_agent && !read_only && tool_name != "stop_run"
+}
+
+fn ask_passable(tool_name: str, op_name: str) -> bool {
+    (tool_name == "run_command" && op_name == "command.run")
+        || (tool_name == "write_file" && op_name == "files.write")
+}
+
+fn ask_fault(text: str) -> Stop {
+    .Failed(failure_new(.Failed, "Nothing was changed: $text This is a fault in this program."))
+}
+
+pub fn ask_in_terminal(op: str, args: JVal) -> str needs { McpSys } {
+    let is_set = fn_stub_unused()
+    let has_reinstall = jval_get_bool(args, "reinstall") == .Some(true)
+    let has_fresh = jval_get_bool(args, "fresh") == .Some(true)
+    let has_no_unlock = jval_get_bool(args, "allow_no_unlock") == .Some(true)
+    let has_cancel = jval_get_bool(args, "cancel") == .Some(true)
+    let has_older = jval_get_bool(args, "older") == .Some(true)
+    let cmd = match op {
+        "recab.copy" | "recab.update" => {
+            let sub = if op == "recab.copy" { "copy" } else { "update" }
+            let extra = ""
+            for pair in [("take_a", "A"), ("take_b", "B")] {
+                if jval_get(args, pair.0) is .Some(lv) {
+                    if jval_as_arr(lv) is .Some(items) {
+                        for it in items {
+                            if jval_as_str(it) is .Some(id) {
+                                extra = "$extra --take ${pair.1} ${shell_quote(id)}"
+                            }
+                        }
+                    }
+                }
+            }
+            let r = if has_reinstall { " --reinstall" } else { "" }
+            let f = if has_fresh { " --fresh" } else { "" }
+            let u = if has_no_unlock { " --allow-initramfs-without-unlock" } else { "" }
+            "recab $sub$extra$r$f$u"
+        },
+        "release.apply" => {
+            let r = if has_reinstall { " --reinstall" } else { "" }
+            let u = if has_no_unlock { " --allow-initramfs-without-unlock" } else { "" }
+            "recupdate apply$r$u"
+        },
+        "recab.boot-other" if has_cancel => "recab boot-other --cancel",
+        "recab.boot-other" if has_older => "recab boot-other --older",
+        "recab.boot-other" => "recab boot-other",
+        "recab.keep" => "recab keep",
+        "recab.settings-reset" => "recab settings reset ${jval_get_str(args, "path") ?? ""}",
+        "recipe.source-add" => {
+            let addr = jval_get_str(args, "address") ?? ""
+            let folder = jval_get_str(args, "folder") ?? ""
+            let branch = jval_get_str(args, "branch") ?? ""
+            if folder.is_empty() && branch.is_empty() {
+                "recipe source add ${shell_quote(addr)}"
+            } else if folder.is_empty() {
+                "recipe source add ${shell_quote(addr)} --branch ${shell_quote(branch)}"
+            } else {
+                "recipe source add --path ${shell_quote(folder)}"
+            }
+        },
+        "recipe.source-remove" => "recipe source remove ${shell_quote(jval_get_str(args, "name") ?? "")}",
+        "recipe.refresh" => {
+            let src = jval_get_str(args, "source") ?? ""
+            if src.is_empty() { "recipe refresh" } else { "recipe refresh ${shell_quote(src)}" }
+        },
+        "recipe.cleanup" | "recipe.cleanup-logs" => {
+            let part = if op == "recipe.cleanup-logs" {
+                " --logs"
+            } else {
+                match jval_get_str(args, "what") {
+                    .Some("downloads") => " --downloads",
+                    .Some("build") => " --build",
+                    _ => "",
+                }
+            }
+            "recipe cleanup$part --state-dir /var/lib/recipe/system-producer/state"
+        },
+        "recipe.recover" => "recipe --system recover",
+        "recipe.install" => "recipe --system install ${jval_get_str(args, "name") ?? ""}",
+        "recipe.remove" => "recipe --system remove ${jval_get_str(args, "name") ?? ""}",
+        "recipe.update" => {
+            let nms: Vec<str> = []
+            if jval_get(args, "names") is .Some(nv) {
+                if jval_as_arr(nv) is .Some(items) {
+                    for it in items {
+                        if jval_as_str(it) is .Some(s) { nms.push(s) }
+                    }
+                }
+            }
+            "recipe --system update ${std.text.join(nms, " ")}"
+        },
+        "services.do" => service_command(jval_get_str(args, "action") ?? "", jval_get_str(args, "unit") ?? ""),
+        "firewall.change" => {
+            let c = "recfirewall change ${jval_get_str(args, "action") ?? ""} ${shell_quote(jval_get_str(args, "port") ?? "")}"
+            let froms: Vec<str> = []
+            if jval_get(args, "from") is .Some(fv) {
+                if jval_as_arr(fv) is .Some(items) {
+                    for it in items {
+                        if jval_as_str(it) is .Some(s) { froms.push(s) }
+                    }
+                }
+            }
+            if !froms.is_empty() {
+                c = "$c --from=${shell_quote(std.text.join(froms, ","))}"
+            }
+            if jval_get_str(args, "why") is .Some(w) {
+                if !w.is_empty() { c = "$c --why=${shell_quote(w)}" }
+            }
+            c
+        },
+        "network.port" | "network.service" => firewalld_in_terminal(op, args),
+        "system.restart" => "reboot",
+        "recipes.put" => {
+            let nm = jval_get_str(args, "name") ?? ""
+            "install -m 644 $nm.rhai /var/lib/recipe/recipes/$nm.rhai"
+        },
+        _ => "recab, for $op",
+    }
+    let _ = is_set
+    as_admin(cmd)
+}
+
+fn fn_stub_unused() -> bool { false }
+
+fn ask_wish(b: Binding) -> str needs { McpSys } {
+    let everyone = jval_get_str(b.args, "place") == .Some("everyone")
+    let here = if everyone { "${mcp_system_name()} for everyone" } else { mcp_system_name() }
+    let names = match jval_get(b.args, "names") {
+        .Some(nv) => match jval_as_arr(nv) {
+            .Some(items) => {
+                let ns: Vec<str> = []
+                for it in items { if jval_as_str(it) is .Some(s) { ns.push(s) } }
+                std.text.join(ns, ", ")
+            },
+            .None => jval_get_str(b.args, "name") ?? "",
+        },
+        .None => jval_get_str(b.args, "name") ?? "",
+    }
+    let sentence = match b.op.name {
+        "recipe.install" | "recipe.install-many" => "Install $names in $here.",
+        "recipe.update" => "Update $names in $here.",
+        "recipe.remove" | "recipe.remove-many" => {
+            if jval_get_bool(b.args, "only_program") == .Some(true) {
+                "Remove $names from $here, and keep its downloads and build material."
+            } else {
+                "Remove $names from $here."
+            }
+        },
+        "recipe.download" => "Run `recipe download $names` in $here.",
+        "recipe.build" => "Run `recipe build $names` in $here.",
+        "recipe.cleanup" => match jval_get_str(b.args, "what") {
+            .Some(w) => "Run `recipe cleanup $names --$w` in $here.",
+            .None => "Run `recipe cleanup $names` in $here.",
+        },
+        "recipe.remove-image" => "Run `recipe runtime remove` in $here.",
+        "recipe.source-add" => "Add the recipe source ${jval_get_str(b.args, "address") ?? (jval_get_str(b.args, "folder") ?? "")} in $here.",
+        "recipe.source-remove" => "Remove the recipe source $names in $here.",
+        "recipe.refresh" => match jval_get_str(b.args, "source") {
+            .Some(s) => "Fetch the list of the recipe source $s in $here.",
+            .None => "Fetch the lists of every recipe source in $here.",
+        },
+        "recipe.cleanup-logs" => "Run `recipe cleanup --logs` in $here.",
+        "recipes.put" => "Put the recipe ${jval_get_str(b.args, "name") ?? ""} into the system's own recipes of $here.",
+        _ => "Carry out `${b.op.name}` in $here.",
+    }
+    clean(sentence, 1024u64).replace("\n", " ")
+}
+
+@derive(Copy, Eq)
+enum Said {
+    Yes,
+    EveryCommand,
+    No,
+}
+
+struct AskedForm {
+    text: str,
+    yes: str,
+    every: Option<str>,
+    no: str,
+}
+
+fn asked_form_new(q: Question, passable: bool, op_name: str) -> Result<AskedForm, Stop> {
+    let every: Option<str> = if passable {
+        .Some(if op_name == "files.write" { EVERY_FILE_TEXT } else { EVERY_COMMAND_TEXT })
+    } else { .None }
+    let a = AskedForm {
+        text: visible(q.text),
+        yes: visible(q.yes),
+        every,
+        no: visible(q.no),
+    }
+    if a.yes.is_empty() || a.no.is_empty() || a.yes == a.no {
+        return .Err(ask_fault("the question for `$op_name` has no two answers."))
+    }
+    if a.text.len() > ASK_LONGEST_BYTES {
+        let instead = if op_name == "command.run" {
+            "Write the command to a file with `write_file`, and run that file."
+        } else {
+            "Ask for less in one call. What cannot be asked for in less, the person can do in a terminal of this system."
+        }
+        return .Err(.Failed(failure_new(.Refused, "Nothing was changed. The question for this would be longer than 2 KB, and nobody can check that before saying yes. $instead")))
+    }
+    .Ok(a)
+}
+
+fn asked_form_request(a: AskedForm) -> JVal {
+    let choices: Vec<JVal> = [jval_str(a.yes)]
+    if a.every is .Some(ev) { choices.push(jval_str(ev)) }
+    choices.push(jval_str(a.no))
+    .Obj([
+        ("message", jval_str(a.text)),
+        ("requestedSchema", .Obj([
+            ("type", jval_str("object")),
+            ("properties", .Obj([
+                (ASK_CHOICE_KEY, .Obj([
+                    ("type", jval_str("string")),
+                    ("title", jval_str("Your answer")),
+                    ("enum", .Arr(move choices)),
+                ])),
+            ])),
+            ("required", .Arr([jval_str(ASK_CHOICE_KEY)])),
+        ])),
+    ])
+}
+
+fn asked_form_said(a: AskedForm, answer: JVal) -> Said {
+    if jval_get_str(answer, "action") != .Some("accept") { return .No }
+    let .Some(content) = jval_get(answer, "content") else { return .No }
+    let .Some(choice) = jval_get_str(content, ASK_CHOICE_KEY) else { return .No }
+    if choice == a.yes { return .Yes }
+    if a.every is .Some(ev) {
+        if choice == ev { return .EveryCommand }
+    }
+    .No
+}
+
+/// Process-local HMAC-SHA256 state for approval tokens and 1-hour passes.
+/// CAVEAT: Uses Blood v0.0.25 `std.crypto.hmac_sha256`, which is pre-alpha and UNAUDITED.
+pub struct Answers {
+    key: Vec<u8>,
+    used: std.Map<str, u64>,
+    passes: Vec<(Vec<u8>, u64)>,
+}
+
+pub fn answers_new() -> Result<Answers, str> needs { McpSys } {
+    let key = random_bytes(32u64)?
+    .Ok(Answers {
+        key,
+        used: std.Map.new(),
+        passes: [],
+    })
+}
+
+fn answers_hmac(a: Answers, data: [u8]) -> [u8; 32] {
+    // Blood v0.0.25 std.crypto.hmac_sha256 is unaudited pre-alpha.
+    std.crypto.hmac_sha256(a.key.view_of(), data)
+}
+
+fn answers_seal(
+    a: Answers,
+    at: u64,
+    number: str,
+    asked: AskedForm,
+    b: Binding,
+    side: Side,
+    called: str,
+    raw_args: JVal,
+) -> [u8; 32] {
+    let appr_vals: Vec<JVal> = []
+    for p in b.approvals {
+        appr_vals.push(.Arr([jval_str(p.0), jval_str(p.1)]))
+    }
+    let every_j: JVal = match asked.every { .Some(e) => jval_str(e), .None => .Null }
+    let sealed = JVal.Arr([
+        jval_str("mcp question 1"),
+        jval_u64(at),
+        jval_str(number),
+        jval_str(if side == .Agent { "agent" } else { "page" }),
+        jval_str(called),
+        jval_clone(raw_args),
+        jval_str(b.op.name),
+        jval_clone(b.args),
+        .Arr(move appr_vals),
+        .Arr([jval_str(asked.text), jval_str(asked.yes), jval_str(asked.no)]),
+        every_j,
+    ])
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    jval_write_canonical(mut buf, sealed)
+    answers_hmac(a, buf.view_of())
+}
+
+fn answers_passed(a: Answers, pass: str) -> [u8; 32] {
+    let buf = std.bytes.Bytes.with_capacity(pass.len() + 16u64)
+    buf.push_str("mcp pass 1 ")
+    buf.push_str(pass)
+    answers_hmac(a, buf.view_of())
+}
+
+pub fn answers_is_pass(a: Answers, pass: str) -> bool needs { McpSys } {
+    let now = McpSys.rm_now_boottime_ms()
+    let got = answers_passed(a, pass)
+    let good = false
+    for entry in a.passes {
+        let same = ct_eq_bytes(got[0..32], entry.0.view_of())
+        if same && entry.1 > now { good = true }
+    }
+    good
+}
+
+fn answers_new_pass(mut a: Answers) -> Result<str, Stop> needs { McpSys } {
+    let pass = match random_hex(16u64) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(ask_fault("no random number could be had ($e).")),
+    }
+    let now = McpSys.rm_now_boottime_ms()
+    let kept: Vec<(Vec<u8>, u64)> = []
+    for p in a.passes {
+        if p.1 > now { kept.push(p.clone()) }
+    }
+    if kept.len() >= ASK_MOST_PASSES {
+        let trimmed: Vec<(Vec<u8>, u64)> = []
+        for i in 1..kept.len() { trimmed.push(kept[i].clone()) }
+        kept = move trimmed
+    }
+    let tag_arr = answers_passed(a, pass)
+    let tag_b = std.bytes.Bytes.with_capacity(32u64)
+    tag_b.push_bytes(tag_arr[0..32])
+    kept.push((std.bytes.Bytes.into_vec(move tag_b), now + ASK_PASS_MS))
+    a.passes = move kept
+    .Ok(pass)
+}
+
+fn answers_ask(a: Answers, asked: AskedForm, b: Binding, caller: Caller) -> Result<JVal, Stop> needs { McpSys } {
+    let number = match random_hex(16u64) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(ask_fault("no random number could be had ($e).")),
+    }
+    let at = McpSys.rm_now_boottime_ms()
+    let tag = answers_seal(a, at, number, asked, b, caller.side, caller.host.called, caller.host.arguments)
+    let req = jval_set(asked_form_request(asked), "mode", jval_str("form"))
+    .Ok(.Obj([
+        ("resultType", jval_str("input_required")),
+        ("inputRequests", .Obj([
+            (ASK_QUESTION_KEY, .Obj([
+                ("method", jval_str("elicitation/create")),
+                ("params", req),
+            ])),
+        ])),
+        ("requestState", jval_str("$at.$number.${hex_encode(tag[0..32])}")),
+    ]))
+}
+
+fn answers_check_brought(
+    mut a: Answers,
+    asked: AskedForm,
+    b: Binding,
+    caller: Caller,
+) -> Result<Option<(Said, u64)>, Stop> needs { McpSys } {
+    let .Some((state, responses)) = caller.host.brought else { return .Ok(.None) }
+    let .Some((at_s, rest)) = split_once(state, 46u8) else { return .Ok(.None) }
+    let .Some((number, tag_hex)) = split_once(rest, 46u8) else { return .Ok(.None) }
+    let asked_at = std.num.parse_u64(at_s) catch { _ => return .Ok(.None) }
+    let .Some(tag_bs) = hex_decode(tag_hex) else { return .Ok(.None) }
+    if tag_bs.len() != 32u64 { return .Ok(.None) }
+    let expected = answers_seal(a, asked_at, number, asked, b, caller.side, caller.host.called, caller.host.arguments)
+    if !ct_eq_bytes(expected[0..32], tag_bs.view_of()) { return .Ok(.None) }
+    let now = McpSys.rm_now_boottime_ms()
+    let ends = asked_at + ASK_OPEN_MS
+    if now >= ends { return .Ok(.None) }
+    let expired: Vec<str> = []
+    for k in std.Map.keys(a.used) {
+        if (std.Map.get_cloned_str(a.used, k) ?? 0u64) <= now { expired.push(k.clone()) }
+    }
+    for ek in expired { let _ = std.Map.remove(mut a.used, ek) }
+    if std.Map.contains_str(a.used, number) {
+        return .Err(.Failed(failure_new(.Refused, "This answer was used already, and an answer is good once. Nothing was started a second time. `run_status` shows what was started the first time.")))
+    }
+    std.Map.insert(mut a.used, number.clone(), ends)
+    let took = if now >= asked_at { now - asked_at } else { 0u64 }
+    match jval_get(responses, ASK_QUESTION_KEY) {
+        .Some(ans) => .Ok(.Some((asked_form_said(asked, ans), took))),
+        .None => .Ok(.None),
+    }
+}
+
+pub fn ask_need(
+    q_opt: Option<Question>,
+    b: Binding,
+    mut caller: Caller,
+) -> Result<Allowed, Stop> needs { McpSys, std.sys.Fs } {
+    if b.tool != caller.host.called || !b.op.changes {
+        return .Err(ask_fault("`${caller.host.called}` may not carry out `${b.op.name}`."))
+    }
+    let through_helper = ops_needs_root(b.op, b.args) && caller.options.admin_at.is_none()
+    let prepares = false
+    if through_helper {
+        let lv = match helper_may(caller.app, b.op, b.args) {
+            .Ok(l) => l,
+            .Err(f) => return .Err(.Failed(f)),
+        }
+        prepares = lv == .Prepare
+    }
+    if ops_needs_root(b.op, b.args) && !through_helper {
+        return .Err(.Failed(ops_needs_admin(caller.options.admin_at)))
+    }
+    let ctx = ops_context_new(caller.surface, caller.app, caller.options.dev, side_by(caller.side))
+    ctx.approvals = b.approvals.clone()
+    let prepared = match ops_prepare(b.op, b.args, ctx) {
+        .Ok(p) => p,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+
+    let make_allowed = fn_dummy_note()
+    let _ = make_allowed
+    let confirmed_by: ConfirmedBy = .Nobody
+    let new_pass: Option<str> = .None
+
+    if prepares || ask_unasked(b) {
+        if caller.host.taken_back { return .Err(.No(ASK_TAKEN_BACK)) }
+        let th: Option<HelperDo> = if through_helper {
+            .Some(HelperDo { op: b.op.name.clone(), args: jval_clone(b.args), by: side_by(caller.side), confirmed_by: .None })
+        } else { .None }
+        return .Ok(Allowed { prepared, confirmed_by: .Nobody, new_pass: .None, through_helper: th })
+    }
+
+    let passable = caller.side == .Agent && ask_passable(b.tool, b.op.name)
+    if passable {
+        if b.pass is .Some(pv) {
+            if answers_is_pass(caller.host.answers, pv) {
+                if caller.host.taken_back { return .Err(.No(ASK_TAKEN_BACK)) }
+                let th: Option<HelperDo> = if through_helper {
+                    .Some(HelperDo { op: b.op.name.clone(), args: jval_clone(b.args), by: side_by(caller.side), confirmed_by: .Some("person") })
+                } else { .None }
+                return .Ok(Allowed { prepared, confirmed_by: .Person, new_pass: .None, through_helper: th })
+            }
+        }
+    }
+    let .Some(q) = q_opt else {
+        return .Err(ask_fault("`${b.op.name}` needs a question, and has none."))
+    }
+    let host_asks = caller.host.leaves_asking
+    if (!caller.host.can_ask || host_asks) && caller.host.brought.is_none() {
+        match caller.side {
+            .Page => return .Err(.Failed(failure_new(.AskAgent, ask_wish(b)))),
+            .Agent if through_helper && !host_asks => {
+                return .Err(.Failed(failure_new(.Refused, "Nothing was changed. Each change of the running system asks the person first, and this host cannot show them a question. The person can do it in a terminal: `${ask_in_terminal(b.op.name, b.args)}`. Or they can start mcp with `--host-asks`, so that the chat program asks them.")))
+            },
+            .Agent if caller.options.strict => {
+                return .Err(.Failed(failure_new(.Refused, "Nothing was changed. This host cannot show the person a question, and this server was started with --strict, which changes nothing without one. The person can do it in a terminal of this system, or start the server without --strict.")))
+            },
+            .Agent => {
+                if caller.host.taken_back { return .Err(.No(ASK_TAKEN_BACK)) }
+                let th: Option<HelperDo> = if through_helper {
+                    .Some(HelperDo { op: b.op.name.clone(), args: jval_clone(b.args), by: side_by(caller.side), confirmed_by: .Some("host") })
+                } else { .None }
+                return .Ok(Allowed { prepared, confirmed_by: .Host, new_pass: .None, through_helper: th })
+            },
+        }
+    }
+
+    let asked = asked_form_new(q, passable, b.op.name)?
+    let said: Said = .No
+    if caller.host.asks_by_answer {
+        match answers_check_brought(mut caller.host.answers, asked, b, caller)? {
+            .Some((s, took)) => {
+                if s == .No && took < ASK_FASTEST_MS { return .Err(.Unseen(ASK_UNSEEN)) }
+                said = s
+            },
+            .None if caller.host.can_ask && !host_asks => {
+                let req = answers_ask(caller.host.answers, asked, b, caller)?
+                return .Err(.Asking(req))
+            },
+            .None => {
+                return .Err(.Failed(failure_new(.Refused, "Nothing was changed. The answer that came with this call is not for it, or it is too old. Make the call again without it, and the person is asked anew.")))
+            },
+        }
+    } else {
+        let sent = McpSys.rm_now_boottime_ms()
+        let until = sent + ASK_OPEN_MS
+        match mcp_host_ask(mut caller.host, asked_form_request(asked), until) {
+            .Answer(ans) => {
+                let s = asked_form_said(asked, ans)
+                let took = McpSys.rm_now_boottime_ms() - sent
+                if s == .No && took < ASK_FASTEST_MS { return .Err(.Unseen(ASK_UNSEEN)) }
+                said = s
+            },
+            .Error => return .Err(.No(ASK_NOT_SHOWN)),
+            .Nothing => return .Err(.No(ASK_SILENCE)),
+            .TakenBack => return .Err(.No(ASK_TAKEN_BACK)),
+        }
+    }
+
+    match said {
+        .Yes => { confirmed_by = .Person },
+        .EveryCommand => {
+            confirmed_by = .Person
+            new_pass = .Some(answers_new_pass(mut caller.host.answers)?)
+        },
+        .No => return .Err(.No(ASK_NO)),
+    }
+    if caller.host.taken_back { return .Err(.No(ASK_TAKEN_BACK)) }
+    let th: Option<HelperDo> = if through_helper {
+        .Some(HelperDo { op: b.op.name.clone(), args: jval_clone(b.args), by: side_by(caller.side), confirmed_by: confirmed_by_kept(confirmed_by) })
+    } else { .None }
+    .Ok(Allowed { prepared, confirmed_by, new_pass, through_helper: th })
+}
+
+fn fn_dummy_note() -> u8 { 0u8 }
+
+pub fn allowed_carry_out(a: Allowed, app: AppState) -> Result<AskDone, Failure> needs { McpSys, std.sys.Fs } {
+    if a.through_helper is .Some(hdo) {
+        if a.prepared is .Read(_) {
+            return match helper_change(app, hdo) {
+                .Ok(v) => .Ok(.Answer(v)),
+                .Err(f) => .Err(f),
+            }
+        }
+    }
+    match a.prepared {
+        .Run(task) => {
+            let t = RunTask {
+                op: task.op.clone(),
+                args: jval_clone(task.args),
+                title: task.title.clone(),
+                command: task.command.clone(),
+                events: task.events,
+                stoppable: task.stoppable,
+                by: task.by,
+                shell: task.shell.clone(),
+                confirmed_by: confirmed_by_kept(a.confirmed_by),
+            }
+            if a.through_helper.is_some() {
+                let id = helper_start(app, t)?
+                .Ok(.Run(id))
+            } else {
+                let id = run_start_task(app, t)?
+                .Ok(.Run(id))
+            }
+        },
+        .Read(r) => match ops_read_run(r) {
+            .Ok(v) => .Ok(.Answer(v)),
+            .Err(f) => .Err(f),
+        },
+    }
+}

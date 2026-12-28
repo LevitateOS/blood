@@ -1,0 +1,200 @@
+/// Disk usage and nearly-full detection (ported from tools/recmcp/src/disks.rs).
+namespace mcp
+
+const DISKS_EVERY_MS: u64 = 60000u64
+const ROOM_AGAIN: u64 = 88u64
+
+pub struct FullDisk {
+    device: str,
+    at: u64,
+    data: JVal,
+}
+
+struct MountedDisk {
+    device: str,
+    at: str,
+}
+
+pub struct Disks {
+    seen_init: bool,
+    full: std.Set<str>,
+    held: Vec<FullDisk>,
+    due_ms: u64,
+}
+
+pub fn disks_new() -> Disks needs { McpSys } {
+    Disks {
+        seen_init: false,
+        full: std.Set.new(),
+        held: [],
+        due_ms: McpSys.rm_now_boottime_ms(),
+    }
+}
+
+pub fn disk_real(fs_type: str) -> bool {
+    !(fs_type == "tmpfs" || fs_type == "devtmpfs" || fs_type == "ramfs"
+        || fs_type == "squashfs" || fs_type == "erofs" || fs_type == "iso9660"
+        || fs_type == "udf" || fs_type == "overlay" || fs_type == "efivarfs"
+        || fs_type == "proc" || fs_type == "sysfs" || fs_type == "cgroup2")
+}
+
+fn disk_far(kind: str) -> bool {
+    if kind == "nfs" || kind == "nfs4" || kind == "cifs" || kind == "smb3"
+        || kind == "smbfs" || kind == "ceph" || kind == "9p" || kind == "afs"
+        || kind == "lustre" || kind == "autofs"
+    {
+        return true
+    }
+    kind.starts_with("fuse.") && !(kind == "fuse.ext4" || kind == "fuse.ntfs" || kind == "fuse.exfat")
+}
+
+pub fn unescape_octal(bs: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i = 0u64
+    let n = bs.len()
+    while i < n {
+        if bs[i] == 92u8 && i + 3u64 < n {
+            let d0 = bs[i + 1u64]
+            let d1 = bs[i + 2u64]
+            let d2 = bs[i + 3u64]
+            if d0 >= 48u8 && d0 <= 55u8 && d1 >= 48u8 && d1 <= 55u8 && d2 >= 48u8 && d2 <= 55u8 {
+                let v = ((d0 - 48u8) << 6u8) | ((d1 - 48u8) << 3u8) | (d2 - 48u8)
+                out.push_byte(v)
+                i += 4u64
+                continue
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn mounted_disks() -> Vec<MountedDisk> needs { McpSys } {
+    let .Some(table) = read_file_bytes("/proc/self/mountinfo", 0u64) else { return [] }
+    let view = table.view_of()
+    let found: Vec<MountedDisk> = []
+    let start = 0u64
+    for i in 0..view.len() + 1u64 {
+        let is_end = i == view.len() || view[i] == 10u8
+        if !is_end { continue }
+        if i > start {
+            let line = from_utf8_lossy_slice(view[start..i])
+            let fields = split_by(line, 32u8)
+            let dash = -1i64
+            for k in 0..fields.len() {
+                if fields[k] == "-" { dash = k.to_i64(); break }
+            }
+            if dash >= 0i64 && fields.len() > dash.to_u64() + 1u64 && fields.len() > 4u64 {
+                let kind = fields[dash.to_u64() + 1u64].clone()
+                if disk_real(kind) && !disk_far(kind) {
+                    let at_raw = std.bytes.of_str(fields[4])
+                    let at = from_utf8_lossy(unescape_octal(at_raw.view_of()))
+                    if !at.starts_with("/run/media") && !at.starts_with("/media") {
+                        let device = fields[2].clone()
+                        let matched = false
+                        for idx in 0..found.len() {
+                            if found[idx].device == device {
+                                if at.len() < found[idx].at.len() {
+                                    found[idx] = MountedDisk { device: device.clone(), at: at.clone() }
+                                }
+                                matched = true
+                                break
+                            }
+                        }
+                        if !matched {
+                            found.push(MountedDisk { device, at })
+                        }
+                    }
+                }
+            }
+        }
+        start = i + 1u64
+    }
+    found
+}
+
+fn shown_mount(path: str) -> str {
+    let taken = chars_take(path, 200u64)
+    let out = std.bytes.Bytes.with_capacity(taken.len())
+    for i in 0..taken.len() {
+        let b = taken.byte(i)
+        let ok = is_ascii_alnum(b) || b == 47u8 || b == 46u8 || b == 95u8
+            || b == 45u8 || b == 43u8 || b == 64u8 || b == 58u8
+        if ok { out.push_byte(b) } else { out.push_byte(63u8) }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn disk_percent(used: u64, free: u64) -> u64 {
+    let room = if free > U64_MAX - used { U64_MAX } else { used + free }
+    if room == 0u64 { return 0u64 }
+    let num = if used > U64_MAX / 100u64 { U64_MAX } else { used * 100u64 }
+    (num + room - 1u64) / room
+}
+
+pub fn disk_nearly_full(used: u64, free: u64) -> Option<u64> {
+    let pct = disk_percent(used, free)
+    if pct >= 90u64 { .Some(pct) } else { .None }
+}
+
+pub fn disk_room_of(at: str) -> Option<(u64, u64, u64)> needs { McpSys } {
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(at) else { return .None }
+        let out = [0u64; 4]
+        if McpSys.rm_statvfs4(cs, mut out) < 0i32 { return .None }
+        let blk = out[0]
+        let blocks = out[1]
+        let bfree = out[2]
+        let bavail = out[3]
+        let size = if blk > 0u64 && blocks > U64_MAX / blk { U64_MAX } else { blocks * blk }
+        let used_blks = if blocks > bfree { blocks - bfree } else { 0u64 }
+        let used = if blk > 0u64 && used_blks > U64_MAX / blk { U64_MAX } else { used_blks * blk }
+        let free = if blk > 0u64 && bavail > U64_MAX / blk { U64_MAX } else { bavail * blk }
+        .Some((size, used, free))
+    }
+}
+
+pub fn disks_look(mut d: Disks) -> Vec<FullDisk> needs { McpSys } {
+    d.due_ms = McpSys.rm_now_boottime_ms() + DISKS_EVERY_MS
+    let news: Vec<FullDisk> = []
+    let new_full: std.Set<str> = std.Set.new()
+    for m in mounted_disks() {
+        let .Some((size, used, free)) = disk_room_of(m.at) else { continue }
+        let was = d.seen_init && std.Set.contains_str(d.full, m.device)
+        let nearly = disk_nearly_full(used, free)
+        let still = was && disk_percent(used, free) >= ROOM_AGAIN
+        if nearly.is_none() && !still { continue }
+        if nearly is .Some(pct) {
+            if !was {
+                let item = FullDisk {
+                    device: m.device.clone(),
+                    at: McpSys.rm_now_unix_secs(),
+                    data: .Obj([
+                        ("mount", jval_str(shown_mount(m.at))),
+                        ("percent", jval_u64(pct)),
+                        ("size_bytes", jval_u64(size)),
+                        ("free_bytes", jval_u64(free)),
+                    ]),
+                }
+                if d.seen_init {
+                    news.push(move item)
+                } else {
+                    d.held.push(move item)
+                }
+            }
+        }
+        let _ = std.Set.insert(mut new_full, m.device.clone())
+    }
+    d.full = move new_full
+    d.seen_init = true
+    news
+}
+
+pub fn disks_holding(mut d: Disks) -> Vec<FullDisk> needs { McpSys } {
+    let _ = disks_look(mut d)
+    let out: Vec<FullDisk> = []
+    for h in d.held { out.push(h.clone()) }
+    d.held = []
+    out
+}

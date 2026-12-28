@@ -1,0 +1,224 @@
+/// ab passphrase: change passphrase or recovery key of root A, root B, and /var.
+/// Ported from tools/recab/src/passphrase.rs.
+namespace ab
+
+const SPARE_SLOT_OFFSET: u32 = 30u32
+
+fn pp_rm_temp(p: str) needs { AbSys, std.mem.Arena } {
+    if cstr_of(p) is .Some(cs) {
+        let _ = AbSys.rab_remove_file(cs)
+    }
+}
+
+fn pp_write_temp(secret: [u8]) -> Result<str, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let p = "/run/ab/passphrase-${AbSys.rab_getpid()}"
+    luks_write_key(p, secret)?
+    .Ok(p)
+}
+
+fn pp_used_slots(partition: str) -> Result<Vec<str>, AbErr> needs { AbSys, std.mem.Arena } {
+    let out = run_capture("cryptsetup", ["luksDump", "--dump-json-metadata", partition.clone()])
+    if out.spawn_err is .Some(e) { return .Err(err_io("running cryptsetup luksDump", e)) }
+    if !out.ok {
+        return .Err(err_generic("cryptsetup luksDump of '$partition' failed: ${out.stderr.trim()}"))
+    }
+    let .Some(doc) = jval_parse(out.stdout) else {
+        return .Err(err_generic("reading the keyslots of '$partition' failed"))
+    }
+    let .Some(.Obj(slots)) = jval_get(doc, "keyslots") else {
+        return .Err(err_generic("'$partition' lists no keyslots"))
+    }
+    let out_keys: Vec<str> = []
+    for kv in slots { out_keys.push(kv.0.clone()) }
+    .Ok(out_keys)
+}
+
+fn pp_kill_slot(partition: str, name: str, slot: u32, disk_key: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    match tr_run("cryptsetup", ["luksKillSlot", "--key-file", disk_key.clone(), partition.clone(), "$slot"]) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(err_context(e, "removing $name's slot $slot")),
+    }
+}
+
+fn pp_add_slot(partition: str, name: str, slot: u32, disk_key: str, new_secret: Vec<u8>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let out = run_capture_stdin("cryptsetup", [
+        "luksAddKey", "--key-file", disk_key.clone(), "--key-slot", "2",
+        "--new-key-slot", "$slot", "--pbkdf", "argon2id", partition.clone(), "-",
+    ], new_secret)
+    if out.spawn_err is .Some(e) { return .Err(err_io("adding $name's slot $slot", e)) }
+    if !out.ok {
+        return .Err(err_generic("cryptsetup luksAddKey on $name failed: ${out.stderr.trim()}"))
+    }
+    .Ok(())
+}
+
+fn pp_put_writable(partition: str) -> bool needs { AbSys, std.mem.Arena } {
+    let out = run_capture("blockdev", ["--getro", partition.clone()])
+    let ro = out.ok && out.stdout.trim() == "1"
+    if ro { let _ = other_unlock(partition) }
+    ro
+}
+
+fn pp_put_read_only(partition: str) needs { AbSys, std.mem.Arena } {
+    if cstr_of(partition) is .Some(cs) {
+        let _ = AbSys.rab_blk_set_ro(cs, 1i32)
+    }
+}
+
+fn pp_set_slot_inner(partition: str, name: str, slot: u32, spare: u32, used: Vec<str>, spare_used: bool, disk_key: str, new_secret: Vec<u8>, takes_it: bool) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    if !takes_it && str_vec_contains(used, "$slot") {
+        if spare_used { pp_kill_slot(partition, name, spare, disk_key)? }
+        pp_add_slot(partition, name, spare, disk_key, new_secret.clone())?
+        pp_kill_slot(partition, name, slot, disk_key)?
+        pp_add_slot(partition, name, slot, disk_key, new_secret)?
+        return pp_kill_slot(partition, name, spare, disk_key)
+    }
+    if !takes_it {
+        pp_add_slot(partition, name, slot, disk_key, new_secret)?
+    }
+    if spare_used {
+        pp_kill_slot(partition, name, spare, disk_key)?
+    }
+    .Ok(())
+}
+
+fn pp_set_slot(partition: str, name: str, slot: u32, disk_key: str, new_secret: Vec<u8>, takes_it: bool) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let spare = slot + SPARE_SLOT_OFFSET
+    let used = pp_used_slots(partition)?
+    let spare_used = str_vec_contains(used.clone(), "$spare")
+    if takes_it && !spare_used { return .Ok(()) }
+    let was_ro = pp_put_writable(partition)
+    let res = pp_set_slot_inner(partition, name, slot, spare, used, spare_used, disk_key, new_secret, takes_it)
+    if was_ro { pp_put_read_only(partition) }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(err_context(e, "changing $name's passphrase")),
+    }
+}
+
+fn pp_read_secrets(from_stdin: bool, recovery_key: bool) -> Result<(Vec<u8>, Option<Vec<u8>>), AbErr> needs { AbSys, std.mem.Arena } {
+    if from_stdin {
+        let out_len: [u64; 1] = [0u64]
+        let slot = AbSys.rab_read_stdin_dyn(mut out_len)
+        if slot < 0i32 { return .Err(err_io("reading the passphrases from stdin", -slot)) }
+        let raw = read_dyn_buf_bytes(slot, out_len[0])
+        let view = raw.view_of()
+        let lines: Vec<Vec<u8>> = []
+        let start = 0u64
+        for i in 0..view.len() {
+            if view[i] == 10u8 {
+                lines.push(slice_vec_u8_trim_cr(view[start..i]))
+                start = i + 1u64
+            }
+        }
+        if start <= view.len() {
+            lines.push(slice_vec_u8_trim_cr(view[start..view.len()]))
+        }
+        let current: Vec<u8> = if lines.len() >= 1u64 { lines[0].clone() } else { [] }
+        if recovery_key { return .Ok((current, .None)) }
+        let second: Vec<u8> = if lines.len() >= 2u64 { lines[1].clone() } else { [] }
+        let third: Vec<u8> = if lines.len() >= 3u64 { lines[2].clone() } else { [] }
+        if !bytes_eq(second.view_of(), third.view_of()) {
+            return .Err(err_generic("the two new passphrases on stdin differ; pass the same one twice".clone()))
+        }
+        return .Ok((current, .Some(second)))
+    }
+    let current = luks_prompt_once("Current passphrase or recovery key: ")?
+    if recovery_key { return .Ok((current, .None)) }
+    let new_p = luks_prompt_twice("New passphrase: ", "Type it again: ")?
+    .Ok((current, .Some(new_p)))
+}
+
+pub fn passphrase_cmd(recovery_key: bool, from_stdin: bool, short: bool, cmdline: str) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("passphrase")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = passphrase_locked(r, recovery_key, from_stdin, short)
+    lock_release(lock)
+    res
+}
+
+fn passphrase_locked(r: Running, recovery_key: bool, from_stdin: bool, short: bool) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let rec = inst_require(r.target.clone())?
+    let booted_part = other_device(inst_uuid(rec.clone(), r.booted))?
+    if !luks_is_luks(booted_part)? {
+        return .Err(err_refuse("This installation is not encrypted; there is no passphrase to change.".clone()))
+    }
+    let disk_key = path_join("/", DISK_KEY_REL)
+    match sys_stat(disk_key) {
+        .Ok(s) if s.is_file() => (),
+        _ => return .Err(err_refuse("this root holds no disk key ('$disk_key'); an encrypted install keeps one there")),
+    }
+    let state = immutable_state_partition(r.target)?
+    let parts = [
+        ("root A", other_device(rec.root_a)?),
+        ("root B", other_device(rec.root_b)?),
+        ("/var", other_device(state)?),
+    ]
+    let (current, new_opt) = pp_read_secrets(from_stdin, recovery_key)?
+    if current.is_empty() {
+        return .Err(err_refuse("the passphrase is not empty: cryptsetup cannot unlock with an empty one at the boot prompt.".clone()))
+    }
+    let cur_file = pp_write_temp(current.view_of())?
+    let cur_ok = false
+    let test_slots = [0u32, 1u32, SPARE_SLOT_OFFSET, 1u32 + SPARE_SLOT_OFFSET]
+    for sl in test_slots {
+        match luks_test_keyslot(booted_part, sl, cur_file) {
+            .Ok(ok) => { if ok { cur_ok = true } },
+            .Err(e) => { pp_rm_temp(cur_file); return .Err(err_refuse("the booted root cannot be tested: ${e.message}")) },
+        }
+    }
+    pp_rm_temp(cur_file)
+    if !cur_ok {
+        return .Err(err_refuse("The current passphrase or recovery key does not open the booted root.".clone()))
+    }
+    let slot: u32 = if recovery_key { 1u32 } else { 0u32 }
+    let new_secret: Vec<u8> = match new_opt {
+        .Some(ns) => {
+            if ns.is_empty() {
+                return .Err(err_refuse("the passphrase is not empty: cryptsetup cannot unlock with an empty one at the boot prompt.".clone()))
+            }
+            if pp_untypeable(ns.view_of()) is .Some(why) {
+                return .Err(err_refuse("$why; it could not be typed at the boot prompt. Use letters, digits, spaces and signs."))
+            }
+            if ns.len() < MIN_PASSPHRASE_LEN && !short {
+                return .Err(err_refuse(
+                    "Use at least $MIN_PASSPHRASE_LEN characters; a sentence of four or five words is easier to type at boot. To use a shorter one anyway, add --short-passphrase."
+                ))
+            }
+            ns
+        },
+        .None => {
+            let key = pp_new_recovery_key()?
+            println_out("New recovery key (type the letters without the spaces at the boot prompt):\n  ${pp_show_recovery_key(key.view_of())}\nWrite it down now and keep it away from the computer. It opens the disk if the passphrase is lost. It is not stored anywhere.")
+            key
+        },
+    }
+    let new_file = pp_write_temp(new_secret.view_of())?
+    let changed: Vec<str> = []
+    let skipped: Vec<str> = []
+    for pair in parts {
+        let name = pair.0
+        let part = pair.1
+        let takes = match luks_test_keyslot(part, slot, new_file) {
+            .Ok(t) => t,
+            .Err(e) => {
+                pp_rm_temp(new_file)
+                eprintln_err("ab: ${if recovery_key { "not every partition was changed. Running this command again makes a new recovery key, which replaces the one shown above." } else { "not every partition was changed. Run this command again with the same new passphrase to finish." }}")
+                return .Err(err_refuse("$name ('$part') cannot be tested: ${e.message}"))
+            },
+        }
+        if pp_set_slot(part, name, slot, disk_key, new_secret.clone(), takes) is .Err(e) {
+            pp_rm_temp(new_file)
+            eprintln_err("ab: ${if recovery_key { "not every partition was changed. Running this command again makes a new recovery key, which replaces the one shown above." } else { "not every partition was changed. Run this command again with the same new passphrase to finish." }}")
+            return .Err(e)
+        }
+        if takes { skipped.push(name.clone()) } else { changed.push(name.clone()) }
+    }
+    pp_rm_temp(new_file)
+    let what = if recovery_key { "recovery key" } else { "passphrase" }
+    for n in changed { println_out("$n takes the new $what now.") }
+    for n in skipped { println_out("$n already took it; left as it is.") }
+    if changed.is_empty() { println_out("Nothing changed: every partition already takes it.") }
+    .Ok(())
+}

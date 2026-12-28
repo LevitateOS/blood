@@ -1,0 +1,824 @@
+/// Shared /etc settings overlay management: status, hidden settings,
+/// save/reset/restore requests, and pre-update snapshots.
+/// Ported from tools/recab/src/settings.rs.
+namespace ab
+
+const SET_ASIDE_KEPT: u64 = 5u64
+const SAVED_KEPT: u64 = 2u64
+const SAVE_POINTS_KEPT: u64 = 5u64
+const SAVING_PREFIX: str = ".saving-"
+const ACCOUNT_LOCK_PATH: str = "etc/.pwd.lock"
+const ACCOUNT_LOCK_WAIT_MS: u64 = 15000u64
+const ACCOUNT_EDIT_WAIT_MS: u64 = 3000u64
+
+fn account_edit_files() -> [str; 4] { ["group", "gshadow", "passwd", "shadow"] }
+
+pub fn settings_dir(t: Target) -> str { path_join(t.root, SETTINGS_DIR) }
+pub fn settings_upper(t: Target) -> str { path_join(settings_dir(t), SETTINGS_UPPER) }
+pub fn settings_before_update(t: Target, serial: u64) -> str {
+    path_join(settings_dir(t), "$SETTINGS_SAVED_PREFIX$serial")
+}
+
+pub struct SettingsState {
+    settings: Option<str>,
+    reason: Option<str>,
+    set_aside: Option<SetAside>,
+    saved: Vec<Saved>,
+    save_points: Vec<SavePoint>,
+    requests: Vec<str>,
+}
+
+fn settings_word() -> Result<(Option<str>, Option<str>), AbErr> needs { AbSys, std.mem.Arena } {
+    let .Some(text) = tr_read_optional(SETTINGS_FILE)? else { return .Ok((.None, .None)) }
+    let word: Option<str> = .None
+    let reason: Option<str> = .None
+    let idx = 0u64
+    for l in text.lines() {
+        let lt = l.trim()
+        if idx == 0u64 && !lt.is_empty() { word = .Some(lt.clone()) }
+        else if idx == 1u64 && !lt.is_empty() { reason = .Some(lt.clone()) }
+        idx += 1u64
+    }
+    .Ok((word, reason))
+}
+
+fn settings_folders(dir: str) -> Result<Vec<(str, i64, i64)>, AbErr> needs { AbSys, std.mem.Arena } {
+    let names = match sys_readdir_path(dir) {
+        .Ok(ns) => ns,
+        .Err(c) if c == ENOENT => return .Ok([]),
+        .Err(c) => return .Err(err_io("reading '$dir'", c)),
+    }
+    let out: Vec<(str, i64, i64)> = []
+    for name in names {
+        if sys_stat(path_join(dir, name)) is .Ok(m) {
+            if m.is_dir() {
+                out.push((name.clone(), m.mtime, m.mtime_nsec))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn settings_saved_list(t: Target) -> Result<Vec<Saved>, AbErr> needs { AbSys, std.mem.Arena } {
+    let dir = settings_dir(t)
+    let out: Vec<Saved> = []
+    for f in settings_folders(dir)? {
+        if strip_prefix(f.0, SETTINGS_SAVED_PREFIX) is .Some(s) {
+            if parse_u64_strict(s) is .Some(serial) {
+                out.push(Saved { name: f.0.clone(), serial, path: path_join(dir, f.0) })
+            }
+        }
+    }
+    // Sort newest serial first
+    let i = 1u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].serial < cur.serial {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+fn save_point_time(name: str) -> Option<str> {
+    let t = strip_prefix(name, SETTINGS_SAVE_POINT_PREFIX)?
+    if t.len() != 14u64 || !all_ascii_digits(t) { return .None }
+    .Some("${t[0u64..4u64]}-${t[4u64..6u64]}-${t[6u64..8u64]}T${t[8u64..10u64]}:${t[10u64..12u64]}:${t[12u64..14u64]}Z")
+}
+
+pub fn settings_save_points(t: Target) -> Result<Vec<SavePoint>, AbErr> needs { AbSys, std.mem.Arena } {
+    let dir = settings_dir(t)
+    let out: Vec<SavePoint> = []
+    for f in settings_folders(dir)? {
+        if save_point_time(f.0) is .Some(sa) {
+            out.push(SavePoint { name: f.0.clone(), path: path_join(dir, f.0), saved_at: sa })
+        }
+    }
+    let i = 1u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].name < cur.name {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+fn settings_requests_list(t: Target) -> Result<Vec<str>, AbErr> needs { AbSys, std.mem.Arena } {
+    let text = tr_read_optional(path_join(settings_dir(t), SETTINGS_REQUESTS))? ?? "".clone()
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let lt = l.trim()
+        if !lt.is_empty() { out.push(lt.clone()) }
+    }
+    .Ok(out)
+}
+
+fn settings_set_aside(t: Target) -> Result<Option<SetAside>, AbErr> needs { AbSys, std.mem.Arena } {
+    let dir = path_join(settings_dir(t.clone()), SETTINGS_SET_ASIDE_DIR)
+    let found = settings_folders(dir)?
+    if found.is_empty() { return .Ok(.None) }
+    let best = found[0].clone()
+    for i in 1..found.len() {
+        let f = found[i].clone()
+        if f.1 > best.1 || (f.1 == best.1 && f.2 > best.2) { best = f }
+    }
+    let folder = path_join(dir, best.0)
+    let moved_text = tr_read_optional(path_join(folder, SETTINGS_MOVED_LIST))? ?? "".clone()
+    let paths: Vec<str> = []
+    for l in moved_text.lines() {
+        let lt = l.trim()
+        if !lt.is_empty() { paths.push(lt.clone()) }
+    }
+    let fstab: Option<str> = if str_vec_contains(paths.clone(), "fstab") {
+        .Some(path_join(folder, "fstab"))
+    } else {
+        .None
+    }
+    let bid = proven_boot_id(t)
+    .Ok(.Some(SetAside {
+        boot_id: best.0.clone(),
+        this_boot: best.0 == bid,
+        folder,
+        paths,
+        fstab,
+    }))
+}
+
+pub fn settings_state(t: Target) -> Result<SettingsState, AbErr> needs { AbSys, std.mem.Arena } {
+    let (settings, reason) = settings_word()?
+    .Ok(SettingsState {
+        settings,
+        reason,
+        set_aside: settings_set_aside(t.clone())?,
+        saved: settings_saved_list(t.clone())?,
+        save_points: settings_save_points(t.clone())?,
+        requests: settings_requests_list(t)?,
+    })
+}
+
+pub fn settings_prune_set_aside(t: Target) -> Result<Vec<str>, AbErr> needs { AbSys, std.mem.Arena } {
+    let dir = path_join(settings_dir(t), SETTINGS_SET_ASIDE_DIR)
+    let found = settings_folders(dir)?
+    let i = 1u64
+    while i < found.len() {
+        let cur = found[i].clone()
+        let j = i
+        while j > 0u64 && (found[j - 1u64].1 < cur.1 || (found[j - 1u64].1 == cur.1 && found[j - 1u64].2 < cur.2)) {
+            found[j] = found[j - 1u64].clone()
+            j -= 1u64
+        }
+        found[j] = cur
+        i += 1u64
+    }
+    let removed: Vec<str> = []
+    for k in SET_ASIDE_KEPT..found.len() {
+        let p = path_join(dir, found[k].0)
+        if cstr_of(p) is .Some(cs) {
+            let rc = AbSys.rab_remove_dir_all(cs)
+            if rc < 0i32 { return .Err(err_io("removing '$p'", -rc)) }
+        }
+        removed.push(p)
+    }
+    .Ok(removed)
+}
+
+// ---- Hidden settings ----
+
+fn is_whiteout(m: StatInfo) -> bool {
+    m.is_char_device() && m.rdev == 0u64
+}
+
+fn is_opaque_entry(e: FsEntry) -> Result<bool, AbErr> needs { AbSys, std.mem.Arena } {
+    let xas = fs_xattrs(entry_path(e))?
+    for xa in xas {
+        if bytes_eq_str(xa.name.view_of(), "trusted.overlay.opaque") && bytes_eq_str(xa.value.view_of(), "y") {
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+fn same_regular_file(upper: Root, shipped: Root, rel: str) -> Result<bool, AbErr> needs { AbSys, std.mem.Arena } {
+    let eu = root_entry(upper, rel, false)?
+    let es = match root_entry(shipped, rel, false) {
+        .Ok(e) => e,
+        .Err(err) => { entry_close(eu); return .Err(err) },
+    }
+    let fdu = match entry_open_ro(eu.clone()) {
+        .Ok(f) => f,
+        .Err(err) => { entry_close(eu); entry_close(es); return .Err(err) },
+    }
+    let fds = match entry_open_ro(es.clone()) {
+        .Ok(f) => f,
+        .Err(err) => { let _ = AbSys.rab_close(fdu); entry_close(eu); entry_close(es); return .Err(err) },
+    }
+    entry_close(eu)
+    entry_close(es)
+    let su = sys_fstat(fdu)
+    let ss = sys_fstat(fds)
+    match (su, ss) {
+        (.Ok(a), .Ok(b)) if a.size != b.size => {
+            let _ = AbSys.rab_close(fdu); let _ = AbSys.rab_close(fds)
+            return .Ok(false)
+        },
+        _ => (),
+    }
+    let bu = [0u8; 65536]
+    let bs = [0u8; 65536]
+    loop {
+        let nu = AbSys.rab_read_fd(fdu, mut bu, 65536u64)
+        if nu < 0i64 {
+            let _ = AbSys.rab_close(fdu); let _ = AbSys.rab_close(fds)
+            return .Err(err_io("reading upper '$rel'", (-nu).to_i32()))
+        }
+        if nu == 0i64 {
+            let _ = AbSys.rab_close(fdu); let _ = AbSys.rab_close(fds)
+            return .Ok(true)
+        }
+        let got = 0u64
+        let want = nu.to_u64()
+        while got < want {
+            let ns = AbSys.rab_read_fd(fds, mut bs, want - got)
+            if ns <= 0i64 {
+                let _ = AbSys.rab_close(fdu); let _ = AbSys.rab_close(fds)
+                return .Ok(false)
+            }
+            if !bytes_eq(bu[got..(got + ns.to_u64())], bs[0..ns.to_u64()]) {
+                let _ = AbSys.rab_close(fdu); let _ = AbSys.rab_close(fds)
+                return .Ok(false)
+            }
+            got += ns.to_u64()
+        }
+    }
+}
+
+fn hidden_walk(upper: Root, shipped: Root, rel: str, mut found: Vec<HiddenSetting>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    for name in root_names(upper.clone(), rel)? {
+        let path = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        let .Some(meta) = root_metadata(upper.clone(), path)? else { continue }
+        let theirs: Option<StatInfo> = match root_metadata(shipped.clone(), path) {
+            .Ok(m) => m,
+            .Err(_) => .None,
+        }
+        if is_whiteout(meta) {
+            if theirs is .Some(_) { found.push(HiddenSetting { path: "/etc/$path", kind: .Whiteout }) }
+            continue
+        }
+        let .Some(th) = theirs else { continue }
+        if meta.is_dir() {
+            if !th.is_dir() {
+                found.push(HiddenSetting { path: "/etc/$path", kind: .File })
+            } else {
+                let ent = root_entry(upper.clone(), path, false)?
+                let op = is_opaque_entry(ent.clone())
+                entry_close(ent)
+                if op? {
+                    found.push(HiddenSetting { path: "/etc/$path", kind: .Opaque })
+                } else {
+                    hidden_walk(upper.clone(), shipped.clone(), path, mut found)?
+                }
+            }
+            continue
+        }
+        let differs = if meta.is_file() && th.is_file() {
+            !same_regular_file(upper.clone(), shipped.clone(), path)?
+        } else if meta.is_symlink() && th.is_symlink() {
+            let eu = root_entry(upper.clone(), path, false)?
+            let lu = entry_read_link_bytes(eu.clone())
+            entry_close(eu)
+            let es = root_entry(shipped.clone(), path, false)?
+            let ls = entry_read_link_bytes(es.clone())
+            entry_close(es)
+            !bytes_eq(lu?.view_of(), ls?.view_of())
+        } else {
+            true
+        }
+        if differs {
+            found.push(HiddenSetting { path: "/etc/$path", kind: .File })
+        }
+    }
+    .Ok(())
+}
+
+pub fn settings_hidden(t: Target, shipped_etc: str) -> Result<Vec<HiddenSetting>, AbErr> needs { AbSys, std.mem.Arena } {
+    let upper_dir = settings_upper(t)
+    if !tr_exists(upper_dir)? { return .Ok([]) }
+    let upper = root_open(upper_dir)?
+    let shipped = match root_open(shipped_etc) {
+        .Ok(r) => r,
+        .Err(e) => { root_close(upper); return .Err(e) },
+    }
+    let found: Vec<HiddenSetting> = []
+    let res = hidden_walk(upper.clone(), shipped.clone(), "", mut found)
+    root_close(upper)
+    root_close(shipped)
+    match res {
+        .Ok(()) => .Ok(found),
+        .Err(e) => .Err(err_context(e, "comparing '$upper_dir' with '$shipped_etc'")),
+    }
+}
+
+// ---- Upper snapshot copy ----
+
+fn set_node_attributes(to: str, meta: StatInfo, xas: Vec<XAttr>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path '$to'")) }
+    let rc = AbSys.rab_lchown(ct, meta.uid, meta.gid)
+    if rc < 0i32 { return .Err(err_io("setting the owner of '$to'", -rc)) }
+    if !meta.is_symlink() {
+        let cm = AbSys.rab_chmod(ct, meta.perm())
+        if cm < 0i32 { return .Err(err_io("setting the mode of '$to'", -cm)) }
+    }
+    fs_set_xattrs(to, xas)?
+    let at: [i64; 2] = [0i64; 2]
+    let (asec, ansec) = if AbSys.rab_lstat_atime(ct, mut at) == 0i32 { (at[0], at[1]) } else { (meta.mtime, meta.mtime_nsec) }
+    let ur = AbSys.rab_utimensat_nofollow(ct, asec, ansec, meta.mtime, meta.mtime_nsec)
+    if ur < 0i32 { return .Err(err_io("setting the times of '$to'", -ur)) }
+    .Ok(())
+}
+
+fn copy_node(from: str, to: str, mut links: std.Map<str, str>, skip: Vec<str>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let meta = match sys_lstat(from) {
+        .Ok(m) => m,
+        .Err(c) => return .Err(err_io("reading '$from'", c)),
+    }
+    let xas = fs_xattrs(from)?
+    if meta.is_dir() {
+        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path '$to'")) }
+        let mk = AbSys.rab_mkdir_mode(ct, 0o700u32)
+        if mk < 0i32 { return .Err(err_io("creating '$to'", -mk)) }
+        let names = match sys_readdir_path(from) {
+            .Ok(ns) => ns,
+            .Err(c) => return .Err(err_io("reading '$from'", c)),
+        }
+        for name in names {
+            if str_vec_contains(skip.clone(), name) { continue }
+            let fsub = path_join(from, name)
+            let tsub = path_join(to, name)
+            if copy_node(fsub, tsub, mut links, []) is .Err(e) {
+                if sys_lstat(fsub) is .Err(ENOENT) {
+                    if cstr_of(tsub) is .Some(cs) {
+                        let _ = AbSys.rab_remove_dir_all(cs)
+                    }
+                } else {
+                    return .Err(e)
+                }
+            }
+        }
+    } else if !meta.is_symlink() && meta.nlink > 1u64 {
+        let lkey = "${meta.dev}:${meta.ino}"
+        match std.Map.get_cloned_str(links, lkey) {
+            .Some(prev) => {
+                let .Some(cp) = cstr_of(prev) else { return .Err(err_generic("invalid path")) }
+                let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+                let lr = AbSys.rab_hard_link(cp, ct)
+                if lr < 0i32 { return .Err(err_io("linking '$to'", -lr)) }
+                return .Ok(())
+            },
+            .None => {
+                if meta.is_file() {
+                    let .Some(cf) = cstr_of(from) else { return .Err(err_generic("invalid path")) }
+                    let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+                    let sfd = AbSys.rab_open_ro(cf)
+                    if sfd < 0i32 { return .Err(err_io("copying '$from'", -sfd)) }
+                    let dfd = AbSys.rab_open_write_create_new(ct, 0o600u32)
+                    if dfd < 0i32 { let _ = AbSys.rab_close(sfd); return .Err(err_io("creating '$to'", -dfd)) }
+                    let cr = AbSys.rab_copy_file_fd(sfd, dfd)
+                    let _ = AbSys.rab_close(sfd); let _ = AbSys.rab_close(dfd)
+                    if cr < 0i32 { return .Err(err_io("copying '$from' to '$to'", -cr)) }
+                } else {
+                    let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+                    let mr = AbSys.rab_mknod(ct, meta.mode, meta.rdev)
+                    if mr < 0i32 { return .Err(err_io("creating '$to'", -mr)) }
+                }
+                std.Map.insert(mut links, lkey, to.clone())
+            },
+        }
+    } else if meta.is_file() {
+        let .Some(cf) = cstr_of(from) else { return .Err(err_generic("invalid path")) }
+        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+        let sfd = AbSys.rab_open_ro(cf)
+        if sfd < 0i32 { return .Err(err_io("copying '$from'", -sfd)) }
+        let dfd = AbSys.rab_open_write_create_new(ct, 0o600u32)
+        if dfd < 0i32 { let _ = AbSys.rab_close(sfd); return .Err(err_io("creating '$to'", -dfd)) }
+        let cr = AbSys.rab_copy_file_fd(sfd, dfd)
+        let _ = AbSys.rab_close(sfd); let _ = AbSys.rab_close(dfd)
+        if cr < 0i32 { return .Err(err_io("copying '$from' to '$to'", -cr)) }
+    } else if meta.is_symlink() {
+        let tgt = match sys_readlink(from) { .Ok(s) => s, .Err(c) => return .Err(err_io("readlink '$from'", c)) }
+        let .Some(cs_tgt) = cstr_of(tgt) else { return .Err(err_generic("invalid link target")) }
+        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+        let sr = AbSys.rab_symlink(cs_tgt, ct)
+        if sr < 0i32 { return .Err(err_io("creating symlink '$to'", -sr)) }
+    } else {
+        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+        let mr = AbSys.rab_mknod(ct, meta.mode, meta.rdev)
+        if mr < 0i32 { return .Err(err_io("creating '$to'", -mr)) }
+    }
+    set_node_attributes(to, meta, xas)
+}
+
+struct AccountLock {
+    lock_fd: i32,
+    held: Vec<str>,
+}
+
+fn account_lock_release(l: AccountLock) needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let i = l.held.len()
+    while i > 0u64 {
+        i -= 1u64
+        let p = l.held[i].clone()
+        if cstr_of(p) is .Some(cs) {
+            let rc = AbSys.rab_remove_file(cs)
+            if rc < 0i32 {
+                eprintln_err("ab: warning: removing '$p' failed (${errno_text(-rc)}); remove it, or busybox's passwd and adduser cannot change the account files")
+            }
+        }
+    }
+    let _ = AbSys.rab_close(l.lock_fd)
+}
+
+fn account_lock_acquire(t: Target) -> Result<Option<AccountLock>, AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let lock_path = path_join(t.root, ACCOUNT_LOCK_PATH)
+    let .Some(cs) = cstr_of(lock_path) else { return .Err(err_generic("invalid lock path")) }
+    let fd = AbSys.rab_open_account_lock(cs)
+    if fd < 0i32 {
+        if -fd == EROFS { return .Ok(.None) }
+        return .Err(err_io("opening '$lock_path'", -fd))
+    }
+    let dl = AbSys.rab_mono_ms() + ACCOUNT_LOCK_WAIT_MS
+    loop {
+        let rc = AbSys.rab_fcntl_wrlck_nb(fd)
+        if rc == 0i32 { break }
+        let code = -rc
+        if code != EAGAIN && code != EACCES && code != EINTR {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_io("locking '$lock_path'", code))
+        }
+        if AbSys.rab_mono_ms() >= dl {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_refuse("another program holds the account lock '$lock_path' for more than 15 seconds (passwd, useradd or adduser); finish it and run the command again"))
+        }
+        AbSys.rab_sleep_ms(200u32)
+    }
+    let held: Vec<str> = []
+    for name in account_edit_files() {
+        let p = path_join(t.root, "etc/$name+")
+        let .Some(cp) = cstr_of(p) else { continue }
+        let edl = AbSys.rab_mono_ms() + ACCOUNT_EDIT_WAIT_MS
+        loop {
+            let efd = AbSys.rab_open_write_create_new(cp, 0o600u32)
+            if efd >= 0i32 {
+                let _ = AbSys.rab_close(efd)
+                held.push(p.clone())
+                break
+            }
+            if -efd == EEXIST {
+                if AbSys.rab_mono_ms() >= edl {
+                    account_lock_release(AccountLock { lock_fd: fd, held })
+                    return .Err(err_refuse("'$p' exists, so the account files cannot be locked for the copy of the settings: busybox's passwd, adduser, addgroup or deluser is changing them, or one of them stopped and left the file behind. Let it finish and run the command again; if none of them runs, remove '$p' and run the command again"))
+                }
+                AbSys.rab_sleep_ms(100u32)
+            } else {
+                account_lock_release(AccountLock { lock_fd: fd, held })
+                return .Err(err_io("creating '$p'", -efd))
+            }
+        }
+    }
+    .Ok(.Some(AccountLock { lock_fd: fd, held }))
+}
+
+fn copy_upper(t: Target, name: str) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let dir = settings_dir(t.clone())
+    let upper = settings_upper(t.clone())
+    let done = path_join(dir, name)
+    let saving = path_join(dir, "$SAVING_PREFIX$name")
+    if tr_exists(saving)? {
+        if cstr_of(saving) is .Some(cs) {
+            let rc = AbSys.rab_remove_dir_all(cs)
+            if rc < 0i32 { return .Err(err_io("removing '$saving'", -rc)) }
+        }
+    }
+    let links: std.Map<str, str> = std.Map.new()
+    let skip: Vec<str> = []
+    for af in settings_account_files() { skip.push(af.clone()) }
+    copy_node(upper, saving, mut links, skip)?
+    let alock = account_lock_acquire(t)?
+    let acc_res = settings_copy_accounts(upper, saving, mut links)
+    if alock is .Some(l) { account_lock_release(l) }
+    acc_res?
+    if cstr_of(saving) is .Some(cs) {
+        let fd = AbSys.rab_open_ro(cs)
+        if fd >= 0i32 {
+            let sr = AbSys.rab_syncfs_fd(fd)
+            let _ = AbSys.rab_close(fd)
+            if sr < 0i32 { return .Err(err_io("flushing the filesystem of '$saving'", -sr)) }
+        }
+    }
+    tr_rename_durable(saving, done)
+}
+
+fn settings_copy_accounts(upper: str, saving: str, mut links: std.Map<str, str>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    for af in settings_account_files() {
+        let from = path_join(upper, af)
+        if sys_lstat(from) is .Ok(_) {
+            copy_node(from, path_join(saving, af), mut links, [])?
+        }
+    }
+    let umeta = match sys_lstat(upper) { .Ok(m) => m, .Err(c) => return .Err(err_io("stat '$upper'", c)) }
+    set_node_attributes(saving, umeta, fs_xattrs(upper)?)
+}
+
+pub fn settings_save_upper(t: Target, serial: u64) -> Result<Vec<str>, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let dir = settings_dir(t.clone())
+    let upper = settings_upper(t.clone())
+    if !tr_exists(upper)? {
+        return .Ok(["There are no stored settings to save ($upper does not exist)."])
+    }
+    let name = "$SETTINGS_SAVED_PREFIX$serial"
+    let done = path_join(dir, name)
+    if tr_exists(done)? {
+        return .Ok(["The settings saved as $name from the earlier run were kept ('ab settings restore $name' brings them back); the current settings were not saved again."])
+    }
+    copy_upper(t.clone(), name)?
+    let notes: Vec<str> = ["Saved this computer's settings as $done ('ab settings restore $name' brings them back)."]
+    let pending = settings_requests_list(t.clone())?
+    let all_saved = settings_saved_list(t)?
+    for i in SAVED_KEPT..all_saved.len() {
+        let old = all_saved[i].clone()
+        if str_vec_contains(pending.clone(), "restore ${old.name}") { continue }
+        if cstr_of(old.path) is .Some(cs) {
+            let rc = AbSys.rab_remove_dir_all(cs)
+            if rc < 0i32 { return .Err(err_io("removing '${old.path}'", -rc)) }
+        }
+        notes.push("Removed the older saved settings ${old.path}.")
+    }
+    .Ok(notes)
+}
+
+fn remove_stopped_saves(dir: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let prefix = "$SAVING_PREFIX$SETTINGS_SAVE_POINT_PREFIX"
+    for f in settings_folders(dir)? {
+        if f.0.starts_with(prefix) {
+            let p = path_join(dir, f.0)
+            if cstr_of(p) is .Some(cs) {
+                let rc = AbSys.rab_remove_dir_all(cs)
+                if rc < 0i32 { return .Err(err_io("removing '$p'", -rc)) }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn prune_save_points(t: Target, made: str, mut notes: Vec<str>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let pending = settings_requests_list(t.clone())?
+    let pts = settings_save_points(t)?
+    for i in SAVE_POINTS_KEPT..pts.len() {
+        let old = pts[i].clone()
+        if old.name == made || str_vec_contains(pending.clone(), "restore ${old.name}") { continue }
+        if cstr_of(old.path) is .Some(cs) {
+            let rc = AbSys.rab_remove_dir_all(cs)
+            if rc < 0i32 { return .Err(err_io("removing '${old.path}'", -rc)) }
+        }
+        notes.push("Removed the older save point ${old.path}.")
+    }
+    .Ok(())
+}
+
+pub fn settings_save(cmdline: str) -> Result<SettingsSaved, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("settings save")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = settings_save_locked(r.target)
+    lock_release(lock)
+    res
+}
+
+fn settings_save_locked(t: Target) -> Result<SettingsSaved, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let (word, _) = settings_word()?
+    if word is .Some(w) {
+        if w == SETTINGS_TEMPORARY {
+            return .Ok(SettingsSaved {
+                schema_version: 1u32, name: .None, path: .None,
+                notes: ["Nothing was saved: this boot started with the settings the root ships, and changes made now are lost at restart, so there is nothing to protect. The save points stay as they are.".clone()],
+            })
+        }
+        if w == SETTINGS_LOCKED {
+            return .Ok(SettingsSaved {
+                schema_version: 1u32, name: .None, path: .None,
+                notes: ["Nothing was saved: the settings are locked at this boot and /etc is read-only ('ab status' says why). The save points stay as they are.".clone()],
+            })
+        }
+    }
+    let upper = settings_upper(t.clone())
+    if !tr_exists(upper)? {
+        return .Ok(SettingsSaved {
+            schema_version: 1u32, name: .None, path: .None,
+            notes: ["There are no stored settings to save ($upper does not exist)."],
+        })
+    }
+    let dir = settings_dir(t.clone())
+    let name = "$SETTINGS_SAVE_POINT_PREFIX${time_digits_now()}"
+    let done = path_join(dir, name)
+    if tr_exists(done)? {
+        return .Ok(SettingsSaved {
+            schema_version: 1u32, name: .Some(name.clone()), path: .Some(done),
+            notes: ["The settings were saved as $name a moment ago ('ab settings restore $name' brings them back)."],
+        })
+    }
+    remove_stopped_saves(dir)?
+    copy_upper(t.clone(), name)?
+    let notes: Vec<str> = ["Saved this computer's settings as $done ('ab settings restore $name' brings them back)."]
+    if prune_save_points(t, name.clone(), mut notes) is .Err(e) {
+        notes.push("Removing older save points failed: ${e.message}")
+    }
+    .Ok(SettingsSaved { schema_version: 1u32, name: .Some(name), path: .Some(done), notes })
+}
+
+fn write_requests(t: Target, lines: Vec<str>, notes: Vec<str>) -> Result<SettingsRequests, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let file = path_join(settings_dir(t), SETTINGS_REQUESTS)
+    let text = "${str_vec_join(lines, "\n")}\n"
+    tr_write_durable(file, text, .Some(0o644u32))?
+    .Ok(SettingsRequests { schema_version: 1u32, file, requests: lines.clone(), notes: notes.clone() })
+}
+
+fn normalize_etc_path(path: str) -> Result<str, AbErr> {
+    if has_control_char(path) {
+        return .Err(err_refuse("'$path' holds a control character; name the setting by its plain path below /etc"))
+    }
+    let rel = if !path.is_empty() && path.byte(0u64) == 47u8 {
+        let rest = trim_start_char(path, 47u8)
+        match strip_prefix(rest, "etc") {
+            .Some(below) if below.is_empty() || below.byte(0u64) == 47u8 => below,
+            _ => return .Err(err_refuse("'$path' is not below /etc; settings are the files below /etc. Name it as /etc/<path> or relative to /etc")),
+        }
+    } else {
+        path.clone()
+    }
+    let parts: Vec<str> = []
+    for part in split_by(rel, 47u8) {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            return .Err(err_refuse("'$path' contains '..'; name the setting by its path below /etc without it"))
+        }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() {
+        return .Err(err_refuse("'$path' names /etc itself; 'ab settings reset' takes the files below it. To start with all the settings the root ships, pick the root's 'shipped settings' entry in the boot menu"))
+    }
+    .Ok(str_vec_join(parts, "/"))
+}
+
+fn covering_path(path: str, all: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    for outer in all {
+        if strip_prefix(path, outer) is .Some(rest) {
+            if !rest.is_empty() && rest.byte(0u64) == 47u8 {
+                let take = match best {
+                    .Some(b) => outer.len() < b.len(),
+                    .None => true,
+                }
+                if take { best = .Some(outer.clone()) }
+            }
+        }
+    }
+    best
+}
+
+pub fn settings_reset(paths: Vec<str>, cmdline: str) -> Result<SettingsRequests, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("settings reset")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = settings_reset_locked(r.target, paths)
+    lock_release(lock)
+    res
+}
+
+fn settings_reset_locked(t: Target, paths: Vec<str>) -> Result<SettingsRequests, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let wanted: Vec<str> = []
+    for p in paths { wanted.push(normalize_etc_path(p)?) }
+    let before = settings_requests_list(t.clone())?
+    let pending: Vec<str> = []
+    for l in before {
+        if strip_prefix(l, "reset ") is .Some(p) { pending.push(p) }
+    }
+    let all: Vec<str> = []
+    for p in pending { if !str_vec_contains(all.clone(), p) { all.push(p.clone()) } }
+    for p in wanted { if !str_vec_contains(all.clone(), p) { all.push(p.clone()) } }
+    let kept: Vec<str> = []
+    for p in all {
+        if covering_path(p, all.clone()) is .None { kept.push(p.clone()) }
+    }
+    // Sort shallower paths first
+    let i = 1u64
+    while i < kept.len() {
+        let cur = kept[i].clone()
+        let cur_d = str_count_char(cur, 47u8)
+        let j = i
+        while j > 0u64 && str_count_char(kept[j - 1u64], 47u8) > cur_d {
+            kept[j] = kept[j - 1u64].clone()
+            j -= 1u64
+        }
+        kept[j] = cur
+        i += 1u64
+    }
+    let lines: Vec<str> = []
+    for l in before {
+        if !l.starts_with("reset ") { lines.push(l.clone()) }
+    }
+    for p in kept { lines.push("reset $p") }
+    let upper_dir = settings_upper(t.clone())
+    let notes: Vec<str> = []
+    for p in pending {
+        if !str_vec_contains(wanted.clone(), p) {
+            if covering_path(p, all.clone()) is .Some(outer) {
+                notes.push("The pending request for /etc/$p is dropped: /etc/$outer is reset too, and that request covers it.")
+            }
+        }
+    }
+    for p in wanted {
+        if covering_path(p, all.clone()) is .Some(outer) {
+            notes.push("/etc/$p is inside /etc/$outer, which is reset too; that request covers it.")
+            continue
+        }
+        if sys_lstat(path_join(upper_dir, p)) is .Ok(_) {
+            notes.push("At the next boot /etc/$p goes back to what the root ships; your version is moved to ${path_join(settings_dir(t.clone()), SETTINGS_SET_ASIDE_DIR)}/<boot id>/$p.")
+        } else {
+            notes.push("The stored settings hold nothing at /etc/$p now, so /etc/$p is already the root's; the request does nothing unless you change it before the next boot.")
+        }
+    }
+    notes.push("Restart when ready.".clone())
+    write_requests(t, lines, notes)
+}
+
+pub fn settings_restore(name: str, yes: bool, cmdline: str) -> Result<SettingsRequests, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("settings restore")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = settings_restore_locked(r.target, name, yes)
+    lock_release(lock)
+    res
+}
+
+fn settings_restore_locked(t: Target, name: str, yes: bool) -> Result<SettingsRequests, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let updates = settings_saved_list(t.clone())?
+    let points = settings_save_points(t.clone())?
+    let aside = path_join(settings_dir(t.clone()), SETTINGS_SET_ASIDE_DIR)
+    let brought: Option<str> = .None
+    for u in updates {
+        if u.name == name {
+            let sa = match sys_stat(u.path) {
+                .Ok(m) => rfc3339_from_secs(m.mtime),
+                .Err(_) => "an unknown time".clone(),
+            }
+            brought = .Some("as they were before the update to release serial ${u.serial} (saved $sa)")
+            break
+        }
+    }
+    if brought is .None {
+        for p in points {
+            if p.name == name {
+                brought = .Some("as they were when they were saved, at ${p.saved_at}")
+                break
+            }
+        }
+    }
+    let .Some(br) = brought else {
+        let names: Vec<str> = []
+        for u in updates { names.push(u.name.clone()) }
+        for p in points { names.push(p.name.clone()) }
+        let list = if names.is_empty() { "none".clone() } else { str_vec_join(names, ", ") }
+        return .Err(err_refuse("there are no saved settings called '$name' in ${settings_dir(t)}; saved: $list"))
+    }
+    let question = "Restoring $name brings back the settings in /etc $br. At the next boot every change to /etc made since then is given up: a password changed since is the old one again, and networks, users and other settings added since are gone. The saved settings stay in place, so they can be restored again; the current settings are moved to $aside/<boot id>/$SETTINGS_UPPER (set-aside keeps the 5 newest folders)."
+    if !yes {
+        if AbSys.rab_isatty(0i32) != 1i32 {
+            return .Err(err_refuse("$question ab asks before it writes this request, and there is no terminal to ask on; '--yes' writes it without asking"))
+        }
+        eprint_err("$question\nWrite the request? [y/N] ")
+        let out_len: [u64; 1] = [0u64]
+        let slot = AbSys.rab_read_stdin_line_dyn(mut out_len)
+        let answer = if slot >= 0i32 { ascii_lower(read_dyn_buf_lossy(slot, out_len[0]).trim()) } else { "".clone() }
+        if answer != "y" && answer != "yes" {
+            return .Err(err_refuse("nothing was written; the settings stay as they are ('--yes' writes the request without asking)".clone()))
+        }
+    }
+    let lines: Vec<str> = []
+    for l in settings_requests_list(t.clone())? {
+        if !l.starts_with("restore ") { lines.push(l.clone()) }
+    }
+    lines.push("restore $name")
+    let notes: Vec<str> = [
+        "At the next boot the settings saved as $name are copied over the current ones and stay saved for another restore; the current ones are moved to $aside/<boot id>/$SETTINGS_UPPER (set-aside keeps the 5 newest folders).",
+        "Restart when ready.".clone(),
+    ]
+    write_requests(t, lines, notes)
+}

@@ -1,0 +1,389 @@
+/// Comment-preserving JSON/JSONC span editor (ported from tools/recmcp/src/connect/json.rs).
+namespace mcp
+
+pub struct CjValue {
+    start: u64,
+    end: u64,
+    kind: CjKind,
+}
+
+pub struct CjMember {
+    key: str,
+    key_start: u64,
+    value: CjValue,
+}
+
+pub enum CjKind {
+    Obj(Vec<CjMember>),
+    Arr(Vec<CjValue>),
+    Scalar(str),
+}
+
+pub struct CjDoc {
+    text: str,
+    root: CjValue,
+}
+
+struct CjParser {
+    bs: Vec<u8>,
+    at: u64,
+}
+
+fn cj_err(p: CjParser, what: str) -> str {
+    let line = 1u64
+    let limit = if p.at < p.bs.len() { p.at } else { p.bs.len() }
+    for i in 0..limit {
+        if p.bs[i] == 10u8 { line += 1u64 }
+    }
+    "$what (line $line)"
+}
+
+fn cj_skip(mut p: CjParser) {
+    let n = p.bs.len()
+    while true {
+        while p.at < n && (p.bs[p.at] == 32u8 || p.bs[p.at] == 9u8 || p.bs[p.at] == 10u8 || p.bs[p.at] == 13u8) {
+            p.at += 1u64
+        }
+        if p.at + 3u64 <= n && p.bs[p.at] == 0xEFu8 && p.bs[p.at + 1u64] == 0xBBu8 && p.bs[p.at + 2u64] == 0xBFu8 {
+            p.at += 3u64
+            continue
+        }
+        if p.at + 2u64 <= n && p.bs[p.at] == 47u8 && p.bs[p.at + 1u64] == 47u8 {
+            while p.at < n && p.bs[p.at] != 10u8 { p.at += 1u64 }
+            continue
+        }
+        if p.at + 2u64 <= n && p.bs[p.at] == 47u8 && p.bs[p.at + 1u64] == 42u8 {
+            p.at += 2u64
+            let closed = false
+            while p.at + 1u64 < n {
+                if p.bs[p.at] == 42u8 && p.bs[p.at + 1u64] == 47u8 {
+                    p.at += 2u64; closed = true; break
+                }
+                p.at += 1u64
+            }
+            if !closed { p.at = n }
+            continue
+        }
+        return
+    }
+}
+
+fn cj_parse_str(mut p: CjParser) -> Result<str, str> {
+    let n = p.bs.len()
+    p.at += 1u64
+    let start = p.at
+    while p.at < n {
+        let b = p.bs[p.at]
+        if b == 34u8 {
+            let s = std.text.from_utf8_slice(p.bs.view_of()[start..p.at]) catch { _ => return .Err(cj_err(p, "not text")) }
+            p.at += 1u64
+            return .Ok(s)
+        } else if b == 92u8 {
+            p.at += 2u64
+        } else if b == 10u8 {
+            break
+        } else {
+            p.at += 1u64
+        }
+    }
+    .Err(cj_err(p, "a string does not end"))
+}
+
+fn cj_parse_value(mut p: CjParser, depth: u64) -> Result<CjValue, str> {
+    if depth > 64u64 { return .Err(cj_err(p, "nested too deep")) }
+    let start = p.at
+    let n = p.bs.len()
+    if p.at >= n { return .Err(cj_err(p, "the document ends too soon")) }
+    let b = p.bs[p.at]
+    if b == 123u8 {
+        p.at += 1u64
+        let members: Vec<CjMember> = []
+        while true {
+            cj_skip(mut p)
+            if p.at >= n { return .Err(cj_err(p, "a member name or `}` is missing")) }
+            let ch = p.bs[p.at]
+            if ch == 125u8 { p.at += 1u64; break }
+            if ch == 34u8 {
+                let ks = p.at
+                let key = cj_parse_str(mut p)?
+                cj_skip(mut p)
+                if p.at >= n || p.bs[p.at] != 58u8 { return .Err(cj_err(p, "a `:` is missing")) }
+                p.at += 1u64
+                cj_skip(mut p)
+                let val = cj_parse_value(mut p, depth + 1u64)?
+                members.push(CjMember { key, key_start: ks, value: move val })
+                cj_skip(mut p)
+                if p.at < n && p.bs[p.at] == 44u8 { p.at += 1u64 }
+                else if p.at < n && p.bs[p.at] == 125u8 {}
+                else { return .Err(cj_err(p, "a `,` or `}` is missing")) }
+            } else {
+                return .Err(cj_err(p, "a member name or `}` is missing"))
+            }
+        }
+        .Ok(CjValue { start, end: p.at, kind: .Obj(move members) })
+    } else if b == 91u8 {
+        p.at += 1u64
+        let items: Vec<CjValue> = []
+        while true {
+            cj_skip(mut p)
+            if p.at >= n { return .Err(cj_err(p, "the document ends too soon")) }
+            if p.bs[p.at] == 93u8 { p.at += 1u64; break }
+            let val = cj_parse_value(mut p, depth + 1u64)?
+            items.push(move val)
+            cj_skip(mut p)
+            if p.at < n && p.bs[p.at] == 44u8 { p.at += 1u64 }
+            else if p.at < n && p.bs[p.at] == 93u8 {}
+            else { return .Err(cj_err(p, "a `,` or `]` is missing")) }
+        }
+        .Ok(CjValue { start, end: p.at, kind: .Arr(move items) })
+    } else if b == 34u8 {
+        let s = cj_parse_str(mut p)?
+        .Ok(CjValue { start, end: p.at, kind: .Scalar(s) })
+    } else {
+        while p.at < n {
+            let c = p.bs[p.at]
+            if c == 44u8 || c == 125u8 || c == 93u8 || c == 47u8
+                || c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+            { break }
+            p.at += 1u64
+        }
+        let word = std.text.from_utf8_slice(p.bs.view_of()[start..p.at]) catch { _ => return .Err(cj_err(p, "not text")) }
+        let known = word == "true" || word == "false" || word == "null"
+        if !known {
+            let _ = std.num.parse_f64(word) catch { _ => return .Err(cj_err(p, "a value is not one")) }
+        }
+        .Ok(CjValue { start, end: p.at, kind: .Scalar(word) })
+    }
+}
+
+pub fn cj_parse(text: str) -> Result<CjDoc, str> {
+    let p = CjParser { bs: std.bytes.of_str(text), at: 0u64 }
+    cj_skip(mut p)
+    let root = cj_parse_value(mut p, 0u64)?
+    cj_skip(mut p)
+    if p.at != text.len() { return .Err(cj_err(p, "more text after the end of the document")) }
+    if !(root.kind is .Obj(_)) { return .Err("the document is not an object") }
+    .Ok(CjDoc { text: text.clone(), root })
+}
+
+pub fn cj_get(doc: CjDoc, path: Vec<str>) -> Option<CjValue> {
+    let cur = doc.root.clone()
+    for name in path {
+        match cur.kind {
+            .Obj(members) => {
+                let found: Option<CjValue> = .None
+                for m in members {
+                    if m.key == name { found = .Some(m.value.clone()); break }
+                }
+                let .Some(nv) = found else { return .None }
+                cur = nv
+            },
+            _ => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+pub fn cj_scalar(doc: CjDoc, path: Vec<str>) -> Option<str> {
+    let .Some(v) = cj_get(doc, path) else { return .None }
+    match v.kind { .Scalar(s) => .Some(s), _ => .None }
+}
+
+fn cj_line_indent(text: str, at: u64) -> str {
+    let line = 0u64
+    let i = if at < text.len() { at } else { text.len() }
+    while i > 0u64 {
+        i -= 1u64
+        if text.byte(i) == 10u8 { line = i + 1u64; break }
+    }
+    let e = line
+    while e < text.len() && (text.byte(e) == 32u8 || text.byte(e) == 9u8) { e += 1u64 }
+    text[line..e].clone()
+}
+
+fn cj_indent_unit(text: str) -> str {
+    for line in split_by(text, 10u8) {
+        let e = 0u64
+        while e < line.len() && (line.byte(e) == 32u8 || line.byte(e) == 9u8) { e += 1u64 }
+        if e > 0u64 && e < line.len() && line[e..line.len()].trim() != "" {
+            return if line.byte(0) == 9u8 { "\t" } else { line[0..e].clone() }
+        }
+    }
+    "  "
+}
+
+fn cj_render(val: JVal, base: str, unit: str) -> str {
+    let pretty = jval_to_pretty(val)
+    let out = std.bytes.Bytes.with_capacity(pretty.len() + 32u64)
+    let lines = split_by(pretty, 10u8)
+    for idx in 0..lines.len() {
+        let l = lines[idx]
+        if idx > 0u64 {
+            out.push_byte(10u8)
+            out.push_str(base)
+            let sp = 0u64
+            while sp < l.len() && l.byte(sp) == 32u8 { sp += 1u64 }
+            for _ in 0..(sp / 2u64) { out.push_str(unit) }
+        }
+        out.push_str(l.trim())
+    }
+    out.to_str() catch { _ => pretty }
+}
+
+pub fn cj_with_member(doc: CjDoc, path: Vec<str>, val: JVal) -> Result<str, str> {
+    if path.is_empty() { return .Err("empty path") }
+    let obj = doc.root.clone()
+    let depth = 0u64
+    while depth + 1u64 < path.len() {
+        match obj.kind {
+            .Obj(members) => {
+                let hit: Option<CjValue> = .None
+                for m in members {
+                    if m.key == path[depth] { hit = .Some(m.value.clone()); break }
+                }
+                match hit {
+                    .Some(nv) => {
+                        if !(nv.kind is .Obj(_)) {
+                            return .Err("`${path[depth]}` is not an object")
+                        }
+                        obj = nv
+                        depth += 1u64
+                    },
+                    .None => break,
+                }
+            },
+            _ => break,
+        }
+    }
+    let .Obj(members) = obj.kind else { return .Err("not an object") }
+    for m in members {
+        if m.key == path[depth] { return .Err("`${path[depth]}` is already there") }
+    }
+    let nested = jval_clone(val)
+    let k = path.len()
+    while k > depth + 1u64 {
+        k -= 1u64
+        nested = .Obj([(path[k].clone(), move nested)])
+    }
+    let key_q = json_quote_str(path[depth])
+    let text = doc.text
+    let open = obj.start
+    let close = obj.end - 1u64
+    let unit = cj_indent_unit(text)
+    let outer = cj_line_indent(text, open)
+    let inner = if !members.is_empty() { cj_line_indent(text, members[0].key_start) } else { "$outer$unit" }
+    let member_str = "$key_q: ${cj_render(nested, inner, unit)}"
+    let out = std.bytes.Bytes.with_capacity(text.len() + member_str.len() + 16u64)
+
+    if !members.is_empty() {
+        let last = members[members.len() - 1u64]
+        let end = last.value.end
+        let after = end
+        let cur = end
+        while cur < close && (text.byte(cur) == 32u8 || text.byte(cur) == 9u8) { cur += 1u64 }
+        let has_comma = cur < close && text.byte(cur) == 44u8
+        if has_comma { after = cur + 1u64; cur = after }
+        let probe = cur
+        while probe < close && (text.byte(probe) == 32u8 || text.byte(probe) == 9u8) { probe += 1u64 }
+        if probe + 2u64 <= close && text.byte(probe) == 47u8 && text.byte(probe + 1u64) == 47u8 {
+            after = close
+            for q in probe..close { if text.byte(q) == 10u8 { after = q; break } }
+        }
+        out.push_str(text[0..end].clone())
+        if !has_comma { out.push_byte(44u8) }
+        out.push_str(text[end..after].clone())
+        out.push_byte(10u8)
+        out.push_str(inner)
+        out.push_str(member_str)
+        if has_comma { out.push_byte(44u8) }
+        out.push_str(text[after..text.len()].clone())
+    } else {
+        let between = text[(open + 1u64)..close].clone()
+        if between.trim().is_empty() {
+            out.push_str(text[0..(open + 1u64)].clone())
+            out.push_byte(10u8)
+            out.push_str(inner)
+            out.push_str(member_str)
+            out.push_byte(10u8)
+            out.push_str(outer)
+            out.push_str(text[close..text.len()].clone())
+        } else {
+            out.push_str(text[0..(open + 1u64)].clone())
+            out.push_byte(10u8)
+            out.push_str(inner)
+            out.push_str(member_str)
+            out.push_str(text[(open + 1u64)..text.len()].clone())
+        }
+    }
+    let result = out.to_str() catch { _ => return .Err("utf8 error") }
+    match cj_parse(result) {
+        .Ok(_) => .Ok(result),
+        .Err(e) => .Err("the change would break the file: $e"),
+    }
+}
+
+pub fn cj_without_member(doc: CjDoc, path: Vec<str>) -> Result<Option<str>, str> {
+    if path.is_empty() { return .Ok(.None) }
+    let last_k = path[path.len() - 1u64].clone()
+    let parents: Vec<str> = []
+    for i in 0..(path.len() - 1u64) { parents.push(path[i].clone()) }
+    let .Some(parent) = cj_get(doc, parents) else { return .Ok(.None) }
+    let .Obj(members) = parent.kind else { return .Ok(.None) }
+    let at_i: i64 = -1i64
+    for i in 0..members.len() {
+        if members[i].key == last_k { at_i = i.to_i64(); break }
+    }
+    if at_i < 0i64 { return .Ok(.None) }
+    let at = at_i.to_u64()
+    let m = members[at]
+    let text = doc.text
+    let close = parent.end - 1u64
+    let start = m.key_start
+    let line_start = 0u64
+    let li = start
+    while li > 0u64 {
+        li -= 1u64
+        if text.byte(li) == 10u8 { line_start = li + 1u64; break }
+    }
+    let own_line = text[line_start..start].trim().is_empty()
+    if own_line { start = line_start }
+    let end = m.value.end
+    let cur = end
+    while cur < close && (text.byte(cur) == 32u8 || text.byte(cur) == 9u8) { cur += 1u64 }
+    let has_comma = cur < close && text.byte(cur) == 44u8
+    if has_comma { end = cur + 1u64 }
+    if own_line {
+        let probe = end
+        while probe < close && (text.byte(probe) == 32u8 || text.byte(probe) == 9u8) { probe += 1u64 }
+        if probe + 2u64 <= close && text.byte(probe) == 47u8 && text.byte(probe + 1u64) == 47u8 {
+            end = close
+            for q in probe..close { if text.byte(q) == 10u8 { end = q + 1u64; break } }
+        } else if probe < close && text.byte(probe) == 10u8 {
+            end = probe + 1u64
+        } else if probe + 1u64 < close && text.byte(probe) == 13u8 && text.byte(probe + 1u64) == 10u8 {
+            end = probe + 2u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    if !has_comma && at > 0u64 {
+        let prev = members[at - 1u64]
+        let ac = prev.value.end
+        while ac < start && text.byte(ac) != 44u8 { ac += 1u64 }
+        if ac < start && text.byte(ac) == 44u8 {
+            out.push_str(text[0..ac].clone())
+            out.push_str(text[(ac + 1u64)..start].clone())
+            out.push_str(text[end..text.len()].clone())
+        } else {
+            out.push_str(text[0..start].clone())
+            out.push_str(text[end..text.len()].clone())
+        }
+    } else {
+        out.push_str(text[0..start].clone())
+        out.push_str(text[end..text.len()].clone())
+    }
+    let res = out.to_str() catch { _ => return .Err("utf8 error") }
+    match cj_parse(res) {
+        .Ok(_) => .Ok(.Some(res)),
+        .Err(e) => .Err("the change would break the file: $e"),
+    }
+}

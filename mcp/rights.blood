@@ -1,0 +1,212 @@
+/// Helpers for root-executed commands (ported from tools/recmcp/src/rights.rs).
+namespace mcp
+
+pub enum RightUser {
+    Number(u32),
+    Name(str),
+}
+
+pub fn typed(exe_path: str) -> str needs { McpSys } {
+    let found = realpath_str(ops_tool("mcp"))
+    let this = realpath_str(exe_path)
+    match (found, this) {
+        (.Some(f), .Some(t)) if f == t => "mcp",
+        _ => exe_path.clone(),
+    }
+}
+
+pub fn this_as_admin(exe_path: str, rest: str) -> str needs { McpSys } {
+    as_admin("${typed(exe_path)} $rest")
+}
+
+pub fn as_root() -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let _ = McpSys.rm_umask(0o022u32)
+    let rc = provide { std.mem.Arena } {
+        match cstr_of("/") {
+            .Some(cr) => McpSys.rm_chdir(cr),
+            .None => -1i32,
+        }
+    }
+    if rc < 0i32 {
+        return .Err("could not go to /: ${errno_text(McpSys.rm_errno())}")
+    }
+    close_from(3u32)
+}
+
+pub fn who_used() -> Option<RightUser> needs { McpSys } {
+    let sudo_v = env_var("SUDO_UID")
+    let doas_v = env_var("DOAS_USER")
+    match detect_admin() {
+        .Sudo => match sudo_v {
+            .Some(s) => {
+                let u = std.num.parse_u64(s) catch { _ => return .None }
+                .Some(.Number(u.to_u32()))
+            },
+            .None => .None,
+        },
+        .Doas => match (sudo_v, doas_v) {
+            (.Some(s), .None) => {
+                let u = std.num.parse_u64(s) catch { _ => return .None }
+                .Some(.Number(u.to_u32()))
+            },
+            (.None, .Some(nm)) => .Some(.Name(nm)),
+            _ => .None,
+        },
+    }
+}
+
+pub fn account_of(named: Option<str>) -> Result<(u32, str), str> needs { McpSys } {
+    let with = admin_name(detect_admin())
+    let user: RightUser = match named {
+        .Some(nm) => .Name(nm.clone()),
+        .None => match who_used() {
+            .Some(u) => u,
+            .None => return .Err("Whose agent is it? Run this with $with from that account, or name it with `--account NAME`."),
+        },
+    }
+    let pair: (u32, str) = match user {
+        .Name(nm) => {
+            let .Some(acc) = account_named(nm)? else {
+                return .Err("There is no account `$nm` here.")
+            }
+            (acc.uid, nm)
+        },
+        .Number(uid) => {
+            let .Some(info) = user_info(uid) else {
+                return .Err("$uid is no account here.")
+            }
+            (uid, info.name)
+        },
+    }
+    let uid = pair.0
+    let name = pair.1
+    let check_info = user_info(uid)
+    let matches_name = match check_info { .Some(i) => i.name == name, .None => false }
+    if !matches_name {
+        return .Err("The account `$name` shares its number $uid with another one, so nobody could tell whose agent it is.")
+    }
+    if uid < 1000u32 || (uid >= 61184u32 && uid <= 65535u32) || uid == U32_MAX {
+        return .Err("`$name` is an account of the system's own, not a person's. Name a person's account: `--account NAME`.")
+    }
+    if name.is_empty() || name.len() > 64u64 {
+        return .Err("The name `$name` would mean something else in a $with rule, so it can have no grant. An account with a name of small letters, digits, `_`, `.` and `-` can.")
+    }
+    let f = name.byte(0)
+    if !((f >= 97u8 && f <= 122u8) || f == 95u8) {
+        return .Err("The name `$name` would mean something else in a $with rule, so it can have no grant. An account with a name of small letters, digits, `_`, `.` and `-` can.")
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8) {
+            return .Err("The name `$name` would mean something else in a $with rule, so it can have no grant. An account with a name of small letters, digits, `_`, `.` and `-` can.")
+        }
+    }
+    .Ok((uid, name))
+}
+
+fn check_root_owner(at: str, st: FileStat) -> Result<(), str> needs { McpSys } {
+    if st.uid != 0u32 {
+        return .Err("$at belongs to another account than root")
+    }
+    if !stat_is_symlink(st) && (st.mode & 0o022u64) != 0u64 {
+        return .Err("others than root can write to $at")
+    }
+    .Ok(())
+}
+
+pub fn root_alone(path: str) -> Result<str, str> needs { McpSys } {
+    if !path.starts_with("/") {
+        return .Err("$path is not a whole path")
+    }
+    let here = "/"
+    let ahead: Vec<str> = []
+    for seg in split_by(path, 47u8) {
+        if !seg.is_empty() && seg != "." { ahead.push(seg.clone()) }
+    }
+    // reverse ahead so pop takes from front
+    let stack: Vec<str> = []
+    let idx = ahead.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        stack.push(ahead[idx].clone())
+    }
+    let links = 0u64
+    let root_st = match lstat_path("/") {
+        .Ok(s) => s,
+        .Err(e) => return .Err("/ cannot be read (${errno_text(e)})"),
+    }
+    check_root_owner("/", root_st)?
+    while !stack.is_empty() {
+        let next = stack.pop() catch { _ => break }
+        if next == ".." {
+            here = path_parent(here)
+            continue
+        }
+        let at = path_join(here, next)
+        let st = match lstat_path(at) {
+            .Ok(s) => s,
+            .Err(e) if e == ENOENT => {
+                let rem = at
+                while !stack.is_empty() {
+                    let p = stack.pop() catch { _ => break }
+                    rem = path_join(rem, p)
+                }
+                return .Ok(rem)
+            },
+            .Err(e) => return .Err("$at cannot be read (${errno_text(e)})"),
+        }
+        check_root_owner(at, st)?
+        if !stat_is_symlink(st) {
+            here = at
+            continue
+        }
+        links += 1u64
+        if links > 40u64 {
+            return .Err("$path leads through too many links")
+        }
+        let target = match read_link_path(at) {
+            .Ok(t) => t,
+            .Err(e) => return .Err("$at cannot be read (${errno_text(e)})"),
+        }
+        if target.starts_with("/") {
+            here = "/"
+        }
+        let tparts = split_by(target, 47u8)
+        let ti = tparts.len()
+        while ti > 0u64 {
+            ti -= 1u64
+            let tp = tparts[ti].clone()
+            if !tp.is_empty() && tp != "." {
+                stack.push(tp)
+            }
+        }
+    }
+    .Ok(here)
+}
+
+pub fn write_whole_mode(path: str, bytes: [u8], mode: u32) -> Result<(), str> needs { McpSys } {
+    write_atomic_mode(path, bytes, mode)
+}
+
+pub fn note(uid: u32, what: str) needs { McpSys } {
+    let name = match user_info(uid) { .Some(i) => i.name, .None => "nobody" }
+    let pid = McpSys.rm_getpid()
+    let raw = "mcp[$pid]: $name ($uid): $what"
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw.chars() {
+        if is_control_char(c) || c == 0x2028u32 || c == 0x2029u32 {
+            out.push_byte(32u8)
+        } else {
+            push_utf8_char(mut out, c)
+        }
+    }
+    let line = out.to_str() catch { _ => raw }
+    if grant_record(line) is .Err(e) {
+        eprintln_err("mcp: $GRANT_RECORD was not written: $e")
+    }
+    provide { std.mem.Arena } {
+        if cstr_of(line) is .Some(cs) {
+            let _ = McpSys.rm_syslog_send(cs)
+        }
+    }
+}

@@ -1,0 +1,488 @@
+/// What a system root holds, file by file: metadata and SHA-256 content digests.
+/// Ported from tools/recab/src/inventory.rs.
+namespace ab
+
+pub fn is_excluded_top(name: str) -> bool {
+    name == "boot" || name == "var" || name == "home" || name == "root"
+        || name == "proc" || name == "sys" || name == "dev" || name == "run"
+        || name == "tmp" || name == "lost+found"
+}
+
+pub fn excluded_top_names() -> [str; 10] {
+    ["boot", "var", "home", "root", "proc", "sys", "dev", "run", "tmp", "lost+found"]
+}
+
+@derive(Copy)
+pub struct KnownFileHash {
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    content_hash_idx: u64, // unused; content stored separately
+}
+
+pub struct KnownEntry {
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    content: str,
+}
+
+pub fn known_matches(k: KnownEntry, n: Node) -> bool {
+    k.ino == n.ino && k.size == n.size
+        && k.mtime == n.modified && k.mtime_ns == n.modified_ns
+        && k.ctime == n.ctime && k.ctime_nsec == n.ctime_nsec
+}
+
+@derive(Copy, Eq)
+pub struct Extent {
+    offset: u64,
+    length: u64,
+}
+
+pub struct Node {
+    path: Vec<u8>,
+    path_str: str,
+    kind: str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    modified: i64,
+    modified_ns: i64,
+    xattrs: Vec<XAttr>,
+    content: Option<str>,
+    normalized: Option<str>,
+    link: Option<Vec<u8>>,
+    hardlink: Option<Vec<u8>>,
+    extents: Option<Vec<Extent>>,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+pub struct Inventory {
+    version: u32,
+    entries: Vec<Node>,
+}
+
+const HEX_PREFIX: str = "\0x"
+
+pub fn inv_encode_bytes(bs: [u8]) -> str {
+    let valid = std.text.from_utf8_slice(bs) catch { _ => "" }
+    let ok_utf8 = bs.is_empty() || !valid.is_empty()
+    if ok_utf8 && !valid.starts_with(HEX_PREFIX) {
+        return valid.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + bs.len() * 2u64)
+    out.push_byte(0u8)
+    out.push_byte(120u8)
+    for b in bs {
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_nibble(b & 0x0Fu8))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn inv_decode_bytes(text: str) -> Option<Vec<u8>> {
+    if strip_prefix(text, HEX_PREFIX) is .Some(hex) {
+        return hex_decode(hex)
+    }
+    .Some(std.bytes.of_str(text))
+}
+
+pub fn node_to_json(n: Node) -> JVal {
+    let xas: Vec<JVal> = []
+    for xa in n.xattrs {
+        xas.push(.Arr([
+            .Str(inv_encode_bytes(xa.name.view_of())),
+            .Str(inv_encode_bytes(xa.value.view_of())),
+        ]))
+    }
+    let fs: Vec<(str, JVal)> = [
+        ("path", .Str(inv_encode_bytes(n.path.view_of()))),
+        ("kind", .Str(n.kind.clone())),
+        ("mode", .Num("${n.mode}")),
+        ("uid", .Num("${n.uid}")),
+        ("gid", .Num("${n.gid}")),
+        ("size", .Num("${n.size}")),
+        ("modified", .Num("${n.modified}")),
+        ("modified_ns", .Num("${n.modified_ns}")),
+    ]
+    if !xas.is_empty() { fs.push(("xattrs", .Arr(move xas))) }
+    if n.content is .Some(c) { fs.push(("content", .Str(c.clone()))) }
+    if n.normalized is .Some(nm) { fs.push(("normalized", .Str(nm.clone()))) }
+    if n.link is .Some(l) { fs.push(("link", .Str(inv_encode_bytes(l.view_of())))) }
+    if n.hardlink is .Some(h) { fs.push(("hardlink", .Str(inv_encode_bytes(h.view_of())))) }
+    fs.push(("ino", .Num("${n.ino}")))
+    fs.push(("ctime", .Num("${n.ctime}")))
+    fs.push(("ctime_nsec", .Num("${n.ctime_nsec}")))
+    .Obj(move fs)
+}
+
+pub fn node_from_json(v: JVal) -> Option<Node> {
+    let path = inv_decode_bytes(jval_as_str(jval_get(v.clone(), "path")?)?)?
+    let path_str = utf8_lossy(path.view_of())
+    let kind = jval_as_str(jval_get(v.clone(), "kind")?)?
+    let mode = jval_as_u64(jval_get(v.clone(), "mode")?)?.to_u32()
+    let uid = jval_as_u64(jval_get(v.clone(), "uid")?)?.to_u32()
+    let gid = jval_as_u64(jval_get(v.clone(), "gid")?)?.to_u32()
+    let size = jval_as_u64(jval_get(v.clone(), "size")?)?
+    let modified = jval_as_i64(jval_get(v.clone(), "modified")?)?
+    let modified_ns = jval_as_i64(jval_get(v.clone(), "modified_ns")?)?
+    let xattrs: Vec<XAttr> = []
+    if jval_get(v.clone(), "xattrs") is .Some(.Arr(xs)) {
+        for x in xs {
+            if x is .Arr(pair) {
+                if pair.len() == 2u64 {
+                    let kn = inv_decode_bytes(jval_as_str(pair[0].clone())?)?
+                    let kv = inv_decode_bytes(jval_as_str(pair[1].clone())?)?
+                    xattrs.push(XAttr { name: kn, value: kv })
+                }
+            }
+        }
+    }
+    let content: Option<str> = match jval_get(v.clone(), "content") { .Some(c) => jval_as_str(c), .None => Option.None }
+    let normalized: Option<str> = match jval_get(v.clone(), "normalized") { .Some(c) => jval_as_str(c), .None => Option.None }
+    let link: Option<Vec<u8>> = match jval_get(v.clone(), "link") {
+        .Some(c) => match jval_as_str(c) { .Some(s) => inv_decode_bytes(s), .None => Option.None },
+        .None => Option.None,
+    }
+    let hardlink: Option<Vec<u8>> = match jval_get(v.clone(), "hardlink") {
+        .Some(c) => match jval_as_str(c) { .Some(s) => inv_decode_bytes(s), .None => Option.None },
+        .None => Option.None,
+    }
+    let ino = jval_as_u64(jval_get(v.clone(), "ino")?)?
+    let ctime = jval_as_i64(jval_get(v.clone(), "ctime")?)?
+    let ctime_nsec = jval_as_i64(jval_get(v, "ctime_nsec")?)?
+    .Some(Node {
+        path, path_str, kind, mode, uid, gid, size, modified, modified_ns,
+        xattrs, content, normalized, link, hardlink, extents: .None,
+        ino, ctime, ctime_nsec,
+    })
+}
+
+pub fn inv_to_json(inv: Inventory) -> JVal {
+    let es: Vec<JVal> = []
+    for n in inv.entries { es.push(node_to_json(n.clone())) }
+    .Obj([
+        ("version", .Num("${inv.version}")),
+        ("entries", .Arr(move es)),
+    ])
+}
+
+pub fn inv_from_json(v: JVal) -> Option<Inventory> {
+    let version = jval_as_u64(jval_get(v.clone(), "version")?)?.to_u32()
+    let .Some(.Arr(es)) = jval_get(v, "entries") else { return .None }
+    let entries: Vec<Node> = []
+    for e in es {
+        let .Some(n) = node_from_json(e.clone()) else { return .None }
+        entries.push(n)
+    }
+    .Some(Inventory { version, entries })
+}
+
+pub fn inv_known(inv: Inventory) -> std.Map<str, KnownEntry> {
+    let m: std.Map<str, KnownEntry> = std.Map.new()
+    for n in inv.entries {
+        if n.kind == "file" {
+            if n.content is .Some(c) {
+                std.Map.insert(mut m, n.path_str.clone(), KnownEntry {
+                    ino: n.ino,
+                    size: n.size,
+                    mtime: n.modified,
+                    mtime_ns: n.modified_ns,
+                    ctime: n.ctime,
+                    ctime_nsec: n.ctime_nsec,
+                    content: c.clone(),
+                })
+            }
+        }
+    }
+    m
+}
+
+pub fn inv_extents_fd(fd: i32, size: u64) -> Result<Option<Vec<Extent>>, AbErr> needs { AbSys } {
+    let ranges: Vec<Extent> = []
+    let offset = 0u64
+    while offset < size {
+        let start = AbSys.rab_seek_data(fd, offset)
+        if start < 0i64 {
+            let code = (-start).to_i32()
+            if code == ENXIO { break }
+            if code == EINVAL || code == ENOTSUP { return .Ok(.None) }
+            return .Err(err_io("SEEK_DATA", code))
+        }
+        let end = AbSys.rab_seek_hole(fd, start.to_u64())
+        if end < 0i64 {
+            return .Err(err_io("SEEK_HOLE", (-end).to_i32()))
+        }
+        if end <= start {
+            return .Err(err_refuse("invalid sparse extent from system filesystem".clone()))
+        }
+        let next = min_u64(end.to_u64(), size)
+        ranges.push(Extent { offset: start.to_u64(), length: next - start.to_u64() })
+        offset = next
+    }
+    .Ok(.Some(ranges))
+}
+
+pub fn inv_hash_fd(fd: i32) -> Result<str, AbErr> needs { AbSys } {
+    let h = std.crypto.Sha256.new()
+    let buf = [0u8; 65536]
+    loop {
+        let n = AbSys.rab_read_fd(fd, mut buf, 65536u64)
+        if n < 0i64 {
+            return .Err(err_io("reading file for digest", (-n).to_i32()))
+        }
+        if n == 0i64 { break }
+        h.update(buf[0..n.to_u64()])
+    }
+    .Ok(sha256_finish_hex(mut h))
+}
+
+fn inv_scan_dir(
+    root: Root,
+    dirfd: i32,
+    rel: str,
+    device: u64,
+    boundaries: std.Map<str, u8>,
+    known: Option<std.Map<str, KnownEntry>>,
+    mut links: std.Map<str, Vec<u8>>,
+    mut hashed_by_ino: std.Map<str, str>,
+    mut entries: Vec<Node>,
+) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    stop_check()?
+    let names = fs_names_in(dirfd)?
+    for name in names {
+        let path = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if std.Map.contains_str(boundaries, path) { continue }
+        let .Some(st) = fs_stat_at(dirfd, name)? else {
+            return .Err(err_refuse("system changed during inventory".clone()))
+        }
+        let ftype = st.ftype()
+        let is_dir = ftype == S_IFDIR
+        let is_file = ftype == S_IFREG
+        let is_link = ftype == S_IFLNK
+        if rel.is_empty() && is_dir && is_excluded_top(name) { continue }
+        if st.dev != device {
+            return .Err(err_refuse("unexpected mounted filesystem under '$path'"))
+        }
+        let kind = if is_dir { "dir" }
+            else if is_file { "file" }
+            else if is_link { "link" }
+            else {
+                return .Err(err_refuse_destination(.Contents, "unsupported special system file '$path'"))
+            }
+        let file_size = if is_dir { 0u64 } else { st.size }
+        let xas = fs_xattrs_at(dirfd, name)?
+        let node = Node {
+            path: vec_u8_from_str(path),
+            path_str: path.clone(),
+            kind: kind.clone(),
+            mode: st.perm(),
+            uid: st.uid,
+            gid: st.gid,
+            size: file_size,
+            modified: st.mtime,
+            modified_ns: st.mtime_nsec,
+            xattrs: xas,
+            content: .None,
+            normalized: .None,
+            link: .None,
+            hardlink: .None,
+            extents: .None,
+            ino: st.ino,
+            ctime: st.ctime,
+            ctime_nsec: st.ctime_nsec,
+        }
+        if is_file {
+            let is_slot_file = path == "etc/fstab" || path == IMMUTABLE_CONFIG
+            if !is_slot_file {
+                let hit_content: Option<str> = match known {
+                    .Some(km) => {
+                        match std.Map.get_cloned_str(km, path) {
+                            .Some(ke) if known_matches(ke.clone(), node.clone()) => .Some(ke.content),
+                            _ => .None,
+                        }
+                    },
+                    .None => .None,
+                }
+                if hit_content is .Some(hc) {
+                    node.content = .Some(hc)
+                    if st.blocks * 512u64 < file_size {
+                        let fd = fs_open_file_at(dirfd, name)?
+                        let ex = inv_extents_fd(fd, file_size)
+                        let _ = AbSys.rab_close(fd)
+                        node.extents = ex?
+                    }
+                } else {
+                    let ino_key = "${st.dev}:${st.ino}"
+                    match std.Map.get_cloned_str(hashed_by_ino, ino_key) {
+                        .Some(cached) => {
+                            node.content = .Some(cached)
+                            let fd = fs_open_file_at(dirfd, name)?
+                            let ex = inv_extents_fd(fd, file_size)
+                            let _ = AbSys.rab_close(fd)
+                            node.extents = ex?
+                        },
+                        .None => {
+                            let fd = fs_open_file_at(dirfd, name)?
+                            let hres = inv_hash_fd(fd)
+                            let eres: Result<Option<Vec<Extent>>, AbErr> = if hres is .Ok(_) { inv_extents_fd(fd, file_size) } else { Result.Ok(Option.None) }
+                            let _ = AbSys.rab_close(fd)
+                            let digest = hres?
+                            node.extents = eres?
+                            node.content = .Some(digest.clone())
+                            std.Map.insert(mut hashed_by_ino, ino_key, digest)
+                        },
+                    }
+                }
+            } else {
+                let fd = fs_open_file_at(dirfd, name)?
+                let hres = inv_hash_fd(fd)
+                let eres: Result<Option<Vec<Extent>>, AbErr> = if hres is .Ok(_) { inv_extents_fd(fd, file_size) } else { Result.Ok(Option.None) }
+                let _ = AbSys.rab_close(fd)
+                node.content = .Some(hres?)
+                node.extents = eres?
+                if path == "etc/fstab" {
+                    let .Some(text) = root_optional_text(root.clone(), path)? else {
+                        return .Err(err_generic("fstab disappeared during inventory".clone()))
+                    }
+                    node.normalized = .Some(sha256_hex_str(fstab_normalized(text)))
+                } else {
+                    let .Some(text) = root_optional_text(root.clone(), path)? else {
+                        return .Err(err_generic("the slot marker disappeared".clone()))
+                    }
+                    let fields = split_ws(text)
+                    if fields.len() >= 2u64 {
+                        node.normalized = .Some(sha256_hex_str("<slot> ${fields[1]} <other>"))
+                    }
+                }
+            }
+        } else if is_link {
+            node.link = .Some(fs_read_link_at(dirfd, name)?)
+        }
+        if !is_dir && st.nlink > 1u64 {
+            let lkey = "${st.dev}:${st.ino}"
+            match std.Map.get_cloned_str(links, lkey) {
+                .Some(first) => node.hardlink = .Some(first),
+                .None => {
+                    std.Map.insert(mut links, lkey, vec_u8_clone(node.path))
+                },
+            }
+        }
+        entries.push(move node)
+        if is_dir {
+            let cfd = fs_open_dir_at(dirfd, name)?
+            let cres = inv_scan_dir(root.clone(), cfd, path, device, boundaries.clone(), known.clone(), mut links, mut hashed_by_ino, mut entries)
+            let _ = AbSys.rab_close(cfd)
+            cres?
+        }
+        let .Some(after) = fs_stat_at(dirfd, name)? else {
+            return .Err(err_refuse("system changed during inventory".clone()))
+        }
+        if st.ino != after.ino || st.ctime != after.ctime || st.ctime_nsec != after.ctime_nsec {
+            return .Err(err_refuse("system changed during inventory at '$path'"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn inv_capture_with_known(
+    path: str,
+    boundaries: std.Map<str, u8>,
+    known: Option<std.Map<str, KnownEntry>>,
+) -> Result<Inventory, AbErr> needs { AbSys, std.mem.Arena } {
+    let root = root_open(path)?
+    let re = match root_root_entry(root.clone()) {
+        .Ok(e) => e,
+        .Err(err) => { root_close(root); return .Err(err) },
+    }
+    let meta = match entry_metadata(re.clone()) {
+        .Ok(.Some(m)) => m,
+        .Ok(.None) => {
+            entry_close(re); root_close(root)
+            return .Err(err_generic("system root disappeared".clone()))
+        },
+        .Err(err) => {
+            entry_close(re); root_close(root)
+            return .Err(err.clone())
+        },
+    }
+    let xas = match fs_xattrs(entry_path(re.clone())) {
+        .Ok(x) => x,
+        .Err(err) => { entry_close(re); root_close(root); return .Err(err) },
+    }
+    entry_close(re)
+    let dev = match root_device(root.clone()) {
+        .Ok(d) => d,
+        .Err(err) => { root_close(root); return .Err(err) },
+    }
+    let entries: Vec<Node> = [Node {
+        path: [],
+        path_str: "".clone(),
+        kind: "dir".clone(),
+        mode: meta.perm(),
+        uid: meta.uid,
+        gid: meta.gid,
+        size: 0u64,
+        modified: meta.mtime,
+        modified_ns: meta.mtime_nsec,
+        xattrs: xas,
+        content: .None,
+        normalized: .None,
+        link: .None,
+        hardlink: .None,
+        extents: .None,
+        ino: meta.ino,
+        ctime: meta.ctime,
+        ctime_nsec: meta.ctime_nsec,
+    }]
+    let links: std.Map<str, Vec<u8>> = std.Map.new()
+    let hashed_by_ino: std.Map<str, str> = std.Map.new()
+    let res = inv_scan_dir(root.clone(), root.fd, "", dev, boundaries, known, mut links, mut hashed_by_ino, mut entries)
+    root_close(root)
+    res?
+    .Ok(Inventory { version: 1u32, entries })
+}
+
+pub fn inv_capture(path: str, boundaries: std.Map<str, u8>) -> Result<Inventory, AbErr> needs { AbSys, std.mem.Arena } {
+    inv_capture_with_known(path, boundaries, .None)
+}
+
+pub fn inv_digest(inv: Inventory) -> str {
+    let h = std.crypto.Sha256.new()
+    sha256_update_u32_le(mut h, inv.version)
+    sha256_update_u64_le(mut h, inv.entries.len())
+    for n in inv.entries {
+        let is_slot = n.path_str == "etc/fstab" || n.path_str == IMMUTABLE_CONFIG
+        sha256_update_bytes(mut h, n.path.view_of())
+        let kb = std.bytes.of_str(n.kind)
+        sha256_update_bytes(mut h, kb.view_of())
+        sha256_update_u32_le(mut h, n.mode)
+        sha256_update_u32_le(mut h, n.uid)
+        sha256_update_u32_le(mut h, n.gid)
+        sha256_update_u64_le(mut h, if is_slot { 0u64 } else { n.size })
+        sha256_update_u64_le(mut h, if is_slot { 0u64 } else { n.modified.to_u64() })
+        sha256_update_u64_le(mut h, if is_slot { 0u64 } else { n.modified_ns.to_u64() })
+        sha256_update_u64_le(mut h, n.xattrs.len())
+        for xa in n.xattrs {
+            sha256_update_bytes(mut h, xa.name.view_of())
+            sha256_update_bytes(mut h, xa.value.view_of())
+        }
+        let c: Option<str> = match n.normalized {
+            .Some(nm) => Option.Some(nm.clone()),
+            .None => n.content.clone(),
+        }
+        sha256_update_opt_str(mut h, c)
+        sha256_update_opt_bytes(mut h, n.link.clone())
+        sha256_update_opt_bytes(mut h, n.hardlink.clone())
+    }
+    sha256_finish_hex(mut h)
+}

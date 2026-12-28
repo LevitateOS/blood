@@ -1,6 +1,6 @@
 # Blood OS: Tool Rewrites & Rust vs Blood Performance Comparison
 
-Rewrite of 11 standalone tool packages (17 binaries total) from `tools/` in **Blood `v0.0.25`** (this repository) with full CLI, protocol, cryptographic, and exit-code parity against the existing Rust release builds (`target/release/`), followed by end-to-end parity verification and performance benchmarking.
+Rewrite of 13 standalone tool packages (19 binaries total) from `tools/` in **Blood `v0.0.25`** (this repository) with full CLI, protocol, cryptographic, and exit-code parity against the existing Rust release builds (`target/release/`), followed by end-to-end parity verification and performance benchmarking.
 
 > **Important caveat (Blood v0.0.25 pre-alpha):** Blood's maintainers mark the compiler as early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These Blood binaries (compiled to `.artifacts/blood/`) are for evaluation and benchmarking only — they do not replace the Rust tools shipped in LevitateOS/EmberOS/AcornOS releases.
 >
@@ -21,10 +21,12 @@ Rewrite of 11 standalone tool packages (17 binaries total) from `tools/` in **Bl
 | `part` ← `recpart` | `tools/recpart/src/*.rs` | `part/` (`*.blood` + `sys_shim.c`) | 6,554 → 7,784 + 669 C shim | Disk inspection, layout planning (`--mode ab` / `--layout`), LUKS/argon2id + parallel `mkfs` via non-blocking `poll()` pool (`list-disks`, `inspect`, `plan`, `apply`) |
 | `boot` ← `recboot` (2 bins) | `tools/recboot/src/**` (excl. `rec_power.rs`) | `boot/` (`*.blood` + `sys_shim.c`) | 4,532 → 5,028 + 789 C shim | ESP/systemd-boot manager (`status`, `refresh`), PE `.sdmagic`, efivarfs/Secure Boot, plus PID 1 `init-boot` with multi-console LUKS prompt & native `switch_root` |
 | `strap` ← `recstrap` (3 bins) | `tools/recstrap/src/**` (excl. `recfstab.rs`) | `strap/` (`*.blood` + `sys_shim.c`) | 6,483 → 7,193 + 1,424 C shim | EROFS rootfs extractor (8-worker pthread pool), bind-mounted `chroot`, and system configurator (`setup`: `inspect`, `plan`, `apply`, `x11-keyboard`) with durable `apply.json` progress |
+| `ab` ← `recab` | `tools/recab/src/**` | `ab/` (`*.blood` + `sys_shim.c`) | 17,947 → 18,512 + 1,920 C shim | A/B root partition & update manager (`status`, `copy`, `update`, `changes`, `compare`, `check`, `verify`, `take`, etc.) with pure Blood state/ledger/plan logic (uses `/var/lib/ab`, `/run/ab`, `usr/lib/ab`; single-threaded inventory/sync; `ext_init.blood` copy fallback) |
+| `mcp` ← `recmcp` | `tools/recmcp/src/**` (`--features system`) | `mcp/` (`*.blood` + `sys_shim.c`) | 31,706 → 21,095 + 1,286 C shim | Stdio JSON-RPC 2.0 MCP server (`allow`, `connect`, all **26 tools**) with `std.crypto` HMAC-SHA256/SHA-256 (**pre-alpha unaudited crypto caveat**; single-threaded stdio loop, `events/stream` returns `-32601`) |
 
-Total: **~42,766 lines** of Blood + **4,660 lines** of thin Linux syscall C shims.
+Total: **~82,373 lines** of Blood + **7,866 lines** of thin Linux syscall C shims.
 
-> **Note on naming:** All `rec*` prefixes have been removed from the Blood rewrites (`power`, `guest`, `fstab`, `iso`, `agent`, `agent-launcher`, `agent-start`, `agent-check`, `firewall`, including runtime paths `/run/agent`, `/var/lib/agent`, `/etc/firewall.toml`, env vars `FIREWALL_*`/`AGENT_WINDOW`, unit names, nftables table `firewall`, and wire magic `agentv01`). External LevitateOS tools not yet rewritten (`recab`, `recmcp`, `recstrap`, `Recipe`) and firewalld's stock `"recweb"` catalog entry retain their existing names.
+> **Note on naming:** All `rec*` prefixes have been removed from the Blood rewrites (`power`, `guest`, `fstab`, `iso`, `agent`, `agent-launcher`, `agent-start`, `agent-check`, `firewall`, `ab`, `mcp`, including runtime paths `/run/agent`, `/var/lib/agent`, `/etc/firewall.toml`, `/var/lib/ab`, `/run/ab`, `/run/lock/ab.lock`, `usr/lib/ab`, env vars `FIREWALL_*`/`AGENT_WINDOW`, unit names, nftables table `firewall`, and wire magic `agentv01`). External LevitateOS tools not yet rewritten (`Recipe`, etc.) and firewalld's stock `"recweb"` catalog entry retain their existing names. Note that sibling Wave 1 ports (`boot`, `init`, `strap`) still reference `/var/lib/recab`, `/run/recab`, and `usr/lib/recab` where they interoperate with the existing installed Rust `recab`.
 
 ## 2. Environment & Toolchain
 
@@ -37,7 +39,7 @@ Total: **~42,766 lines** of Blood + **4,660 lines** of thin Linux syscall C shim
 
 ## 3. Parity Verification
 
-**186 / 186 automated parity checks passed, 0 failed:**
+**206 / 206 automated parity checks passed, 0 failed:**
 
 - `rec-power` (12/12): `--version`, `--help`, no action, `-fnp`, `-z`, `-d abc`, `-d5`, symlinked `poweroff --help`, `shutdown --help`, `shutdown -r +5 bye`, `shutdown 12:00`, `shutdown -c` — byte-for-byte identical stdout, stderr, and exit codes.
 - `recguest` (6/6): `--version`, `--help`, `--bogus`, `--port`, missing default port, plus 8-frame QMP Unix socket session (`0xFF` input flush, `guest-ping`, `guest-sync`, `guest-sync-delimited` leading `0xFF`, `guest-info`, `guest-shutdown --dry-run-shutdown`, unknown mode, `guest-exec` refusal, invalid JSON, missing `execute`).
@@ -51,6 +53,9 @@ Total: **~42,766 lines** of Blood + **4,660 lines** of thin Linux syscall C shim
   - `part` (9/9): `--version`, `--help`, `list-disks --json` (exact match across all 17 host block devices), `inspect`/`plan`/`apply` missing-disk `--json` error schemas, bogus subcommand, `--layout -` stdin (`>4 KiB` payload & valid JSON).
   - `boot` + `init-boot` (9/9): `boot` (`--version`, `--help`, `status`, `status --json`, `refresh --json`, bogus), `init-boot` (`--version`, `--help`, non-PID-1 refusal).
   - `strap` + `chroot` + `setup` (16/16): `--version`, `--help`, `strap` missing/`/etc/passwd` `--check` (plain & `--json`), `chroot` missing arg & `<dir> -- <cmd>`, `setup` `help`, `inspect`/`plan`/`apply` missing & `/etc/passwd` `--json` error schemas.
+- **Wave 2 A/B & MCP stack (20/20):**
+  - `ab` (10/10): `--version`, `--help`, `status --help`, `copy --help`, `update --help`, `status`, `status --json`, `changes --json`, `compare --json`, bogus subcommand.
+  - `mcp` (10/10): `--version`, `--help`, `allow --help`, `connect --help`, bogus subcommand, stdio RPC framing (4 responses), `initialize` parity, `tools/list` parity (all **26 tools** identical), unknown tool call error shape, invalid JSON parse error (`-32700`).
 
 ## 4. Binary Sizes
 
@@ -73,8 +78,10 @@ Total: **~42,766 lines** of Blood + **4,660 lines** of thin Linux syscall C shim
 | `strap` | 927.2 KiB | 463.2 KiB | 462.9 KiB | **-50.1%** |
 | `chroot` | 768.5 KiB | 363.2 KiB | 362.9 KiB | **-52.8%** |
 | `setup` | 1,573.9 KiB | 927.2 KiB | 926.9 KiB | **-41.1%** |
+| `ab` | 4,342.8 KiB | 2,255.2 KiB | 2,254.9 KiB | **-48.1%** |
+| `mcp` | 4,429.8 KiB | 2,919.2 KiB | 2,918.9 KiB | **-34.1%** |
 
-Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Dropping `std.tasks.PoolTasks` in `reciso` (switching to `std.sys.spawn_io`) shrank `reciso` by another 40 KiB (835.1 → 795.1 KiB). Across **all 7 Wave 1 binaries**, Blood totals **5,204.3 KiB** vs Rust LTO+stripped **8,672.0 KiB** (**-40.0% smaller**, up to **-52.8%** on `chroot`).
+Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Dropping `std.tasks.PoolTasks` in `reciso` (switching to `std.sys.spawn_io`) shrank `reciso` by another 40 KiB (835.1 → 795.1 KiB). Across **all 7 Wave 1 binaries**, Blood totals **5,204.3 KiB** vs Rust LTO+stripped **8,672.0 KiB** (**-40.0% smaller**, up to **-52.8%** on `chroot`). Across **Wave 2 (`ab` + `mcp`)**, Blood totals **5,173.8 KiB** vs Rust LTO+stripped **8,772.6 KiB** (**-41.0% smaller**).
 
 ## 5. Build Times & Cold CLI Startup
 
@@ -90,12 +97,14 @@ Blood ships binaries effectively pre-stripped (~0.3 KiB stripped delta). Droppin
 | `recagent` (all 4 binaries, `--release`) | ~127 s |
 | `firewall` (`--release`, full clean build) | 26 s |
 | **Wave 1 (`init`, `part`, `boot`, `init-boot`, `strap`, `chroot`, `setup`)** | **24 s** (7+4+3+3+2+2+3 s) |
+| **Wave 2 (`ab`, `mcp`)** | **40 s** (18+22 s) |
 | **First 5 Rust baselines (`cargo build --release`)** | **52.42 s** |
 | **Rust `recagent` (all 4 binaries, `--release`)** | **22.60 s** |
 | **Rust `recfirewall` (`cargo build --release -p recfirewall`)** | **44.01 s** |
 | **Rust Wave 1 (`cargo build --release -p recinit -p recpart -p recboot -p recstrap`)** | **38.61 s** |
+| **Rust Wave 2 (`cargo build --release -p recab` + `recmcp --features system`)** | **2m 38s** (1m 14s + 1m 24s) |
 
-Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparable to Rust's single parallel workspace invocation). `firewall` built in **26 s** vs Rust's **44.01 s** (~1.7x faster), and **all 7 Wave 1 binaries built sequentially in 24 s** vs Rust's **38.61 s** (~1.6x faster). Full `blood check` across all 11 packages passes cleanly (`ok: check`).
+Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparable to Rust's single parallel workspace invocation). `firewall` built in **26 s** vs Rust's **44.01 s** (~1.7x faster), **all 7 Wave 1 binaries built sequentially in 24 s** vs Rust's **38.61 s** (~1.6x faster), and **Wave 2 (`ab` + `mcp`) built in 40 s** vs Rust's **2m 38s** (~3.95x faster). Full `blood check` across all 13 packages passes cleanly (`ok: check`).
 
 ### Cold startup (`--version`, 100 runs after 5 warmups)
 
@@ -118,8 +127,10 @@ Total Blood wall time across the first 5 sequential builds was ~54.1 s (comparab
 | `strap` | 0.857 ms (1.061 ms) | **0.682 ms** (0.831 ms) |
 | `chroot` | 0.795 ms (1.055 ms) | **0.683 ms** (0.850 ms) |
 | `setup` | 0.921 ms (1.179 ms) | **0.705 ms** (0.916 ms) |
+| `ab` | 1.046 ms (1.309 ms) | **0.753 ms** (0.935 ms) |
+| `mcp` | 0.979 ms (1.218 ms) | **0.759 ms** (0.952 ms) |
 
-Startup latency favors Blood on 6 of 7 Wave 1 binaries (up to **1.35x faster** on `part`: `0.704 ms` vs `0.951 ms`).
+Startup latency favors Blood on 6 of 7 Wave 1 binaries (up to **1.35x faster** on `part`: `0.704 ms` vs `0.951 ms`) and both Wave 2 binaries (**1.39x faster** on `ab`, **1.29x faster** on `mcp`).
 
 ## 6. Real Workload Benchmarks
 
@@ -148,6 +159,8 @@ Startup latency favors Blood on 6 of 7 Wave 1 binaries (up to **1.35x faster** o
 | `part list-disks --json` (17 disks, 50x) | **104.545 ms** (p95 111.203 ms) | 110.547 ms (p95 119.474 ms) | Rust **1.06x faster** |
 | `boot status` (50x) | **3.937 ms** (p95 4.636 ms) | 4.470 ms (p95 4.824 ms) | Rust **1.14x faster** |
 | `setup inspect --root <missing> --json` (50x) | 0.950 ms (p95 1.122 ms) | **0.772 ms** (p95 1.044 ms) | Blood **1.23x faster** |
+| `ab status --json` (50x, median) | 1.155 ms (p95 1.761 ms) | **0.981 ms** (p95 1.149 ms) | Blood **1.18x faster** |
+| `mcp` `initialize` + `tools/list` (26 tools, 50x, median) | **6.628 ms** (p95 7.504 ms) | 10.356 ms (p95 11.853 ms) | Rust **1.56x faster** |
 
 *\*`os.wait4()` `ru_maxrss` measured via Python `os.fork()` + `os.execvp()` (because `/usr/bin/time` is not installed). On Linux, `ru_maxrss` after `fork()` inherits the parent Python process's RSS (`~13–15 MiB`), so only larger workload RSS figures (`reciso` ~110 MiB, `release-key` 64 MiB ~68 MiB, `recfstab` ~16.8 MiB) and `recguest`'s `/proc/<pid>/status` `VmHWM` (`1,968` vs `1,876 KiB`) reflect the child binary's true peak RSS.*
 *†Measured while other heavy builds (`levitate-gate-r`, `ginux-runtime`, load average 11–18) were running on the host.*
@@ -182,6 +195,8 @@ A full code-level audit against `tools/rec*` HEAD closed the following gaps (reb
 
 ### Remaining Honest Caveats (Not Changed / Verified Offline)
 - `release-key` remains **DO NOT USE** until Blood's `std.crypto` is audited; Ed25519 curve/strict verification, volatile non-optimizable zeroization, and embedded git `COMMIT` remain open.
+- `mcp` uses Blood's pre-alpha `std.crypto` for HMAC-SHA256 / SHA-256 (unaudited caveat applies there too); its stdio server loop is single-threaded/sequential (`events/stream` returns `-32601`).
+- `ab` uses `/var/lib/ab`, `/run/ab`, `/run/lock/ab.lock`, and `usr/lib/ab/*`, while Wave 1 sibling ports (`boot`, `init`, `strap`) still point to `/var/lib/recab`, `/run/recab`, and `usr/lib/recab` for compatibility with the installed Rust `recab`. `ab`'s `ext_init.blood` (`init_tailor_initramfs_for_host`) currently falls back to copying (`.Ok(false)`), and inventory/sync run single-threaded.
 - `init`: `std.compress.gzip.decompress` does not expose consumed byte length (explicit trailing-byte rejection added for zstd via `scan_frame`); `std.compress.zstd.compress` uses default level instead of explicit level 3; CPIO building/tailoring remains in-memory.
 - `boot`: `init-boot` links dynamically against glibc (not static musl like Rust) and uses standard `main` rather than `#![no_main]` + panic hook.
 - Root-only live hardware paths (destructive `part apply`, real `nft` apply/hold, PID 1 `init-boot` `switch_root`, live `agent run`/`look` isolation walls, `setup apply`) are compiled and statically verified (`ok: check`, `clang -Wall`) but were not executed as root on the host.

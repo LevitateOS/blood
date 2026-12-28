@@ -1,0 +1,1776 @@
+// Ported from tools/recmcp/src/tools/system.rs
+// The tools of a full system: `system`, `logs`, `prepare_root`, `root_changes`,
+// `recover`, and software for everyone (`install`, `update`, `remove`).
+
+namespace mcp;
+
+const SYS_SPARE: str = "It goes into the spare root, and the running system stays as it is. Nothing there is active until the computer starts into that root; `system` says which root starts next."
+const SYS_RUNNING: str = "It goes into the running system: this computer has one root, and no other one to go back to."
+const SYS_GRANTED: str = "The grant of this account allowed it, so nobody was asked."
+const SYS_CLASHES_MOST: u64 = 20u64
+const SYS_MANY_RESTARTS: u64 = 10u64
+const SYS_LOGS_ROOM: u64 = 8000u64
+
+// ------------------------------------------------------- software for everyone
+
+pub fn sys_plan_everyone(caller: Caller, op: Op, args: JVal) -> Result<Plan, Stop> needs { McpSys, std.sys.Fs } {
+    let checked = match ops_check(op, args, side_by(caller.side)) {
+        .Ok(c) => c,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let cargs = checked.args
+    if op.name == "recipe.source-add" || op.name == "recipe.source-remove" || op.name == "recipe.refresh" || op.name == "recipe.cleanup" || op.name == "recipe.cleanup-logs" {
+        return sys_other_everyone(caller, op, cargs)
+    }
+    let names: Vec<str> = match op.name {
+        "recipe.install" | "recipe.remove" => [tools_text_of(cargs, "name")],
+        "recipe.update" => tools_texts_of(cargs, "names"),
+        other => return .Err(tools_bad("`${tools_word(other, 60u64)}` is not a change for everyone. Those are install, update and remove.")),
+    }
+    for key in ["keep", "only_program"] {
+        match jval_get(cargs, key) {
+            .None => {},
+            .Some(.Bool(false)) if key == "only_program" => {
+                cargs = jval_remove(cargs, key)
+            },
+            .Some(_) => {
+                return .Err(tools_refused("`$key` is only for your own software (`place` `me`). Software for everyone goes through root's helper, which takes no options. Nothing was changed."))
+            },
+        }
+    }
+    let q_opt: Option<Question> = if grant_roots() is .Ok(.One) {
+        match helper_may(caller.app, op, jval_clone(cargs)) {
+            .Ok(_) => {},
+            .Err(f) => return .Err(.Failed(f)),
+        }
+        .Some(sys_at_once(caller, op, jval_clone(cargs), names.clone())?)
+    } else {
+        .None
+    }
+    let programs: Vec<(str, str)> = []
+    for n in names {
+        programs.push((n.clone(), ""))
+    }
+    let approvals: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    .Ok(Plan {
+        op: op.clone(),
+        args: cargs,
+        question: q_opt,
+        approvals,
+        programs,
+        nothing: .None,
+        left_out,
+    })
+}
+
+fn sys_other_everyone(caller: Caller, op: Op, args: JVal) -> Result<Plan, Stop> needs { McpSys, std.sys.Fs } {
+    match helper_may(caller.app, op, jval_clone(args)) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    match op.name {
+        "recipe.source-add" => {
+            match helper_everyone_source(jval_clone(args)) {
+                .Ok(_) => {},
+                .Err(why) => return .Err(tools_refused("Nothing was changed: $why.")),
+            }
+            tools_plan_source(op, args)
+        },
+        "recipe.source-remove" | "recipe.refresh" => tools_plan_source(op, args),
+        _ => {
+            let approvals: Vec<(str, str)> = []
+            let programs: Vec<(str, str)> = []
+            let left_out: Vec<JVal> = []
+            .Ok(Plan {
+                op: op.clone(),
+                args: jval_clone(args),
+                question: .None,
+                approvals,
+                programs,
+                nothing: .None,
+                left_out,
+            })
+        },
+    }
+}
+
+fn sys_at_once(caller: Caller, op: Op, args: JVal, names: Vec<str>) -> Result<Question, Stop> needs { McpSys, std.sys.Fs } {
+    let whole = "for everyone on ${mcp_system_name()}, in the running system"
+    let command = ask_in_terminal(op.name, args)
+    let no_way_back = "This computer has one root, so there is no other one to go back to."
+    if op.name == "recipe.remove" {
+        let plain_n = tools_last_segment(names[0])
+        let installed = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str("everyone"))]))?
+        let version = ""
+        for pkg in tools_programs_in(installed, .Changed)? {
+            if tools_text_of(pkg, "name") == plain_n {
+                version = tools_text_of(pkg, "version")
+                break
+            }
+        }
+        return tools_question(
+            "Remove $whole:\n${tools_plain_word(plain_n, 130u64)} ${tools_plain_word(version, 60u64)}\nEverybody who uses it loses it at once. What it wrote in /etc and /var stays.\n$no_way_back\nCommand: $command",
+            "Remove",
+            "Do not remove",
+        )
+    }
+    let verb: Verb = if op.name == "recipe.update" { .Update } else { .Install }
+    let world = tools_world_for(caller, true)?
+    let wanted: Vec<(str, Option<str>)> = []
+    for n in names {
+        wanted.push((n.clone(), .None))
+    }
+    let (facts, named) = tools_gather(caller, world, wanted)?
+    tools_runnable(facts.clone(), named)?
+    let updates = tools_read(caller, "recipe.updates", jval_obj([("place", jval_str("everyone"))]))?
+    let new_map = tools_new_in(updates)
+    let as_it_stands = "Recipe takes the recipe as it stands when the install starts."
+    tools_fetch_question(verb, whole, facts, named, new_map, "$command\n$no_way_back\n$as_it_stands")
+}
+
+fn sys_where_it_goes() -> str needs { McpSys } {
+    if grant_roots() is .Ok(.One) { SYS_RUNNING } else { SYS_SPARE }
+}
+
+fn sys_started(mut caller: Caller, tool: str, plan: Plan, present: str) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let started = tools_go(mut caller, tool, plan.clone(), .None)?
+    let more: Vec<str> = []
+    if started.confirmed is .Nobody {
+        more.push(SYS_GRANTED.clone())
+    }
+    more.push(sys_where_it_goes())
+    tools_started_reply_with(mut caller, plan, started, present, more)
+}
+
+fn sys_begin(mut caller: Caller, tool: str, change: str, args: JVal, present: str) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let op = tools_op_named(caller, change)?
+    let plan = sys_plan_everyone(caller, op, args)?
+    sys_started(mut caller, tool, plan, present)
+}
+
+fn sys_one(tool: str, names: Vec<str>) -> Result<(), Stop> {
+    if names.len() == 1u64 { return .Ok(()) }
+    let shown: Vec<str> = []
+    for n in names {
+        shown.push(tools_word(n, 80u64))
+    }
+    .Err(tools_bad("`$tool` with `for` `everyone` takes one program in a call, and ${names.len()} came. Call it once for each: ${str_join(shown, ", ")}."))
+}
+
+pub fn sys_install_everyone(mut caller: Caller, names: Vec<str>) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    sys_one("install", names.clone())?
+    let world = tools_world_for(caller, true)?
+    let entry = world_pick(world, names[0], .None)?
+    if tools_why_not_for(entry, true) is .Some(why) {
+        return .Err(tools_refused("Nothing was changed. `${tools_word(names[0], 80u64)}` cannot be installed: Recipe says: ${tools_sentence(why, 300u64)}"))
+    }
+    sys_begin(
+        mut caller,
+        "install",
+        "recipe.install",
+        jval_obj([("place", jval_str("everyone")), ("name", jval_str(names[0]))]),
+        "Installing for everyone:",
+    )
+}
+
+fn sys_judged(caller: Caller, updates: JVal, names: Vec<str>) -> Result<(Option<str>, Vec<str>), Stop> needs { McpSys, std.sys.Fs } {
+    let .Some(root_raw) = jval_get_str(updates, "root_name") else {
+        let empty: Vec<str> = []
+        return .Ok((.None, empty))
+    }
+    let root = tools_plain_word(root_raw, 2u64)
+    let installed = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str("everyone"))]))?
+    let running = tools_programs_in(jval_clone(installed), .Running)?
+    let changed = tools_programs_in(installed, .Changed)?
+    let differ: Vec<str> = []
+    for pkg in changed {
+        let pname = tools_text_of(pkg, "name")
+        let match_name = names.len() == 0u64
+        if !match_name {
+            for n in names {
+                if tools_last_segment(n) == pname {
+                    match_name = true
+                    break
+                }
+            }
+        }
+        if !match_name { continue }
+        for other in running {
+            if tools_text_of(other, "name") == pname {
+                let pv = tools_text_of(pkg, "version")
+                let ov = tools_text_of(other, "version")
+                if ov != pv {
+                    differ.push("${tools_word(pname, 80u64)} ${tools_word(ov, 40u64)} runs, root $root has ${tools_word(pv, 40u64)}")
+                }
+                break
+            }
+        }
+    }
+    .Ok((.Some(root), differ))
+}
+
+pub fn sys_update_everyone(mut caller: Caller, names: Vec<str>) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let updates = tools_read(caller, "recipe.updates", jval_obj([("place", jval_str("everyone"))]))?
+    let waiting: Vec<str> = []
+    for u in jval_as_arr(jval_get(updates, "updates") ?? jval_null()) ?? [] {
+        waiting.push(tools_text_of(u, "name"))
+    }
+    let left_out: Vec<JVal> = []
+    let chosen: Vec<str> = []
+    let there_opt: Option<Vec<str>> = .None
+    if names.len() == 0u64 {
+        chosen = waiting
+    } else {
+        for n in names {
+            let plain_n = tools_last_segment(n)
+            if str_vec_contains(waiting.clone(), plain_n) {
+                chosen.push(plain_n)
+            } else {
+                if there_opt.is_none() {
+                    let installed = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str("everyone"))]))?
+                    let list: Vec<str> = []
+                    for pkg in tools_programs_in(installed, .Changed)? {
+                        list.push(tools_text_of(pkg, "name"))
+                    }
+                    there_opt = .Some(list)
+                }
+                let in_there = match there_opt {
+                    .Some(list) => str_vec_contains(list.clone(), plain_n),
+                    .None => false,
+                }
+                let why = if in_there {
+                    "It has no update: its recipe is as new as what is installed where changes go."
+                } else {
+                    "It is not installed for everyone where changes go."
+                }
+                left_out.push(jval_obj([("name", jval_str(plain_n)), ("why", jval_str(why))]))
+            }
+        }
+    }
+    chosen = str_vec_dedup_sorted(mut chosen)
+    let op = tools_op_named(caller, "recipe.update")?
+    if chosen.len() == 0u64 {
+        let nothing = if left_out.len() == 0u64 {
+            "Nothing to update: every program of the system is as new as its recipe."
+        } else {
+            "Nothing was updated, and nobody was asked."
+        }
+        let (root_opt, differ) = sys_judged(caller, updates, names)?
+        if root_opt is .Some(root) {
+            nothing = "$nothing This was judged by root $root, the spare one, where changes go."
+            if differ.len() > 0u64 {
+                nothing = "$nothing ${str_join(differ, "; ")}. What root $root has is active once the computer has started into it (`start_root`, `restart`)."
+            }
+        }
+        let approvals: Vec<(str, str)> = []
+        let programs: Vec<(str, str)> = []
+        return tools_nothing_reply(Plan {
+            op,
+            args: jval_empty_obj(),
+            question: .None,
+            approvals,
+            programs,
+            nothing: .Some(nothing),
+            left_out,
+        })
+    }
+    let chosen_jv: Vec<JVal> = []
+    for c in chosen {
+        chosen_jv.push(jval_str(c))
+    }
+    let plan = sys_plan_everyone(caller, op, jval_obj([("place", jval_str("everyone")), ("names", .Arr(move chosen_jv))]))?
+    plan.left_out = left_out
+    sys_started(mut caller, "update", plan, "Updating for everyone:")
+}
+
+pub fn sys_remove_everyone(mut caller: Caller, names: Vec<str>, keep: bool) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    sys_one("remove", names.clone())?
+    if keep {
+        return .Err(tools_refused("`keep_files` is only for your own software (`for` `me`). Software for everyone goes through root's helper, which takes no options. Nothing was changed."))
+    }
+    let plain_n = tools_last_segment(names[0])
+    let installed = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str("everyone"))]))?
+    let found = false
+    for pkg in tools_programs_in(installed, .Changed)? {
+        if tools_text_of(pkg, "name") == plain_n {
+            found = true
+            break
+        }
+    }
+    if !found {
+        let where_s = if grant_roots() is .Ok(.Two) { " in the spare root, where changes go" } else { "" }
+        return .Err(tools_refused("`${tools_word(plain_n, 80u64)}` is not installed for everyone$where_s, so there is nothing to remove. `installed` with `for` `everyone` lists what is."))
+    }
+    sys_begin(
+        mut caller,
+        "remove",
+        "recipe.remove",
+        jval_obj([("place", jval_str("everyone")), ("name", jval_str(names[0]))]),
+        "Removing for everyone:",
+    )
+}
+
+// -------------------------------------------------------------------- recover
+
+fn sys_unfinished(caller: Caller) -> Option<JVal> needs { McpSys, std.sys.Fs } {
+    let .Ok(installed) = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str("everyone"))])) else { return .None }
+    match jval_get(installed, "system_change") {
+        .Some(sc) => if jval_is_obj(sc) { .Some(sc) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn tool_recover(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let _ = tools_args(arguments, "recover", [])?
+    let op = tools_op_named(caller, "recipe.recover")?
+    let checked = match ops_check(op, jval_empty_obj(), side_by(caller.side)) {
+        .Ok(c) => c,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    match helper_may(caller.app, op, jval_clone(checked.args)) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let cut_opt = sys_unfinished(caller)
+    let doc = doc_new()
+    let what = match cut_opt {
+        .None => {
+            doc_line(mut doc, "Recipe reports no system change that was cut off, so there is nothing to recover. Nothing was changed, and nobody was asked.")
+            return tools_reply(doc, jval_obj([("run", jval_null()), ("confirmed_by", jval_str("nobody"))]))
+        },
+        .Some(cut) => {
+            if jval_get_str(cut, "state") == .Some("running") {
+                return .Err(tools_refused("Nothing was changed: a system change is running now, so it is not cut off. Follow it with `run_status`, and ask again if it ends without finishing."))
+            }
+            tools_word(tools_text_of(cut, "operation"), 80u64)
+        },
+    }
+    let q_opt: Option<Question> = if grant_roots() is .Ok(.One) {
+        let cmd = ask_in_terminal(op.name, jval_clone(checked.args))
+        .Some(tools_question(
+            "Finish or undo a system change that was cut off, in the running system of ${mcp_system_name()}:\nA power cut or a crash stopped a change ($what) in the middle. Recipe finishes it or undoes it, by how far it got, and runs what the change still lacks.\nThis computer has one root, so there is no other one to go back to. When a path holds neither version, Recipe changes nothing more and says so.\nCommand: $cmd",
+            "Finish or undo it",
+            "Leave it as it is",
+        )?)
+    } else {
+        .None
+    }
+    let approvals: Vec<(str, str)> = []
+    let programs: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    let plan = Plan {
+        op,
+        args: checked.args,
+        question: q_opt,
+        approvals,
+        programs,
+        nothing: .None,
+        left_out,
+    }
+    let started = tools_go(mut caller, "recover", plan, .None)?
+    let .Some(id) = started.run else {
+        return .Err(tools_failed("The change did not start a run. This is a fault in this program."))
+    }
+    let ended = tools_quick(caller, id)?
+    doc_line(mut doc, "Finishing or undoing the system change that was cut off ($what). Run $id.")
+    match started.confirmed {
+        .Nobody => doc_line(mut doc, SYS_GRANTED),
+        other => doc_line(mut doc, tools_confirmed_words(other)),
+    }
+    doc_line(mut doc, sys_where_it_goes())
+    doc_line(mut doc, "When Recipe finds that a path holds neither the old nor the new version, it changes nothing more and the run fails with that message. What to do then is the person's choice: `${as_admin("recipe --system recover --abandon")}` deletes the journal and the staged files and keeps the root as it is.")
+    if ended.is_some() {
+        doc_line(mut doc, "It has already finished, and it went well.")
+    } else {
+        doc_line(mut doc, tools_next_line(mut caller, id))
+    }
+    tools_reply(doc, jval_obj([("run", jval_str(id)), ("confirmed_by", jval_str(tools_confirmed_name(started.confirmed)))]))
+}
+
+// ----------------------------------------------------------------- prepare_root
+
+fn sys_takes(arguments: JVal) -> Result<Vec<(str, str)>, Stop> {
+    let out: Vec<(str, str)> = []
+    for (key, root) in [("take_a", "A"), ("take_b", "B")] {
+        let err_msg = "`$key` is a list of ids, each `package:NAME`, `file:/PATH` or `root`."
+        match jval_get(arguments, key) {
+            .None | .Some(.Null) => {},
+            .Some(.Arr(list)) => {
+                for item in list {
+                    let .Some(id) = jval_as_str(item) else { return .Err(tools_bad(err_msg)) }
+                    for (_, taken) in out {
+                        if taken == id {
+                            return .Err(tools_bad("`take_a` and `take_b` name one id twice."))
+                        }
+                    }
+                    out.push((root.clone(), id))
+                }
+            },
+            .Some(_) => return .Err(tools_bad(err_msg)),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn tool_prepare_root(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "prepare_root", ["what", "take_a", "take_b", "fresh", "reinstall", "allow_no_unlock"])?
+    let fresh = args_flag(a, "fresh")?
+    let reinstall = args_flag(a, "reinstall")?
+    let no_unlock = args_flag(a, "allow_no_unlock")?
+    let take = sys_takes(arguments)?
+    if fresh && take.len() > 0u64 {
+        return .Err(tools_bad("`fresh` does not go with `take_a` or `take_b`."))
+    }
+    let what = args_need(a, "what")?
+    if grant_roots() is .Ok(.One) {
+        if fresh || take.len() > 0u64 {
+            return .Err(tools_refused("Nothing was changed: `fresh`, `take_a` and `take_b` are about the spare root, and this computer has one root."))
+        }
+        return sys_one_root(mut caller, what, reinstall, no_unlock)
+    }
+    let (name, title) = match what {
+        "copy" => {
+            if reinstall { return .Err(tools_bad("`reinstall` goes with `what` `update`.")) }
+            if no_unlock { return .Err(tools_bad("`allow_no_unlock` goes with `what` `update`.")) }
+            ("recab.copy", "Copying the running root to the spare root.")
+        },
+        "update" => (
+            "recab.update",
+            if reinstall { "Installing the release again into the spare root." } else { "Installing the newest release into the spare root." },
+        ),
+        _ => return .Err(tools_bad("`what` is `copy` or `update`.")),
+    }
+    let fields: Vec<(str, JVal)> = []
+    for (key, root) in [("take_a", "A"), ("take_b", "B")] {
+        let ids: Vec<JVal> = []
+        for (each_r, id) in take {
+            if each_r == root {
+                ids.push(jval_str(id))
+            }
+        }
+        if ids.len() > 0u64 {
+            fields.push((key.clone(), .Arr(move ids)))
+        }
+    }
+    if reinstall { fields.push(("reinstall", jval_bool(true))) }
+    if fresh { fields.push(("fresh", jval_bool(true))) }
+    if no_unlock { fields.push(("allow_no_unlock", jval_bool(true))) }
+    let op = tools_op_named(caller, name)?
+    let checked = match ops_check(op, jval_obj(fields), side_by(caller.side)) {
+        .Ok(c) => c,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    if no_unlock {
+        return .Err(tools_refused(sys_without_unlock(caller, jval_clone(checked.args))))
+    }
+    match helper_may(caller.app, op, jval_clone(checked.args)) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    if !fresh {
+        sys_open_clashes(caller, take)?
+    }
+    let approvals: Vec<(str, str)> = []
+    let programs: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    let plan = Plan {
+        op,
+        args: checked.args,
+        question: .None,
+        approvals,
+        programs,
+        nothing: .None,
+        left_out,
+    }
+    let started = tools_go(mut caller, "prepare_root", plan, .None)?
+    let .Some(id) = started.run else {
+        return .Err(tools_failed("The change did not start a run. This is a fault in this program."))
+    }
+    let ended = tools_quick(caller, id)?
+    let doc = doc_new()
+    doc_line(mut doc, "$title Run $id.")
+    doc_line(mut doc, SYS_GRANTED)
+    if name == "recab.copy" {
+        doc_line(mut doc, "The spare root has the running system only when the run has finished; if it is cut off, the same call finishes it. The running system stays as it is, and the spare root starts only if somebody chooses it, with `start_root`.")
+    } else {
+        doc_line(mut doc, "When the run has finished the spare root holds the release, and the next start goes into it, once. Nothing there is active until then: `restart` does it after the person says yes, or they do it when it suits them.")
+    }
+    if ended.is_some() {
+        doc_line(mut doc, "It has already finished, and it went well.")
+    } else {
+        doc_line(mut doc, tools_next_line(mut caller, id))
+    }
+    tools_reply(doc, jval_obj([("run", jval_str(id)), ("confirmed_by", jval_str(tools_confirmed_name(started.confirmed)))]))
+}
+
+fn sys_one_root(mut caller: Caller, what: str, reinstall: bool, no_unlock: bool) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    match what {
+        "copy" => return .Err(tools_refused("Nothing was changed: this computer has one root, so there is no spare root to copy into. `install`, `update` and `remove` with `for` `everyone` change the running system.")),
+        "update" => {},
+        _ => return .Err(tools_bad("`what` is `copy` or `update`.")),
+    }
+    let op = tools_op_named(caller, "release.apply")?
+    let fields: Vec<(str, JVal)> = []
+    if reinstall { fields.push(("reinstall", jval_bool(true))) }
+    if no_unlock { fields.push(("allow_no_unlock", jval_bool(true))) }
+    let checked = match ops_check(op, jval_obj(fields), side_by(caller.side)) {
+        .Ok(c) => c,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    if no_unlock {
+        let cmd = ask_in_terminal("release.apply", jval_clone(checked.args))
+        return .Err(tools_refused(
+            "Nothing was changed. The person does this themselves, in a terminal: `$cmd`.\nIt installs a release into the running system of ${mcp_system_name()}. This computer has one root, so there is no other one to go back to.\nThe release's initramfs may go in without the unlock step: on an encrypted installation the computer will not start after the restart unless the person replaces the initramfs before it. This is for a person who will do that.\nAfter the person has run it, read `system`."
+        ))
+    }
+    match helper_may(caller.app, op, jval_clone(checked.args)) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let q = tools_question(sys_release_question(caller, jval_clone(checked.args)), "Install it", "Do not install it")?
+    let approvals: Vec<(str, str)> = []
+    let programs: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    let plan = Plan {
+        op,
+        args: checked.args,
+        question: .Some(q),
+        approvals,
+        programs,
+        nothing: .None,
+        left_out,
+    }
+    let started = tools_go(mut caller, "prepare_root", plan, .None)?
+    let .Some(id) = started.run else {
+        return .Err(tools_failed("The change did not start a run. This is a fault in this program."))
+    }
+    let ended = tools_quick(caller, id)?
+    let doc = doc_new()
+    let verb = if reinstall { "Installing the release again" } else { "Installing the newest release" }
+    doc_line(mut doc, "$verb into the running system. Run $id.")
+    doc_line(mut doc, tools_confirmed_words(started.confirmed))
+    doc_line(mut doc, "The release's kernel becomes the default boot entry, and takes effect at the next start: `restart` does it after the person says yes, or they do it when it suits them. There is no other root to go back to.")
+    if ended.is_some() {
+        doc_line(mut doc, "It has already finished, and it went well.")
+    } else {
+        doc_line(mut doc, tools_next_line(mut caller, id))
+    }
+    tools_reply(doc, jval_obj([("run", jval_str(id)), ("confirmed_by", jval_str(tools_confirmed_name(started.confirmed)))]))
+}
+
+fn sys_release_question(caller: Caller, args: JVal) -> str needs { McpSys, std.sys.Fs } {
+    let command = ask_in_terminal("release.apply", args.clone())
+    let reinstall = jval_get_bool(args, "reinstall") == .Some(true)
+    let text = "Install a release into the running system of ${mcp_system_name()}:\n"
+    let known: Option<JVal> = match tools_read(caller, "release.known", jval_empty_obj()) {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+    if reinstall {
+        let ver = match known {
+            .Some(k) => {
+                let v = tools_word(tools_text_of(jval_get(k, "installed") ?? jval_null(), "version"), 40u64)
+                if v.is_empty() { "whichever it is" } else { v }
+            },
+            .None => "whichever it is",
+        }
+        text = "${text}The release this system has, $ver, is installed again.\n"
+    } else {
+        let avail_opt: Option<JVal> = match known {
+            .Some(k) => sys_newer_release(k),
+            .None => Option.None,
+        }
+        match avail_opt {
+            .Some(av) => {
+                let ver = tools_word(tools_text_of(av, "version"), 40u64)
+                let serial = jval_get_u64(av, "serial") ?? 0u64
+                let dt = tools_text_of(av, "date")
+                let dt_s = if dt.is_empty() { "" } else { ", of ${tools_word(dt, 20u64)}" }
+                text = "${text}The newest release the daily check found: $ver (serial $serial)$dt_s.\n"
+            },
+            .None => {
+                text = "${text}The daily check knows of no newer release, or has not run. recupdate asks the update channel itself, and refuses when there is nothing newer.\n"
+            },
+        }
+    }
+    text = "${text}All the system's software moves to that release, in the running system. This computer has one root, so there is no other one to go back to.\nThe release's kernel becomes the default boot entry. It takes effect at the next start, which `restart` does after the person says yes.\nCommand: $command"
+    text
+}
+
+fn sys_without_unlock(caller: Caller, args: JVal) -> str needs { McpSys, std.sys.Fs } {
+    let other = match sys_status(caller, grant_standing(caller.app.exe_path)) {
+        .Ok(s) => tools_plain_word(tools_text_of(s, "other"), 20u64),
+        .Err(_) => "that is not running",
+    }
+    let fresh = if jval_get_bool(args, "fresh") == .Some(true) {
+        "It also throws away what root $other had of its own.\n"
+    } else {
+        ""
+    }
+    "Nothing was changed. The person does this themselves, in a terminal: `${ask_in_terminal("recab.update", args)}`.\nIt lets the release's initramfs go into root $other of ${mcp_system_name()} without the unlock step. On an encrypted installation that root will not start unless the person replaces its initramfs before it starts. This is for a person who will do that.\n${fresh}After the person has run it, read `system`."
+}
+
+// ----------------------------------------------------- the two roots' changes
+
+pub fn sys_change_line(change: JVal) -> str {
+    let name = tools_word(tools_text_of(change, "name"), 100u64)
+    let action = tools_word(tools_text_of(change, "action"), 20u64)
+    let hand = if jval_get_bool(change, "by_hand") == .Some(true) { " by hand" } else { "" }
+    match tools_text_of(change, "kind") {
+        "files" => "$name: ${jval_get_u64(change, "count") ?? 0u64} files $action$hand",
+        "file" => "$name: $action$hand",
+        kind => {
+            let nm = if kind == "release" { "the release" } else { name }
+            let from_o = jval_get_str(change, "from")
+            let to_o = jval_get_str(change, "to")
+            match (from_o, to_o) {
+                (.Some(f), .Some(t)) => {
+                    let fw = tools_word(f, 40u64)
+                    let tw = tools_word(t, 40u64)
+                    if fw != tw { "$nm: $action from $fw to $tw" } else { "$nm: $action $tw" }
+                },
+                (_, .Some(t)) => "$nm: $action ${tools_word(t, 40u64)}",
+                (.Some(f), .None) => "$nm: $action ${tools_word(f, 40u64)}",
+                (.None, .None) => "$nm: $action",
+            }
+        },
+    }
+}
+
+pub fn sys_changes_in(changes: JVal, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for ch in jval_as_arr(changes) ?? [] {
+        if jval_get_str(ch, "root") == .Some(root.clone()) {
+            out.push(sys_change_line(ch))
+        }
+    }
+    out
+}
+
+pub fn sys_listed(lines: Vec<str>, most: u64) -> str {
+    let text = ""
+    let i = 0u64
+    while i < lines.len() && i < most {
+        text = "$text- ${lines[i]}\n"
+        i += 1u64
+    }
+    if lines.len() > most {
+        let more = lines.len() - most
+        text = "$text- and $more more (`root_changes` lists them)\n"
+    }
+    text
+}
+
+fn sys_side_words(clash: JVal, root: str) -> str {
+    let side = jval_get(clash, root) ?? jval_null()
+    let what = match jval_get_str(side, "version") {
+        .Some(v) => v,
+        .None => jval_get_str(side, "description") ?? "nothing",
+    }
+    tools_word(what, 160u64)
+}
+
+fn sys_clash_lines(plan: JVal) -> Vec<str> {
+    let out: Vec<str> = []
+    for clash in jval_as_arr(jval_get(plan, "clashes") ?? jval_null()) ?? [] {
+        let id = tools_word(tools_text_of(clash, "id"), 120u64)
+        out.push("$id: root A has ${sys_side_words(clash, "A")}, root B has ${sys_side_words(clash, "B")}")
+    }
+    out
+}
+
+fn sys_open_clashes(caller: Caller, take: Vec<(str, str)>) -> Result<(), Stop> needs { McpSys, std.sys.Fs } {
+    let .Ok(plan) = sys_root_read(caller, grant_standing(caller.app.exe_path), "recab.copy-plan") else {
+        return .Ok(())
+    }
+    let open: Vec<JVal> = []
+    for clash in jval_as_arr(jval_get(plan, "clashes") ?? jval_null()) ?? [] {
+        let cid = jval_get_str(clash, "id")
+        let taken = false
+        if cid is .Some(id) {
+            for (_, tid) in take {
+                if tid == id {
+                    taken = true
+                    break
+                }
+            }
+        }
+        if !taken {
+            open.push(jval_clone(clash))
+        }
+    }
+    if open.len() == 0u64 { return .Ok(()) }
+    let has_root = false
+    for c in open {
+        if jval_get_str(c, "id") == .Some("root") {
+            has_root = true
+            break
+        }
+    }
+    let whole = if has_root {
+        let booted = tools_plain_word(tools_text_of(plan, "from"), 2u64)
+        "`root` means recab cannot tell what the spare root has of its own: `take_${ascii_lower(booted)}` with `root` overwrites it.\n"
+    } else {
+        ""
+    }
+    let cl = sys_clash_lines(jval_obj([("clashes", .Arr(move open))]))
+    .Err(tools_refused(
+        "Nothing was changed: both roots changed these differently, and only one side of each can stay:\n${sys_listed(cl, SYS_CLASHES_MOST)}${whole}Ask the person which to keep (`root_changes` with `plan` true has the lines that differ), then make the same call with each id in `take_a` or `take_b`, after the root whose side stays."
+    ))
+}
+
+// --------------------------------------------------------------- root_changes
+
+fn sys_relation_words(relation: str, booted: str, other: str) -> str {
+    match relation {
+        "same" => "Both have the same system.",
+        "ahead" => "Only root $other has changes of its own.",
+        "behind" => "Root $other is behind root $booted.",
+        "both" => "Each has changes the other lacks: `prepare_root` with `what` `copy` brings root $booted's over and keeps root $other's own.",
+        _ => "What root $other has and root $booted lacks cannot be told.",
+    }
+}
+
+pub fn tool_root_changes(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "root_changes", ["plan"])?
+    let with_plan = args_flag(a, "plan")?
+    if grant_roots() is .Ok(.One) {
+        return .Err(tools_refused("Nothing was read: this computer has one root, so there is nothing to compare."))
+    }
+    let standing = grant_standing(caller.app.exe_path)
+    let changes = match sys_root_read(caller, standing, "recab.changes") {
+        .Ok(v) => v,
+        .Err(why) => {
+            let allow_cmd = grant_allow_command(caller.app.exe_path, "prepare")
+            return .Err(tools_refused("Nothing was read: $why It needs the level `prepare` (`$allow_cmd`), or the person runs `${as_admin("recab changes")}`."))
+        },
+    }
+    let booted = tools_plain_word(tools_text_of(changes, "booted"), 2u64)
+    let other = tools_plain_word(tools_text_of(changes, "other"), 2u64)
+    let unfinished = jval_get_str(changes, "unfinished")
+    let compared = jval_get_bool(changes, "by_hand_checked") == .Some(true)
+    let rel_raw = tools_text_of(changes, "relation")
+    let relation = if !compared && rel_raw == "same" { "unknown" } else { rel_raw }
+    let doc = doc_new()
+    doc_line(mut doc, "Root $booted runs; root $other is the spare one.")
+    match unfinished {
+        .Some("recipe") => doc_line(mut doc, "A change of a program into root $other did not finish. The same change again finishes it."),
+        .Some(_) => doc_line(mut doc, "A copy or update into root $other did not finish, so it is not whole. `prepare_root` with `what` `copy` finishes it."),
+        .None => {},
+    }
+    if compared {
+        doc_line(mut doc, sys_relation_words(relation, booted, other))
+    } else {
+        doc_line(mut doc, "The two roots could not be compared. What is listed here is not all there may be, and nothing listed does not mean nothing changed.")
+    }
+    let ch_val = jval_get(changes, "changes") ?? jval_null()
+    for root in [booted.clone(), other.clone()] {
+        let own = sys_changes_in(jval_clone(ch_val), root)
+        if own.len() > 0u64 {
+            doc_quoted(mut doc, "recab, only in root $root", sys_listed(own, 60u64), 4000u64)
+        }
+    }
+    if jval_get_str(changes, "note") is .Some(note) {
+        doc_line(mut doc, "recab says: ${tools_word(note, 300u64)}")
+    }
+    let plan = jval_null()
+    if with_plan && unfinished.is_some() {
+        doc_line(mut doc, "No plan for a copy is made while one did not finish.")
+    } else if with_plan {
+        match sys_root_read(caller, standing, "recab.copy-plan") {
+            .Ok(ans) => plan = ans,
+            .Err(why) => doc_line(mut doc, "No plan for a copy could be read: $why"),
+        }
+    }
+    if !jval_is_null(plan) {
+        let clashes = sys_clash_lines(jval_clone(plan))
+        if clashes.len() == 0u64 {
+            doc_line(mut doc, "A copy would keep everything of both: nothing clashes. `prepare_root` with `what` `copy` does it.")
+        } else {
+            doc_line(mut doc, "A copy needs a side for each of these. Ask the person, then `prepare_root` with `what` `copy` and each id in `take_a` or `take_b`:")
+            doc_quoted(mut doc, "recab, clashes", sys_listed(clashes, 40u64), 3000u64)
+            let ci = 0u64
+            let cl_arr = jval_as_arr(jval_get(plan, "clashes") ?? jval_null()) ?? []
+            while ci < cl_arr.len() && ci < 10u64 {
+                let clash = jval_clone(cl_arr[ci])
+                for root in ["A", "B"] {
+                    let side_v = jval_get(clash, root) ?? jval_null()
+                    let lines = tools_texts_of(side_v, "lines")
+                    if lines.len() > 0u64 {
+                        let id = tools_text_of(clash, "id")
+                        let what_l = if id.starts_with("package:") { "files changed by hand in" } else { "lines only in" }
+                        doc_quoted(mut doc, "${tools_word(id, 100u64)}, $what_l root $root", str_join(lines, "\n"), 1000u64)
+                    }
+                }
+                ci += 1u64
+            }
+        }
+    }
+    let unf_v = match unfinished { .Some(u) => jval_str(u), .None => jval_null() }
+    tools_reply(doc, jval_obj([
+        ("relation", jval_str(relation)),
+        ("changes", ch_val),
+        ("plan", plan),
+        ("by_hand_checked", jval_bool(compared)),
+        ("unfinished", unf_v),
+    ]))
+}
+
+// ----------------------------------------------------------------------- system
+
+fn sys_why(stop: Stop) -> str {
+    match stop {
+        .Failed(f) => tools_sentence(f.text, 300u64),
+        _ => "it was not answered.",
+    }
+}
+
+pub fn sys_status(caller: Caller, standing: Standing) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
+    sys_root_read(caller, standing, "recab.status")
+}
+
+pub fn sys_root_read(caller: Caller, standing: Standing, name: str) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
+    let ans = match tools_read(caller, name, jval_empty_obj()) {
+        .Ok(v) => v,
+        .Err(.Failed(f)) => {
+            if f.kind is .NeedsAdmin && level_ge(standing.level, .Prepare) {
+                match helper_read(caller.app, name) {
+                    .Ok(v) => v,
+                    .Err(hf) => return .Err(tools_sentence(hf.text, 300u64)),
+                }
+            } else if f.kind is .NeedsAdmin {
+                return .Err("${tools_sentence(f.text, 200u64)} ${standing.why ?? ""}")
+            } else {
+                return .Err(sys_why(.Failed(f)))
+            }
+        },
+        .Err(other) => return .Err(sys_why(other)),
+    }
+    if jval_get_bool(ans, "available") == .Some(false) {
+        return .Err(tools_sentence(tools_text_of(ans, "why"), 300u64))
+    }
+    .Ok(ans)
+}
+
+pub fn tool_system(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "system", ["part"])?
+    let only: Option<str> = match args_text(a, "part")? {
+        .None => .None,
+        .Some(p) => {
+            if str_vec_contains(["roots", "release", "boot", "services", "disks", "network"], p) {
+                .Some(p)
+            } else {
+                return .Err(tools_bad("`part` is `roots`, `release`, `boot`, `services`, `disks` or `network`."))
+            }
+        },
+    }
+    let standing = grant_standing(caller.app.exe_path)
+    let full = only.is_some()
+    let attention: Vec<str> = []
+    let failed_units: Vec<str> = []
+    if only.is_none() || only == .Some("roots") {
+        if sys_unfinished(caller) is .Some(cut) {
+            if jval_get_str(cut, "state") != .Some("running") {
+                attention.push("A system change (${tools_word(tools_text_of(cut, "operation"), 80u64)}) was cut off, by a power cut or a crash. `recover` finishes or undoes it.")
+            }
+        }
+    }
+    let found: Vec<(str, Result<Vec<str>, str>)> = []
+    let waiting: Option<u64> = .None
+    if only.is_none() {
+        let about_res: Result<Vec<str>, str> = match tools_read(caller, "system.about", jval_empty_obj()) {
+            .Ok(v) => Result.Ok(sys_about_part(v, mut failed_units)),
+            .Err(s) => Result.Err(sys_why(s)),
+        }
+        found.push(("System", about_res))
+    }
+    let wants_roots = only.is_none() || only == .Some("roots")
+    if wants_roots {
+        let (rr, w) = sys_roots_part(caller, standing, full, mut attention)
+        waiting = w
+        found.push(("Roots", rr))
+    }
+    if only.is_none() || only == .Some("release") {
+        if !wants_roots && (grant_roots() is .Ok(.Two)) {
+            if sys_status(caller, standing) is .Ok(s) {
+                waiting = sys_waiting_update(s)
+            }
+        }
+        found.push(("Release", sys_release_part(caller, full, waiting, mut attention)))
+    }
+    if only.is_none() || only == .Some("boot") {
+        found.push(("Boot", sys_boot_part(caller, standing, full, mut attention)))
+    }
+    if only.is_none() || only == .Some("services") {
+        found.push(("Services", sys_services_part(caller, full, mut failed_units, mut attention)))
+    }
+    if only.is_none() || only == .Some("disks") {
+        found.push(("Disks", sys_disks_part(caller, full, mut attention)))
+    }
+    if only.is_none() || only == .Some("network") {
+        found.push(("Network", sys_network_part(caller, standing, full)))
+    }
+    failed_units = str_vec_dedup_sorted(mut failed_units)
+    if failed_units.len() > 0u64 {
+        let shown: Vec<str> = []
+        let fi = 0u64
+        while fi < failed_units.len() && fi < 12u64 {
+            shown.push(tools_word(failed_units[fi], 80u64))
+            fi += 1u64
+        }
+        let head_w = if failed_units.len() == 1u64 { "One service" } else { "${failed_units.len()} services" }
+        let more_w = if failed_units.len() > 12u64 { " and more" } else { "" }
+        let new_att: Vec<str> = ["$head_w failed: ${str_join(shown, ", ")}$more_w. `logs` with `service` says why."]
+        for it in attention {
+            new_att.push(it.clone())
+        }
+        attention = new_att
+    }
+    let doc = doc_new()
+    for line in sys_standing_lines(caller.app.exe_path, standing) {
+        doc_line(mut doc, line)
+    }
+    let unread: Vec<str> = []
+    for (title, part) in found {
+        if part is .Err(_) {
+            unread.push(title.clone())
+        }
+    }
+    if unread.len() > 0u64 {
+        attention.push("Not read, so nothing is known of it: ${str_join(unread, ", ")}. Why stands below.")
+    }
+    if attention.len() == 0u64 {
+        doc_line(mut doc, "Nothing needs attention.")
+    } else {
+        doc_line(mut doc, "Needs attention:")
+        for item in attention {
+            doc_line(mut doc, "- $item")
+        }
+    }
+    for (title, part) in found {
+        match part {
+            .Ok(lines) => {
+                doc_line(mut doc, "$title:")
+                for line in lines {
+                    doc_line(mut doc, "- $line")
+                }
+            },
+            .Err(why) => {
+                let cleaned = match standing.why {
+                    .Some(r) => why.replace(r, "").trim_end(),
+                    .None => why,
+                }
+                doc_line(mut doc, "$title: could not be read. $cleaned")
+            },
+        }
+    }
+    let att_jv: Vec<JVal> = []
+    for it in attention {
+        att_jv.push(jval_str(it))
+    }
+    let until_v = match standing.until {
+        .Some(u) => jval_u64(u),
+        .None => jval_null(),
+    }
+    tools_reply(doc, jval_obj([
+        ("level", jval_str(level_str(standing.level))),
+        ("until", until_v),
+        ("free_sudo", jval_bool(standing.free_sudo)),
+        ("attention", .Arr(move att_jv)),
+    ]))
+}
+
+fn sys_standing_lines(exe_path: str, standing: Standing) -> Vec<str> needs { McpSys } {
+    let lines: Vec<str> = []
+    let acc = tools_account_name()
+    let until = match standing.until {
+        .Some(u) => "until ${grant_moment(u)}",
+        .None => "until the person takes the grant back",
+    }
+    let line = match (standing.level, standing.why) {
+        (.Prepare, _) => "This agent (account $acc) has the level `prepare`, $until: it may read the system and prepare the spare root. ${level_way_on(.Change, exe_path)}",
+        (.Change, _) => "This agent (account $acc) has the level `change`, $until: it may read and change this system. What changes the running system asks the person each time.",
+        (_, .Some(why)) => {
+            let extra = if grant_least() == .Prepare && !standing.other_program {
+                grant_naming_this(exe_path, " To start that root, and for services, the firewall, settings and a restart: `sudo mcp allow change`.")
+            } else {
+                ""
+            }
+            "This agent (account $acc) may read the system, and change this account's own software after the person says yes. It may change nothing else. $why$extra"
+        },
+        (_, .None) => "This agent (account $acc) may read the system and change nothing else.",
+    }
+    lines.push(line)
+    if standing.free_sudo {
+        lines.push("This account can do anything as root without a password, so no level limits it: what is said above is what this server allows, not what its programs can do.")
+    }
+    lines
+}
+
+fn sys_elapsed(seconds: u64) -> str {
+    if seconds <= 119u64 {
+        "$seconds seconds"
+    } else if seconds <= 7199u64 {
+        "${seconds / 60u64} minutes"
+    } else if seconds <= 172799u64 {
+        "${seconds / 3600u64} hours"
+    } else {
+        "${seconds / 86400u64} days"
+    }
+}
+
+fn sys_fmt_2dp(x: f64) -> str {
+    let neg = x < 0.0f64
+    let ax = if neg { 0.0f64 - x } else { x }
+    let hundredths = (ax * 100.0f64 + 0.5f64).to_u64()
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    let fs = if frac < 10u64 { "0$frac" } else { "$frac" }
+    if neg { "-$whole.$fs" } else { "$whole.$fs" }
+}
+
+fn sys_about_part(about: JVal, mut failed: Vec<str>) -> Vec<str> {
+    for u in tools_texts_of(about, "failed") {
+        failed.push(u.clone())
+    }
+    let os = jval_get(about, "os") ?? jval_null()
+    let load_parts: Vec<str> = []
+    for each in jval_as_arr(jval_get(about, "load") ?? jval_null()) ?? [] {
+        load_parts.push(sys_fmt_2dp(jval_as_f64(each) ?? 0.0f64))
+    }
+    let mem = jval_get(about, "memory") ?? jval_null()
+    let total = jval_get_u64(mem, "total") ?? 0u64
+    let avail = jval_get_u64(mem, "available") ?? 0u64
+    let lines: Vec<str> = [
+        "${tools_word(tools_text_of(about, "host"), 60u64)}: ${tools_word(tools_text_of(os, "name"), 60u64)} ${tools_word(tools_text_of(os, "version"), 40u64)}, kernel ${tools_word(tools_text_of(about, "kernel"), 60u64)}.",
+        "Up ${sys_elapsed(jval_get_u64(about, "uptime_secs") ?? 0u64)}, ${jval_get_u64(about, "cpus") ?? 0u64} processors, load ${str_join(load_parts, " ")}, memory ${tools_bytes_words(avail)} free of ${tools_bytes_words(total)}.",
+    ]
+    let swap = jval_get(about, "swap") ?? jval_null()
+    let stot = jval_get_u64(swap, "total") ?? 0u64
+    if stot > 0u64 {
+        let sfree = jval_get_u64(swap, "free") ?? 0u64
+        lines.push("Swap: ${tools_bytes_words(sfree)} free of ${tools_bytes_words(stot)}.")
+    }
+    lines
+}
+
+fn sys_waiting_update(status: JVal) -> Option<u64> {
+    let fine = tools_text_of(status, "other_holds") == "update"
+        && jval_get_bool(status, "other_bootable") != .Some(false)
+        && jval_get_bool(status, "other_healthy") != .Some(false)
+    if !fine { return .None }
+    jval_get_u64(status, "other_serial")
+}
+
+fn sys_roots_part(
+    caller: Caller,
+    standing: Standing,
+    full: bool,
+    mut attention: Vec<str>,
+) -> (Result<Vec<str>, str>, Option<u64>) needs { McpSys, std.sys.Fs } {
+    match grant_roots() {
+        .Ok(.One) => return (.Ok(["This computer has one root, so there is no spare one: `install`, `update` and `remove` with `for` `everyone` change the running system at once, with the level `change` and after the person says yes. `prepare_root` with `what` `update` installs the newest release into the running system, also with `change` and after the person says yes. `start_root` and `undo_settings` are for computers with two."]), .None),
+        .Err(why) => return (.Err("$why."), .None),
+        .Ok(.Two) => {},
+    }
+    let s = match sys_status(caller, standing) {
+        .Ok(v) => v,
+        .Err(why) => {
+            if ev_fell_back(tools_context(caller)) is .Some(fell) {
+                let root = tools_plain_word(jval_get_str(fell, "root") ?? "?", 20u64)
+                let back_to = tools_plain_word(jval_get_str(fell, "back_to") ?? "?", 20u64)
+                let how = if jval_get_str(fell, "how") == .Some("restarted") {
+                    "its start did not finish"
+                } else {
+                    "a service failed there that had worked on the other root"
+                }
+                let at = tools_text_of(fell, "found_at")
+                attention.push("Root $root was started and did not start well, at $at: $how. The computer went back, and root $back_to runs now.")
+            }
+            return (.Err(why), .None)
+        },
+    }
+    let waiting = sys_waiting_update(jval_clone(s))
+    let booted = tools_plain_word(tools_text_of(s, "booted"), 20u64)
+    let other = tools_plain_word(tools_text_of(s, "other"), 20u64)
+    let default_r = tools_plain_word(tools_text_of(s, "boot_default"), 20u64)
+    let once = tools_plain_word(tools_text_of(s, "next_boot_once"), 20u64)
+    let starts = if once.is_empty() { default_r.clone() } else { once.clone() }
+    let startup = tools_text_of(s, "startup")
+    let not_default = jval_get_bool(s, "booted_is_default") == .Some(false)
+    let lines: Vec<str> = [
+        "Running: root $booted${if not_default { ", which is not the boot default" } else { "" }}. Spare: root $other.",
+    ]
+    let other_bootable = jval_get_bool(s, "other_bootable")
+    let next_line = if starts.is_empty() && other_bootable.is_none() {
+        "Which root is the boot default is not known without root."
+    } else if starts.is_empty() {
+        "Neither root is the boot default."
+    } else if once.is_empty() {
+        "The next start goes into root $starts."
+    } else {
+        "The next start goes into root $once, once."
+    }
+    lines.push(next_line)
+    let there = spare_read(caller, jval_clone(s))
+    let spare_parts: Vec<str> = []
+    let holds_opt = spare_holds(there)
+    if holds_opt is .Some(h) {
+        spare_parts.push("holds $h")
+    }
+    match jval_get_str(s, "other_mount") {
+        .Some(m) => spare_parts.push("mounted at ${tools_word(m, 80u64)}"),
+        .None => spare_parts.push("not mounted"),
+    }
+    if jval_get_bool(s, "other_changed") == .Some(true) {
+        spare_parts.push("changed by hand since recab or Recipe last wrote it")
+    }
+    if other_bootable == .Some(false) {
+        spare_parts.push("cannot be started: a copy into it did not finish")
+    } else if jval_get_bool(s, "other_healthy") == .Some(false) {
+        spare_parts.push("should not be started: its checks found a problem")
+    }
+    if jval_get(s, "other_writing") is .Some(ow) {
+        if jval_get_str(ow, "since").is_some() {
+            spare_parts.push("a Recipe write into it is not recorded as finished: it is still running, or it was interrupted")
+        }
+    }
+    lines.push("Root $other: ${str_join(spare_parts, "; ")}.")
+    lines.push(sys_relation_words(tools_text_of(s, "relation"), booted, other))
+    let ch_val = jval_get(s, "changes") ?? jval_null()
+    for root in [booted.clone(), other.clone()] {
+        let own = sys_changes_in(jval_clone(ch_val), root)
+        if own.len() > 0u64 {
+            let most = if full { 20u64 } else { 5u64 }
+            lines.push("Only in root $root:\n${trim_end_nl(sys_listed(own, most))}")
+        }
+    }
+    if jval_get_str(s, "relation_note") is .Some(note) {
+        lines.push("recab says: ${tools_word(note, 300u64)}")
+    }
+    if jval_get_bool(s, "by_hand_checked") == .Some(false) {
+        lines.push("Files changed by hand were not looked for since the last start or write: `root_changes` looks.")
+    }
+    if full {
+        for prob in tools_texts_of(s, "other_problems") {
+            lines.push("Problem found in root $other: ${tools_word(prob, 200u64)}")
+        }
+        if jval_get_str(s, "other_recorded") is .Some(rec) {
+            lines.push("What root $other holds was recorded ${tools_word(rec, 40u64)}.")
+        }
+    }
+    let fail_parts: Vec<str> = []
+    for nf in tools_texts_of(s, "new_failures") {
+        fail_parts.push(tools_word(nf, 60u64))
+    }
+    let failures = str_join(fail_parts, ", ")
+    match startup {
+        "held_back" => {
+            let back = if default_r.is_empty() || default_r == booted { other.clone() } else { default_r.clone() }
+            let why_f = if failures.is_empty() { ": a service failed that worked on the other root" } else { ": $failures failed, which worked on the other root" }
+            attention.push("Root $booted is running and is not kept$why_f. The next start goes back to root $back. `start_root` with `what` `keep` keeps it, after the person says yes.")
+        },
+        "starting" => attention.push("Root $booted is still starting. It becomes the boot default when it has finished without a new failure."),
+        "restarting" => attention.push("Root $booted did not finish starting, so the computer restarts into the boot default."),
+        "inconclusive" => attention.push("It could not be told whether root $booted finished starting."),
+        _ => {
+            if not_default {
+                let extra = if starts.is_empty() { "" } else { " The next start goes into root $starts." }
+                attention.push("Root $booted is running and is not the boot default.$extra")
+            }
+        },
+    }
+    if other_bootable == .Some(false) {
+        attention.push("Root $other cannot be started: a copy into it did not finish. `prepare_root` with `what` `copy` makes it again.")
+    } else if jval_get_bool(s, "other_healthy") == .Some(false) {
+        attention.push("Root $other should not be started: its checks found a problem. `system` with `part` `roots` names it.")
+    }
+    let wb_opt = spare_went_back(there)
+    if !starts.is_empty() && starts != booted && !not_default {
+        let once_s = if once.is_empty() { "" } else { ", once" }
+        let holds_s = holds_opt ?? "something else than the running system"
+        attention.push("A restart is due: the next start goes into root $starts$once_s, which holds $holds_s. `restart` does it, after the person says yes.")
+    } else if holds_opt.is_some() && wb_opt.is_none() && tools_text_of(s, "other_holds") == "update" {
+        attention.push("Root $other holds ${holds_opt ?? ""}. The next start does not go into it. `start_root` with `what` `next` picks it.")
+    }
+    if wb_opt is .Some(wb) {
+        attention.push("${wb.told} Root $other still holds ${spare_what(there)}. `logs` with `service` `recab-started` and `time` `${wb.at}` says what recab found.")
+    }
+    if jval_get(s, "settings_set_aside") is .Some(sa) {
+        if jval_get_str(sa, "fstab").is_some() {
+            attention.push("A change to /etc/fstab was set aside at a start: mounts belong to the root on a system with two. `recab` says where it is.")
+        }
+    }
+    (.Ok(lines), waiting)
+}
+
+fn sys_parse_i32(s: str) -> Option<i32> {
+    let n = std.num.parse_i64(s) catch { _ => return .None }
+    if n >= -2147483648i64 && n <= 2147483647i64 { .Some(n.to_i32()) } else { .None }
+}
+
+pub fn tools_rfc3339(text: str) -> Option<u64> needs { McpSys } {
+    let .Some((date, rest)) = split_once(text, 84u8) else { return .None }
+    let dparts = split_by(date, 45u8)
+    if dparts.len() != 3u64 { return .None }
+    let .Some(year) = sys_parse_i32(dparts[0]) else { return .None }
+    let .Some(month) = sys_parse_i32(dparts[1]) else { return .None }
+    let .Some(mday) = sys_parse_i32(dparts[2]) else { return .None }
+    let rbs = std.bytes.of_str(rest)
+    let end = rbs.len()
+    let i = 0u64
+    while i < rbs.len() {
+        let b = rbs[i]
+        if b == 90u8 || b == 43u8 || b == 45u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let clock = str_slice(rest, 0u64, end)
+    let zone = str_slice(rest, end, rest.len())
+    let tparts = split_by(clock, 58u8)
+    if tparts.len() < 2u64 { return .None }
+    let .Some(hour) = sys_parse_i32(tparts[0]) else { return .None }
+    let .Some(minute) = sys_parse_i32(tparts[1]) else { return .None }
+    let sec_s = if tparts.len() >= 3u64 {
+        match split_once(tparts[2], 46u8) {
+            .Some((whole, _)) => whole,
+            .None => tparts[2].clone(),
+        }
+    } else { "0" }
+    let .Some(second) = sys_parse_i32(sec_s) else { return .None }
+    let offset: i64 = if zone.is_empty() || zone == "Z" {
+        0i64
+    } else {
+        let sign: i64 = if zone.starts_with("-") { -1i64 } else { 1i64 }
+        let zrest = str_slice(zone, 1u64, zone.len())
+        let .Some((zh, zm)) = split_once(zrest, 58u8) else { return .None }
+        let h = std.num.parse_i64(zh) catch { _ => return .None }
+        let m = std.num.parse_i64(zm) catch { _ => return .None }
+        sign * (h * 3600i64 + m * 60i64)
+    }
+    let secs = McpSys.rm_timegm_utc(year, month, mday, hour, minute, second)
+    let adj = secs - offset
+    if adj < 0i64 { .None } else { .Some(adj.to_u64()) }
+}
+
+pub fn sys_newer_release(known: JVal) -> Option<JVal> {
+    let check = jval_get(known, "check") ?? jval_null()
+    let avail = jval_get(check, "available") ?? jval_null()
+    if !jval_is_obj(avail) { return .None }
+    let installed_s = jval_get_u64(jval_get(known, "installed") ?? jval_null(), "serial") ?? 0u64
+    let avail_s = jval_get_u64(avail, "serial") ?? 0u64
+    let old = installed_s > 0u64 && avail_s <= installed_s && tools_texts_of(avail, "unfinished").len() == 0u64
+    if old { .None } else { .Some(avail) }
+}
+
+fn sys_release_part(caller: Caller, full: bool, waiting: Option<u64>, mut attention: Vec<str>) -> Result<Vec<str>, str> needs { McpSys, std.sys.Fs } {
+    let known = match tools_read(caller, "release.known", jval_empty_obj()) {
+        .Ok(v) => v,
+        .Err(s) => return .Err(sys_why(s)),
+    }
+    let installed = jval_get(known, "installed") ?? jval_null()
+    let os = tools_word(tools_text_of(installed, "os"), 60u64)
+    let ver = tools_word(tools_text_of(installed, "version"), 40u64)
+    let lines: Vec<str> = []
+    if ver.is_empty() {
+        lines.push("The release this system was built from is not known.")
+    } else {
+        let dt = tools_text_of(installed, "date")
+        let dt_s = if dt.is_empty() { "" } else { ", of ${tools_word(dt, 20u64)}" }
+        lines.push("Installed: $os $ver$dt_s.")
+    }
+    let check_opt = jval_get(known, "check")
+    let check = match check_opt {
+        .Some(c) => if jval_is_obj(c) { c } else {
+            lines.push("No daily check has written an answer yet, so it is not known whether a newer release exists. The person can ask the update channel now: `recupdate check`.")
+            return .Ok(lines)
+        },
+        .None => {
+            lines.push("No daily check has written an answer yet, so it is not known whether a newer release exists. The person can ask the update channel now: `recupdate check`.")
+            return .Ok(lines)
+        },
+    }
+    let checked_at = tools_text_of(check, "checked_at")
+    let now = run_unix_secs()
+    let age = match tools_rfc3339(checked_at) {
+        .Some(at) => if at <= now { "${sys_elapsed(now - at)} ago" } else { "at ${tools_word(checked_at, 40u64)}" },
+        .None => "at ${tools_word(checked_at, 40u64)}",
+    }
+    match sys_newer_release(known) {
+        .Some(avail) => {
+            let unf = tools_texts_of(avail, "unfinished")
+            let newest = tools_word(tools_text_of(avail, "version"), 40u64)
+            let dt = tools_text_of(avail, "date")
+            let dt_s = if dt.is_empty() { "" } else { ", of ${tools_word(dt, 20u64)}" }
+            lines.push("Newest known: $newest$dt_s.")
+            let same_wait = match waiting {
+                .Some(ws) => jval_get_u64(avail, "serial") == .Some(ws),
+                .None => false,
+            }
+            if same_wait {
+                lines.push("The spare root holds that release already.")
+            } else if grant_roots() is .Ok(.One) {
+                attention.push("A newer release is known: $newest. `prepare_root` with `what` `update` installs it into the running system, after the person says yes.")
+            } else if unf.len() == 0u64 {
+                attention.push("A newer release is known: $newest. `prepare_root` with `what` `update` installs it into the spare root.")
+            } else {
+                attention.push("Release $newest is partly installed. `prepare_root` with `what` `update` finishes it in the spare root.")
+            }
+            if full {
+                let notes = tools_text_of(avail, "notes")
+                if !notes.is_empty() {
+                    lines.push("What is new: ${tools_word(notes, 400u64)}")
+                }
+                if jval_get_u64(avail, "download_bytes") is .Some(b) {
+                    if b > 0u64 {
+                        lines.push("Download: ${tools_bytes_words(b)} for the system itself; changed programs are downloaded while installing.")
+                    }
+                }
+            }
+        },
+        .None => {
+            lines.push("The daily check found nothing newer.")
+        },
+    }
+    let auto_off = if jval_get_bool(check, "automatic") == .Some(false) { ", and automatic checks are off" } else { "" }
+    lines.push("That check was made $age$auto_off. This is what the system knew; it asked nobody. `recupdate check` in a terminal asks the update channel now.")
+    .Ok(lines)
+}
+
+fn sys_boot_status(caller: Caller, standing: Standing) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
+    let own = tools_read(caller, "recboot.status", jval_empty_obj())
+    match own {
+        .Ok(v) => .Ok(v),
+        .Err(.Failed(f)) => {
+            let needs_adm = (f.kind is .NeedsAdmin) || (f.code == .Some(1) && f.text.ends_with("Permission denied (os error 13)"))
+            if needs_adm && level_ge(standing.level, .Prepare) {
+                match helper_read(caller.app, "recboot.status") {
+                    .Ok(v) => .Ok(v),
+                    .Err(hf) => .Err(tools_sentence(hf.text, 300u64)),
+                }
+            } else if needs_adm {
+                .Err("${tools_sentence(f.text, 200u64)} ${standing.why ?? ""}")
+            } else {
+                .Err(sys_why(.Failed(f)))
+            }
+        },
+        .Err(other) => .Err(sys_why(other)),
+    }
+}
+
+fn sys_version_key(text: str) -> Vec<(u8, u64, str)> {
+    let key: Vec<(u8, u64, str)> = []
+    let bs = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 126u8 {
+            key.push((0u8, 0u64, ""))
+            i += 1u64
+        } else if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) {
+            let digits = b >= 48u8 && b <= 57u8
+            let start = i
+            while i < bs.len() {
+                let c = bs[i]
+                let is_d = c >= 48u8 && c <= 57u8
+                let is_a = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8)
+                if !(is_d || is_a) || is_d != digits { break }
+                i += 1u64
+            }
+            let run = str_slice(text, start, i)
+            if digits {
+                let num = trim_start_char(run, 48u8)
+                key.push((3u8, num.len(), num))
+            } else {
+                key.push((2u8, 0u64, run))
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    key.push((1u8, 0u64, ""))
+    key
+}
+
+fn sys_version_newer(new_v: str, old_v: str) -> bool {
+    let a = sys_version_key(new_v)
+    let b = sys_version_key(old_v)
+    let i = 0u64
+    while i < a.len() && i < b.len() {
+        let (ak, al, as_s) = a[i]
+        let (bk, bl, bs_s) = b[i]
+        if ak != bk { return ak > bk }
+        if al != bl { return al > bl }
+        if as_s != bs_s { return as_s > bs_s }
+        i += 1u64
+    }
+    a.len() > b.len()
+}
+
+fn sys_boot_part(caller: Caller, standing: Standing, full: bool, mut attention: Vec<str>) -> Result<Vec<str>, str> needs { McpSys, std.sys.Fs } {
+    let s = match sys_boot_status(caller, standing) {
+        .Ok(v) => v,
+        .Err(why) => return .Err("recboot could not be asked, so the loader and Secure Boot are not known: $why"),
+    }
+    let lines: Vec<str> = ["EFI system partition: ${tools_word(tools_text_of(s, "esp"), 80u64)}."]
+    for w in tools_texts_of(s, "esp_warnings") {
+        let ww = tools_word(w, 200u64)
+        lines.push("Warning about it: $ww")
+        attention.push("recboot warns about the EFI system partition: $ww")
+    }
+    let lv = match jval_get_str(s, "loader_version") { .Some(v) => tools_word(v, 40u64), .None => "none" }
+    let rv = match jval_get_str(s, "root_version") { .Some(v) => tools_word(v, 40u64), .None => "none" }
+    lines.push("Loader ${tools_word(tools_text_of(s, "loader"), 80u64)}, version $lv; this root has version $rv. Fallback loader: ${tools_word(tools_text_of(s, "fallback"), 40u64)}.")
+    match (jval_get_str(s, "root_version"), jval_get_str(s, "loader_version")) {
+        (.Some(root_v), .Some(load_v)) => {
+            if sys_version_newer(root_v, load_v) {
+                let unit_n = if detect_init() is .Openrc { "recboot-refresh" } else { "recboot-refresh.service" }
+                attention.push("The root has a newer boot loader (${tools_word(root_v, 40u64)}) than the one on the EFI system partition (${tools_word(load_v, 40u64)}). `$unit_n` updates it after the next start that proves good, or the person does it: `${as_admin("recboot refresh")}`.")
+            }
+        },
+        _ => {},
+    }
+    let secure = tools_word(tools_text_of(s, "secure_boot"), 20u64)
+    let mok = tools_word(tools_text_of(s, "mok"), 20u64)
+    let lock_s = match jval_get_str(s, "lockdown") { .Some(v) => tools_word(v, 20u64), .None => "not known" }
+    lines.push("Secure Boot: $secure. Key enrollment (MOK): $mok. Kernel lockdown: $lock_s.")
+    if (secure == "on" || secure == "setup-mode") && mok == "not-enrolled" {
+        let mode_s = if secure == "on" { "on" } else { "in setup mode" }
+        attention.push("Secure Boot is $mode_s, and this system's key is not enrolled in the firmware (MOK): the firmware may refuse to start what is signed with it. The key is on the EFI system partition (`enroll-…-key.cer`) for the person to enroll at the computer. `${as_admin("recboot status")}` shows it.")
+    }
+    let entries = jval_as_arr(jval_get(s, "firmware_entries") ?? jval_null()) ?? []
+    let missing: Vec<str> = []
+    for entry in entries {
+        if jval_get_bool(entry, "file_exists") == .Some(false) {
+            missing.push("${tools_word(tools_text_of(entry, "number"), 20u64)} (${tools_word(tools_text_of(entry, "file"), 120u64)})")
+        }
+    }
+    let ew = if entries.len() == 1u64 { "entry" } else { "entries" }
+    lines.push("${entries.len()} firmware boot $ew of this system.")
+    if jval_get_str(s, "firmware_writable") is .Some(fw) {
+        lines.push("The firmware's entries cannot be written: ${tools_sentence(fw, 200u64)}")
+    }
+    if full {
+        let ei = 0u64
+        while ei < entries.len() && ei < 20u64 {
+            let entry = jval_clone(entries[ei])
+            let miss = if jval_get_bool(entry, "file_exists") == .Some(false) { " (the file is missing)" } else { "" }
+            lines.push("${tools_word(tools_text_of(entry, "number"), 20u64)}: ${tools_word(tools_text_of(entry, "description"), 80u64)}, ${tools_word(tools_text_of(entry, "file"), 120u64)}$miss")
+            ei += 1u64
+        }
+        if jval_get_str(s, "previous_version") is .Some(pv) {
+            lines.push("The loader before it, kept: version ${tools_word(pv, 40u64)}.")
+        }
+    }
+    if missing.len() > 0u64 {
+        attention.push("A firmware boot entry points at a file that is not on the EFI system partition: ${str_join(missing, ", ")}. The computer may not start from it. The person can write the entries again: `${as_admin("recboot refresh")}`.")
+    }
+    .Ok(lines)
+}
+
+fn sys_service_rank(sv: JVal) -> Option<u8> {
+    let active = tools_text_of(sv, "active")
+    let sub = tools_text_of(sv, "sub")
+    if active == "failed" { return .Some(0u8) }
+    if active == "activating" || active == "deactivating" || active == "reloading" { return .Some(1u8) }
+    if sub == "running" { return .Some(2u8) }
+    if active == "inactive" && tools_text_of(sv, "enabled") == "enabled" { return .Some(3u8) }
+    .None
+}
+
+fn sys_services_part(caller: Caller, full: bool, mut failed: Vec<str>, mut attention: Vec<str>) -> Result<Vec<str>, str> needs { McpSys, std.sys.Fs } {
+    let list = match tools_read(caller, "services.states", jval_obj([("enabled", jval_bool(full))])) {
+        .Ok(v) => v,
+        .Err(s) => return .Err(sys_why(s)),
+    }
+    if jval_get_bool(list, "available") == .Some(false) {
+        return .Err(tools_sentence(tools_text_of(list, "why"), 300u64))
+    }
+    let services = jval_as_arr(jval_get(list, "services") ?? jval_null()) ?? []
+    let n_run = 0u64
+    let n_fail = 0u64
+    let n_inact = 0u64
+    let down: Vec<str> = []
+    for sv in services {
+        let act = tools_text_of(sv, "active")
+        let sub = tools_text_of(sv, "sub")
+        let unit = tools_text_of(sv, "unit")
+        if act == "active" && sub == "running" { n_run += 1u64 }
+        if act == "failed" {
+            n_fail += 1u64
+            failed.push(unit.clone())
+        }
+        if act == "inactive" { n_inact += 1u64 }
+        if sub == "stopped-or-failed" {
+            down.push(tools_word(unit, 80u64))
+        }
+        let restarts = jval_get_u64(sv, "restarts") ?? 0u64
+        if restarts >= SYS_MANY_RESTARTS {
+            attention.push("${tools_word(unit, 80u64)} was restarted $restarts times by itself. `logs` with `service` says why.")
+        }
+    }
+    if down.len() > 0u64 {
+        let shown: Vec<str> = []
+        let di = 0u64
+        while di < down.len() && di < 12u64 {
+            shown.push(down[di].clone())
+            di += 1u64
+        }
+        let head = if down.len() == 1u64 {
+            "One service starts with the computer and does not run now"
+        } else {
+            "${down.len()} services start with the computer and do not run now"
+        }
+        let more = if down.len() > 12u64 { " and more" } else { "" }
+        attention.push("$head: ${str_join(shown, ", ")}$more. `logs` with `service` may say why.")
+    }
+    let lines: Vec<str> = ["${services.len()} services: $n_run running, $n_fail failed, $n_inact not running."]
+    if full {
+        let ranked: Vec<JVal> = []
+        let r_i = 0u8
+        while r_i <= 3u8 {
+            for sv in services {
+                if sys_service_rank(sv) == .Some(r_i) {
+                    ranked.push(jval_clone(sv))
+                }
+            }
+            r_i += 1u8
+        }
+        let si = 0u64
+        while si < ranked.len() {
+            if si == 120u64 {
+                lines.push("${ranked.len() - si} more are not listed.")
+                break
+            }
+            let sv = jval_clone(ranked[si])
+            lines.push("${tools_word(tools_text_of(sv, "unit"), 80u64)}: ${tools_word(tools_text_of(sv, "active"), 20u64)}/${tools_word(tools_text_of(sv, "sub"), 20u64)}, ${tools_word(tools_text_of(sv, "enabled"), 20u64)}")
+            si += 1u64
+        }
+        if services.len() > ranked.len() {
+            lines.push("${services.len() - ranked.len()} others are finished or not in use, and are not listed.")
+        }
+    }
+    .Ok(lines)
+}
+
+fn sys_walk_disks(devices: JVal, depth: u64, mut lines: Vec<str>) {
+    let indent = ""
+    let k = 0u64
+    while k < depth {
+        indent = "$indent  "
+        k += 1u64
+    }
+    for dev in jval_as_arr(devices) ?? [] {
+        if lines.len() >= 80u64 { return }
+        let fields: Vec<str> = []
+        for key in ["type", "size", "fstype", "model"] {
+            let s = match jval_get(dev, key) {
+                .Some(.Str(t)) => tools_word(t, 60u64),
+                .Some(.Num(n)) => n,
+                _ => "",
+            }
+            if !s.is_empty() { fields.push(s) }
+        }
+        let dname = match jval_get(dev, "name") {
+            .Some(.Str(t)) => tools_word(t, 60u64),
+            .Some(.Num(n)) => n,
+            _ => "",
+        }
+        lines.push("$indent$dname: ${str_join(fields, ", ")}")
+        sys_walk_disks(jval_get(dev, "children") ?? jval_null(), depth + 1u64, mut lines)
+    }
+}
+
+fn sys_disks_part(caller: Caller, full: bool, mut attention: Vec<str>) -> Result<Vec<str>, str> needs { McpSys, std.sys.Fs } {
+    let disks = match tools_read(caller, "disks.read", jval_empty_obj()) {
+        .Ok(v) => v,
+        .Err(s) => return .Err(sys_why(s)),
+    }
+    let lines: Vec<str> = []
+    let mounts: Vec<JVal> = []
+    for m in jval_as_arr(jval_get(disks, "mounts") ?? jval_null()) ?? [] {
+        if disk_real(tools_text_of(m, "type")) {
+            mounts.push(jval_clone(m))
+        }
+    }
+    let listed = if full { 60u64 } else { 8u64 }
+    let at = 0u64
+    for m in mounts {
+        let size = jval_get_u64(m, "size") ?? 0u64
+        let used_o = jval_get_u64(m, "used")
+        let free_o = jval_get_u64(m, "free")
+        match (used_o, free_o) {
+            (.Some(used), .Some(free)) => {
+                if at < listed {
+                    lines.push("${tools_word(tools_text_of(m, "target"), 80u64)} (${tools_word(tools_text_of(m, "type"), 20u64)}): ${tools_bytes_words(used)} of ${tools_bytes_words(size)} used, ${tools_bytes_words(free)} free")
+                }
+                if disk_nearly_full(used, free) is .Some(pct) {
+                    attention.push("${tools_word(tools_text_of(m, "target"), 80u64)} is $pct% full, with ${tools_bytes_words(free)} free.")
+                }
+            },
+            _ => {
+                if at < listed {
+                    lines.push("${tools_word(tools_text_of(m, "target"), 80u64)} (${tools_word(tools_text_of(m, "type"), 20u64)}): ${tools_bytes_words(size)}, how full is not known")
+                }
+            },
+        }
+        at += 1u64
+    }
+    if mounts.len() > 8u64 && !full {
+        lines.push("${mounts.len() - 8u64} more mounts: `system` with `part` `disks` lists them.")
+    }
+    if full {
+        sys_walk_disks(jval_get(disks, "disks") ?? jval_null(), 0u64, mut lines)
+    }
+    if jval_get_str(disks, "why") is .Some(why) {
+        let sized = false
+        for m in jval_as_arr(jval_get(disks, "mounts") ?? jval_null()) ?? [] {
+            if jval_get_u64(m, "used").is_some() {
+                sized = true
+                break
+            }
+        }
+        let what = if sized { "The disks could not be listed" } else { "How full the disks are could not be read" }
+        lines.push("$what: ${tools_sentence(why, 200u64)}")
+    }
+    .Ok(lines)
+}
+
+fn sys_network_part(caller: Caller, standing: Standing, full: bool) -> Result<Vec<str>, str> needs { McpSys, std.sys.Fs } {
+    let net = match tools_read(caller, "network.read", jval_empty_obj()) {
+        .Ok(v) => v,
+        .Err(s) => return .Err(sys_why(s)),
+    }
+    let lines: Vec<str> = []
+    let most = if full { 40u64 } else { 6u64 }
+    let shown = 0u64
+    for link in jval_as_arr(jval_get(net, "links") ?? jval_null()) ?? [] {
+        if shown >= most { break }
+        let nm = tools_text_of(link, "name")
+        if !full && nm == "lo" { continue }
+        let addrs = tools_texts_of(link, "addresses")
+        let addrs_s = ""
+        if addrs.len() > 0u64 {
+            let ap: Vec<str> = []
+            let ai = 0u64
+            while ai < addrs.len() && ai < 4u64 {
+                ap.push(tools_word(addrs[ai], 60u64))
+                ai += 1u64
+            }
+            addrs_s = ", ${str_join(ap, " ")}"
+        }
+        lines.push("${tools_word(nm, 30u64)}: ${tools_word(tools_text_of(link, "state"), 20u64)}$addrs_s")
+        shown += 1u64
+    }
+    match jval_get_str(net, "gateway") {
+        .Some(gw) => lines.push("Gateway: ${tools_word(gw, 60u64)}."),
+        .None => match jval_get_str(net, "links_why") {
+            .Some(why) => lines.push("The links could not be read: ${tools_sentence(why, 200u64)}"),
+            .None => lines.push("There is no default route."),
+        },
+    }
+    if firewalld_instead_with(caller.app) {
+        let fnet = match fwd_network(caller, standing) {
+            .Ok(v) => v,
+            .Err(s) => return .Err(sys_why(s)),
+        }
+        fwd_told(fnet, standing, caller.app.exe_path, mut lines)
+        return .Ok(lines)
+    }
+    match fw_state(caller, standing) {
+        .Ok(st) => {
+            if jval_get(st, "error").is_none() {
+                lines.push("Firewall: ${tools_word(tools_text_of(st, "message"), 600u64)}")
+                let open = jval_as_arr(jval_get(st, "open") ?? jval_null()) ?? []
+                if open.len() > 0u64 {
+                    let each: Vec<str> = []
+                    let oi = 0u64
+                    let omost = if full { 60u64 } else { 8u64 }
+                    while oi < open.len() && oi < omost {
+                        let o = jval_clone(open[oi])
+                        each.push("${tools_word(tools_text_of(o, "port"), 20u64)} (${tools_word(tools_text_of(o, "why"), 60u64)})")
+                        oi += 1u64
+                    }
+                    lines.push("Open: ${str_join(each, ", ")}. `firewall_state` has who may use each.")
+                }
+            } else {
+                let err_v = jval_get(st, "error") ?? jval_null()
+                lines.push("Firewall: ${tools_word(tools_text_of(err_v, "message"), 300u64)}")
+            }
+        },
+        .Err(p) => lines.push("Firewall: could not be read: ${sys_why(p)}"),
+    }
+    .Ok(lines)
+}
+
+// ------------------------------------------------------------------------- logs
+
+fn sys_clock(seconds: u64) -> str needs { McpSys } {
+    let s = format_local_time(seconds, "%F %T")
+    if s.is_empty() { "second $seconds" } else { s }
+}
+
+pub fn tool_logs(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "logs", ["service", "time", "importance", "text"])?
+    let fields: Vec<(str, JVal)> = []
+    for (key, name) in [("unit", "service"), ("since", "time"), ("text", "text")] {
+        if args_text(a, name)? is .Some(v) {
+            fields.push((key.clone(), jval_str(v)))
+        }
+    }
+    if args_number(a, "importance", 0u64, 7u64)? is .Some(imp) {
+        fields.push(("priority", jval_u64(imp)))
+    }
+    let ans = tools_read(caller, "logs.read", jval_obj(fields))?
+    let doc = doc_new()
+    if jval_get_bool(ans, "available") == .Some(false) {
+        doc_line(mut doc, "The logs could not be read: ${tools_sentence(tools_text_of(ans, "why"), 300u64)}")
+        return tools_reply(doc, jval_obj([("lines", jval_u64(0u64)), ("partial", jval_bool(false))]))
+    }
+    let lines = jval_as_arr(jval_get(ans, "lines") ?? jval_null()) ?? []
+    let partial = jval_get_bool(ans, "partial") == .Some(true)
+    let note = jval_get_str(ans, "note")
+    if note is .Some(n) {
+        doc_line(mut doc, tools_sentence(n, 600u64))
+    }
+    if lines.len() == 0u64 {
+        doc_line(mut doc, "No log line matches. Widen `time`, lower `importance` or leave `service` or `text` out.")
+        return tools_reply(doc, jval_obj([("lines", jval_u64(0u64)), ("partial", jval_bool(partial))]))
+    }
+    let picked: Vec<str> = []
+    let used_bytes = 0u64
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line = jval_clone(lines[i])
+        let unit = jval_get_str(line, "unit") ?? "-"
+        let prio = jval_get_u64(line, "priority") ?? 6u64
+        let one = "${sys_clock(jval_get_u64(line, "at") ?? 0u64)} ${tools_word(unit, 60u64)} p$prio ${tools_word(tools_text_of(line, "text"), 400u64)}\n"
+        if used_bytes + one.len() > SYS_LOGS_ROOM { break }
+        used_bytes += one.len()
+        picked.push(one)
+    }
+    let block = ""
+    let j = picked.len()
+    while j > 0u64 {
+        j -= 1u64
+        block = "$block${picked[j]}"
+    }
+    let shown = picked.len()
+    let plural = if lines.len() == 1u64 { "" } else { "s" }
+    let shown_s = if shown < lines.len() { "; the newest $shown are shown" } else { "" }
+    let part_s = if partial && note.is_none() { " This account sees less than root sees: some lines may be missing." } else { "" }
+    doc_line(mut doc, "${lines.len()} log line$plural, oldest first$shown_s.$part_s")
+    doc_quoted(mut doc, "the logs of this system", block, SYS_LOGS_ROOM)
+    if shown < lines.len() || lines.len() >= 200u64 {
+        doc_line(mut doc, "There may be older ones. `service`, `importance` or `text` make fewer lines match, so older ones fit.")
+    }
+    tools_reply(doc, jval_obj([
+        ("lines", jval_u64(lines.len())),
+        ("shown", jval_u64(shown)),
+        ("partial", jval_bool(partial)),
+    ]))
+}

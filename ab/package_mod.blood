@@ -1,0 +1,184 @@
+/// What ab's package carries besides the binary: ab-started service (systemd
+/// unit or OpenRC script), enabled, and read-only root runtime policy.
+/// Ported from tools/recab/src/package.rs.
+namespace ab
+
+pub const AB_BIN: str = "/usr/bin/ab"
+
+const STARTED_DESC: str = "Make the booted root the boot default once startup finished"
+const SYSTEMD_WANTED_BY: str = "sysinit.target"
+const OPENRC_RUNLEVEL: str = "boot"
+
+const STARTED_SERVICE_TMPL: str = "# Packaged by `ab install-unit --init systemd`. It waits for startup to\n# finish; it must not be part of what startup waits for, so it is Type=exec.\n[Unit]\nDescription=@DESCRIPTION@\nDefaultDependencies=no\nConflicts=shutdown.target\nBefore=shutdown.target\nIgnoreOnIsolate=yes\n# Only an A/B root has the root marker; on a one-root system ab has\n# nothing to judge.\nConditionPathExists=/usr/lib/ab/immutable\n\n[Service]\nType=exec\nExecStart=@AB@ started\n\n[Install]\nWantedBy=@WANTED_BY@\n"
+
+const STARTED_OPENRC_TMPL: str = "#!/sbin/openrc-run\n# Packaged by `ab install-unit --init openrc`. It waits for startup to\n# finish, so it runs in the background: startup must not wait for it.\ndescription=\"@DESCRIPTION@\"\n\ncommand=\"/sbin/openrc-run\"\ncommand_args=\"/etc/init.d/ab-started run_started\"\ncommand_background=true\npidfile=\"/run/ab-started.pid\"\noutput_logger=\"logger -t ab -p daemon.info\"\nerror_logger=\"logger -t ab -p daemon.warning\"\nextra_commands=\"run_started\"\n\nrun_started() {\n    # Only an A/B root has the root marker; on a one-root system ab has\n    # nothing to judge.\n    if [ ! -e /usr/lib/ab/immutable ]; then\n        mark_service_inactive\n        return 0\n    fi\n    \"@AB@\" started &\n    started_pid=$$!\n    # Stopping the service also stops ab.\n    trap 'kill \"$$started_pid\" 2>/dev/null || :; wait \"$$started_pid\" || :; exit 1' HUP INT TERM\n    result=0\n    wait \"$$started_pid\" || result=$$?\n    trap - HUP INT TERM\n    if [ \"$$result\" -eq 0 ]; then\n        mark_service_inactive\n    else\n        mark_service_failed\n    fi\n    return \"$$result\"\n}\n\ndepend() {\n    use logger\n    # sysfs mounts efivarfs, where the boot default lives.\n    after sysfs\n}\n"
+
+pub fn started_service_link(init: InitSystem) -> str {
+    match init {
+        .Systemd => "etc/systemd/system/$SYSTEMD_WANTED_BY.wants/ab-started.service",
+        .Openrc => "etc/runlevels/$OPENRC_RUNLEVEL/ab-started",
+    }
+}
+
+struct PackagedFile {
+    path: str,
+    tmpl: str,
+    mode: u32,
+    link: str,
+}
+
+fn pkg_started_file(init: InitSystem) -> PackagedFile {
+    match init {
+        .Systemd => PackagedFile {
+            path: "usr/lib/systemd/system/ab-started.service",
+            tmpl: STARTED_SERVICE_TMPL,
+            mode: 0o644u32,
+            link: started_service_link(init),
+        },
+        .Openrc => PackagedFile {
+            path: "etc/init.d/ab-started",
+            tmpl: STARTED_OPENRC_TMPL,
+            mode: 0o755u32,
+            link: started_service_link(init),
+        },
+    }
+}
+
+fn pkg_render(tmpl: str, bin: str) -> Result<str, AbErr> {
+    let name = path_file_name(bin)
+    if name.is_empty() { name = "ab".clone() }
+    let t = replace_all(tmpl, "@AB@", bin)
+    t = replace_all(t, "@NAME@", name)
+    t = replace_all(t, "@DESCRIPTION@", STARTED_DESC)
+    t = replace_all(t, "@WANTED_BY@", SYSTEMD_WANTED_BY)
+    // Verify no unfilled @UPPER_CASE@ placeholder remains
+    let i = 0u64
+    let n = t.len()
+    while i < n {
+        if t.byte(i) == 64u8 {
+            let j = i + 1u64
+            while j < n && (is_ascii_upper(t.byte(j)) || t.byte(j) == 95u8) { j += 1u64 }
+            if j > i + 1u64 && j < n && t.byte(j) == 64u8 {
+                return .Err(err_refuse("the service template has an unfilled ${t[i..(j + 1u64)]}"))
+            }
+        }
+        i += 1u64
+    }
+    .Ok(t)
+}
+
+fn pkg_clear_entry(e: FsEntry) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    if entry_file_type(e.clone())? is .Some(_) {
+        entry_remove_file(e)?
+    }
+    .Ok(())
+}
+
+pub fn pkg_place(root: str, init: InitSystem, bin: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let f = pkg_started_file(init)
+    let text = match pkg_render(f.tmpl, bin) {
+        .Ok(t) => t,
+        .Err(e) => { root_close(opened); return .Err(e) },
+    }
+    let e1 = match root_entry(opened.clone(), f.path, true) {
+        .Ok(e) => e,
+        .Err(err) => { root_close(opened); return .Err(err) },
+    }
+    let already = match entry_file_type(e1.clone()) {
+        .Ok(.Some(kind)) if kind == S_IFREG => {
+            let cur = root_optional_text(opened.clone(), f.path)
+            let meta = entry_metadata(e1.clone())
+            match (cur, meta) {
+                (.Ok(.Some(ct)), .Ok(.Some(m))) => ct == text && m.perm() == f.mode,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+    if !already {
+        let cr = pkg_clear_entry(e1.clone())
+        if cr is .Err(err) { entry_close(e1); root_close(opened); return .Err(err) }
+        let bs = std.bytes.of_str(text)
+        let wr = entry_write(e1.clone(), bs.view_of(), f.mode)
+        if wr is .Err(err) { entry_close(e1); root_close(opened); return .Err(err_context(err, "writing '/${f.path}'")) }
+    }
+    entry_close(e1)
+
+    let e2 = match root_entry(opened.clone(), f.link, true) {
+        .Ok(e) => e,
+        .Err(err) => { root_close(opened); return .Err(err) },
+    }
+    let target = "/${f.path}"
+    let link_ok = match entry_file_type(e2.clone()) {
+        .Ok(.Some(kind)) if kind == S_IFLNK => {
+            match entry_read_link(e2.clone()) {
+                .Ok(t) => t == target,
+                .Err(_) => false,
+            }
+        },
+        _ => false,
+    }
+    if !link_ok {
+        let cr = pkg_clear_entry(e2.clone())
+        if cr is .Err(err) { entry_close(e2); root_close(opened); return .Err(err) }
+        let sr = entry_symlink(e2.clone(), target)
+        if sr is .Err(err) { entry_close(e2); root_close(opened); return .Err(err_context(err, "enabling '${f.path}' by '/${f.link}'")) }
+    }
+    entry_close(e2)
+    root_close(opened)
+    .Ok(())
+}
+
+pub fn pkg_write(root: str, init: InitSystem, bin: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    pkg_place(root, init, bin)?
+    let policy = policy_check(root, init)?
+    for note in policy.notes {
+        eprintln_err("ab: $note")
+    }
+    policy_apply(policy, root)
+}
+
+pub fn is_abs_path(path: str) -> bool {
+    path == "usr/lib/systemd/system/ab-started.service"
+        || path == "etc/systemd/system/sysinit.target.wants/ab-started.service"
+        || path == "etc/init.d/ab-started"
+        || path == "etc/runlevels/boot/ab-started"
+}
+
+pub fn is_abs_node(n: Node) -> bool {
+    let p = n.path_str.clone()
+    if p == "etc/systemd/system/sysinit.target.wants/ab-started.service" {
+        return match n.link {
+            .Some(l) => bytes_eq_str(l.view_of(), "/usr/lib/systemd/system/ab-started.service"),
+            .None => false,
+        }
+    }
+    if p == "etc/runlevels/boot/ab-started" {
+        return match n.link {
+            .Some(l) => bytes_eq_str(l.view_of(), "/etc/init.d/ab-started"),
+            .None => false,
+        }
+    }
+    if p == "usr/lib/systemd/system/ab-started.service" {
+        if n.kind != "file" || n.mode != 0o644u32 { return false }
+        if pkg_render(STARTED_SERVICE_TMPL, AB_BIN) is .Ok(text) {
+            return match n.content {
+                .Some(c) => c == sha256_hex_str(text),
+                .None => false,
+            }
+        }
+        return false
+    }
+    if p == "etc/init.d/ab-started" {
+        if n.kind != "file" || n.mode != 0o755u32 { return false }
+        if pkg_render(STARTED_OPENRC_TMPL, AB_BIN) is .Ok(text) {
+            return match n.content {
+                .Some(c) => c == sha256_hex_str(text),
+                .None => false,
+            }
+        }
+        return false
+    }
+    false
+}

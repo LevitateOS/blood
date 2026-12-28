@@ -1,0 +1,478 @@
+// Ported from tools/recmcp/src/tools/change.rs
+// The tools of the level `change`: start_root, undo_settings, service,
+// put_recipe, restart.
+
+namespace mcp;
+
+const SYSTEM_RECIPES_DIR: str = "/var/lib/recipe/recipes"
+
+pub fn change_may(caller: Caller, name: str, change: JVal) -> Result<Plan, Stop> needs { McpSys, std.sys.Fs } {
+    let op = tools_op_named(caller, name)?
+    let checked = match ops_check(op, change, side_by(caller.side)) {
+        .Ok(c) => c,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    match helper_may(caller.app, op, jval_clone(checked.args)) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let approvals: Vec<(str, str)> = []
+    let programs: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    .Ok(Plan {
+        op,
+        args: checked.args,
+        question: .None,
+        approvals,
+        programs,
+        nothing: .None,
+        left_out,
+    })
+}
+
+pub fn change_ask_and_do(
+    mut caller: Caller,
+    tool: str,
+    mut plan: Plan,
+    told: str,
+    yes: str,
+    no: str,
+) -> Result<(JVal, ConfirmedBy), Stop> needs { McpSys, std.sys.Fs } {
+    let cmd = ask_in_terminal(plan.op.name, jval_clone(plan.args))
+    let asked = tools_question("$told\nCommand: $cmd", yes, no)?
+    plan.question = .Some(asked)
+    let done_s = tools_go(mut caller, tool, plan, .None)?
+    match done_s.answer {
+        .Some(ans) => .Ok((ans, done_s.confirmed)),
+        .None => .Err(tools_failed("The change began a run and no answer. This is a fault in this program.")),
+    }
+}
+
+pub fn change_done(lines: Vec<str>, confirmed: ConfirmedBy, what: str) -> Result<Reply, Stop> {
+    let doc = doc_new()
+    for line in lines {
+        doc_line(mut doc, line.clone())
+    }
+    doc_line(mut doc, tools_confirmed_words(confirmed))
+    tools_reply(doc, jval_obj([
+        ("done", jval_str(what)),
+        ("confirmed_by", jval_str(tools_confirmed_name(confirmed))),
+    ]))
+}
+
+pub fn change_nothing(text: str) -> Result<Reply, Stop> {
+    let doc = doc_new()
+    doc_line(mut doc, "$text Nothing was changed, and nobody was asked.")
+    tools_reply(doc, jval_obj([
+        ("done", jval_str("nothing")),
+        ("confirmed_by", jval_str("nobody")),
+    ]))
+}
+
+// ------------------------------------------------------------------ start_root
+
+pub fn tool_start_root(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "start_root", ["what", "older"])?
+    let what = args_need(a, "what")?
+    let older = args_flag(a, "older")?
+    if older && what != "next" {
+        return .Err(tools_bad("`older` goes with `what` `next`."))
+    }
+    let (name, change) = match what {
+        "next" => if older {
+            ("recab.boot-other", jval_obj([("older", jval_bool(true))]))
+        } else {
+            ("recab.boot-other", jval_empty_obj())
+        },
+        "cancel" => ("recab.boot-other", jval_obj([("cancel", jval_bool(true))])),
+        "keep" => ("recab.keep", jval_empty_obj()),
+        _ => return .Err(tools_bad("`what` is `next`, `cancel` or `keep`.")),
+    }
+    let plan = change_may(caller, name, change)?
+    let st_now = grant_standing(caller.app.exe_path)
+    let s = match sys_status(caller, st_now) {
+        .Ok(v) => v,
+        .Err(why) => return .Err(tools_refused("Nothing was changed: recab's state could not be read, so the person could not be told what starts. $why")),
+    }
+    let booted = tools_plain_word(tools_text_of(s, "booted"), 20u64)
+    let other = tools_plain_word(tools_text_of(s, "other"), 20u64)
+    let default_r = tools_plain_word(tools_text_of(s, "boot_default"), 20u64)
+    let once = tools_plain_word(tools_text_of(s, "next_boot_once"), 20u64)
+    let here = mcp_system_name()
+    let sp = spare_read(caller, s)
+    let holds = match (jval_get_str(s, "other_holds"), spare_holds(sp)) {
+        (.Some("copy"), .Some(h)) => "It holds $h, with what was installed there since the copy.",
+        (_, .Some(h)) => "It holds $h.",
+        _ => "recab does not say what it holds.",
+    }
+    if what == "next" {
+        if once == other {
+            return change_nothing("The next start already goes into root $other, once. $holds `restart` goes there now.")
+        }
+        if jval_get_bool(s, "other_bootable") == .Some(false) || jval_get_bool(s, "other_healthy") == .Some(false) {
+            let text = "Nothing was changed: root $other should not be started."
+            let probs = tools_texts_of(s, "other_problems")
+            let pi = 0u64
+            while pi < probs.len() && pi < 5u64 {
+                text = "$text\n- ${tools_word(probs[pi], 200u64)}"
+                pi += 1u64
+            }
+            text = "$text\n`prepare_root` with `what` `copy` copies the running system into it again, and with `fresh` true also throws away what it had of its own."
+            return .Err(tools_refused(text))
+        }
+        let about = match spare_went_back(sp) {
+            .Some(wb) => "It holds ${spare_what(sp)}.\n${wb.told} The same can happen again.",
+            .None => holds,
+        }
+        let missing: Vec<str> = []
+        let rel = tools_text_of(s, "relation")
+        if default_r == booted && (rel == "behind" || rel == "both" || rel == "unknown") {
+            match sys_root_read(caller, grant_standing(caller.app.exe_path), "recab.changes") {
+                .Ok(ans) => {
+                    missing = sys_changes_in(jval_get(ans, "changes") ?? jval_null(), booted)
+                },
+                .Err(why) => {
+                    if older {
+                        missing.push("which ones could not be read: $why")
+                    }
+                },
+            }
+        }
+        if !older && missing.len() > 0u64 {
+            return .Err(tools_refused(
+                "Nothing was changed: root $other is older, it does not have these changes of root $booted:\n${sys_listed(missing, 8u64)}`prepare_root` with `what` `copy` gives it these and keeps what only root $other has, and `older` true starts it as it is, if the person wants that."
+            ))
+        }
+        let told = "Start the spare root of $here at the next start, once:\nRoot $other. $about\n"
+        if missing.len() > 0u64 {
+            told = "${told}It is older: it does not have these changes of root $booted, so they are not there while it runs:\n${sys_listed(missing, 8u64)}"
+        }
+        if jval_get_bool(s, "other_changed") == .Some(true) {
+            told = "${told}Somebody changed it by hand since recab or Recipe last wrote it.\n"
+        }
+        let back_to = if default_r.is_empty() { booted.clone() } else { default_r.clone() }
+        told = "${told}Nothing happens until the computer restarts. When that start goes badly, the one after it goes back to root $back_to. /etc and /home are the same in both."
+        let (ans, confirmed) = change_ask_and_do(mut caller, "start_root", mut plan, told, "Start it next", "Leave it as it is")?
+        let lines: Vec<str> = [
+            "The next start goes into root $other, once. Nothing changes until the computer restarts: `restart` does that, or the person when it suits them.",
+        ]
+        for note in tools_texts_of(ans, "notes") {
+            lines.push("recab says: ${tools_word(note, 300u64)}")
+        }
+        lines.push("After it, read `system` again: it says which root runs and whether it is kept.")
+        return change_done(lines, confirmed, "next")
+    }
+    if what == "cancel" {
+        if once.is_empty() {
+            return change_nothing("No root is picked for the next start alone. It goes into root $default_r, the boot default.")
+        }
+        let told = "Take back which root of $here starts next:\nThe next start goes into root $once, once. After this it goes into root $default_r, the boot default. What is in root $once stays."
+        let (_, confirmed) = change_ask_and_do(mut caller, "start_root", mut plan, told, "Take it back", "Leave it as it is")?
+        return change_done(["The next start goes into root $default_r again."], confirmed, "cancel")
+    }
+    if default_r == booted {
+        return change_nothing("Root $booted is running, and it is the boot default already.")
+    }
+    let told = "Keep the running root of $here:\nRoot $booted becomes the one that every start goes into. Now that is root $default_r.\n"
+    let fail_parts: Vec<str> = []
+    for nf in tools_texts_of(s, "new_failures") {
+        fail_parts.push(tools_plain_word(nf, 60u64))
+    }
+    if fail_parts.len() > 0u64 {
+        let failures = str_join(fail_parts, ", ")
+        told = "${told}recab did not keep it by itself, because this failed here and worked on root $default_r: $failures.\n"
+    }
+    told = "${told}Root $default_r stays as it is, and is the spare one then."
+    let (_, confirmed) = change_ask_and_do(mut caller, "start_root", mut plan, told, "Keep it", "Do not keep it")?
+    change_done(["Root $booted is the boot default now."], confirmed, "keep")
+}
+
+// --------------------------------------------------------------- undo_settings
+
+pub fn tool_undo_settings(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "undo_settings", ["path"])?
+    let path = args_need(a, "path")?
+    if grant_roots() is .Ok(.Two) {
+        match limits_setting(path) {
+            .Ok(_) => {},
+            .Err(f) => return .Err(.Failed(f)),
+        }
+    }
+    let plan = change_may(caller, "recab.settings-reset", jval_obj([("path", jval_str(path))]))?
+    if tools_plain_word(path, 1024u64) != path || path.len() > 300u64 {
+        let cmd = ask_in_terminal(plan.op.name, jval_clone(plan.args))
+        return .Err(tools_refused("Nothing was changed: the name of that file has characters, or a length, that a question could not show clearly. The person can do it in a terminal: `$cmd`."))
+    }
+    let told = "Set one file in /etc of ${mcp_system_name()} back to what the system ships:\n$path\nWhat was changed in it on this computer is undone at the next start, in both roots. The changed file is not deleted: recab moves it to /var/lib/recab/etc/set-aside. Until then everything stays as it is."
+    let (_, confirmed) = change_ask_and_do(mut caller, "undo_settings", mut plan, told, "Set it back", "Leave it as it is")?
+    change_done(
+        ["$path goes back to what the system ships at the next start. The changed file is then under /var/lib/recab/etc/set-aside. Until the restart nothing is different."],
+        confirmed,
+        "undo",
+    )
+}
+
+// --------------------------------------------------------------------- service
+
+fn change_plain_name(unit: str) -> str {
+    strip_suffix(unit, ".service") ?? unit
+}
+
+fn change_ends_with(unit: str) -> Option<str> {
+    match change_plain_name(unit) {
+        "sshd" | "ssh" | "dropbear" => .Some("Nobody can sign in over SSH any more. Connections that are open can end too."),
+        "NetworkManager" | "networking" | "wpa_supplicant" | "iwd" | "connman" | "dhcpcd" => .Some("The computer can lose its network, and everybody who is connected over it."),
+        "tailscaled" | "wg-quick" | "openvpn" => .Some("Everybody who is connected over it loses the connection."),
+        "display-manager" | "gdm" | "sddm" | "lightdm" | "greetd" | "plasmalogin" => .Some("The desktop session ends with it, and what is not saved there is lost."),
+        _ => .None,
+    }
+}
+
+pub fn tool_service(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "service", ["action", "name"])?
+    let action = args_need(a, "action")?
+    let name = args_need(a, "name")?
+    let op = tools_op_named(caller, "services.do")?
+    match ops_check(op, jval_obj([("action", jval_str(action)), ("unit", jval_str(name))]), side_by(caller.side)) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let unit = match limits_service(action, name, euid()) {
+        .Ok(u) => u,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let id = unit.unit
+    if unit.crashed {
+        action = "restart"
+    }
+    let plan = change_may(caller, "services.do", jval_obj([("action", jval_str(action)), ("unit", jval_str(id))]))?
+    let running = unit.active == "active"
+    let at_start = match unit.enabled {
+        "enabled" => "It starts with the computer.",
+        "disabled" => "It does not start with the computer.",
+        "static" | "indirect" | "generated" | "alias" => "It has no setting for starting with the computer: something else starts it.",
+        _ => "",
+    }
+    if action == "start" && running {
+        return change_nothing("`$id` is running already.")
+    }
+    if action == "stop" && unit.active == "inactive" {
+        return change_nothing("`$id` is not running.")
+    }
+    if action == "enable" && unit.enabled == "enabled" {
+        return change_nothing("`$id` starts with the computer already.")
+    }
+    if action == "disable" && unit.enabled == "disabled" {
+        return change_nothing("`$id` does not start with the computer.")
+    }
+    if (action == "enable" || action == "disable") && (unit.enabled == "static" || unit.enabled == "indirect" || unit.enabled == "generated" || unit.enabled == "alias") {
+        return change_nothing("`$id` cannot be enabled or disabled: something else starts it.")
+    }
+    let (title, yes, no, after) = match action {
+        "start" => ("Start a service on", "Start it", "Do not start it", "It is started now. That does not change whether it starts with the computer."),
+        "stop" => ("Stop a service on", "Stop it", "Do not stop it", "It stops now. That does not change whether it starts with the computer."),
+        "restart" => ("Restart a service on", "Restart it", "Do not restart it", "It stops and starts again now."),
+        "enable" => ("Let a service start with", "Enable it", "Do not enable it", "It starts with the computer from now on. It is not started now."),
+        _ => ("Let a service no longer start with", "Disable it", "Do not disable it", "It no longer starts with the computer. It is not stopped now."),
+    }
+    let told = "$title ${mcp_system_name()}:\n${tools_plain_word(id, 130u64)}"
+    if !unit.description.is_empty() {
+        told = "$told (${tools_word(unit.description, 160u64)})"
+    }
+    told = "$told\nNow: ${tools_plain_word(unit.active, 30u64)}. $at_start\n$after"
+    let pn = change_plain_name(id)
+    if action == "stop" || action == "restart" || action == "disable" {
+        if change_ends_with(id) is .Some(words) {
+            let prefix = match action {
+                "disable" => "After the next start: ",
+                "restart" => "For a moment: ",
+                _ => "",
+            }
+            told = "$told\n$prefix$words"
+        }
+        if app_connection(caller.app).is_some() && (pn == "sshd" || pn == "ssh" || pn == "NetworkManager") {
+            told = "$told\nThe agent that asks this is itself connected over SSH."
+        }
+    } else if pn == "sshd" || pn == "ssh" {
+        told = "$told\nPeople with an account here can then sign in over the network."
+    }
+    let (_, confirmed) = change_ask_and_do(mut caller, "service", mut plan, told, yes, no)?
+    let lines: Vec<str> = [
+        "`${service_command(action, id)}` went well.",
+        "`logs` with `service` `$id` shows what it says.",
+    ]
+    change_done(lines, confirmed, action)
+}
+
+// ------------------------------------------------------------------ put_recipe
+
+fn read_recipe_regular_utf8(path: str, shown: str) -> Result<str, Stop> needs { McpSys } {
+    let bytes = match ops_read_regular(path) {
+        .Ok(b) => b,
+        .Err(why) => return .Err(tools_bad("$shown cannot be read: $why.")),
+    }
+    let (up_to, ok_utf8) = utf8_valid_up_to(bytes.view_of())
+    if !ok_utf8 || up_to != bytes.len() {
+        return .Err(tools_bad("$shown is no UTF-8 text."))
+    }
+    .Ok(from_utf8_lossy(bytes))
+}
+
+pub fn tool_put_recipe(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "put_recipe", ["file", "name"])?
+    let file = args_need(a, "file")?
+    if !file.starts_with("/") {
+        return .Err(tools_bad("`file` is a whole path, such as /home/you/recipes/prog.rhai."))
+    }
+    let shown = tools_word(file, 200u64)
+    let name = match args_text(a, "name")? {
+        .Some(n) => n,
+        .None => {
+            let fn_s = path_file_name(file)
+            strip_suffix(fn_s, ".rhai") ?? ""
+        },
+    }
+    let text = read_recipe_regular_utf8(file, shown)?
+    let plan = change_may(caller, "recipes.put", jval_obj([("name", jval_str(name)), ("text", jval_str(text))]))?
+    let there = path_join(SYSTEM_RECIPES_DIR, "$name.rhai")
+    let before = read_to_string_opt(there)
+    if before is .Some(b) {
+        if b == text {
+            return change_nothing("The recipe $name in the system's own recipes is this one already.")
+        }
+    }
+    let empty_env: Vec<str> = []
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(ops_tool("recipe"), ["validate", file.clone()], empty_env, false, "/", empty_in.view_of(), 30000u64, false)
+    if res.spawn_err != 0i32 {
+        return .Err(tools_failed("`recipe validate` could not start: ${errno_text(res.spawn_err)}"))
+    }
+    let out_s = from_utf8_lossy(res.stdout.clone())
+    let err_s = from_utf8_lossy(res.stderr.clone())
+    let said = "$out_s$err_s"
+    if res.status != 0i32 || res.timed_out {
+        return .Err(tools_refused("Nothing was changed: Recipe refuses $shown: ${tools_sentence(said, 600u64)}"))
+    }
+    let again = read_recipe_regular_utf8(file, shown)?
+    if again != text {
+        return .Err(tools_refused("Nothing was changed: $shown changed while Recipe read it. Ask again."))
+    }
+    let effective = match jval_parse(out_s) {
+        .Some(v) => jval_get_path(v, ["authority", "effective"]) ?? jval_null(),
+        .None => jval_null(),
+    }
+    let hosts: Vec<str> = []
+    for h in tools_texts_of(effective, "network") {
+        hosts.push(tools_plain_word(h, 80u64))
+    }
+    let digest = sha256_hex(std.bytes.of_str(text).view_of())
+    let told = "Put the recipe $name into the system's own recipes of ${mcp_system_name()}:\n$shown, ${text.len()} bytes, SHA-256 $digest\n"
+    if hosts.len() == 0u64 {
+        told = "${told}Its installation reaches no network.\n"
+    } else {
+        match jval_get_u64(effective, "network_max_bytes") {
+            .Some(most) => {
+                let mib = (most + 1048575u64) / 1048576u64
+                told = "${told}Its installation may reach ${str_join(hosts, ", ")} and download up to $mib MiB.\n"
+            },
+            .None => {
+                told = "${told}Its installation may reach ${str_join(hosts, ", ")}.\n"
+            },
+        }
+    }
+    if before.is_some() {
+        told = "${told}It replaces the recipe $name that is there now.\n"
+    }
+    told = "${told}After it, `install` with `for` `everyone` takes it as `local:$name` and runs it as root, into the spare root where there are two."
+    let (_, confirmed) = change_ask_and_do(mut caller, "put_recipe", mut plan, told, "Put it there", "Do not put it there")?
+    change_done(
+        ["The recipe $name is in the system's own recipes, $SYSTEM_RECIPES_DIR/$name.rhai. `install` with `names` [\"local:$name\"] and `for` `everyone` installs it."],
+        confirmed,
+        "put",
+    )
+}
+
+// --------------------------------------------------------------------- restart
+
+pub fn tool_restart(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let _ = tools_args(arguments, "restart", [])?
+    let plan = change_may(caller, "system.restart", jval_empty_obj())?
+    match limits_restart() {
+        .Ok(_) => {},
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let told = "Restart the computer ${mcp_system_name()}:\n"
+    let who = tools_read(caller, "system.who", jval_empty_obj())?
+    let others_opt = jval_get(who, "others")
+    match others_opt {
+        .Some(.Arr(others)) => {
+            let people: Vec<str> = []
+            for each in others {
+                let u = tools_plain_word(tools_text_of(each, "user"), 40u64)
+                let f = tools_plain_word(tools_text_of(each, "from"), 60u64)
+                people.push("$u ($f)")
+            }
+            people = str_vec_dedup_sorted(mut people)
+            if people.len() == 0u64 {
+                told = "${told}Nobody is on record as signed in. "
+            } else {
+                let shown: Vec<str> = []
+                let pi = 0u64
+                while pi < people.len() && pi < 8u64 {
+                    shown.push(people[pi].clone())
+                    pi += 1u64
+                }
+                let more = if people.len() > 8u64 { " and more" } else { "" }
+                told = "${told}Signed in now: ${str_join(shown, ", ")}$more. "
+            }
+        },
+        _ => {
+            told = "${told}Who is signed in could not be told. "
+        },
+    }
+    told = "${told}Every program ends, and what is not saved is lost.\n"
+    let going: Vec<str> = []
+    for r in run_list() {
+        if r.running {
+            going.push("${r.record.id} (${tools_plain_word(r.record.op, 40u64)})")
+        }
+    }
+    if going.len() > 0u64 {
+        told = "${told}These runs of ${tools_account_name()} are cut off: ${str_join(going, ", ")}.\n"
+    }
+    if grant_roots() is .Ok(.Two) {
+        match sys_status(caller, grant_standing(caller.app.exe_path)) {
+            .Ok(s) => {
+                let booted = tools_plain_word(tools_text_of(s, "booted"), 20u64)
+                let once = tools_plain_word(tools_text_of(s, "next_boot_once"), 20u64)
+                let default_r = tools_plain_word(tools_text_of(s, "boot_default"), 20u64)
+                let next_r = if once.is_empty() { default_r } else { once.clone() }
+                let sp = spare_read(caller, s)
+                let holds = match spare_holds(sp) {
+                    .Some(h) => ", which holds $h",
+                    .None => "",
+                }
+                if next_r == booted {
+                    told = "${told}It starts into root $booted again, the one that runs now.\n"
+                } else {
+                    let once_s = if once.is_empty() { "" } else { ", once" }
+                    told = "${told}It starts into root $next_r$once_s$holds.\n"
+                }
+            },
+            .Err(_) => {
+                told = "${told}Which root it starts into could not be read.\n"
+            },
+        }
+    }
+    told = "${told}The agent that asks this can end with it. A disk that asks for a password at the start needs somebody at the computer."
+    let (ans, confirmed) = change_ask_and_do(mut caller, "restart", mut plan, told, "Restart now", "Do not restart")?
+    let secs = jval_get_u64(ans, "restarts_in_secs") ?? 5u64
+    change_done(
+        [
+            "The computer restarts in $secs seconds, and this connection can end with it.",
+            "After it, read `system` again: it says what runs now and what failed. Do not call `restart` again.",
+        ],
+        confirmed,
+        "restart",
+    )
+}

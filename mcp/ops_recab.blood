@@ -1,0 +1,116 @@
+/// recab operations table (ported from tools/recmcp/src/ops/recab.rs).
+namespace mcp
+
+const RECAB_MOST_CLASHES: u64 = 1000u64
+
+pub fn ops_recab_all() -> Vec<Op> {
+    let take_a = Argument { name: "take_a", kind: .ClashIds, required: false }
+    let take_b = Argument { name: "take_b", kind: .ClashIds, required: false }
+    let fresh = Argument { name: "fresh", kind: .Flag, required: false }
+    let reinstall = Argument { name: "reinstall", kind: .Flag, required: false }
+    let no_unlock = Argument { name: "allow_no_unlock", kind: .Flag, required: false }
+    [
+        Op { name: "recab.status", arguments: [], who: .Best, answer: .Json, changes: false },
+        Op { name: "recab.changes", arguments: [], who: .Root, answer: .Json, changes: false },
+        Op { name: "recab.copy-plan", arguments: [], who: .Root, answer: .Json, changes: false },
+        Op { name: "recab.compare", arguments: [], who: .Root, answer: .Json, changes: false },
+        Op { name: "recab.copy", arguments: [take_a.clone(), take_b.clone(), fresh.clone()], who: .Root, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recab.update", arguments: [reinstall, fresh, take_a, take_b, no_unlock], who: .Root, answer: .Run { events: .Stdout, stoppable: true }, changes: true },
+        Op { name: "recab.boot-other", arguments: [
+            Argument { name: "cancel", kind: .Flag, required: false },
+            Argument { name: "unchecked", kind: .Flag, required: false },
+            Argument { name: "older", kind: .Flag, required: false },
+        ], who: .Root, answer: .Json, changes: true },
+        Op { name: "recab.keep", arguments: [], who: .Root, answer: .Json, changes: true },
+        Op { name: "recab.settings-reset", arguments: [Argument { name: "path", kind: .Path, required: true }], who: .Root, answer: .JsonOrText, changes: true },
+        Op { name: "recab.settings-restore", arguments: [Argument { name: "name", kind: .Name, required: true }], who: .Root, answer: .JsonOrText, changes: true },
+    ]
+}
+
+fn recab_clash_id(id: str) -> bool {
+    if id == "root" { return true }
+    match split_once(id, 58u8) {
+        .Some(("package", nm)) => !nm.contains(":") && ops_qualified_name(nm).is_some(),
+        .Some(("file", p)) => p.starts_with("/") && ops_readable(p, 1024u64),
+        _ => false,
+    }
+}
+
+pub fn ops_check_clash_ids(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> needs { McpSys } {
+    let .Some(items) = jval_as_arr(v) else {
+        return .Err(ops_bad_request("`${op.name}` takes as `${arg.name}` a list of ids, each `package:NAME`, `file:/PATH` or `root`."))
+    }
+    if items.len() > RECAB_MOST_CLASHES {
+        return .Err(ops_bad_request("`${op.name}` takes as `${arg.name}` at most $RECAB_MOST_CLASHES ids. With more clashes than that, the person copies in a terminal: `${as_admin("recab copy --dry-run")}` lists them, and `${as_admin("recab copy")}` takes one `--take A ID` or `--take B ID` for each."))
+    }
+    for it in items {
+        let .Some(s) = jval_as_str(it) else {
+            return .Err(ops_bad_request("`${op.name}` takes as `${arg.name}` a list of ids, each `package:NAME`, `file:/PATH` or `root`."))
+        }
+        if !recab_clash_id(s) {
+            return .Err(ops_bad_request("`${op.name}` takes as `${arg.name}` a list of ids, each `package:NAME`, `file:/PATH` or `root`."))
+        }
+    }
+    .Ok(v.clone())
+}
+
+fn recab_takes(call: OpCall) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in call_texts(call, "take_a") { out.push("--take"); out.push("A"); out.push(t.clone()) }
+    for t in call_texts(call, "take_b") { out.push("--take"); out.push("B"); out.push(t.clone()) }
+    out
+}
+
+pub fn ops_recab_build(call: OpCall, ctx: OpContext) -> Result<Prepared, Failure> needs { McpSys } {
+    if call_flag(call, "cancel") && (call_flag(call, "unchecked") || call_flag(call, "older")) {
+        return .Err(ops_bad_request("`recab.boot-other` takes `cancel` alone."))
+    }
+    let taken = !call_texts(call, "take_a").is_empty() || !call_texts(call, "take_b").is_empty()
+    if call_flag(call, "fresh") && taken {
+        return .Err(ops_bad_request("`${call.op.name}` takes `fresh` or `take_a` and `take_b`, not both."))
+    }
+    let progs = system_programs_read(ctx)
+    let recab = progs.recab
+    match call.op.name {
+        "recab.status" => .Ok(read_one(.Json(.Version(13u64)), [recab, "status", "--json"], OPS_READ_LIMIT_SECS)),
+        "recab.changes" => .Ok(read_one(.Json(.Version(1u64)), [recab, "changes", "--json"], OPS_UPSTREAM_LIMIT_SECS)),
+        "recab.copy-plan" => .Ok(read_one(.Json(.Version(1u64)), [recab, "copy", "--dry-run", "--json"], OPS_UPSTREAM_LIMIT_SECS)),
+        "recab.compare" => .Ok(read_one(.Json(.Version(2u64)), [recab, "compare", "--json"], OPS_UPSTREAM_LIMIT_SECS)),
+        "recab.copy" => {
+            let cmd: Vec<str> = [recab, "copy"]
+            for t in recab_takes(call) { cmd.push(t.clone()) }
+            if call_flag(call, "fresh") { cmd.push("--fresh") }
+            cmd.push("--machine-events"); cmd.push("--stop-on-stdin-close")
+            .Ok(.Run(RunTask { op: call.op.name.clone(), args: jval_clone(call.args), title: "Copying the booted root to the other root", command: move cmd, events: .Stderr, stoppable: true, by: call.by, shell: .None, confirmed_by: .None }))
+        },
+        "recab.update" => {
+            let reinst = call_flag(call, "reinstall")
+            let cmd: Vec<str> = [recab, "update"]
+            if reinst { cmd.push("--reinstall") }
+            for t in recab_takes(call) { cmd.push(t.clone()) }
+            if call_flag(call, "fresh") { cmd.push("--fresh") }
+            if call_flag(call, "allow_no_unlock") { cmd.push("--allow-initramfs-without-unlock") }
+            cmd.push("--stop-on-stdin-close"); cmd.push("--json")
+            let title = if reinst { "Installing the release again into the other root" } else { "Installing the newest release into the other root" }
+            .Ok(.Run(RunTask { op: call.op.name.clone(), args: jval_clone(call.args), title, command: move cmd, events: .Stdout, stoppable: true, by: call.by, shell: .None, confirmed_by: .None }))
+        },
+        "recab.boot-other" => {
+            let cmd: Vec<str> = [recab, "boot-other"]
+            if call_flag(call, "cancel") { cmd.push("--cancel") }
+            if call_flag(call, "unchecked") { cmd.push("--unchecked") }
+            if call_flag(call, "older") { cmd.push("--older") }
+            cmd.push("--json")
+            .Ok(read_one(.Json(.Version(1u64)), cmd, OPS_UPSTREAM_LIMIT_SECS))
+        },
+        "recab.keep" => .Ok(read_one(.Json(.Version(1u64)), [recab, "keep", "--json"], OPS_READ_LIMIT_SECS)),
+        "recab.settings-reset" => {
+            let p = call_text(call, "path") ?? ""
+            .Ok(read_one(.JsonOrText, [recab, "settings", "reset", p], OPS_READ_LIMIT_SECS))
+        },
+        "recab.settings-restore" => {
+            let nm = call_text(call, "name") ?? ""
+            .Ok(read_one(.JsonOrText, [recab, "settings", "restore", nm, "--yes"], OPS_READ_LIMIT_SECS))
+        },
+        _ => .Err(ops_bad_request("`${call.op.name}` has no recab command.")),
+    }
+}

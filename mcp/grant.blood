@@ -1,0 +1,741 @@
+/// Grants allowing an account's agent to change the system (ported from tools/recmcp/src/grant.rs).
+/// Own paths use `/var/lib/mcp`, `/run/mcp-*`, `/var/log/mcp.log`, and `mcp-*` rule files.
+namespace mcp
+
+pub const GRANTS_DIR: str = "/var/lib/mcp/grants"
+const ONE_AT_A_TIME: str = "/run/mcp-allow.lock"
+const ALLOW_PATIENCE_MS: u64 = 10000u64
+const GRANT_SCHEMA: u64 = 1u64
+const GRANT_LONGEST: u64 = 4096u64
+const GRANT_USUAL: u64 = 28800u64 // 8h
+const GRANT_LONGEST_TIME: u64 = 315360000u64 // 10y
+pub const HELPER_ARG: str = "root-helper"
+pub const GRANT_RECORD: str = "/var/log/mcp.log"
+const RECORDING_LOCK: str = "/run/mcp-record.lock"
+const RECORD_FULL: u64 = 1048576u64
+
+@derive(Copy, Eq)
+pub enum Level {
+    Look,
+    Prepare,
+    Change,
+}
+
+pub fn level_rank(l: Level) -> u8 {
+    match l { .Look => 0u8, .Prepare => 1u8, .Change => 2u8 }
+}
+
+pub fn level_ge(a: Level, b: Level) -> bool {
+    level_rank(a) >= level_rank(b)
+}
+
+pub fn level_lt(a: Level, b: Level) -> bool {
+    level_rank(a) < level_rank(b)
+}
+
+pub fn level_str(l: Level) -> str {
+    match l { .Look => "look", .Prepare => "prepare", .Change => "change" }
+}
+
+pub fn level_parse(s: str) -> Option<Level> {
+    match s {
+        "look" => .Some(.Look),
+        "prepare" => .Some(.Prepare),
+        "change" => .Some(.Change),
+        _ => .None,
+    }
+}
+
+pub fn level_way_on(l: Level, exe_path: str) -> str needs { McpSys } {
+    match l {
+        .Change => "The person can allow this account's agent to change this system, for 8 hours, in a terminal: `${grant_allow_command(exe_path, "change")}`.",
+        _ => "The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `${grant_allow_command(exe_path, "prepare")}`. With change in place of prepare, the agent may also start the spare root, undo settings, manage services and restart: then one command is enough.",
+    }
+}
+
+pub fn grant_allow_command(exe_path: str, what: str) -> str needs { McpSys } {
+    this_as_admin(exe_path, "allow $what")
+}
+
+pub fn grant_naming_this(exe_path: str, text: str) -> str needs { McpSys } {
+    let this = "`${as_admin(typed(exe_path))} "
+    text.replace("`sudo mcp ", this).replace("`doas mcp ", this)
+}
+
+pub struct Grant {
+    schema_version: u64,
+    uid: u32,
+    name: str,
+    level: Level,
+    granted: u64,
+    until: Option<u64>,
+}
+
+pub fn grant_to_json(g: Grant) -> JVal {
+    let u: JVal = match g.until { .Some(t) => jval_u64(t), .None => .Null }
+    .Obj([
+        ("schema_version", jval_u64(g.schema_version)),
+        ("uid", jval_u64(g.uid.to_u64())),
+        ("name", jval_str(g.name)),
+        ("level", jval_str(level_str(g.level))),
+        ("granted", jval_u64(g.granted)),
+        ("until", u),
+    ])
+}
+
+fn grant_from_json(v: JVal) -> Option<Grant> {
+    let .Some(fields) = jval_as_obj(v) else { return .None }
+    for f in fields {
+        let k = f.0
+        if !(k == "schema_version" || k == "uid" || k == "name" || k == "level" || k == "granted" || k == "until") {
+            return .None
+        }
+    }
+    let .Some(sv) = jval_get_u64(v, "schema_version") else { return .None }
+    let .Some(uid) = jval_get_u64(v, "uid") else { return .None }
+    let .Some(name) = jval_get_str(v, "name") else { return .None }
+    let .Some(ls) = jval_get_str(v, "level") else { return .None }
+    let .Some(level) = level_parse(ls) else { return .None }
+    let .Some(granted) = jval_get_u64(v, "granted") else { return .None }
+    let .Some(uv) = jval_get(v, "until") else { return .None }
+    let until: Option<u64> = if jval_is_null(uv) {
+        .None
+    } else {
+        let .Some(t) = jval_as_u64(uv) else { return .None }
+        .Some(t)
+    }
+    .Some(Grant {
+        schema_version: sv,
+        uid: uid.to_u32(),
+        name,
+        level,
+        granted,
+        until,
+    })
+}
+
+pub enum GrantFound {
+    Nothing,
+    Odd(str),
+    Ended(Grant),
+    Valid(Grant),
+}
+
+pub fn grant_found_valid(f: GrantFound, needed: Level, exe_path: str) -> Result<Grant, str> needs { McpSys } {
+    let way_on = level_way_on(needed, exe_path)
+    match f {
+        .Valid(g) => .Ok(g.clone()),
+        .Nothing => .Err("This account has no grant to change the system. $way_on"),
+        .Odd(why) => .Err("The grant of this account does not count, because $why. $way_on"),
+        .Ended(g) => .Err("The grant of this account ended on ${grant_moment(g.until ?? 0u64)}. $way_on"),
+    }
+}
+
+fn grant_file(uid: u32) -> str { path_join(GRANTS_DIR, "$uid.json") }
+
+fn grant_rules_dir_ext() -> (str, str) needs { McpSys } {
+    match detect_admin() {
+        .Sudo => ("/etc/sudoers.d", ""),
+        .Doas => ("/etc/doas.d", ".conf"),
+    }
+}
+
+fn grant_rule_file(uid: u32) -> str needs { McpSys } {
+    let (dir, ext) = grant_rules_dir_ext()
+    path_join(dir, "mcp-$uid$ext")
+}
+
+pub fn grant_find(uid: u32) -> GrantFound needs { McpSys } {
+    let g = match grant_read_file(uid) {
+        .Ok(.Some(g)) => g,
+        .Ok(.None) => return .Nothing,
+        .Err(why) => return .Odd(why),
+    }
+    let now = McpSys.rm_now_unix_secs()
+    if g.granted > now {
+        return .Odd("it was given on ${grant_moment(g.granted)}, which is still to come by this computer's clock")
+    }
+    if g.until is .Some(u) {
+        if u <= now { return .Ended(g) }
+    }
+    .Valid(g)
+}
+
+fn grant_read_file(uid: u32) -> Result<Option<Grant>, str> needs { McpSys } {
+    let path = grant_file(uid)
+    let _ = root_alone(GRANTS_DIR)?
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(path) {
+            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 {
+        let e = McpSys.rm_errno()
+        if e == ENOENT { return .Ok(.None) }
+        return .Err("$path cannot be opened (${errno_text(e)})")
+    }
+    defer { let _ = McpSys.rm_close(fd) }
+    let st = match fstat_fd(fd) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("$path cannot be read (${errno_text(e)})"),
+    }
+    if !stat_is_file(st) || st.uid != 0u32 || (st.mode & 0o022u64) != 0u64 {
+        return .Err("$path is not a file that only root can write")
+    }
+    let bs = read_fd_all(fd, GRANT_LONGEST + 1u64)
+    if bs.len() > GRANT_LONGEST {
+        return .Err("$path is too long")
+    }
+    let text = std.text.from_utf8_slice(bs.view_of()) catch { _ => return .Err("$path is not valid UTF-8") }
+    let .Some(jv) = jval_parse(text) else { return .Err("$path is not a grant this mcp knows") }
+    let .Some(g) = grant_from_json(jv) else { return .Err("$path is not a grant this mcp knows") }
+    if g.schema_version != GRANT_SCHEMA || g.level == .Look {
+        return .Err("$path is not a grant this mcp knows")
+    }
+    if g.uid != uid {
+        return .Err("$path is for the account number ${g.uid}")
+    }
+    let cur_name: Option<str> = match user_info(uid) { .Some(i) => Option.Some(i.name), .None => Option.None }
+    let ok_name = match cur_name { .Some(nm) => nm == g.name, .None => false }
+    if !ok_name {
+        let shown = match cur_name { .Some(nm) => "`$nm`", .None => "nobody" }
+        return .Err("it was given to `${g.name}`, and $uid is now $shown")
+    }
+    .Ok(.Some(g))
+}
+
+pub struct Standing {
+    level: Level,
+    until: Option<u64>,
+    why: Option<str>,
+    free_sudo: bool,
+    other_program: bool,
+}
+
+pub fn grant_standing(exe_path: str) -> Standing needs { McpSys } {
+    let other = false
+    let level: Level = .Look
+    let until: Option<u64> = .None
+    let why: Option<str> = .None
+    match grant_found_valid(grant_find(euid()), grant_least(), exe_path) {
+        .Ok(g) => match grant_other_program(exe_path, g) {
+            .None => { level = g.level; until = g.until },
+            .Some(w) => { other = true; why = .Some(w) },
+        },
+        .Err(w) => { why = .Some(w) },
+    }
+    Standing {
+        level,
+        until,
+        why,
+        free_sudo: free_sudo(),
+        other_program: other,
+    }
+}
+
+pub fn grant_other_program(exe_path: str, g: Grant) -> Option<str> needs { McpSys } {
+    let st = starter()
+    if free_with(st) { return .None }
+    match st {
+        .Sudo => named_elsewhere(exe_path, g),
+        .Doas => doas_refuses(exe_path, g),
+    }
+}
+
+fn named_elsewhere(exe_path: str, g: Grant) -> Option<str> needs { McpSys } {
+    let named = named_by_sudo()
+    let .Some(this) = realpath_str(exe_path) else { return .None }
+    if named.is_empty() { return .None }
+    let other = named[0].clone()
+    for p in named {
+        if realpath_str(p) is .Some(rp) {
+            if rp == this { return .None }
+        }
+    }
+    .Some("The person allowed the agent of this account the level `${level_str(g.level)}` for `$other`, but this agent uses `$exe_path`, and sudo does not start that one as root for it. To allow this one, in a terminal: `${grant_allow_command(exe_path, level_str(g.level))}`.")
+}
+
+fn doas_refuses(exe_path: str, g: Grant) -> Option<str> needs { McpSys } {
+    let empty_env: Vec<str> = []
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(ops_tool("doas"), ["-n", exe_path.clone(), HELPER_ARG], empty_env, false, "/", empty_in.view_of(), 5000u64, true)
+    let err_s = res.stderr_lossy()
+    let refused = res.spawn_err == 0i32 && res.status == 1i32 && res.stdout.is_empty()
+        && (err_s == "doas: Operation not permitted\n" || err_s == "doas: Authentication required\n")
+    if !refused { return .None }
+    .Some("The person allowed the agent of this account the level `${level_str(g.level)}`, but doas does not start `$exe_path`, which this agent uses, as root for it: the rule names another mcp, or a rule after it asks for the password. To allow this one, in a terminal: `${as_admin("$exe_path allow ${level_str(g.level)}")}`. If that changes nothing, it is a rule after it: in doas the last one that fits decides, and the files in /etc/doas.d come in the order of their names.")
+}
+
+fn named_by_sudo() -> Vec<str> needs { McpSys } {
+    let env_v: Vec<str> = ["LC_ALL=C"]
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(ops_tool("sudo"), ["-k", "-n", "-l"], env_v, false, "/", empty_in.view_of(), 10000u64, false)
+    if res.spawn_err != 0i32 { return [] }
+    let text = res.stdout_lossy()
+    let words_v: Vec<str> = []
+    for w in split_ws(text) {
+        words_v.push(trim_end_char(w, 44u8))
+    }
+    let out: Vec<str> = []
+    if words_v.len() >= 2u64 {
+        for i in 0..(words_v.len() - 1u64) {
+            if words_v[i + 1u64] == HELPER_ARG && words_v[i].starts_with("/") {
+                let p = words_v[i].clone()
+                if path_file_name(p) == "mcp" {
+                    out.push(p)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn free_sudo() -> bool needs { McpSys } {
+    let adm = detect_admin()
+    if adm == .Doas && path_exists(ops_tool("sudo")) {
+        free_with(.Doas) || free_with(.Sudo)
+    } else {
+        free_with(adm)
+    }
+}
+
+fn free_with(adm: Admin) -> bool needs { McpSys } {
+    let empty_env: Vec<str> = []
+    let empty_in: Vec<u8> = []
+    let args: Vec<str> = match adm {
+        .Sudo => ["-k", "-n", ops_tool("true")],
+        .Doas => ["-n", ops_tool("true")],
+    }
+    let res = run_cmd_full(ops_tool(admin_name(adm)), args, empty_env, false, "/", empty_in.view_of(), 5000u64, adm == .Doas)
+    res.ok()
+}
+
+@derive(Copy, Eq)
+pub enum Roots {
+    Two,
+    One,
+}
+
+pub fn grant_roots() -> Result<Roots, str> needs { McpSys } {
+    let marker = "/usr/lib/recab/immutable"
+    let record = "/var/lib/recab/installation.json"
+    let .Some(cmdline) = read_file_text("/proc/cmdline", 65536u64) else {
+        return .Err("/proc/cmdline cannot be read")
+    }
+    let word = false
+    for w in split_ws(cmdline) {
+        if w == "recab.immutable" { word = true; break }
+    }
+    let has_marker = path_exists(marker)
+    let has_record = path_exists(record)
+    if word && has_marker { return .Ok(.Two) }
+    if !word && !has_marker && !has_record { return .Ok(.One) }
+    let w_s = if word { "is there" } else { "is not" }
+    let m_s = if has_marker { "is there" } else { "is not" }
+    let r_s = if has_record { "is there" } else { "is not" }
+    .Err("it cannot be told whether this system runs with two roots or with one: the word `recab.immutable` it starts with $w_s, $marker $m_s and $record $r_s. `${as_admin("recab status")}` in a terminal says more")
+}
+
+pub fn grant_least() -> Level needs { McpSys } {
+    match grant_roots() { .Ok(.Two) => .Prepare, _ => .Change }
+}
+
+pub fn grant_can_work() -> Result<(), str> needs { McpSys } {
+    let works = match detect_init() {
+        .Systemd => path_exists(ops_tool("systemd-run")),
+        .Openrc => detect_admin() == .Doas,
+        .Other => false,
+    }
+    if works { return .Ok(()) }
+    .Err("an agent's change runs in a unit of systemd, or on OpenRC in a process that doas starts, where the account of the agent cannot stop it halfway, and this system has neither. The person can do the same with ${admin_name(detect_admin())} in a terminal: `recipe --system install NAME`, and with two roots `recab copy` and `recab update`")
+}
+
+/// Acquires an exclusive BSD `flock` on a `0600` file (no symlink follow).
+/// Returns fd >= 0 when acquired, -1 when busy past patience_ms, or Err on I/O failure.
+pub fn grant_lock(path: str, patience_ms: u64) -> Result<i32, str> needs { McpSys } {
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(path) {
+            .Some(cs) => McpSys.rm_open(cs, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 { return .Err(errno_text(McpSys.rm_errno())) }
+    let _ = McpSys.rm_fchmod(fd, 0o600u32)
+    let deadline = McpSys.rm_now_boottime_ms() + patience_ms
+    while McpSys.rm_flock_ex_nb(fd) != 0i32 {
+        if McpSys.rm_now_boottime_ms() >= deadline {
+            let _ = McpSys.rm_close(fd)
+            return .Ok(-1i32)
+        }
+        McpSys.rm_sleep_ms(50u32)
+    }
+    .Ok(fd)
+}
+
+pub fn grant_record(line: str) -> Result<(), str> needs { McpSys } {
+    if euid() != 0u32 || detect_init() != .Openrc { return .Ok(()) }
+    let folder = root_alone("/var/log")?
+    let path = path_join(folder, "mcp.log")
+    let lock_fd = match grant_lock(RECORDING_LOCK, 1000u64) {
+        .Ok(fd) => fd,
+        .Err(_) => -1i32,
+    }
+    defer { if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) } }
+    if lock_fd >= 0i32 {
+        if lstat_path(path) is .Ok(st) {
+            if st.size >= RECORD_FULL {
+                let _ = rename_path(path, path_join(folder, "mcp.log.1"))
+            }
+        }
+    }
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(path) {
+            .Some(cs) => McpSys.rm_open(cs, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0o600u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 { return .Err(errno_text(McpSys.rm_errno())) }
+    defer { let _ = McpSys.rm_close(fd) }
+    let st = match fstat_fd(fd) { .Ok(s) => s, .Err(e) => return .Err(errno_text(e)) }
+    if !stat_is_file(st) { return .Err("it is no file") }
+    if read_file_text("/etc/group", 0u64) is .Some(grps) {
+        for gl in split_by(grps, 10u8) {
+            let fs = split_by(gl, 58u8)
+            if fs.len() >= 3u64 && fs[0] == "wheel" {
+                let wg = std.num.parse_u64(fs[2]) catch { _ => 0u64 }
+                let _ = McpSys.rm_fchown(fd, 0i32, wg.to_i32())
+                let _ = McpSys.rm_fchmod(fd, 0o640u32)
+                break
+            }
+        }
+    }
+    let full = "${grant_with_zone(McpSys.rm_now_unix_secs())} $line\n"
+    let bs = std.bytes.of_str(full)
+    if McpSys.rm_write_all(fd, bs.view_of(), bs.len()) < 0i32 {
+        return .Err(errno_text(McpSys.rm_errno()))
+    }
+    .Ok(())
+}
+
+pub fn grant_moment(seconds: u64) -> str needs { McpSys } {
+    format_local_time(seconds, "%Y-%m-%d at %H:%M %Z")
+}
+
+fn grant_with_zone(seconds: u64) -> str needs { McpSys } {
+    format_local_time(seconds, "%Y-%m-%d %H:%M:%S %z")
+}
+
+pub fn grant_parse_duration(text: str) -> Result<u64, str> {
+    if text.len() < 2u64 { return .Err("give a number and m, h or d, as 30m, 8h or 30d") }
+    let unit_b = text.byte(text.len() - 1u64)
+    let unit: u64 = if unit_b == 109u8 { 60u64 }
+        else if unit_b == 104u8 { 3600u64 }
+        else if unit_b == 100u8 { 86400u64 }
+        else { return .Err("give a number and m, h or d, as 30m, 8h or 30d") }
+    let num_s = text[0..text.len() - 1u64].clone()
+    if !is_ascii_digits(num_s) { return .Err("give a number and m, h or d, as 30m, 8h or 30d") }
+    let n = std.num.parse_u64(num_s) catch { _ => return .Err("that is no time a grant can last; `--until-removed` has no end") }
+    if n == 0u64 || n > GRANT_LONGEST_TIME / unit {
+        return .Err("that is no time a grant can last; `--until-removed` has no end")
+    }
+    .Ok(n * unit)
+}
+
+pub struct AllowArgs {
+    level: Option<str>, // "prepare" | "change" | "none"
+    time: Option<u64>,
+    until_removed: bool,
+    account: Option<str>,
+    as_json: bool,
+}
+
+fn grant_one_at_a_time() -> Result<i32, str> needs { McpSys } {
+    let fd = grant_lock(ONE_AT_A_TIME, ALLOW_PATIENCE_MS)?
+    if fd < 0i32 {
+        return .Err("Another `mcp allow` has not ended for 10 seconds. Run this again when it has")
+    }
+    .Ok(fd)
+}
+
+fn grant_numbers() -> Vec<u32> needs { McpSys, std.sys.Fs } {
+    let found: std.Set<u32> = std.Set.new()
+    if list_dir_names(GRANTS_DIR) is .Ok(names) {
+        for nm in names {
+            if strip_suffix(nm, ".json") is .Some(s) {
+                if is_ascii_digits(s) {
+                    let u = (std.num.parse_u64(s) catch { _ => continue }).to_u32()
+                    let _ = std.Set.insert(mut found, u)
+                }
+            }
+        }
+    }
+    let (rdir, rext) = grant_rules_dir_ext()
+    if list_dir_names(rdir) is .Ok(names) {
+        for nm in names {
+            if strip_prefix(nm, "mcp-") is .Some(mid) {
+                let s_opt: Option<str> = if rext.is_empty() { .Some(mid) } else { strip_suffix(mid, rext) }
+                if s_opt is .Some(s) {
+                    if is_ascii_digits(s) {
+                        let u = (std.num.parse_u64(s) catch { _ => continue }).to_u32()
+                        let _ = std.Set.insert(mut found, u)
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    for u in found.items_view() { out.push(u) }
+    out.sort()
+    out
+}
+
+fn grant_remove(uid: u32, why: str) -> Result<bool, str> needs { McpSys } {
+    let gf = grant_file(uid)
+    let rf = grant_rule_file(uid)
+    let g_rm = match remove_file_path(gf) {
+        .Ok(()) => true,
+        .Err(e) if e == ENOENT => false,
+        .Err(e) => return .Err("could not remove $gf: ${errno_text(e)}"),
+    }
+    let r_rm = match remove_file_path(rf) {
+        .Ok(()) => true,
+        .Err(e) if e == ENOENT => false,
+        .Err(e) => return .Err("could not remove $rf: ${errno_text(e)}"),
+    }
+    if g_rm { note(uid, "grant $why") }
+    .Ok(r_rm || g_rm)
+}
+
+fn grant_on_disk() needs { McpSys } {
+    let (rdir, _) = grant_rules_dir_ext()
+    let _ = sync_dir_path(GRANTS_DIR)
+    let _ = sync_dir_path(rdir)
+}
+
+fn grant_account_name(uid: u32) -> str needs { McpSys } {
+    match user_info(uid) {
+        .Some(i) => "`${i.name}`",
+        .None => "the account number $uid",
+    }
+}
+
+fn grant_tidy() needs { McpSys, std.sys.Fs } {
+    for uid in grant_numbers() {
+        let why = match grant_find(uid) {
+            .Valid(_) => continue,
+            .Nothing => "it had a rule and no grant",
+            .Odd(w) => w,
+            .Ended(g) => "it ended on ${grant_moment(g.until ?? 0u64)}",
+        }
+        match grant_remove(uid, "cleared away: $why") {
+            .Ok(_) => eprintln_err("Cleared away what was left for ${grant_account_name(uid)}: $why."),
+            .Err(e) => eprintln_err(e),
+        }
+    }
+}
+
+fn grant_give(exe_path: str, g: Grant) -> Result<(), str> needs { McpSys } {
+    let r = match grant_roots() { .Ok(v) => v, .Err(w) => return .Err("Nothing was allowed: $w.") }
+    if r == .One && g.level == .Prepare {
+        return .Err("Nothing was allowed: ${grant_naming_this(exe_path, "this installation has one root, so there is no spare one to prepare, and every change goes into the running system. `sudo mcp allow change` is the level for that")}.")
+    }
+    if grant_can_work() is .Err(w) { return .Err("Nothing was allowed: $w.") }
+    let _ = match root_alone(GRANTS_DIR) { .Ok(p) => p, .Err(w) => return .Err("Nothing was allowed: $w.") }
+    make_dir_all_mode(GRANTS_DIR, 0o755u32)?
+    let prog = match root_alone(exe_path) {
+        .Ok(p) => p,
+        .Err(w) => return .Err("Nothing was allowed: the agent would start this mcp as root, and $w."),
+    }
+    for i in 0..prog.len() {
+        let b = prog.byte(i)
+        if !(is_ascii_alnum(b) || b == 47u8 || b == 46u8 || b == 95u8 || b == 45u8) {
+            return .Err("Nothing was allowed: a ${admin_name(detect_admin())} rule cannot name $prog.")
+        }
+    }
+    let doas = detect_admin() == .Doas
+    let with = admin_name(detect_admin())
+    let reader = ops_tool(with)
+    let checker = if doas { reader.clone() } else { ops_tool("visudo") }
+    if !path_exists(checker) {
+        return .Err("Nothing was allowed: $checker is not here, and without it the rule for the helper could not be checked.")
+    }
+    if !path_exists(reader) {
+        return .Err("Nothing was allowed: $reader is not here, and without it the rule for the helper could not be checked.")
+    }
+    let (rdir, _) = grant_rules_dir_ext()
+    let folder = match root_alone(rdir) { .Ok(p) => p, .Err(w) => return .Err("Nothing was allowed: $w.") }
+    if doas && !path_exists(folder) {
+        provide { std.mem.Arena } {
+            if cstr_of(folder) is .Some(cf) { let _ = McpSys.rm_mkdir_mode(cf, 0o750u32) }
+        }
+    }
+    if !path_is_dir(folder) {
+        return .Err("Nothing was allowed: there is no $rdir for the rule.")
+    }
+    let rule_line = if doas {
+        "permit nopass ${g.name} as root cmd $prog args $HELPER_ARG\n"
+    } else {
+        "${g.name} ALL=(root) NOPASSWD: NOSETENV: $prog $HELPER_ARG\n"
+    }
+    let rule_text = "# Written by `mcp allow`, and removed by `mcp allow none`.\n# What the helper does for ${g.name} is in ${grant_file(g.uid)}.\n$rule_line"
+    let rpath = grant_rule_file(g.uid)
+    let rtmp = "$rpath.new"
+    let _ = remove_file_path(rtmp)
+    let rbs = std.bytes.of_str(rule_text)
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(rtmp) {
+            .Some(cs) => McpSys.rm_open(cs, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 { return .Err("Nothing was allowed: could not write $rtmp: ${errno_text(McpSys.rm_errno())}") }
+    let w_ok = McpSys.rm_write_all(fd, rbs.view_of(), rbs.len()) == 0i32
+        && McpSys.rm_fchmod(fd, 0o440u32) == 0i32
+        && McpSys.rm_fsync(fd) == 0i32
+    let _ = McpSys.rm_close(fd)
+    if !w_ok {
+        let _ = remove_file_path(rtmp)
+        return .Err("Nothing was allowed: could not write $rpath")
+    }
+    let chk_args: Vec<str> = if doas { ["-C", rtmp.clone()] } else { ["-c", "-f", rtmp.clone()] }
+    let empty_in: Vec<u8> = []
+    let chk = run_cmd_full(checker, chk_args, ["LC_ALL=C"], true, "/", empty_in.view_of(), 10000u64, false)
+    if !chk.ok() {
+        let _ = remove_file_path(rtmp.clone())
+        let _ = grant_remove(g.uid, "taken back, because a new one could not be written")
+        grant_on_disk()
+        return .Err("Nothing was allowed: $checker does not accept the $with rule: ${chk.stderr_lossy().trim()}")
+    }
+    if rename_path(rtmp.clone(), rpath) is .Err(e) {
+        let _ = remove_file_path(rtmp)
+        return .Err("Nothing was allowed: $e")
+    }
+    let _ = sync_dir_of_path(rpath)
+    let gtext = "${jval_to_pretty(grant_to_json(g))}\n"
+    let gbs = std.bytes.of_str(gtext)
+    if write_atomic_mode(grant_file(g.uid), gbs.view_of(), 0o600u32) is .Err(e) {
+        let _ = grant_remove(g.uid, "taken back, because a new one could not be written")
+        grant_on_disk()
+        return .Err("Nothing was allowed: $e")
+    }
+    let until_s = match g.until { .Some(u) => "until ${grant_moment(u)}", .None => "until removed" }
+    note(g.uid, "grant given, level ${level_str(g.level)}, $until_s")
+    .Ok(())
+}
+
+fn grant_explain(exe_path: str, g: Grant) needs { McpSys } {
+    let until_s = match g.until {
+        .Some(u) => "until ${grant_moment(u)}",
+        .None => "until you take it back",
+    }
+    let is_one = match grant_roots() { .Ok(.One) => true, _ => false }
+    let what = if g.level == .Change && is_one {
+        "The agent of `${g.name}` may change this system, $until_s.\n\nIt asks you in the chat before each of these:\n- install, update and remove software for everyone, in the running system\n- write a recipe of its own into the system's recipes\n- add and remove sources of recipes for everyone\n- start, stop, restart, enable and disable services\n- open and close ports of the firewall\n- restart the computer\n\nThis installation has one root, so there is no other one to go back to. Recipes run as\nroot, so at worst a program of this account gets root on this computer for good."
+    } else if g.level == .Change {
+        "The agent of `${g.name}` may change this system, $until_s.\n\nIt asks you in the chat before each of these:\n- start the spare root at the next start, or keep the running one\n- set a file in /etc back to what the system ships, at the next start\n- start, stop, restart, enable and disable services\n- open and close ports of the firewall\n- write a recipe of its own into the system's recipes\n- add and remove sources of recipes for everyone\n- restart the computer\n\nIt can do this without asking you:\n- copy the running system to the spare root\n- install a release there, which starts once at the next boot\n- install, update and remove software for everyone there\n\nRecipes run as root, so at worst a program of this account gets root on this computer\nfor good. Software installed in the spare root can add accounts of its own to /etc and\nfirst files of its own to /var, and both roots share those."
+    } else {
+        "The agent of `${g.name}` may prepare the spare root of this system, $until_s.\n\nIt can do this without asking you:\n- copy the running system to the spare root\n- install a release there, which starts once at the next boot\n- install, update and remove software for everyone there\n\nThe running system keeps running as it is. At worst the spare root has to be copied\nagain. What that does not undo: software installed there can add accounts of its own to\n/etc and first files of its own to /var, and both roots share those."
+    }
+    let same = if g.level == .Change {
+        "The question comes from the chat, and this grant does not depend on it: every program\nthat runs as `${g.name}` can do all of this without a question, not only the agent."
+    } else {
+        "Every program that runs as `${g.name}` can do the same, not only the agent."
+    }
+    println_out("$what\n$same\n\nTo take it back: ${this_as_admin(exe_path, "allow none --account ${g.name}")}")
+}
+
+fn grant_list(exe_path: str, as_json: bool) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    if euid() == 0u32 {
+        as_root()?
+        match grant_one_at_a_time() {
+            .Ok(fd) => {
+                defer { let _ = McpSys.rm_close(fd) }
+                grant_tidy()
+            },
+            .Err(e) => eprintln_err("$e."),
+        }
+    }
+    let nums = grant_numbers()
+    if as_json {
+        let items: Vec<JVal> = []
+        for uid in nums {
+            let entry: JVal = match grant_find(uid) {
+                .Valid(g) => .Obj([("uid", jval_u64(uid.to_u64())), ("valid", jval_bool(true)), ("grant", grant_to_json(g))]),
+                .Ended(g) => .Obj([("uid", jval_u64(uid.to_u64())), ("valid", jval_bool(false)), ("grant", grant_to_json(g)), ("problem", jval_str("its time is over"))]),
+                .Odd(w) => .Obj([("uid", jval_u64(uid.to_u64())), ("valid", jval_bool(false)), ("problem", jval_str(w))]),
+                .Nothing => .Obj([("uid", jval_u64(uid.to_u64())), ("valid", jval_bool(false)), ("problem", jval_str("there is no grant"))]),
+            }
+            items.push(move entry)
+        }
+        println_out(jval_to_compact(.Obj([("schema_version", jval_u64(GRANT_SCHEMA)), ("grants", .Arr(move items))])))
+        return .Ok(())
+    }
+    if nums.is_empty() {
+        let msg = if grant_least() == .Prepare {
+            "No agent may change this system. `sudo mcp allow prepare` lets the agent of your account fill the spare root, and `sudo mcp allow change` change the running system too, each for 8 hours."
+        } else {
+            "No agent may change this system. `sudo mcp allow change` lets the agent of your account change it, for 8 hours."
+        }
+        println_out(grant_naming_this(exe_path, msg))
+    }
+    for uid in nums {
+        match grant_find(uid) {
+            .Valid(g) => grant_explain(exe_path, g),
+            other => {
+                if grant_found_valid(other, grant_least(), exe_path) is .Err(w) {
+                    println_out("${grant_account_name(uid)}: $w")
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+pub fn grant_allow_cli(exe_path: str, asked: AllowArgs) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let .Some(choice) = asked.level else {
+        if asked.time.is_some() || asked.until_removed {
+            return .Err("Say what to allow: `${grant_allow_command(exe_path, level_str(grant_least()))}`.")
+        }
+        return grant_list(exe_path, asked.as_json)
+    }
+    if choice == "none" && (asked.time.is_some() || asked.until_removed) {
+        return .Err("`none` takes no time: it is at once.")
+    }
+    if euid() != 0u32 {
+        return .Err("This needs root. Run `${grant_allow_command(exe_path, choice)}`.")
+    }
+    as_root()?
+    let (uid, name) = account_of(asked.account)?
+    if choice == "none" {
+        let taken = grant_remove(uid, "taken back")?
+        println_out("The agent of `$name` may no longer change this system. A run it has started goes on to its end.")
+        println_out("This took back mcp's grant only: other ${admin_name(detect_admin())} rights of `$name` are as they were.")
+        if taken { grant_on_disk() }
+        match grant_one_at_a_time() {
+            .Ok(fd) => {
+                defer { let _ = McpSys.rm_close(fd) }
+                if grant_remove(uid, "taken back")? { grant_on_disk() }
+                grant_tidy()
+            },
+            .Err(e) => eprintln_err("$e, to be sure."),
+        }
+        return .Ok(())
+    }
+    let lock_fd = grant_one_at_a_time()?
+    defer { let _ = McpSys.rm_close(lock_fd) }
+    grant_tidy()
+    let granted = McpSys.rm_now_unix_secs()
+    let until: Option<u64> = if asked.until_removed { .None } else { .Some(granted + (asked.time ?? GRANT_USUAL)) }
+    let g = Grant {
+        schema_version: GRANT_SCHEMA,
+        uid,
+        name,
+        level: if choice == "change" { .Change } else { .Prepare },
+        granted,
+        until,
+    }
+    grant_give(exe_path, g.clone())?
+    grant_explain(exe_path, g)
+    .Ok(())
+}

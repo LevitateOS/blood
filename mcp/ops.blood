@@ -1,0 +1,671 @@
+/// Operations table framework, argument checking, and read command runner
+/// (ported from tools/recmcp/src/ops.rs).
+namespace mcp
+
+pub const OPS_READ_LIMIT_SECS: u64 = 60u64
+pub const OPS_UPSTREAM_LIMIT_SECS: u64 = 300u64
+pub const OPS_FILE_LIMIT: u64 = 1048576u64 // 1 MiB
+pub const OPS_TAIL_BYTES: u64 = 8000u64
+const OPS_MOST_NAMES: u64 = 200u64
+const OPS_STDOUT_CAP: u64 = 16777216u64 // 16 MiB
+const OPS_STDERR_CAP: u64 = 65536u64 // 64 KiB
+
+@derive(Copy, Eq)
+pub enum Who {
+    Person,
+    Root,
+    Best,
+    MeOrRoot,
+    MeOrBest,
+}
+
+@derive(Copy, Eq)
+pub enum OpAnswer {
+    Json,
+    Text,
+    JsonOrText,
+    Run { events: EventSink, stoppable: bool },
+}
+
+@derive(Copy, Eq)
+pub enum ArgKind {
+    Place,
+    Names,
+    Name,
+    Source,
+    Path,
+    Address,
+    Folder,
+    Bool,
+    Flag,
+    Cleanup,
+    Text,
+    // Set-specific checks
+    Branch,
+    ClashIds,
+    RecipeText,
+    Unit,
+    FirewallAction,
+    FirewallPort,
+    FirewallFrom,
+    FirewallAddress,
+    FirewallWhy,
+    PortNumber,
+    ServiceAction,
+    Priority,
+    Since,
+    Cursor,
+    Zone,
+    FirewallService,
+    PortAndProto,
+    Sha256,
+    ImageName,
+}
+
+pub struct Argument {
+    name: str,
+    kind: ArgKind,
+    required: bool,
+}
+
+pub struct Op {
+    name: str,
+    arguments: Vec<Argument>,
+    who: Who,
+    answer: OpAnswer,
+    changes: bool,
+}
+
+pub struct OpContext {
+    program: str,
+    exe_path: str,
+    dev: bool,
+    by: By,
+    store: Option<str>,
+    approvals: Vec<(str, str)>,
+}
+
+pub fn ops_context_new(surface: Surface, app: AppState, dev: bool, by: By) -> OpContext {
+    OpContext {
+        program: surface.program.clone(),
+        exe_path: app.exe_path.clone(),
+        dev,
+        by,
+        store: surface.store.clone(),
+        approvals: [],
+    }
+}
+
+pub fn ops_context_named(ctx: OpContext, name: str) -> Option<str> needs { McpSys } {
+    if !ctx.dev { return .None }
+    let var_name = "${ascii_upper(ctx.program)}_$name"
+    match env_var(var_name) {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn ops_tool(name: str) -> str needs { McpSys } {
+    let folders: Vec<str> = ["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin"]
+    for f in folders {
+        let p = "$f/$name"
+        if path_exists(p) { return p }
+    }
+    "/usr/bin/$name"
+}
+
+pub fn ops_bad_request(text: str) -> Failure {
+    failure_new(.BadRequest, text)
+}
+
+pub fn ops_failed(text: str) -> Failure {
+    failure_new(.Failed, text)
+}
+
+pub fn ops_with_cmd(f: Failure, argv: Vec<str>) -> Failure {
+    Failure { kind: f.kind, text: f.text.clone(), command: .Some(ops_describe(argv)), code: f.code }
+}
+
+pub fn ops_describe(argv: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for w in argv {
+        let has_ws = false
+        for c in w.chars() { if is_unicode_ws(c) { has_ws = true; break } }
+        if w.is_empty() || has_ws { parts.push("'$w'") } else { parts.push(w.clone()) }
+    }
+    std.text.join(parts, " ")
+}
+
+pub fn ops_tail(text: str) -> Option<str> {
+    let t = text.trim()
+    if t.is_empty() { return .None }
+    if t.len() <= OPS_TAIL_BYTES { return .Some(t) }
+    let start = t.len() - OPS_TAIL_BYTES
+    while start < t.len() && !t.is_char_boundary(start) { start += 1u64 }
+    .Some("…${t[start..t.len()]}")
+}
+
+fn ops_first_line(text: str) -> str {
+    for l in split_by(text, 10u8) {
+        let t = l.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+pub fn ops_read_regular(path: str) -> Result<Vec<u8>, str> needs { McpSys } {
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(path) {
+            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 { return .Err(errno_text(McpSys.rm_errno())) }
+    defer { let _ = McpSys.rm_close(fd) }
+    let st = match fstat_fd(fd) { .Ok(s) => s, .Err(e) => return .Err(errno_text(e)) }
+    if !stat_is_file(st) { return .Err("it is not a regular file") }
+    if st.size > OPS_FILE_LIMIT { return .Err("it is larger than 1 MiB") }
+    let bs = read_fd_all(fd, OPS_FILE_LIMIT + 1u64)
+    if bs.len() > OPS_FILE_LIMIT { return .Err("it is larger than 1 MiB") }
+    .Ok(bs)
+}
+
+pub fn ops_needs_root(op: Op, args: JVal) -> bool {
+    match op.who {
+        .Root => true,
+        .MeOrRoot => jval_get_str(args, "place") == .Some("everyone"),
+        _ => false,
+    }
+}
+
+pub fn ops_needs_admin(admin_at: Option<str>) -> Failure {
+    match admin_at {
+        .Some(addr) => failure_new(.NeedsAdmin, "This needs administrator access, which is never given through an agent. The person can do it: open $addr, turn on administrator access, and press it there."),
+        .None => failure_new(.NeedsAdmin, "This needs administrator access, which this program never has."),
+    }
+}
+
+pub fn ops_unknown(name: str) -> Failure {
+    ops_bad_request("`$name` is not one of the operations this program knows.")
+}
+
+pub fn ops_all_ops() -> Vec<Op> {
+    let out: Vec<Op> = []
+    for o in ops_recipe_all() { out.push(o.clone()) }
+    for o in ops_recab_all() { out.push(o.clone()) }
+    for o in ops_system_all() { out.push(o.clone()) }
+    for o in ops_put_recipe_all() { out.push(o.clone()) }
+    for o in ops_firewalld_all() { out.push(o.clone()) }
+    out
+}
+
+pub fn ops_find(name: str) -> Option<Op> {
+    for o in ops_all_ops() {
+        if o.name == name { return .Some(o.clone()) }
+    }
+    .None
+}
+
+// ------------------------------------------------------------ call & validation
+
+pub struct OpCall {
+    op: Op,
+    args: JVal,
+    by: By,
+}
+
+pub fn call_text(c: OpCall, name: str) -> Option<str> { jval_get_str(c.args, name) }
+pub fn call_flag(c: OpCall, name: str) -> bool { jval_get_bool(c.args, name) == .Some(true) }
+pub fn call_given(c: OpCall, name: str) -> Option<bool> { jval_get_bool(c.args, name) }
+pub fn call_everyone(c: OpCall) -> bool { jval_get_str(c.args, "place") == .Some("everyone") }
+pub fn call_texts(c: OpCall, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if jval_get(c.args, name) is .Some(v) {
+        if jval_as_arr(v) is .Some(items) {
+            for it in items { if jval_as_str(it) is .Some(s) { out.push(s) } }
+        }
+    }
+    out
+}
+pub fn call_number(c: OpCall, name: str) -> Option<u16> {
+    match jval_get_u64(c.args, name) {
+        .Some(n) if n <= 65535u64 => .Some(n.to_u16()),
+        _ => .None,
+    }
+}
+
+pub fn ops_plain_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 128u64 || text.starts_with("-") { return false }
+    let all_dots = true
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 46u8 { all_dots = false }
+        let ok = (b >= 97u8 && b <= 122u8) || is_ascii_digit(b) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    !all_dots
+}
+
+pub fn ops_qualified_name(text: str) -> Option<str> {
+    match split_once(text, 58u8) {
+        .Some((src, nm)) => if ops_plain_name(src) && ops_plain_name(nm) { .Some(text.clone()) } else { .None },
+        .None => if ops_plain_name(text) { .Some(text.clone()) } else { .None },
+    }
+}
+
+pub fn ops_readable(text: str, most: u64) -> bool {
+    if text.len() > most { return false }
+    for c in text.chars() { if is_control_char(c) { return false } }
+    true
+}
+
+fn ops_wrong(op: Op, arg: Argument, what: str) -> Failure {
+    ops_bad_request("`${op.name}` needs `${arg.name}` to be $what.")
+}
+
+pub fn ops_check(op: Op, args: JVal, by: By) -> Result<OpCall, Failure> needs { McpSys } {
+    let given_fields: Vec<(str, JVal)> = match args {
+        .Null => [],
+        .Obj(fs) => fs,
+        _ => return .Err(ops_bad_request("the arguments must be one JSON object")),
+    }
+    for f in given_fields {
+        let known = false
+        for a in op.arguments {
+            if a.name == f.0 { known = true; break }
+        }
+        if !known {
+            return .Err(ops_bad_request("`${op.name}` takes no argument `${f.0}`."))
+        }
+    }
+    let checked: Vec<(str, JVal)> = []
+    for a in op.arguments {
+        let val_opt: Option<JVal> = .None
+        for f in given_fields {
+            if f.0 == a.name { val_opt = .Some(f.1.clone()) }
+        }
+        match val_opt {
+            .None => {
+                if a.required { return .Err(ops_bad_request("`${op.name}` needs `${a.name}`.")) }
+            },
+            .Some(v) if jval_is_null(v) => {
+                if a.required { return .Err(ops_bad_request("`${op.name}` needs `${a.name}`.")) }
+            },
+            .Some(v) => {
+                let cv = ops_check_value(op, a, v)?
+                checked.push((a.name.clone(), move cv))
+            },
+        }
+    }
+    .Ok(OpCall { op: op.clone(), args: .Obj(move checked), by })
+}
+
+fn ops_check_value(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> needs { McpSys } {
+    match arg.kind {
+        .Place => match jval_as_str(v) {
+            .Some("me") => .Ok(jval_str("me")),
+            .Some("everyone") => .Ok(jval_str("everyone")),
+            _ => .Err(ops_wrong(op, arg, "`me` or `everyone`")),
+        },
+        .Names => {
+            let .Some(list) = jval_as_arr(v) else { return .Err(ops_wrong(op, arg, "a list of names")) }
+            if list.len() > OPS_MOST_NAMES {
+                return .Err(ops_bad_request("`${op.name}` takes at most $OPS_MOST_NAMES names in one ask; ${list.len()} came."))
+            }
+            let out: Vec<JVal> = []
+            for it in list {
+                let .Some(t) = jval_as_str(it) else { return .Err(ops_wrong(op, arg, "a list of names")) }
+                let .Some(nm) = ops_qualified_name(t) else { return .Err(ops_bad_request("`$t` is not a recipe name.")) }
+                out.push(jval_str(nm))
+            }
+            .Ok(.Arr(move out))
+        },
+        .Name => {
+            let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a name")) }
+            let .Some(nm) = ops_qualified_name(t) else { return .Err(ops_bad_request("`$t` is not a name.")) }
+            .Ok(jval_str(nm))
+        },
+        .Source => {
+            let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a source name")) }
+            if !ops_plain_name(t) { return .Err(ops_bad_request("`$t` is not a name.")) }
+            .Ok(jval_str(t))
+        },
+        .Path => {
+            let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a path")) }
+            if t.is_empty() || t.starts_with("-") || !ops_readable(t, 1024u64) {
+                return .Err(ops_bad_request("`$t` is not a path."))
+            }
+            .Ok(jval_str(t))
+        },
+        .Address => {
+            let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "an address")) }
+            let has_bad = false
+            for c in t.chars() { if is_unicode_ws(c) || c == 0x7Fu32 { has_bad = true; break } }
+            if t.is_empty() || t.starts_with("-") || has_bad || !ops_readable(t, 2048u64) {
+                return .Err(ops_bad_request("`$t` is not an address."))
+            }
+            .Ok(jval_str(t))
+        },
+        .Folder => {
+            let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a folder")) }
+            if !t.starts_with("/") || t.starts_with("-/") || !ops_readable(t, 1024u64) {
+                return .Err(ops_bad_request("`$t` is not a folder."))
+            }
+            .Ok(jval_str(t))
+        },
+        .Bool | .Flag => match jval_as_bool(v) {
+            .Some(b) => .Ok(jval_bool(b)),
+            .None => .Err(ops_wrong(op, arg, "true or false")),
+        },
+        .Cleanup => match jval_as_str(v) {
+            .Some("downloads") => .Ok(jval_str("downloads")),
+            .Some("build") => .Ok(jval_str("build")),
+            _ => .Err(ops_wrong(op, arg, "`downloads` or `build`")),
+        },
+        .Text => {
+            let .Some(t) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "text")) }
+            if !ops_readable(t, 512u64) { return .Err(ops_wrong(op, arg, "one line of text")) }
+            .Ok(jval_str(t))
+        },
+        .Branch => ops_check_branch(arg, v),
+        .ClashIds => ops_check_clash_ids(op, arg, v),
+        .RecipeText => ops_check_recipe_text(op, arg, v),
+        .Unit => ops_check_unit(op, arg, v),
+        .FirewallAction => ops_check_fw_action(op, arg, v),
+        .FirewallPort => ops_check_fw_port(op, arg, v),
+        .FirewallAddress => ops_check_fw_address(op, arg, v),
+        .FirewallFrom => ops_check_fw_from(op, arg, v),
+        .FirewallWhy => ops_check_fw_why(op, arg, v),
+        .PortNumber => ops_check_port_number(op, arg, v),
+        .ServiceAction => ops_check_service_action(op, arg, v),
+        .Priority => ops_check_priority(op, arg, v),
+        .Since => ops_check_since(op, arg, v),
+        .Cursor => ops_check_cursor(op, arg, v),
+        .Zone => firewalld_check_zone(op, arg, v),
+        .FirewallService => firewalld_check_service(op, arg, v),
+        .PortAndProto => firewalld_check_port(op, arg, v),
+        .Sha256 => .Ok(v.clone()),
+        .ImageName => .Ok(v.clone()),
+    }
+}
+
+// ------------------------------------------------------------ Read & execution
+
+@derive(Copy, Eq)
+pub enum Schema {
+    Version(u64),
+    Plain(u64),
+}
+
+pub enum Single {
+    Json(Schema),
+    JsonOrText,
+    Nothing,
+    RecipeText,
+}
+
+pub enum ReadWork {
+    Solo { reading: Single, commands: Vec<Vec<str>> },
+    Lasting(Vec<str>),
+    Recfirewall(Vec<str>),
+    SystemAbout { ab: bool },
+    SystemWho,
+    ServicesList { port_used: Option<u16> },
+    ServiceStates { enabled: bool },
+    LogsRead(LogQuery),
+    DisksRead,
+    NetworkRead,
+    NetworkFirewalld,
+    ReleaseKnown { state: str, release: str },
+}
+
+pub struct ReadOp {
+    seconds: u64,
+    changes: bool,
+    work: ReadWork,
+}
+
+pub enum Prepared {
+    Run(RunTask),
+    Read(ReadOp),
+}
+
+pub fn read_one(reading: Single, cmd: Vec<str>, limit_secs: u64) -> Prepared {
+    .Read(ReadOp { seconds: limit_secs, changes: false, work: .Solo { reading: reading.clone(), commands: [cmd.clone()] } })
+}
+
+pub fn read_two(reading: Single, first: Vec<str>, second: Vec<str>) -> Prepared {
+    .Read(ReadOp { seconds: OPS_READ_LIMIT_SECS, changes: false, work: .Solo { reading: reading.clone(), commands: [first.clone(), second.clone()] } })
+}
+
+pub fn read_lasting(cmd: Vec<str>, limit_secs: u64) -> Prepared {
+    .Read(ReadOp { seconds: limit_secs, changes: false, work: .Lasting(cmd.clone()) })
+}
+
+pub fn read_programs(r: ReadOp) -> Vec<str> {
+    match r.work {
+        .Solo { commands, .. } => {
+            let out: Vec<str> = []
+            for c in commands { if !c.is_empty() { out.push(c[0].clone()) } }
+            out
+        },
+        .Lasting(c) => if !c.is_empty() { [c[0].clone()] } else { [] },
+        .Recfirewall(c) => if !c.is_empty() { [c[0].clone()] } else { [] },
+        _ => [],
+    }
+}
+
+pub fn ops_prepare(op: Op, args: JVal, ctx: OpContext) -> Result<Prepared, Failure> needs { McpSys } {
+    let call = ops_check(op, args, ctx.by)?
+    let prep = if op.name.starts_with("recipe.") {
+        ops_recipe_build(call, ctx)?
+    } else if op.name.starts_with("recab.") {
+        ops_recab_build(call, ctx)?
+    } else if op.name.starts_with("network.port") || op.name.starts_with("network.service") {
+        ops_firewalld_build(call)?
+    } else {
+        ops_system_build(call, ctx)?
+    }
+    match prep {
+        .Read(r) => .Ok(.Read(ReadOp { changes: op.changes, ..r })),
+        .Run(t) => .Ok(.Run(t)),
+    }
+}
+
+pub fn ops_read_value(op: Op, args: JVal, ctx: OpContext) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
+    if op.changes {
+        return .Err(ops_bad_request("`${op.name}` changes something, and this only reads."))
+    }
+    match ops_prepare(op, args, ctx)? {
+        .Read(r) => ops_read_run(r),
+        .Run(_) => .Err(ops_failed("`${op.name}` only reads in the table but starts a run.")),
+    }
+}
+
+pub struct ExecOut {
+    argv: Vec<str>,
+    code: i32,
+    signal: Option<i32>,
+    stdout: str,
+    stderr: str,
+}
+
+pub fn exec_out_ok(o: ExecOut) -> bool {
+    o.code == 0i32 && o.signal.is_none()
+}
+
+pub fn ops_exec(argv: Vec<str>, deadline_ms: u64) -> Result<ExecOut, (bool, Failure)> needs { McpSys } {
+    if argv.is_empty() { return .Err((false, ops_failed("there is no command to run"))) }
+    let exe = argv[0].clone()
+    let args: Vec<str> = []
+    for i in 1..argv.len() { args.push(argv[i].clone()) }
+    let now = McpSys.rm_now_boottime_ms()
+    if now >= deadline_ms {
+        return .Err((false, ops_with_cmd(ops_failed("`${ops_describe(argv)}` gave no answer in time."), argv)))
+    }
+    let timeout_ms = deadline_ms - now
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(exe, args, ["LC_ALL=C"], false, "/", empty_in.view_of(), timeout_ms, true)
+    if res.spawn_err != 0i32 {
+        let missing = res.spawn_err == ENOENT
+        return .Err((missing, ops_with_cmd(ops_failed("`${ops_describe(argv)}` could not be started: ${errno_text(res.spawn_err)}"), argv)))
+    }
+    if res.timed_out {
+        return .Err((false, ops_with_cmd(ops_failed("`${ops_describe(argv)}` gave no answer in time. It may be waiting for another Recipe run to finish, or for a slow disk or network."), argv)))
+    }
+    if res.stdout.len() > OPS_STDOUT_CAP {
+        return .Err((false, ops_with_cmd(ops_failed("`${ops_describe(argv)}` wrote more than 16 MiB, which this program does not take."), argv)))
+    }
+    let sig: Option<i32> = if res.status > 128i32 { .Some(res.status - 128i32) } else { .None }
+    let code: i32 = if res.status > 128i32 { -1i32 } else { res.status }
+    let err_s = res.stderr_lossy()
+    if err_s.len() > OPS_STDERR_CAP { err_s = err_s[0..err_s.floor_char_boundary(OPS_STDERR_CAP)].clone() }
+    .Ok(ExecOut { argv: argv.clone(), code, signal: sig, stdout: res.stdout_lossy(), stderr: err_s })
+}
+
+pub fn ops_what_it_said(out: ExecOut) -> Failure {
+    if out.signal is .Some(s) {
+        return Failure {
+            kind: .Failed,
+            text: "`${ops_describe(out.argv)}` was ended by signal $s.",
+            command: .Some(ops_describe(out.argv)),
+            code: .None,
+        }
+    }
+    let kind: FailureKind = if out.code == 21i32 { .Refused }
+        else if out.code == 13i32 { .NeedsAdmin }
+        else { .Failed }
+    let text = ""
+    if ops_error_payload(out.stderr) is .Some(payload) {
+        let cls = match jval_get_str(payload, "class") {
+            .Some(c) => c,
+            .None => match jval_get(payload, "failure") {
+                .Some(fv) => jval_get_str(fv, "class") ?? "",
+                .None => "",
+            },
+        }
+        if jval_get_str(payload, "message") is .Some(m) { text = m }
+        if cls == "permission" || jval_get_u64(payload, "code") == .Some(13u64) {
+            kind = .NeedsAdmin
+        }
+    }
+    if text.is_empty() {
+        text = match ops_tail(out.stderr) {
+            .Some(t) => t,
+            .None => match ops_tail(out.stdout) {
+                .Some(t) => t,
+                .None => "`${ops_describe(out.argv)}` ended with exit code ${out.code}",
+            },
+        }
+    }
+    Failure {
+        kind,
+        text,
+        command: .Some(ops_describe(out.argv)),
+        code: .Some(out.code),
+    }
+}
+
+fn ops_error_payload(errors: str) -> Option<JVal> {
+    let t = errors.trim()
+    if jval_parse(t) is .Some(jv) { if jval_is_obj(jv) { return .Some(jv) } }
+    let lines = split_by(t, 10u8)
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let l = lines[i].trim()
+        if l.starts_with("{") {
+            if jval_parse(l) is .Some(jv) { if jval_is_obj(jv) { return .Some(jv) } }
+        }
+    }
+    .None
+}
+
+pub fn ops_check_schema(v: JVal, schema: Schema, verb: str) -> Result<(), str> {
+    if !jval_is_obj(v) {
+        return .Err("$verb something that is not a JSON object, which this program cannot read.")
+    }
+    let (field, expected): (str, u64) = match schema {
+        .Version(e) => ("schema_version", e),
+        .Plain(e) => ("schema", e),
+    }
+    let .Some(fv) = jval_get(v, field) else {
+        return .Err("$verb with no `$field`; this program reads `$field` $expected.")
+    }
+    match jval_as_u64(fv) {
+        .Some(got) if got == expected => .Ok(()),
+        .Some(got) => .Err("$verb in a form this program does not know (`$field` $got; it reads `$field` $expected)."),
+        .None => .Err("$verb with `$field` ${jval_to_compact(fv)}, which is not a whole number; this program reads `$field` $expected."),
+    }
+}
+
+pub fn ops_json_answer(argv: Vec<str>, stdout: str, schema: Schema) -> Result<JVal, Failure> {
+    let t = stdout.trim()
+    let .Some(jv) = jval_parse(t) else {
+        let msg = match ops_tail(t) {
+            .Some(s) if !s.is_empty() => "`${ops_describe(argv)}` gave no answer this program can read: ${ops_first_line(s)}",
+            _ => "`${ops_describe(argv)}` gave no answer this program can read.",
+        }
+        return .Err(ops_with_cmd(ops_failed(msg), argv))
+    }
+    if ops_check_schema(jv, schema, "answered") is .Err(prob) {
+        return .Err(ops_with_cmd(ops_failed("`${ops_describe(argv)}` $prob"), argv))
+    }
+    .Ok(jv)
+}
+
+pub fn ops_read_run(r: ReadOp) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
+    let secs = if r.seconds == 0u64 { 1u64 } else { r.seconds }
+    let deadline = McpSys.rm_now_boottime_ms() + secs * 1000u64
+    match r.work {
+        .Solo { reading, commands } => {
+            let last_opt: Option<ExecOut> = .None
+            for cmd in commands {
+                let out = match ops_exec(cmd, deadline) {
+                    .Ok(o) => o,
+                    .Err((_, f)) => return .Err(f),
+                }
+                if !exec_out_ok(out) { return .Err(ops_what_it_said(out)) }
+                last_opt = .Some(move out)
+            }
+            let .Some(last) = last_opt else { return .Err(ops_failed("there was nothing to run")) }
+            match reading {
+                .Json(schema) => ops_json_answer(last.argv, last.stdout, schema),
+                .JsonOrText => match jval_parse(last.stdout.trim()) {
+                    .Some(jv) if jval_is_obj(jv) || jval_is_arr(jv) => .Ok(jv),
+                    _ => .Ok(jval_str(last.stdout)),
+                },
+                .Nothing => .Ok(jval_empty_obj()),
+                .RecipeText => ops_recipe_file_behind_info(last.argv, last.stdout),
+            }
+        },
+        .Lasting(cmd) => {
+            let out = match ops_exec(cmd, deadline) {
+                .Ok(o) => o,
+                .Err((_, f)) => return .Err(f),
+            }
+            if !exec_out_ok(out) { return .Err(ops_what_it_said(out)) }
+            .Ok(jval_empty_obj())
+        },
+        .Recfirewall(cmd) => {
+            let out = match ops_exec(cmd, deadline) {
+                .Ok(o) => o,
+                .Err((_, f)) => return .Err(f),
+            }
+            match jval_parse(out.stdout) {
+                .Some(jv) if jval_is_obj(jv) && (exec_out_ok(out) || jval_get(jv, "error").is_some()) => .Ok(jv),
+                _ if exec_out_ok(out) => .Err(ops_with_cmd(ops_failed("recfirewall gave no answer that can be read."), cmd)),
+                _ => .Err(ops_what_it_said(out)),
+            }
+        },
+        .SystemAbout { ab } => sys_compose_about(deadline, ab),
+        .SystemWho => sys_compose_who(),
+        .ServicesList { port_used } => sys_compose_services(deadline, port_used),
+        .ServiceStates { enabled } => sys_compose_service_states(deadline, enabled),
+        .LogsRead(q) => sys_compose_logs(deadline, q),
+        .DisksRead => sys_compose_disks(deadline),
+        .NetworkRead => sys_compose_network(deadline),
+        .NetworkFirewalld => firewalld_compose_network(deadline),
+        .ReleaseKnown { state, release } => sys_compose_known_release(state, release),
+    }
+}

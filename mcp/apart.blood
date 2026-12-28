@@ -1,0 +1,208 @@
+/// OpenRC helper process isolation (ported from tools/recmcp/src/apart.rs).
+namespace mcp
+
+const LIMITS_COUNT: i32 = 16i32
+
+pub fn apart_loosen() needs { McpSys, std.sys.Fs } {
+    for which in 0..LIMITS_COUNT {
+        let cur = [0u64; 1]
+        let mx = [0u64; 1]
+        if McpSys.rm_prlimit_get(1i32, which, mut cur, mut mx) == 0i32 {
+            let _ = McpSys.rm_prlimit_set(0i32, which, cur[0], mx[0])
+        }
+    }
+    McpSys.rm_reset_signals_except_sigpipe()
+    let _ = close_from(3u32)
+}
+
+pub fn apart_settle() -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    apart_loosen()
+    let _ = McpSys.rm_setsid()
+    let _ = McpSys.rm_umask(0o022u32)
+    let empty_g: Vec<u32> = []
+    let _ = McpSys.rm_setgroups(empty_g.view_of(), 0u64)
+    let _ = McpSys.rm_setresgid(0u32, 0u32, 0u32)
+    let _ = McpSys.rm_personality(0u64)
+    let rc = provide { std.mem.Arena } {
+        match cstr_of("/") {
+            .Some(cr) => McpSys.rm_chdir(cr),
+            .None => -1i32,
+        }
+    }
+    if rc < 0i32 {
+        return .Err("could not go to / (${errno_text(McpSys.rm_errno())})")
+    }
+    // Reset process settings & clear inheritable caps & session keyring
+    let _ = McpSys.rm_prctl(26i32, 1u64, 0u64, 0u64, 0u64) // PR_SET_TSC ENABLE
+    let _ = McpSys.rm_prctl(29i32, 50000u64, 0u64, 0u64, 0u64) // PR_SET_TIMERSLACK
+    let _ = McpSys.rm_prctl(41i32, 0u64, 0u64, 0u64, 0u64) // PR_SET_THP_DISABLE
+    let _ = McpSys.rm_prctl(33i32, 0u64, 0u64, 0u64, 0u64) // PR_MCE_KILL_CLEAR
+    let _ = McpSys.rm_prctl(47i32, 4u64, 0u64, 0u64, 0u64) // PR_CAP_AMBIENT_CLEAR_ALL
+    let _ = McpSys.rm_clear_inheritable_caps()
+    let _ = McpSys.rm_keyctl_join_session()
+    let _ = McpSys.rm_apart_reset_schedule()
+
+    if read_file_text("/proc/1/oom_score_adj", 4096u64) is .Some(v) {
+        let bs = std.bytes.of_str(v.trim())
+        let _ = write_file_raw("/proc/self/oom_score_adj", bs.view_of())
+    }
+    if read_file_text("/proc/1/coredump_filter", 4096u64) is .Some(v) {
+        let bs = std.bytes.of_str("0x${v.trim()}")
+        let _ = write_file_raw("/proc/self/coredump_filter", bs.view_of())
+    }
+    let _ = write_file_raw("/proc/self/loginuid", std.bytes.of_str("$U32_MAX").view_of())
+    apart_own_group()?
+    apart_compare()
+}
+
+fn write_file_raw(path: str, data: [u8]) -> Result<(), str> needs { McpSys } {
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(path) else { return .Err("invalid path") }
+        let fd = McpSys.rm_open(cs, O_WRONLY | O_CLOEXEC, 0u32)
+        if fd < 0i32 { return .Err(errno_text(McpSys.rm_errno())) }
+        defer { let _ = McpSys.rm_close(fd) }
+        if McpSys.rm_write_all(fd, data, data.len()) < 0i32 {
+            return .Err(errno_text(McpSys.rm_errno()))
+        }
+        .Ok(())
+    }
+}
+
+fn apart_own_group() -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let .Some(mounts) = read_file_text("/proc/self/mountinfo", 0u64) else {
+        return .Err("/proc/self/mountinfo cannot be read")
+    }
+    let pid = McpSys.rm_getpid()
+    for line in split_by(mounts, 10u8) {
+        let .Some((left, right)) = split_once_str(line, " - ") else { continue }
+        let lfields = split_by(left, 32u8)
+        let place = if lfields.len() > 4u64 { lfields[4].clone() } else { "" }
+        if !place.starts_with("/sys/fs/cgroup") { continue }
+        let rfields = split_by(right, 32u8)
+        let kind = if rfields.is_empty() { "" } else { rfields[0].clone() }
+        if kind == "cgroup" {
+            if write_file_raw(path_join(place, "cgroup.procs"), std.bytes.of_str("0").view_of()) is .Err(e) {
+                return .Err("it could not leave the caller's control group in $place ($e)")
+            }
+        } else if kind == "cgroup2" {
+            let group = path_join(place, "mcp.$pid")
+            let moved = false
+            let attempt = 0u64
+            while attempt < 3u64 && !moved {
+                if list_dir_names(place) is .Ok(names) {
+                    for old in names {
+                        if old.starts_with("mcp.") {
+                            provide { std.mem.Arena } {
+                                if cstr_of(path_join(place, old)) is .Some(cs) {
+                                    let _ = McpSys.rm_rmdir(cs)
+                                }
+                            }
+                        }
+                    }
+                }
+                provide { std.mem.Arena } {
+                    if cstr_of(group) is .Some(cg) {
+                        let _ = McpSys.rm_mkdir_mode(cg, 0o755u32)
+                    }
+                }
+                if write_file_raw(path_join(group, "cgroup.procs"), std.bytes.of_str("0").view_of()).is_ok() {
+                    moved = true
+                }
+                attempt += 1u64
+            }
+            if !moved {
+                return .Err("it could not leave the caller's control group in $place")
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn read_proc_status(pid: str) -> Result<std.Map<str, str>, str> needs { McpSys } {
+    let path = "/proc/$pid/status"
+    let .Some(text) = read_file_text(path, 0u64) else {
+        return .Err("$path cannot be read")
+    }
+    let map: std.Map<str, str> = std.Map.new()
+    for line in split_by(text, 10u8) {
+        if split_once(line, 58u8) is .Some((k, v)) {
+            std.Map.insert(mut map, k.clone(), v.trim())
+        }
+    }
+    .Ok(move map)
+}
+
+fn apart_compare() -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let differs: Vec<str> = []
+    for which in 0..LIMITS_COUNT {
+        let c0 = [0u64; 1]; let m0 = [0u64; 1]
+        let c1 = [0u64; 1]; let m1 = [0u64; 1]
+        let ok0 = McpSys.rm_prlimit_get(0i32, which, mut c0, mut m0) == 0i32
+        let ok1 = McpSys.rm_prlimit_get(1i32, which, mut c1, mut m1) == 0i32
+        if !ok0 || !ok1 || c0[0] != c1[0] || m0[0] != m1[0] {
+            differs.push("limit $which")
+        }
+    }
+    let ours = read_proc_status("self")?
+    let first = read_proc_status("1")?
+    let check_keys: Vec<str> = [
+        "NoNewPrivs", "Seccomp", "Seccomp_filters",
+        "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb",
+        "Cpus_allowed", "Mems_allowed", "THP_enabled",
+    ]
+    for name in check_keys {
+        let a = std.Map.get_cloned_str(ours, name)
+        let b = std.Map.get_cloned_str(first, name)
+        if a != b { differs.push(name.clone()) }
+    }
+    let sig_blk = match std.Map.get_cloned_str(ours, "SigBlk") {
+        .Some(s) => parse_hex_u64(s) ?? U64_MAX,
+        .None => U64_MAX,
+    }
+    if sig_blk != 0u64 { differs.push("held signals") }
+    let sig_ign = match std.Map.get_cloned_str(ours, "SigIgn") {
+        .Some(s) => parse_hex_u64(s) ?? U64_MAX,
+        .None => U64_MAX,
+    }
+    let pipe_bit = 1u64 << (SIGPIPE - 1i32).to_u64()
+    if (sig_ign & (pipe_bit ^ U64_MAX)) != 0u64 { differs.push("ignored signals") }
+
+    let ns_list = list_dir_names("/proc/1/ns")?
+    for nm in ns_list {
+        let s1 = read_link_path("/proc/self/ns/$nm").ok()
+        let s2 = read_link_path("/proc/1/ns/$nm").ok()
+        if s1.is_none() || s1 != s2 { differs.push("namespace $nm") }
+    }
+    let r_self = stat_path("/")
+    let r_init = stat_path("/proc/1/root/")
+    let root_same = match (r_self, r_init) {
+        (.Ok(a), .Ok(b)) => a.dev == b.dev && a.ino == b.ino,
+        _ => false,
+    }
+    if !root_same { differs.push("root folder") }
+
+    let term_ok = match read_file_text("/proc/self/stat", 8192u64) {
+        .Some(st) => match rsplit_once(st, 41u8) {
+            .Some((_, rest)) => {
+                let ws = split_ws(rest)
+                ws.len() > 4u64 && ws[4] == "0"
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+    if !term_ok { differs.push("terminal") }
+    if McpSys.rm_getpriority(0i32) != McpSys.rm_getpriority(1i32) { differs.push("priority") }
+    if McpSys.rm_ioprio_get(0i32) != McpSys.rm_ioprio_get(1i32) { differs.push("priority on the disk") }
+    if McpSys.rm_sched_getscheduler(0i32) != McpSys.rm_sched_getscheduler(1i32) { differs.push("scheduling") }
+    if read_file_text("/proc/self/oom_score_adj", 1024u64) != read_file_text("/proc/1/oom_score_adj", 1024u64) {
+        differs.push("place when memory runs out")
+    }
+    if McpSys.rm_personality(0xFFFFFFFFu64) != 0i32 { differs.push("personality") }
+    if McpSys.rm_prctl_get_securebits() != 0i64 { differs.push("securebits") }
+    if McpSys.rm_prctl_get_mdwe() > 0i64 { differs.push("ban on new program memory") }
+    if McpSys.rm_prctl_get_tsc() != PR_TSC_ENABLE { differs.push("access to the clock") }
+
+    if differs.is_empty() { return .Ok(()) }
+    .Err("root's helper could not get free of the program that called it. It still differs from the system's first process in: ${std.text.join(differs, ", ")}")
+}

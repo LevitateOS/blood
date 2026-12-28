@@ -1,0 +1,94 @@
+/// Whether anything was written to the other root since a moment, tracked
+/// via ext4's jbd2 transaction counter and sysfs mount directory inode.
+/// Ported from tools/recab/src/written.rs.
+namespace ab
+
+const MARK_PATIENCE_MS: u32 = 2000u32
+
+@derive(Copy, Eq)
+pub struct Mark {
+    mounted: u64,
+    transactions: u64,
+}
+
+pub fn mark_to_json(m: Mark) -> JVal {
+    .Obj([
+        ("mounted", .Num("${m.mounted}")),
+        ("transactions", .Num("${m.transactions}")),
+    ])
+}
+
+pub fn mark_from_json(v: JVal) -> Option<Mark> {
+    let mounted = jval_as_u64(jval_get(v.clone(), "mounted")?)?
+    let transactions = jval_as_u64(jval_get(v, "transactions")?)?
+    .Some(Mark { mounted, transactions })
+}
+
+fn mark_now(fd: i32) -> Option<Mark> needs { AbSys, std.mem.Arena } {
+    let Ok(st) = sys_fstat(fd) else { return .None }
+    let maj = AbSys.rab_major(st.dev)
+    let min = AbSys.rab_minor(st.dev)
+    let Ok(link) = sys_readlink("/sys/dev/block/$maj:$min") else { return .None }
+    let name = path_file_name(link)
+    if name.is_empty() { return .None }
+    let Ok(sys_st) = sys_stat("/sys/fs/ext4/$name") else { return .None }
+    let info = match read_file_text("/proc/fs/jbd2/$name-8/info") {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let .Some((tx_raw, _)) = split_once_str(info, " transactions ") else { return .None }
+    let transactions = parse_u64_strict(tx_raw.trim())?
+    .Some(Mark { mounted: sys_st.ino, transactions })
+}
+
+pub fn mark_take(point: str) -> Option<Mark> needs { AbSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(point) else { return .None }
+    let fd = AbSys.rab_open_ro(cs)
+    if fd < 0i32 { return .None }
+    let _ = AbSys.rab_mount_setattr_noatime(fd)
+    let last: Option<Mark> = .None
+    for _ in 0..5 {
+        if AbSys.rab_syncfs_fd(fd) != 0i32 {
+            let _ = AbSys.rab_close(fd)
+            return .None
+        }
+        let now = mark_now(fd)
+        let same = match (now, last) {
+            (.None, _) => true,
+            (.Some(a), .Some(b)) => a.mounted == b.mounted && a.transactions == b.transactions,
+            _ => false,
+        }
+        if same {
+            let _ = AbSys.rab_close(fd)
+            return now
+        }
+        last = now
+    }
+    let _ = AbSys.rab_close(fd)
+    last
+}
+
+pub fn mark_holds(m: Mark, point: str) -> bool needs { AbSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(point) else { return false }
+    let fd = AbSys.rab_open_ro(cs)
+    if fd < 0i32 { return false }
+    let first = match mark_now(fd) {
+        .Some(n) => n.mounted == m.mounted && n.transactions == m.transactions,
+        .None => false,
+    }
+    if !first {
+        let _ = AbSys.rab_close(fd)
+        return false
+    }
+    let synced = AbSys.rab_syncfs_child(fd, MARK_PATIENCE_MS) != 0i32
+    if !synced {
+        let _ = AbSys.rab_close(fd)
+        return false
+    }
+    let second = match mark_now(fd) {
+        .Some(n) => n.mounted == m.mounted && n.transactions == m.transactions,
+        .None => false,
+    }
+    let _ = AbSys.rab_close(fd)
+    second
+}

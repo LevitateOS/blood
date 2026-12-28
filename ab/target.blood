@@ -1,0 +1,244 @@
+/// The system ab looks at in one run: the running system or an installed root.
+/// Ported from tools/recab/src/target.rs.
+namespace ab
+
+pub const STATE_SUBDIR: str = "lib/ab"
+pub const LOCK_PATH: str = "/run/lock/ab.lock"
+pub const LOCK_FD_ENV: str = "AB_LOCK_FD"
+const PASSED_LOCK_FD: i32 = 9i32
+
+@derive(Copy, Eq)
+pub enum TargetKind { Running, Installed }
+
+pub struct Firmware {
+    efi_dir: str,
+    efivars: str,
+}
+
+pub struct Target {
+    kind: TargetKind,
+    root: str,
+    esp: str,
+    state_dir: str,
+    lock_path: str,
+    firmware: Option<Firmware>,
+    proc_dir: str,
+    openrc_dir: str,
+    runlevels_dir: str,
+    os_release: str,
+    os_release_path: str,
+}
+
+fn target_under(root: str, absolute: str) -> str {
+    path_join(root, trim_start_char(absolute, 47u8))
+}
+
+fn read_os_release(root: str) -> Result<(str, str), AbErr> needs { AbSys, std.mem.Arena } {
+    let opened = root_open(root)?
+    let candidates = ["etc/os-release", "usr/lib/os-release"]
+    for file in candidates {
+        match root_optional_text(opened.clone(), file) {
+            .Ok(.Some(text)) => {
+                root_close(opened)
+                return .Ok((text, target_under(root, file)))
+            },
+            .Ok(.None) => (),
+            .Err(e) => {
+                root_close(opened)
+                return .Err(e)
+            },
+        }
+    }
+    root_close(opened)
+    .Err(err_refuse("'$root' has no os-release"))
+}
+
+pub fn target_running() -> Result<Target, AbErr> needs { AbSys, std.mem.Arena } {
+    let (os_release, os_release_path) = read_os_release("/")?
+    .Ok(Target {
+        kind: .Running,
+        root: "/".clone(),
+        esp: target_under("/", ESP_MOUNT),
+        state_dir: path_join(target_under("/", STATE_MOUNT), STATE_SUBDIR),
+        lock_path: LOCK_PATH.clone(),
+        firmware: .Some(Firmware {
+            efi_dir: "/sys/firmware/efi".clone(),
+            efivars: "/sys/firmware/efi/efivars".clone(),
+        }),
+        proc_dir: "/proc".clone(),
+        openrc_dir: "/run/openrc".clone(),
+        runlevels_dir: "/etc/runlevels".clone(),
+        os_release,
+        os_release_path,
+    })
+}
+
+pub fn target_installed(root: str) -> Result<Target, AbErr> needs { AbSys, std.mem.Arena } {
+    let (os_release, os_release_path) = read_os_release(root)?
+    .Ok(Target {
+        kind: .Installed,
+        root: root.clone(),
+        esp: target_under(root, ESP_MOUNT),
+        state_dir: path_join(target_under(root, STATE_MOUNT), STATE_SUBDIR),
+        lock_path: LOCK_PATH.clone(),
+        firmware: .None,
+        proc_dir: "/proc".clone(),
+        openrc_dir: "/run/openrc".clone(),
+        runlevels_dir: target_under(root, "etc/runlevels"),
+        os_release,
+        os_release_path,
+    })
+}
+
+pub fn target_cmdline_path(t: Target) -> str {
+    path_join(t.proc_dir, "cmdline")
+}
+
+pub fn target_mount_table(t: Target) -> Result<Vec<Mount>, AbErr> needs { AbSys, std.mem.Arena } {
+    tr_mount_table_at(path_join(t.proc_dir, "self/mountinfo"))
+}
+
+pub fn target_entry_prefix(t: Target) -> Result<str, AbErr> {
+    match os_release_value(t.os_release, "ID") {
+        .Some(id) if !id.is_empty() => {
+            let valid = true
+            for i in 0..id.len() {
+                let b = id.byte(i)
+                if !(is_ascii_alnum(b) || b == 95u8 || b == 45u8) {
+                    valid = false
+                    break
+                }
+            }
+            if valid { return .Ok(ascii_lower(id)) }
+        },
+        _ => (),
+    }
+    .Err(err_refuse("'${t.os_release_path}' has no ID, which names the boot entries"))
+}
+
+pub fn target_os_name(t: Target) -> Result<str, AbErr> {
+    match os_release_value(t.os_release, "NAME") {
+        .Some(name) => .Ok(name),
+        .None => target_entry_prefix(t),
+    }
+}
+
+pub fn target_init(t: Target) -> Result<InitSystem, AbErr> {
+    match os_release_init(t.os_release) {
+        .Ok(i) => .Ok(i),
+        .Err(msg) => .Err(err_classified(.BackendUnavailable, "${t.os_release_path}: $msg")),
+    }
+}
+
+pub struct Lock {
+    fd: i32,
+}
+
+pub fn lock_release(l: Lock) needs { AbSys } {
+    let _ = AbSys.rab_close(l.fd)
+}
+
+fn waiting_text(holder: str, lock_path: str) -> str needs { AbSys } {
+    match split_once(holder, 32u8) {
+        .Some((pid, rest)) => {
+            match split_once(rest, 32u8) {
+                .Some((since, cmd)) => {
+                    let ct = cmd.trim()
+                    if !ct.is_empty() && all_ascii_digits(pid) {
+                        return "waiting for $ct (pid $pid, since ${local_clock(since)}) to finish"
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    "waiting for another ab or Recipe run that holds '$lock_path' to finish"
+}
+
+fn try_inherited_lock(t: Target) -> Option<Lock> needs { AbSys, std.mem.Arena } {
+    let fd_str = get_env(LOCK_FD_ENV)?
+    let fd_u64 = parse_u64_strict(fd_str.trim())?
+    let fd = fd_u64.to_i32()
+    if fd < 0i32 { return .None }
+    let Ok(fst) = sys_fstat(fd) else { return .None }
+    let Ok(lst) = sys_lstat(t.lock_path) else { return .None }
+    if fst.dev != lst.dev || fst.ino != lst.ino { return .None }
+    if AbSys.rab_flock_ex_nb(fd) != 0i32 { return .None }
+    if AbSys.rab_set_cloexec(fd, 1i32) != 0i32 { return .None }
+    .Some(Lock { fd })
+}
+
+pub fn target_lock(t: Target, cmdline: str) -> Result<Lock, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if try_inherited_lock(t.clone()) is .Some(l) {
+        return .Ok(l)
+    }
+    let parent = path_parent(t.lock_path)
+    if !parent.is_empty() {
+        match sys_mkdir_all(parent) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(err_io("creating '$parent'", e)),
+        }
+    }
+    let .Some(cs) = cstr_of(t.lock_path) else { return .Err(err_generic("invalid lock path")) }
+    let stat_buf: [u64; 13] = [0u64; 13]
+    let fd = AbSys.rab_open_lock_ex_nb(cs, mut stat_buf)
+    if fd < 0i32 {
+        return .Err(err_io("opening lock '${t.lock_path}'", -fd))
+    }
+    let lrc = AbSys.rab_flock_ex_nb(fd)
+    if lrc != 0i32 {
+        if -lrc != EAGAIN {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_io("locking '${t.lock_path}'", -lrc))
+        }
+        let holder = match read_file_bytes_fd(fd, 65536u64) {
+            .Ok(bs) => utf8_lossy(bs.view_of()).trim().clone(),
+            .Err(_) => "".clone(),
+        }
+        eprintln_err("ab: ${waiting_text(holder, t.lock_path)}")
+        loop {
+            let rc = AbSys.rab_flock_ex_nb(fd)
+            if rc == 0i32 { break }
+            if -rc != EAGAIN && -rc != EINTR {
+                let _ = AbSys.rab_close(fd)
+                return .Err(err_io("locking '${t.lock_path}'", -rc))
+            }
+            if stop_check() is .Err(e) {
+                let _ = AbSys.rab_close(fd)
+                return .Err(e)
+            }
+            AbSys.rab_sleep_ms(100u32)
+        }
+    }
+    let pid = AbSys.rab_getpid()
+    let line = "$pid ${time_now()} $cmdline\n"
+    let bs = std.bytes.of_str(line)
+    let _ = AbSys.rab_ftruncate(fd, 0u64)
+    let _ = AbSys.rab_lseek_set(fd, 0u64)
+    let w = AbSys.rab_write_fd(fd, bs.view_of(), bs.len())
+    if w < 0i64 {
+        let _ = AbSys.rab_close(fd)
+        return .Err(err_io("writing lock holder '${t.lock_path}'", (-w).to_i32()))
+    }
+    .Ok(Lock { fd })
+}
+
+pub fn target_partuuid(device: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    match tr_partuuid(device) {
+        .Ok(.Some(id)) => .Ok(ascii_lower(id)),
+        .Ok(.None) => .Err(err_refuse("'$device' has no PARTUUID; root partitions must be GPT partitions")),
+        .Err(e) => .Err(err_context(e, "reading the PARTUUID of '$device'")),
+    }
+}
+
+pub fn target_require_root(command: str) -> Result<(), AbErr> needs { AbSys } {
+    if !tr_is_root() {
+        return .Err(err_classified(.Permission, "$command must run as root"))
+    }
+    .Ok(())
+}
+
+pub fn lock_passed_fd(l: Lock) -> i32 {
+    if l.fd >= 0i32 { l.fd } else { PASSED_LOCK_FD }
+}

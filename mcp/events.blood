@@ -1,0 +1,288 @@
+/// MCP events extension (`io.modelcontextprotocol/events`) and `mcp events` JSON-lines printer
+/// (ported from tools/recmcp/src/events.rs).
+namespace mcp
+
+pub const EVENTS_KEY: str = "io.modelcontextprotocol/events"
+pub const EVENTS_STREAM_KEY: str = "io.modelcontextprotocol/subscriptionId"
+const EV_RELEASE: str = "release_available"
+const EV_FELL_BACK: str = "root_fell_back"
+const EV_SERVICE: str = "service_failed"
+const EV_DISK: str = "disk_nearly_full"
+const EV_CRASHES_EVERY_MS: u64 = 60000u64
+
+pub enum RootTried {
+    No,
+    Started,
+    WentBack(JVal),
+    Unknown,
+}
+
+fn ev_short_hash(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    chars_take(sha256_hex(bs.view_of()), 16u64)
+}
+
+fn ev_this_boot() -> str needs { McpSys } {
+    (read_file_text("/proc/sys/kernel/random/boot_id", 256u64) ?? "").trim()
+}
+
+pub fn events_list(ctx: OpContext) -> JVal needs { McpSys } {
+    let nothing = JVal.Obj([
+        ("type", jval_str("object")),
+        ("properties", jval_empty_obj()),
+        ("additionalProperties", jval_bool(false)),
+    ])
+    let items: Vec<JVal> = [
+        .Obj([
+            ("name", jval_str(EV_RELEASE)),
+            ("title", jval_str("A newer release is known")),
+            ("description", jval_str("The daily check of this computer found a release newer than the installed one. `system` with `part` `release` says what it brings; with a grant, `prepare_root` with `what` `update` installs it into the spare root.")),
+            ("delivery", .Arr([jval_str("push")])),
+            ("inputSchema", jval_clone(nothing)),
+            ("payloadSchema", .Obj([
+                ("type", jval_str("object")),
+                ("properties", .Obj([
+                    ("version", .Obj([("type", jval_str("string"))])),
+                    ("serial", .Obj([("type", jval_str("integer"))])),
+                    ("installed_serial", .Obj([("type", jval_str("integer"))])),
+                    ("checked_at", .Obj([("type", jval_str("string"))])),
+                ])),
+                ("required", .Arr([jval_str("version"), jval_str("serial"), jval_str("installed_serial")])),
+            ])),
+        ]),
+    ]
+    let is_orc = detect_init() == .Openrc
+    if is_orc || path_exists(ops_tool("journalctl")) {
+        let desc = if is_orc {
+            "A service of the system did not start, or its program is gone though nobody stopped it. `logs` with `service` may say why. A failure is told once, and again only after the service was up in between."
+        } else {
+            "A service of the system ended in failure and systemd does not start it again by itself. `logs` with `service` says why. A service that keeps failing is told once, and again only after it ran for a minute or ended well."
+        }
+        items.push(.Obj([
+            ("name", jval_str(EV_SERVICE)),
+            ("title", jval_str("A service failed")),
+            ("description", jval_str(desc)),
+            ("delivery", .Arr([jval_str("push")])),
+            ("inputSchema", .Obj([
+                ("type", jval_str("object")),
+                ("properties", .Obj([("service", .Obj([("type", jval_str("string"))]))])),
+                ("additionalProperties", jval_bool(false)),
+            ])),
+            ("payloadSchema", .Obj([
+                ("type", jval_str("object")),
+                ("properties", .Obj([
+                    ("service", .Obj([("type", jval_str("string"))])),
+                    ("result", .Obj([("type", jval_str("string"))])),
+                    ("failed_at", .Obj([("type", jval_str("string"))])),
+                ])),
+                ("required", .Arr([jval_str("service"), jval_str("result"), jval_str("failed_at")])),
+            ])),
+        ]))
+    }
+    if grant_roots() == .Ok(.Two) {
+        items.push(.Obj([
+            ("name", jval_str(EV_FELL_BACK)),
+            ("title", jval_str("The other root fell back")),
+            ("description", jval_str("The computer tried to start the spare root and went back to the previous one.")),
+            ("delivery", .Arr([jval_str("push")])),
+            ("inputSchema", jval_clone(nothing)),
+            ("payloadSchema", .Obj([
+                ("type", jval_str("object")),
+                ("properties", .Obj([
+                    ("root", .Obj([("type", jval_str("string"))])),
+                    ("how", .Obj([("type", jval_str("string"))])),
+                    ("found_at", .Obj([("type", jval_str("string"))])),
+                ])),
+                ("required", .Arr([jval_str("root"), jval_str("how"), jval_str("found_at")])),
+            ])),
+        ]))
+    }
+    let _ = ctx
+    items.push(.Obj([
+        ("name", jval_str(EV_DISK)),
+        ("title", jval_str("A disk is nearly full")),
+        ("description", jval_str("A mounted disk reached 90% full.")),
+        ("delivery", .Arr([jval_str("push")])),
+        ("inputSchema", .Obj([
+            ("type", jval_str("object")),
+            ("properties", .Obj([("mount", .Obj([("type", jval_str("string"))]))])),
+            ("additionalProperties", jval_bool(false)),
+        ])),
+        ("payloadSchema", .Obj([
+            ("type", jval_str("object")),
+            ("properties", .Obj([
+                ("mount", .Obj([("type", jval_str("string"))])),
+                ("percent", .Obj([("type", jval_str("integer"))])),
+                ("size_bytes", .Obj([("type", jval_str("integer"))])),
+                ("free_bytes", .Obj([("type", jval_str("integer"))])),
+            ])),
+            ("required", .Arr([jval_str("mount"), jval_str("percent")])),
+        ])),
+    ]))
+    .Obj([("events", .Arr(move items))])
+}
+
+pub fn ev_fell_back(_ctx: OpContext) -> Option<JVal> needs { McpSys } {
+    if read_file_text("/var/lib/recab/fell-back.json", 65536u64) is .Some(raw) {
+        if jval_parse(raw) is .Some(jv) {
+            if jval_is_obj(jv) { return .Some(jv) }
+        }
+    }
+    .None
+}
+
+/// Checks whether the spare root was previously tried and rolled back.
+/// Reads recab's fallback record (`/var/lib/recab/fell-back.json`) when present.
+pub fn events_tried(_ctx: OpContext, root: str, written_at: Option<u64>) -> RootTried needs { McpSys } {
+    if read_file_text("/var/lib/recab/fell-back.json", 65536u64) is .Some(raw) {
+        if jval_parse(raw) is .Some(jv) {
+            let rec_root = jval_get_str(jv, "root") ?? ""
+            let found_s = jval_get_str(jv, "found_at") ?? (jval_get_str(jv, "at") ?? "")
+            let found_ts = tools_rfc3339(found_s) ?? 0u64
+            let newer = match written_at { .Some(w) => found_ts >= w, .None => true }
+            if rec_root == root && newer {
+                return .WentBack(jv)
+            }
+        }
+    }
+    if grant_roots() != .Ok(.Two) { return .Unknown }
+    .No
+}
+
+fn ev_release_check(ctx: OpContext) -> Option<(str, u64, JVal)> needs { McpSys } {
+    let progs = system_programs_read(ctx)
+    let .Ok(known) = sys_compose_known_release(progs.recupdate_state, progs.release_file) else { return .None }
+    let .Some(chk) = jval_get(known, "check") else { return .None }
+    let inst = jval_get(known, "installed") ?? jval_empty_obj()
+    let inst_ser = jval_get_u64(inst, "serial") ?? 0u64
+    let new_ser = jval_get_u64(chk, "serial") ?? (jval_get_u64(jval_get(chk, "available") ?? jval_empty_obj(), "serial") ?? 0u64)
+    if new_ser <= inst_ser { return .None }
+    let avail = jval_get(chk, "available") ?? chk
+    let ver = jval_get_str(avail, "version") ?? "$new_ser"
+    let checked_at = jval_get_str(chk, "checked_at") ?? run_utc(run_unix_secs())
+    let id = ev_short_hash("$EV_RELEASE $new_ser")
+    let data = JVal.Obj([
+        ("version", jval_str(ver)),
+        ("serial", jval_u64(new_ser)),
+        ("installed_serial", jval_u64(inst_ser)),
+        ("checked_at", jval_str(checked_at)),
+    ])
+    .Some((id, run_unix_secs(), data))
+}
+
+fn ev_print_line(ev_name: str, at: u64, data: JVal, held: bool) needs { McpSys } {
+    let fs: Vec<(str, JVal)> = [
+        ("event", jval_str(ev_name)),
+        ("at", jval_u64(at)),
+        ("data", data.clone()),
+    ]
+    if held { fs.push(("held", jval_bool(true))) }
+    println_out(jval_to_compact(.Obj(move fs)))
+}
+
+/// `mcp events`: prints events as JSON lines until standard input closes.
+pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let ctx = ops_context_new(surface, app, dev, .Agent)
+    let disks = disks_new()
+    for h in disks_holding(mut disks) {
+        ev_print_line(EV_DISK, h.at, h.data, true)
+    }
+    let last_rel = ""
+    if ev_release_check(ctx) is .Some((rid, at, data)) {
+        last_rel = rid
+        ev_print_line(EV_RELEASE, at, data, true)
+    }
+    let told_svcs: std.Set<str> = std.Set.new()
+    let is_orc = detect_init() == .Openrc
+    let dl = McpSys.rm_now_boottime_ms() + 10000u64
+    if is_orc {
+        let cr = match sys_crashed(dl) { .Ok(c) => c, .Err(_) => std.Set.new() }
+        for p in sys_failed_on_openrc(cr) {
+            let _ = std.Set.insert(mut told_svcs, p.0.clone())
+            let now = run_unix_secs()
+            ev_print_line(EV_SERVICE, now, .Obj([
+                ("service", jval_str(p.0)),
+                ("result", jval_str(p.1)),
+                ("failed_at", jval_str(run_utc(now))),
+            ]), true)
+        }
+    } else if path_exists(ops_tool("journalctl")) {
+        if ops_exec([ops_tool("systemctl"), "list-units", "--type=service", "--state=failed", "--output=json", "--no-pager"], dl) is .Ok(o) {
+            if exec_out_ok(o) {
+                for u in sys_failed_units(o.stdout) {
+                    let _ = std.Set.insert(mut told_svcs, u.clone())
+                    let now = run_unix_secs()
+                    ev_print_line(EV_SERVICE, now, .Obj([
+                        ("service", jval_str(u)),
+                        ("result", jval_str("failed")),
+                        ("failed_at", jval_str(run_utc(now))),
+                    ]), true)
+                }
+            }
+        }
+    }
+
+    let next_check = McpSys.rm_now_boottime_ms() + EV_CRASHES_EVERY_MS
+    let buf = [0u8; 4096]
+    while true {
+        let now_ms = McpSys.rm_now_boottime_ms()
+        let wait_ms = if next_check > now_ms { (next_check - now_ms).to_i32() } else { 0i32 }
+        let fds = [0i32; 1]; let evs = [POLLIN; 1]; let revs = [0i16; 1]
+        let r = McpSys.rm_poll(fds, evs, mut revs, 1u64, wait_ms)
+        if r < 0i32 {
+            let e = McpSys.rm_errno()
+            if e == EINTR { continue }
+            return .Err("could not wait: ${errno_text(e)}")
+        }
+        if r > 0i32 {
+            let n = McpSys.rm_read(0i32, mut buf, 4096u64)
+            if n == 0i64 { return .Ok(()) }
+            if n < 0i64 && McpSys.rm_errno() != EINTR { return .Ok(()) }
+            continue
+        }
+        next_check = McpSys.rm_now_boottime_ms() + EV_CRASHES_EVERY_MS
+        for fd_ev in disks_look(mut disks) {
+            ev_print_line(EV_DISK, fd_ev.at, fd_ev.data, false)
+        }
+        if ev_release_check(ctx) is .Some((rid, at, data)) {
+            if rid != last_rel {
+                last_rel = rid
+                ev_print_line(EV_RELEASE, at, data, false)
+            }
+        }
+        let check_dl = McpSys.rm_now_boottime_ms() + 10000u64
+        let cur_failed: std.Set<str> = std.Set.new()
+        if is_orc {
+            let cr = match sys_crashed(check_dl) { .Ok(c) => c, .Err(_) => std.Set.new() }
+            for p in sys_failed_on_openrc(cr) {
+                let _ = std.Set.insert(mut cur_failed, p.0.clone())
+                if !std.Set.contains_str(told_svcs, p.0) {
+                    let now = run_unix_secs()
+                    ev_print_line(EV_SERVICE, now, .Obj([
+                        ("service", jval_str(p.0)),
+                        ("result", jval_str(p.1)),
+                        ("failed_at", jval_str(run_utc(now))),
+                    ]), false)
+                }
+            }
+        } else if path_exists(ops_tool("journalctl")) {
+            if ops_exec([ops_tool("systemctl"), "list-units", "--type=service", "--state=failed", "--output=json", "--no-pager"], check_dl) is .Ok(o) {
+                if exec_out_ok(o) {
+                    for u in sys_failed_units(o.stdout) {
+                        let _ = std.Set.insert(mut cur_failed, u.clone())
+                        if !std.Set.contains_str(told_svcs, u) {
+                            let now = run_unix_secs()
+                            ev_print_line(EV_SERVICE, now, .Obj([
+                                ("service", jval_str(u)),
+                                ("result", jval_str("failed")),
+                                ("failed_at", jval_str(run_utc(now))),
+                            ]), false)
+                        }
+                    }
+                }
+            }
+        }
+        told_svcs = move cur_failed
+    }
+    .Ok(())
+}

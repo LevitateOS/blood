@@ -1,0 +1,1281 @@
+/// Core types, error classes, exit codes, and JSON codecs for ab.
+/// Ported from tools/recab/src/lib.rs and tools/recab/src/error.rs.
+namespace ab
+
+pub const EXIT_CODE_GENERIC: u8 = 1u8
+pub const ERROR_SCHEMA_VERSION: u32 = 1u32
+pub const STATUS_SCHEMA_VERSION: u32 = 13u32
+pub const CHANGES_SCHEMA_VERSION: u32 = 1u32
+pub const COMPARISON_SCHEMA_VERSION: u32 = 2u32
+pub const COPY_SCHEMA_VERSION: u32 = 1u32
+
+// ---- Slot ----
+
+@derive(Copy, Eq)
+pub enum Slot { A, B }
+
+pub fn Slot.other(s: Slot) -> Slot {
+    match s { .A => .B, .B => .A }
+}
+
+pub fn Slot.as_str(s: Slot) -> str {
+    match s { .A => "A", .B => "B" }
+}
+
+pub fn Slot.index(s: Slot) -> u64 {
+    match s { .A => 0u64, .B => 1u64 }
+}
+
+pub fn slot_all() -> [Slot; 2] { [.A, .B] }
+
+pub fn slot_parse(text: str) -> Result<Slot, str> {
+    if eq_ignore_ascii_case(text, "A") { .Ok(.A) }
+    else if eq_ignore_ascii_case(text, "B") { .Ok(.B) }
+    else { .Err("'$text' is not a root (A or B)") }
+}
+
+// ---- InitSystem / InstallMode ----
+
+@derive(Copy, Eq)
+pub enum InitSystem { Systemd, Openrc }
+
+pub fn InitSystem.as_str(i: InitSystem) -> str {
+    match i { .Systemd => "systemd", .Openrc => "openrc" }
+}
+
+pub fn init_system_parse(text: str) -> Result<InitSystem, str> {
+    if text == "systemd" { .Ok(.Systemd) }
+    else if text == "openrc" { .Ok(.Openrc) }
+    else { .Err("'$text' is not a supported init system (systemd or openrc)") }
+}
+
+@derive(Copy, Eq)
+pub enum InstallMode { Ab, Mutable }
+
+pub fn InstallMode.as_str(m: InstallMode) -> str {
+    match m { .Ab => "ab", .Mutable => "mutable" }
+}
+
+pub fn install_mode_parse(text: str) -> Result<InstallMode, str> {
+    if eq_ignore_ascii_case(text, "ab") { .Ok(.Ab) }
+    else if eq_ignore_ascii_case(text, "mutable") { .Ok(.Mutable) }
+    else { .Err("invalid value '$text' for '--mode <MODE>' [possible values: ab, mutable]") }
+}
+
+// ---- ErrorClass / AbErr ----
+
+@derive(Copy, Eq)
+pub enum ErrorClass {
+    Permission,
+    BackendUnavailable,
+    StateOrDetection,
+    PartialUpdate,
+    Stopped,
+}
+
+pub fn ErrorClass.name(c: ErrorClass) -> str {
+    match c {
+        .Permission => "permission",
+        .BackendUnavailable => "backend_unavailable",
+        .StateOrDetection => "state_or_detection",
+        .PartialUpdate => "partial_update",
+        .Stopped => "stopped",
+    }
+}
+
+pub fn ErrorClass.code(c: ErrorClass) -> u8 {
+    match c {
+        .Permission => 13u8,
+        .BackendUnavailable => 20u8,
+        .StateOrDetection => 21u8,
+        .PartialUpdate => 22u8,
+        .Stopped => 23u8,
+    }
+}
+
+pub fn ErrorClass.tag(c: ErrorClass) -> str {
+    match c {
+        .Permission => "AB_ERR_PERMISSION",
+        .BackendUnavailable => "AB_ERR_BACKEND",
+        .StateOrDetection => "AB_ERR_STATE",
+        .PartialUpdate => "AB_ERR_PARTIAL_UPDATE",
+        .Stopped => "AB_ERR_STOPPED",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DestinationCause {
+    Contents,
+    Space,
+}
+
+pub struct AbErr {
+    class: Option<ErrorClass>,
+    message: str,
+    destination: Option<DestinationCause>,
+    plan: Option<CopyPlan>,
+    os_errno: Option<i32>,
+    is_unavailable: bool,
+    is_refused: bool,
+}
+
+pub fn err_generic(msg: str) -> AbErr {
+    AbErr {
+        class: .None,
+        message: msg.clone(),
+        destination: .None,
+        plan: .None,
+        os_errno: .None,
+        is_unavailable: false,
+        is_refused: false,
+    }
+}
+
+pub fn err_io(msg: str, code: i32) -> AbErr needs { AbSys } {
+    let cls: Option<ErrorClass> = if code == EACCES || code == 1i32 { .Some(.Permission) } else { .None }
+    AbErr {
+        class: cls,
+        message: "$msg: ${errno_text(code)}",
+        destination: .None,
+        plan: .None,
+        os_errno: .Some(code),
+        is_unavailable: false,
+        is_refused: false,
+    }
+}
+
+pub fn err_io_plain(msg: str, code: i32) -> AbErr {
+    AbErr {
+        class: if code == EACCES || code == 1i32 { .Some(.Permission) } else { .None },
+        message: msg.clone(),
+        destination: .None,
+        plan: .None,
+        os_errno: .Some(code),
+        is_unavailable: false,
+        is_refused: false,
+    }
+}
+
+pub fn err_classified(class: ErrorClass, msg: str) -> AbErr {
+    AbErr {
+        class: .Some(class),
+        message: msg.clone(),
+        destination: .None,
+        plan: .None,
+        os_errno: .None,
+        is_unavailable: class is .BackendUnavailable,
+        is_refused: class is .StateOrDetection,
+    }
+}
+
+pub fn err_refuse(msg: str) -> AbErr {
+    err_classified(.StateOrDetection, msg)
+}
+
+pub fn err_refuse_destination(cause: DestinationCause, msg: str) -> AbErr {
+    AbErr {
+        class: .Some(.StateOrDetection),
+        message: msg.clone(),
+        destination: .Some(cause),
+        plan: .None,
+        os_errno: .None,
+        is_unavailable: false,
+        is_refused: true,
+    }
+}
+
+pub fn err_refuse_clashes(msg: str, plan: CopyPlan) -> AbErr {
+    AbErr {
+        class: .Some(.StateOrDetection),
+        message: msg.clone(),
+        destination: .None,
+        plan: .Some(plan.clone()),
+        os_errno: .None,
+        is_unavailable: false,
+        is_refused: true,
+    }
+}
+
+pub fn err_or_class(e: AbErr, class: ErrorClass) -> AbErr {
+    if e.class is .Some(_) { e.clone() } else {
+        AbErr { class: .Some(class), message: e.message.clone(), destination: e.destination, plan: e.plan.clone(), os_errno: e.os_errno, is_unavailable: e.is_unavailable, is_refused: e.is_refused }
+    }
+}
+
+pub fn err_context(e: AbErr, ctx: str) -> AbErr {
+    AbErr {
+        class: e.class,
+        message: "$ctx: ${e.message}",
+        destination: e.destination,
+        plan: e.plan.clone(),
+        os_errno: e.os_errno,
+        is_unavailable: e.is_unavailable,
+        is_refused: e.is_refused,
+    }
+}
+
+pub fn err_unavailable(msg: str) -> AbErr {
+    AbErr {
+        class: .Some(.BackendUnavailable),
+        message: msg.clone(),
+        destination: .None,
+        plan: .None,
+        os_errno: .None,
+        is_unavailable: true,
+        is_refused: false,
+    }
+}
+
+pub fn err_is_damaged(e: AbErr) -> bool {
+    match e.os_errno {
+        .Some(c) => c == EIO || c == EUCLEAN || c == EBADMSG,
+        .None => false,
+    }
+}
+
+pub fn err_is_missing(e: AbErr) -> bool {
+    match e.os_errno {
+        .Some(c) => c == ENOENT,
+        .None => false,
+    }
+}
+
+pub fn stable_exit_code(e: AbErr) -> u8 {
+    match e.class {
+        .Some(c) => c.code(),
+        .None => EXIT_CODE_GENERIC,
+    }
+}
+
+pub fn error_text(e: AbErr) -> str {
+    match e.class {
+        .Some(c) => "[${c.tag()}] ${e.message}",
+        .None => e.message.clone(),
+    }
+}
+
+pub fn error_payload_to_json(e: AbErr) -> str {
+    let fields: Vec<(str, JVal)> = [
+        ("schema_version", .Num("$ERROR_SCHEMA_VERSION")),
+        ("class", match e.class { .Some(c) => .Str(c.name()), .None => .Null }),
+        ("code", .Num("${stable_exit_code(e)}")),
+        ("message", .Str(e.message.clone())),
+    ]
+    match e.plan {
+        .Some(p) => fields.push(("plan", copy_plan_to_json(p))),
+        .None => (),
+    }
+    jval_to_compact(.Obj(move fields))
+}
+
+pub fn event_to_json(kind: str, operation: str, message: str, code: Option<u8>, plan: Option<CopyPlan>) -> str {
+    let fields: Vec<(str, JVal)> = [
+        ("schema_version", .Num("1")),
+        ("event", .Str(kind.clone())),
+        ("operation", .Str(operation.clone())),
+        ("message", .Str(message.clone())),
+        ("code", match code { .Some(c) => .Num("$c"), .None => .Null }),
+        ("plan", match plan { .Some(p) => copy_plan_to_json(p), .None => .Null }),
+    ]
+    jval_to_compact(.Obj(move fields))
+}
+
+// ---- Holds / Writing / Overwrite ----
+
+@derive(Copy, Eq)
+pub enum Holds { Copy, Update, Previous }
+
+pub fn Holds.as_str(h: Holds) -> str {
+    match h { .Copy => "copy", .Update => "update", .Previous => "previous" }
+}
+
+pub fn holds_parse(s: str) -> Option<Holds> {
+    if s == "copy" { .Some(.Copy) }
+    else if s == "update" { .Some(.Update) }
+    else if s == "previous" { .Some(.Previous) }
+    else { .None }
+}
+
+pub struct Writing {
+    pid: u32,
+    since: str,
+    by: Option<str>,
+}
+
+pub fn writing_to_json(w: Writing) -> JVal {
+    let fields: Vec<(str, JVal)> = [
+        ("pid", .Num("${w.pid}")),
+        ("since", .Str(w.since.clone())),
+    ]
+    if w.by is .Some(b) {
+        fields.push(("by", .Str(b.clone())))
+    }
+    .Obj(move fields)
+}
+
+pub fn writing_from_json(v: JVal) -> Option<Writing> {
+    let pid = jval_as_u64(jval_get(v.clone(), "pid")?)?.to_u32()
+    let since = jval_as_str(jval_get(v.clone(), "since")?)?
+    let by: Option<str> = match jval_get(v, "by") {
+        .Some(b) => jval_as_str(b),
+        .None => Option.None,
+    }
+    .Some(Writing { pid, since, by })
+}
+
+@derive(Copy, Eq)
+pub enum Overwrite { Copy, Merge }
+
+pub fn Overwrite.as_str(o: Overwrite) -> str {
+    match o { .Copy => "copy", .Merge => "merge" }
+}
+
+pub fn overwrite_parse(s: str) -> Option<Overwrite> {
+    if s == "copy" { .Some(.Copy) }
+    else if s == "merge" { .Some(.Merge) }
+    else { .None }
+}
+
+// ---- Change / Relation / Unfinished ----
+
+@derive(Copy, Eq)
+pub enum Relation { Same, Ahead, Behind, Both, Unknown }
+
+pub fn Relation.as_str(r: Relation) -> str {
+    match r { .Same => "same", .Ahead => "ahead", .Behind => "behind", .Both => "both", .Unknown => "unknown" }
+}
+
+pub fn relation_parse(s: str) -> Option<Relation> {
+    if s == "same" { .Some(.Same) }
+    else if s == "ahead" { .Some(.Ahead) }
+    else if s == "behind" { .Some(.Behind) }
+    else if s == "both" { .Some(.Both) }
+    else if s == "unknown" { .Some(.Unknown) }
+    else { .None }
+}
+
+pub fn relation_of(booted: bool, other: bool) -> Relation {
+    match (booted, other) {
+        (false, false) => .Same,
+        (false, true) => .Ahead,
+        (true, false) => .Behind,
+        (true, true) => .Both,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ChangeKind { Package, Release, File, Files }
+
+pub fn ChangeKind.as_str(k: ChangeKind) -> str {
+    match k { .Package => "package", .Release => "release", .File => "file", .Files => "files" }
+}
+
+pub fn change_kind_parse(s: str) -> Option<ChangeKind> {
+    if s == "package" { .Some(.Package) }
+    else if s == "release" { .Some(.Release) }
+    else if s == "file" { .Some(.File) }
+    else if s == "files" { .Some(.Files) }
+    else { .None }
+}
+
+@derive(Copy, Eq)
+pub enum ChangeAction { Installed, Updated, Removed, Changed, Added }
+
+pub fn ChangeAction.as_str(a: ChangeAction) -> str {
+    match a {
+        .Installed => "installed",
+        .Updated => "updated",
+        .Removed => "removed",
+        .Changed => "changed",
+        .Added => "added",
+    }
+}
+
+pub fn ChangeAction.rank(a: ChangeAction) -> u32 {
+    match a {
+        .Installed => 0u32,
+        .Updated => 1u32,
+        .Removed => 2u32,
+        .Changed => 3u32,
+        .Added => 4u32,
+    }
+}
+
+pub fn change_action_parse(s: str) -> Option<ChangeAction> {
+    if s == "installed" { .Some(.Installed) }
+    else if s == "updated" { .Some(.Updated) }
+    else if s == "removed" { .Some(.Removed) }
+    else if s == "changed" { .Some(.Changed) }
+    else if s == "added" { .Some(.Added) }
+    else { .None }
+}
+
+pub struct Change {
+    root: Slot,
+    kind: ChangeKind,
+    name: str,
+    action: ChangeAction,
+    from: Option<str>,
+    to: Option<str>,
+    by_hand: bool,
+    count: u64,
+    paths: Vec<str>,
+    more: u64,
+}
+
+pub fn Change.line(c: Change) -> str {
+    let act = c.action.as_str()
+    let hand = if c.by_hand { " by hand" } else { "" }
+    match c.kind {
+        .Files => "${c.name}: ${c.count} files $act$hand",
+        .File => "${c.name}: $act$hand",
+        .Package => change_pkg_line(c.name, act, c.from, c.to),
+        .Release => change_pkg_line("the release", act, c.from, c.to),
+    }
+}
+
+fn change_pkg_line(name: str, act: str, from: Option<str>, to: Option<str>) -> str {
+    match (from, to) {
+        (.Some(f), .Some(t)) if f != t => "$name: $act from $f to $t",
+        (_, .Some(v)) => "$name $v: $act",
+        (.Some(v), .None) => "$name $v: $act",
+        (.None, .None) => "$name: $act",
+    }
+}
+
+pub fn change_fields(c: Change) -> Vec<(str, JVal)> {
+    let fs: Vec<(str, JVal)> = [
+        ("root", .Str(c.root.as_str())),
+        ("kind", .Str(c.kind.as_str())),
+        ("name", .Str(c.name.clone())),
+        ("action", .Str(c.action.as_str())),
+        ("from", jval_opt_str(c.from)),
+        ("to", jval_opt_str(c.to)),
+        ("by_hand", .Bool(c.by_hand)),
+        ("count", .Num("${c.count}")),
+    ]
+    if !c.paths.is_empty() {
+        let ps: Vec<JVal> = []
+        for p in c.paths { ps.push(.Str(p.clone())) }
+        fs.push(("paths", .Arr(move ps)))
+    }
+    if c.more != 0u64 {
+        fs.push(("more", .Num("${c.more}")))
+    }
+    fs
+}
+
+pub fn change_to_json(c: Change) -> JVal {
+    .Obj(change_fields(c))
+}
+
+pub fn change_from_json(v: JVal) -> Option<Change> {
+    let root = match slot_parse(jval_as_str(jval_get(v.clone(), "root")?)?) { .Ok(s) => s, .Err(_) => return .None }
+    let kind = change_kind_parse(jval_as_str(jval_get(v.clone(), "kind")?)?)?
+    let name = jval_as_str(jval_get(v.clone(), "name")?)?
+    let action = change_action_parse(jval_as_str(jval_get(v.clone(), "action")?)?)?
+    let from: Option<str> = match jval_get(v.clone(), "from") { .Some(x) => jval_as_str(x), .None => Option.None }
+    let to: Option<str> = match jval_get(v.clone(), "to") { .Some(x) => jval_as_str(x), .None => Option.None }
+    let by_hand = jval_as_bool(jval_get(v.clone(), "by_hand")?)?
+    let count = jval_as_u64(jval_get(v.clone(), "count")?)?
+    let paths: Vec<str> = []
+    if jval_get(v.clone(), "paths") is .Some(.Arr(xs)) {
+        for x in xs {
+            if jval_as_str(x) is .Some(s) { paths.push(s) }
+        }
+    }
+    let more = match jval_get(v, "more") {
+        .Some(m) => jval_as_u64(m) ?? 0u64,
+        .None => 0u64,
+    }
+    .Some(Change { root, kind, name, action, from, to, by_hand, count, paths, more })
+}
+
+@derive(Copy, Eq)
+pub enum Unfinished { Copy, Recipe }
+
+pub fn Unfinished.as_str(u: Unfinished) -> str {
+    match u { .Copy => "copy", .Recipe => "recipe" }
+}
+
+// ---- Settings types ----
+
+@derive(Copy, Eq)
+pub enum HiddenKind { File, Whiteout, Opaque }
+
+pub fn HiddenKind.as_str(k: HiddenKind) -> str {
+    match k { .File => "file", .Whiteout => "whiteout", .Opaque => "opaque" }
+}
+
+pub struct HiddenSetting {
+    path: str,
+    kind: HiddenKind,
+}
+
+pub fn hidden_setting_to_json(h: HiddenSetting) -> JVal {
+    .Obj([("path", .Str(h.path.clone())), ("kind", .Str(h.kind.as_str()))])
+}
+
+pub struct SetAside {
+    boot_id: str,
+    this_boot: bool,
+    folder: str,
+    paths: Vec<str>,
+    fstab: Option<str>,
+}
+
+pub fn set_aside_to_json(s: SetAside) -> JVal {
+    let ps: Vec<JVal> = []
+    for p in s.paths { ps.push(.Str(p.clone())) }
+    .Obj([
+        ("boot_id", .Str(s.boot_id.clone())),
+        ("this_boot", .Bool(s.this_boot)),
+        ("folder", .Str(s.folder.clone())),
+        ("paths", .Arr(move ps)),
+        ("fstab", jval_opt_str(s.fstab)),
+    ])
+}
+
+pub struct Saved {
+    name: str,
+    serial: u64,
+    path: str,
+}
+
+pub fn saved_to_json(s: Saved) -> JVal {
+    .Obj([
+        ("name", .Str(s.name.clone())),
+        ("serial", .Num("${s.serial}")),
+        ("path", .Str(s.path.clone())),
+    ])
+}
+
+pub struct SavePoint {
+    name: str,
+    path: str,
+    saved_at: str,
+}
+
+pub fn save_point_to_json(s: SavePoint) -> JVal {
+    .Obj([
+        ("name", .Str(s.name.clone())),
+        ("path", .Str(s.path.clone())),
+        ("saved_at", .Str(s.saved_at.clone())),
+    ])
+}
+
+pub struct SettingsSaved {
+    schema_version: u32,
+    name: Option<str>,
+    path: Option<str>,
+    notes: Vec<str>,
+}
+
+pub fn settings_saved_to_json(s: SettingsSaved) -> JVal {
+    let ns: Vec<JVal> = []
+    for n in s.notes { ns.push(.Str(n.clone())) }
+    .Obj([
+        ("schema_version", .Num("${s.schema_version}")),
+        ("name", jval_opt_str(s.name)),
+        ("path", jval_opt_str(s.path)),
+        ("notes", .Arr(move ns)),
+    ])
+}
+
+pub struct SettingsRequests {
+    schema_version: u32,
+    file: str,
+    requests: Vec<str>,
+    notes: Vec<str>,
+}
+
+pub fn settings_requests_to_json(s: SettingsRequests) -> JVal {
+    let rs: Vec<JVal> = []
+    for r in s.requests { rs.push(.Str(r.clone())) }
+    let ns: Vec<JVal> = []
+    for n in s.notes { ns.push(.Str(n.clone())) }
+    .Obj([
+        ("schema_version", .Num("${s.schema_version}")),
+        ("file", .Str(s.file.clone())),
+        ("requests", .Arr(move rs)),
+        ("notes", .Arr(move ns)),
+    ])
+}
+
+// ---- SyncReport / Copy types ----
+
+@derive(Copy)
+pub struct SyncReport {
+    payload_bytes_written: u64,
+    payload_bytes_compared: u64,
+    range_writes: u64,
+    hole_bytes_punched: u64,
+    files_created: u64,
+    links_created: u64,
+    entries_removed: u64,
+    metadata_updates: u64,
+}
+
+pub fn sync_report_default() -> SyncReport {
+    SyncReport {
+        payload_bytes_written: 0u64,
+        payload_bytes_compared: 0u64,
+        range_writes: 0u64,
+        hole_bytes_punched: 0u64,
+        files_created: 0u64,
+        links_created: 0u64,
+        entries_removed: 0u64,
+        metadata_updates: 0u64,
+    }
+}
+
+pub fn sync_report_to_json(r: SyncReport) -> JVal {
+    .Obj([
+        ("payload_bytes_written", .Num("${r.payload_bytes_written}")),
+        ("payload_bytes_compared", .Num("${r.payload_bytes_compared}")),
+        ("range_writes", .Num("${r.range_writes}")),
+        ("hole_bytes_punched", .Num("${r.hole_bytes_punched}")),
+        ("files_created", .Num("${r.files_created}")),
+        ("links_created", .Num("${r.links_created}")),
+        ("entries_removed", .Num("${r.entries_removed}")),
+        ("metadata_updates", .Num("${r.metadata_updates}")),
+    ])
+}
+
+@derive(Copy, Eq)
+pub enum Fate { Copied, PutBack, Same, Clash }
+
+pub fn Fate.as_str(f: Fate) -> str {
+    match f { .Copied => "copied", .PutBack => "put_back", .Same => "same", .Clash => "clash" }
+}
+
+pub struct CopyItem {
+    id: str,
+    fate: Fate,
+    change: Change,
+}
+
+pub fn CopyItem.line(item: CopyItem) -> str {
+    let f = match item.fate {
+        .Copied => "comes with the copy",
+        .PutBack => "is put back",
+        .Same => "is in both",
+        .Clash => "both roots changed it",
+    }
+    "${item.change.line()} ($f)"
+}
+
+pub fn copy_item_to_json(item: CopyItem) -> JVal {
+    let fs: Vec<(str, JVal)> = [
+        ("id", .Str(item.id.clone())),
+        ("fate", .Str(item.fate.as_str())),
+    ]
+    for cf in change_fields(item.change) {
+        fs.push(cf.clone())
+    }
+    .Obj(move fs)
+}
+
+pub struct ClashSide {
+    version: Option<str>,
+    description: Option<str>,
+    lines: Vec<str>,
+}
+
+pub fn clash_side_default() -> ClashSide {
+    ClashSide { version: .None, description: .None, lines: [] }
+}
+
+pub fn clash_side_to_json(s: ClashSide) -> JVal {
+    let ls: Vec<JVal> = []
+    for l in s.lines { ls.push(.Str(l.clone())) }
+    .Obj([
+        ("version", jval_opt_str(s.version)),
+        ("description", jval_opt_str(s.description)),
+        ("lines", .Arr(move ls)),
+    ])
+}
+
+pub struct Clash {
+    id: str,
+    a: ClashSide,
+    b: ClashSide,
+    picked: Option<Slot>,
+}
+
+pub fn clash_to_json(c: Clash) -> JVal {
+    .Obj([
+        ("id", .Str(c.id.clone())),
+        ("A", clash_side_to_json(c.a)),
+        ("B", clash_side_to_json(c.b)),
+        ("picked", match c.picked { .Some(s) => .Str(s.as_str()), .None => .Null }),
+    ])
+}
+
+pub struct CopyPlan {
+    schema_version: u32,
+    into: Slot,
+    from: Slot,
+    items: Vec<CopyItem>,
+    clashes: Vec<Clash>,
+}
+
+pub fn copy_plan_to_json(p: CopyPlan) -> JVal {
+    let its: Vec<JVal> = []
+    for it in p.items { its.push(copy_item_to_json(it.clone())) }
+    let cls: Vec<JVal> = []
+    for c in p.clashes { cls.push(clash_to_json(c.clone())) }
+    .Obj([
+        ("schema_version", .Num("${p.schema_version}")),
+        ("into", .Str(p.into.as_str())),
+        ("from", .Str(p.from.as_str())),
+        ("items", .Arr(move its)),
+        ("clashes", .Arr(move cls)),
+    ])
+}
+
+pub struct Copied {
+    schema_version: u32,
+    from: Slot,
+    into: Slot,
+    recreated: bool,
+    recreated_because: Option<str>,
+    put_back: Vec<str>,
+    given_up: Vec<str>,
+    notes: Vec<str>,
+    report: SyncReport,
+}
+
+pub fn copied_new(from: Slot) -> Copied {
+    Copied {
+        schema_version: COPY_SCHEMA_VERSION,
+        from,
+        into: from.other(),
+        recreated: false,
+        recreated_because: .None,
+        put_back: [],
+        given_up: [],
+        notes: [],
+        report: sync_report_default(),
+    }
+}
+
+pub fn copied_to_json(c: Copied) -> JVal {
+    let pb: Vec<JVal> = []
+    for x in c.put_back { pb.push(.Str(x.clone())) }
+    let gu: Vec<JVal> = []
+    for x in c.given_up { gu.push(.Str(x.clone())) }
+    let ns: Vec<JVal> = []
+    for x in c.notes { ns.push(.Str(x.clone())) }
+    .Obj([
+        ("schema_version", .Num("${c.schema_version}")),
+        ("from", .Str(c.from.as_str())),
+        ("into", .Str(c.into.as_str())),
+        ("recreated", .Bool(c.recreated)),
+        ("recreated_because", jval_opt_str(c.recreated_because)),
+        ("put_back", .Arr(move pb)),
+        ("given_up", .Arr(move gu)),
+        ("notes", .Arr(move ns)),
+        ("report", sync_report_to_json(c.report)),
+    ])
+}
+
+pub struct CopyOptions {
+    take: Vec<(Slot, str)>,
+    fresh: bool,
+}
+
+pub fn copy_options_default() -> CopyOptions {
+    CopyOptions { take: [], fresh: false }
+}
+
+// ---- Health / Startup ----
+
+@derive(Copy, Eq)
+pub enum Startup { Running, Failed, Emergency, TimedOut, Inconclusive }
+
+pub fn Startup.as_str(s: Startup) -> str {
+    match s {
+        .Running => "running",
+        .Failed => "failed",
+        .Emergency => "emergency",
+        .TimedOut => "timed_out",
+        .Inconclusive => "inconclusive",
+    }
+}
+
+pub struct Health {
+    schema_version: u32,
+    init: InitSystem,
+    startup: Startup,
+    finished: bool,
+    state: str,
+    failed: Vec<str>,
+    failed_unlisted: Option<str>,
+}
+
+pub fn health_to_json(h: Health) -> JVal {
+    let fs: Vec<JVal> = []
+    for f in h.failed { fs.push(.Str(f.clone())) }
+    .Obj([
+        ("schema_version", .Num("${h.schema_version}")),
+        ("init", .Str(h.init.as_str())),
+        ("startup", .Str(h.startup.as_str())),
+        ("finished", .Bool(h.finished)),
+        ("state", .Str(h.state.clone())),
+        ("failed", .Arr(move fs)),
+        ("failed_unlisted", jval_opt_str(h.failed_unlisted)),
+    ])
+}
+
+pub fn Health.describe(h: Health, timeout_secs: u64) -> str {
+    let how = match h.startup {
+        .Running => "finished starting".clone(),
+        .Failed => "finished starting in state '${h.state}'",
+        .Emergency => "ended in the init's emergency state '${h.state}'",
+        .TimedOut => "did not finish starting within ${timeout_secs}s",
+        .Inconclusive => "ended without a verdict ('${h.state}')",
+    }
+    let with_failed = if h.failed.is_empty() {
+        how
+    } else {
+        "$how (failed: ${str_vec_join(h.failed, ", ")})"
+    }
+    match h.failed_unlisted {
+        .Some(why) => "$with_failed (the failed services could not be listed: $why)",
+        .None => with_failed,
+    }
+}
+
+// ---- Compare types ----
+
+pub struct ComparedSystem {
+    slot: Option<Slot>,
+    device: Option<str>,
+    files: u64,
+    bytes: u64,
+}
+
+pub struct Same {
+    files: u64,
+    bytes: u64,
+}
+
+pub struct NotRead {
+    files: u64,
+    bytes: u64,
+    note: str,
+}
+
+pub struct FolderSize {
+    path: str,
+    running_bytes: u64,
+    other_bytes: u64,
+}
+
+@derive(Copy, Eq)
+pub enum DifferenceKind { OnlyRunning, OnlyOther, Content, Metadata }
+
+pub fn DifferenceKind.as_str(k: DifferenceKind) -> str {
+    match k {
+        .OnlyRunning => "only-running",
+        .OnlyOther => "only-other",
+        .Content => "content",
+        .Metadata => "metadata",
+    }
+}
+
+pub struct Difference {
+    path: str,
+    change: DifferenceKind,
+    running_bytes: u64,
+    other_bytes: u64,
+    detail: Option<str>,
+}
+
+pub struct Comparison {
+    schema_version: u32,
+    running: ComparedSystem,
+    other: ComparedSystem,
+    same: Same,
+    not_read: Option<NotRead>,
+    folders: Vec<FolderSize>,
+    own: Vec<str>,
+    differences: Vec<Difference>,
+    more: u64,
+    hidden_settings: Vec<HiddenSetting>,
+}
+
+pub fn comparison_to_json(c: Comparison) -> JVal {
+    let flds: Vec<JVal> = []
+    for f in c.folders {
+        flds.push(.Obj([
+            ("path", .Str(f.path.clone())),
+            ("running_bytes", .Num("${f.running_bytes}")),
+            ("other_bytes", .Num("${f.other_bytes}")),
+        ]))
+    }
+    let owns: Vec<JVal> = []
+    for o in c.own { owns.push(.Str(o.clone())) }
+    let diffs: Vec<JVal> = []
+    for d in c.differences {
+        let df: Vec<(str, JVal)> = [
+            ("path", .Str(d.path.clone())),
+            ("change", .Str(d.change.as_str())),
+            ("running_bytes", .Num("${d.running_bytes}")),
+            ("other_bytes", .Num("${d.other_bytes}")),
+        ]
+        if d.detail is .Some(det) { df.push(("detail", .Str(det.clone()))) }
+        diffs.push(.Obj(move df))
+    }
+    let hs: Vec<JVal> = []
+    for h in c.hidden_settings { hs.push(hidden_setting_to_json(h.clone())) }
+    let fs: Vec<(str, JVal)> = [
+        ("schema_version", .Num("${c.schema_version}")),
+        ("running", .Obj([
+            ("slot", match c.running.slot { .Some(s) => .Str(s.as_str()), .None => .Null }),
+            ("device", jval_opt_str(c.running.device)),
+            ("files", .Num("${c.running.files}")),
+            ("bytes", .Num("${c.running.bytes}")),
+        ])),
+        ("other", .Obj([
+            ("slot", match c.other.slot { .Some(s) => .Str(s.as_str()), .None => .Null }),
+            ("device", jval_opt_str(c.other.device)),
+            ("files", .Num("${c.other.files}")),
+            ("bytes", .Num("${c.other.bytes}")),
+        ])),
+        ("same", .Obj([
+            ("files", .Num("${c.same.files}")),
+            ("bytes", .Num("${c.same.bytes}")),
+        ])),
+    ]
+    if c.not_read is .Some(nr) {
+        fs.push(("not_read", .Obj([
+            ("files", .Num("${nr.files}")),
+            ("bytes", .Num("${nr.bytes}")),
+            ("note", .Str(nr.note.clone())),
+        ])))
+    }
+    fs.push(("folders", .Arr(move flds)))
+    fs.push(("own", .Arr(move owns)))
+    fs.push(("differences", .Arr(move diffs)))
+    fs.push(("more", .Num("${c.more}")))
+    fs.push(("hidden_settings", .Arr(move hs)))
+    .Obj(move fs)
+}
+
+// ---- Changes / Status / Other / BootOther / Kept / Started / Update / Verified ----
+
+pub struct Changes {
+    schema_version: u32,
+    booted: Slot,
+    other: Slot,
+    relation: Relation,
+    changes: Vec<Change>,
+    note: Option<str>,
+}
+
+pub fn changes_to_json(c: Changes) -> JVal {
+    let cs: Vec<JVal> = []
+    for ch in c.changes { cs.push(change_to_json(ch.clone())) }
+    .Obj([
+        ("schema_version", .Num("${c.schema_version}")),
+        ("booted", .Str(c.booted.as_str())),
+        ("other", .Str(c.other.as_str())),
+        ("relation", .Str(c.relation.as_str())),
+        ("changes", .Arr(move cs)),
+        ("note", jval_opt_str(c.note)),
+    ])
+}
+
+pub fn changes_from_json(v: JVal) -> Option<Changes> {
+    let schema_version = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    let booted = match slot_parse(jval_as_str(jval_get(v.clone(), "booted")?)?) { .Ok(s) => s, .Err(_) => return .None }
+    let other = match slot_parse(jval_as_str(jval_get(v.clone(), "other")?)?) { .Ok(s) => s, .Err(_) => return .None }
+    let relation = relation_parse(jval_as_str(jval_get(v.clone(), "relation")?)?)?
+    let changes: Vec<Change> = []
+    if jval_get(v.clone(), "changes") is .Some(.Arr(xs)) {
+        for x in xs {
+            let .Some(c) = change_from_json(x.clone()) else { return .None }
+            changes.push(c)
+        }
+    }
+    let note: Option<str> = match jval_get(v, "note") { .Some(n) => jval_as_str(n), .None => Option.None }
+    .Some(Changes { schema_version, booted, other, relation, changes, note })
+}
+
+pub struct Status {
+    schema_version: u32,
+    booted: Slot,
+    other: Slot,
+    other_mount: Option<str>,
+    other_bootable: Option<bool>,
+    boot_default: Option<Slot>,
+    next_boot_once: Option<Slot>,
+    settings: Option<str>,
+    settings_reason: Option<str>,
+    settings_set_aside: Option<SetAside>,
+    settings_saved: Vec<Saved>,
+    settings_save_points: Vec<SavePoint>,
+    settings_requests: Vec<str>,
+    relation: Relation,
+    changes: Vec<Change>,
+    by_hand_checked: bool,
+    relation_note: Option<str>,
+    unfinished: Option<Unfinished>,
+    other_holds: Option<Holds>,
+    other_serial: Option<u64>,
+    other_recorded: Option<str>,
+    other_changed: bool,
+    other_writing: Option<Writing>,
+    booted_is_default: Option<bool>,
+    startup: str,
+    new_failures: Vec<str>,
+    other_healthy: Option<bool>,
+    other_problems: Vec<str>,
+    other_notes: Vec<str>,
+    encryption: str,
+}
+
+pub fn status_to_json(s: Status) -> JVal {
+    let ss: Vec<JVal> = []
+    for x in s.settings_saved { ss.push(saved_to_json(x.clone())) }
+    let sp: Vec<JVal> = []
+    for x in s.settings_save_points { sp.push(save_point_to_json(x.clone())) }
+    let sr: Vec<JVal> = []
+    for x in s.settings_requests { sr.push(.Str(x.clone())) }
+    let cs: Vec<JVal> = []
+    for x in s.changes { cs.push(change_to_json(x.clone())) }
+    let nf: Vec<JVal> = []
+    for x in s.new_failures { nf.push(.Str(x.clone())) }
+    let op: Vec<JVal> = []
+    for x in s.other_problems { op.push(.Str(x.clone())) }
+    let on: Vec<JVal> = []
+    for x in s.other_notes { on.push(.Str(x.clone())) }
+    .Obj([
+        ("schema_version", .Num("${s.schema_version}")),
+        ("booted", .Str(s.booted.as_str())),
+        ("other", .Str(s.other.as_str())),
+        ("other_mount", jval_opt_str(s.other_mount)),
+        ("other_bootable", jval_opt_bool(s.other_bootable)),
+        ("boot_default", match s.boot_default { .Some(sl) => .Str(sl.as_str()), .None => .Null }),
+        ("next_boot_once", match s.next_boot_once { .Some(sl) => .Str(sl.as_str()), .None => .Null }),
+        ("settings", jval_opt_str(s.settings)),
+        ("settings_reason", jval_opt_str(s.settings_reason)),
+        ("settings_set_aside", match s.settings_set_aside { .Some(a) => set_aside_to_json(a), .None => .Null }),
+        ("settings_saved", .Arr(move ss)),
+        ("settings_save_points", .Arr(move sp)),
+        ("settings_requests", .Arr(move sr)),
+        ("relation", .Str(s.relation.as_str())),
+        ("changes", .Arr(move cs)),
+        ("by_hand_checked", .Bool(s.by_hand_checked)),
+        ("relation_note", jval_opt_str(s.relation_note)),
+        ("unfinished", match s.unfinished { .Some(u) => .Str(u.as_str()), .None => .Null }),
+        ("other_holds", match s.other_holds { .Some(h) => .Str(h.as_str()), .None => .Null }),
+        ("other_serial", jval_opt_u64(s.other_serial)),
+        ("other_recorded", jval_opt_str(s.other_recorded)),
+        ("other_changed", .Bool(s.other_changed)),
+        ("other_writing", match s.other_writing { .Some(w) => writing_to_json(w), .None => .Null }),
+        ("booted_is_default", jval_opt_bool(s.booted_is_default)),
+        ("startup", .Str(s.startup.clone())),
+        ("new_failures", .Arr(move nf)),
+        ("other_healthy", jval_opt_bool(s.other_healthy)),
+        ("other_problems", .Arr(move op)),
+        ("other_notes", .Arr(move on)),
+        ("encryption", .Str(s.encryption.clone())),
+    ])
+}
+
+pub struct ChangesAnswer {
+    found: Changes,
+    by_hand_checked: bool,
+    unfinished: Option<Unfinished>,
+    status: Status,
+}
+
+pub fn changes_answer_to_json(a: ChangesAnswer) -> JVal {
+    let cs: Vec<JVal> = []
+    for ch in a.found.changes { cs.push(change_to_json(ch.clone())) }
+    .Obj([
+        ("schema_version", .Num("${a.found.schema_version}")),
+        ("booted", .Str(a.found.booted.as_str())),
+        ("other", .Str(a.found.other.as_str())),
+        ("relation", .Str(a.found.relation.as_str())),
+        ("changes", .Arr(move cs)),
+        ("note", jval_opt_str(a.found.note)),
+        ("by_hand_checked", .Bool(a.by_hand_checked)),
+        ("unfinished", match a.unfinished { .Some(u) => .Str(u.as_str()), .None => .Null }),
+        ("status", status_to_json(a.status)),
+    ])
+}
+
+pub struct OtherRecorded {
+    schema_version: u32,
+    slot: Slot,
+    holds: Option<Holds>,
+    serial: Option<u64>,
+    recorded: Option<str>,
+    changed_by_hand: bool,
+    writing: Option<Writing>,
+    note: Option<str>,
+}
+
+pub fn other_recorded_to_json(r: OtherRecorded) -> JVal {
+    .Obj([
+        ("schema_version", .Num("${r.schema_version}")),
+        ("slot", .Str(r.slot.as_str())),
+        ("holds", match r.holds { .Some(h) => .Str(h.as_str()), .None => .Null }),
+        ("serial", jval_opt_u64(r.serial)),
+        ("recorded", jval_opt_str(r.recorded)),
+        ("changed_by_hand", .Bool(r.changed_by_hand)),
+        ("writing", match r.writing { .Some(w) => writing_to_json(w), .None => .Null }),
+        ("note", jval_opt_str(r.note)),
+    ])
+}
+
+pub struct BootOther {
+    schema_version: u32,
+    next_boot_once: Option<Slot>,
+    notes: Vec<str>,
+}
+
+pub fn boot_other_to_json(b: BootOther) -> JVal {
+    let ns: Vec<JVal> = []
+    for n in b.notes { ns.push(.Str(n.clone())) }
+    .Obj([
+        ("schema_version", .Num("${b.schema_version}")),
+        ("next_boot_once", match b.next_boot_once { .Some(s) => .Str(s.as_str()), .None => .Null }),
+        ("notes", .Arr(move ns)),
+    ])
+}
+
+pub struct Kept {
+    schema_version: u32,
+    booted: Slot,
+    previous: Slot,
+    made_default: bool,
+}
+
+pub fn kept_to_json(k: Kept) -> JVal {
+    .Obj([
+        ("schema_version", .Num("${k.schema_version}")),
+        ("booted", .Str(k.booted.as_str())),
+        ("previous", .Str(k.previous.as_str())),
+        ("made_default", .Bool(k.made_default)),
+    ])
+}
+
+pub struct Started {
+    booted: Slot,
+    health: Health,
+    made_default: bool,
+    held_back: bool,
+    new_failures: Vec<str>,
+    restarting: bool,
+    entries_reconciled: bool,
+    recovery: bool,
+}
+
+pub fn started_to_json(s: Started) -> JVal {
+    let nf: Vec<JVal> = []
+    for f in s.new_failures { nf.push(.Str(f.clone())) }
+    .Obj([
+        ("booted", .Str(s.booted.as_str())),
+        ("health", health_to_json(s.health)),
+        ("made_default", .Bool(s.made_default)),
+        ("held_back", .Bool(s.held_back)),
+        ("new_failures", .Arr(move nf)),
+        ("restarting", .Bool(s.restarting)),
+        ("entries_reconciled", .Bool(s.entries_reconciled)),
+        ("recovery", .Bool(s.recovery)),
+    ])
+}
+
+pub struct OtherHealth {
+    schema_version: u32,
+    boot_id: str,
+    healthy: bool,
+    problems: Vec<str>,
+    notes: Vec<str>,
+}
+
+pub fn other_health_to_json(h: OtherHealth) -> JVal {
+    let ps: Vec<JVal> = []
+    for p in h.problems { ps.push(.Str(p.clone())) }
+    let ns: Vec<JVal> = []
+    for n in h.notes { ns.push(.Str(n.clone())) }
+    .Obj([
+        ("schema_version", .Num("${h.schema_version}")),
+        ("boot_id", .Str(h.boot_id.clone())),
+        ("healthy", .Bool(h.healthy)),
+        ("problems", .Arr(move ps)),
+        ("notes", .Arr(move ns)),
+    ])
+}
+
+pub fn other_health_from_json(v: JVal) -> Option<OtherHealth> {
+    let schema_version = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    let boot_id = jval_as_str(jval_get(v.clone(), "boot_id")?)?
+    let healthy = jval_as_bool(jval_get(v.clone(), "healthy")?)?
+    let problems: Vec<str> = []
+    if jval_get(v.clone(), "problems") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { problems.push(s) } }
+    }
+    let notes: Vec<str> = []
+    if jval_get(v, "notes") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { notes.push(s) } }
+    }
+    .Some(OtherHealth { schema_version, boot_id, healthy, problems, notes })
+}
+
+pub struct VerifiedInstallation {
+    schema_version: u32,
+    complete: bool,
+    slots: Vec<Slot>,
+}
+
+pub fn verified_installation_to_json(v: VerifiedInstallation) -> JVal {
+    let ss: Vec<JVal> = []
+    for s in v.slots { ss.push(.Str(s.as_str())) }
+    .Obj([
+        ("schema_version", .Num("${v.schema_version}")),
+        ("complete", .Bool(v.complete)),
+        ("slots", .Arr(move ss)),
+    ])
+}
+
+pub struct UpdateOptions {
+    reinstall: bool,
+    copy: CopyOptions,
+    allow_initramfs_without_unlock: bool,
+}
+
+pub struct Updated {
+    up_to_date: bool,
+    os_name: str,
+    other_is_previous: bool,
+    version: str,
+    serial: u64,
+    root: Slot,
+    previous: Slot,
+    next_boot: Option<str>,
+    menu: Option<str>,
+    previous_is_default: bool,
+}
+
+pub enum InitLayout {
+    Ab { slot_a: str, slot_b: str, slot_b_erase: Option<str> },
+    Mutable { root_device: str },
+}
+
+pub struct InitRequest {
+    root: str,
+    layout: InitLayout,
+    kernel: str,
+    initrd: Option<str>,
+    options: str,
+    take_fallback: bool,
+    esp_type_any: bool,
+    disk_key: Option<str>,
+    allow_initramfs_without_unlock: bool,
+}

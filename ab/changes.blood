@@ -1,0 +1,1212 @@
+/// What each root has of its own against the last copy (/var/lib/ab/base.json).
+/// Ported from tools/recab/src/changes.rs.
+namespace ab
+
+const CHANGES_CACHE_FILE: str = "/run/ab/changes.json"
+const CHANGES_GROUPED: u64 = 4u64
+const CHANGES_LISTED_PATHS: u64 = 200u64
+const CHANGES_LISTED_ENTRIES: u64 = 200u64
+const NO_BASE_MSG: str = "ab has no record of the last copy, so it cannot tell which root made which change. Look at both; the next copy starts the record."
+
+pub struct PackageChange {
+    name: str,
+    from: Option<PkgVersion>,
+    to: Option<PkgVersion>,
+}
+
+pub fn pkg_change_action(p: PackageChange) -> ChangeAction {
+    match (p.from, p.to) {
+        (.None, _) => .Installed,
+        (_, .None) => .Removed,
+        _ => .Updated,
+    }
+}
+
+pub fn pkg_change_to_change(p: PackageChange, root: Slot, count: u64) -> Change {
+    let from_s: Option<str> = match p.from { .Some(v) => .Some(v.version.clone()), .None => .None }
+    let to_s: Option<str> = match p.to { .Some(v) => .Some(v.version.clone()), .None => .None }
+    Change {
+        root,
+        kind: if p.name == RECEIPT_RELEASE { .Release } else { .Package },
+        name: p.name.clone(),
+        action: pkg_change_action(p),
+        from: from_s,
+        to: to_s,
+        by_hand: false,
+        count,
+        paths: [],
+        more: 0u64,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ChangeCause { Hand, Package, Contents }
+
+pub struct FileChange {
+    path: str,
+    path_bytes: Vec<u8>,
+    action: ChangeAction,
+    now: Option<Node>,
+    was: Option<Node>,
+    cause: ChangeCause,
+}
+
+pub fn file_change_node(fc: FileChange) -> Node {
+    match fc.now {
+        .Some(n) => n.clone(),
+        .None => match fc.was {
+            .Some(w) => w.clone(),
+            .None => Node {
+                path: [], path_str: "".clone(), kind: "file".clone(), mode: 0u32, uid: 0u32, gid: 0u32,
+                size: 0u64, modified: 0i64, modified_ns: 0i64, xattrs: [], content: .None,
+                normalized: .None, link: .None, hardlink: .None, extents: .None,
+                ino: 0u64, ctime: 0i64, ctime_nsec: 0i64,
+            },
+        },
+    }
+}
+
+pub struct Side {
+    slot: Slot,
+    root: str,
+    files: Inventory,
+    receipt: Receipt,
+    accounts: std.Map<str, std.Map<str, str>>,
+}
+
+fn side_read(slot: Slot, root: str, boundaries: std.Map<str, u8>, before: Option<Inventory>) -> Result<Side, AbErr> needs { AbSys, std.mem.Arena } {
+    let known: Option<std.Map<str, KnownEntry>> = match before {
+        .Some(inv) => .Some(inv_known(inv)),
+        .None => .None,
+    }
+    let files = inv_capture_with_known(root, boundaries, known)?
+    let receipt = receipt_read(receipt_text(root)?)?
+    let accounts = base_accounts(root)?
+    .Ok(Side { slot, root: root.clone(), files, receipt, accounts })
+}
+
+pub struct Own {
+    packages: Vec<PackageChange>,
+    files: Vec<FileChange>,
+}
+
+pub fn own_by_hand(o: Own) -> Vec<FileChange> {
+    let out: Vec<FileChange> = []
+    for f in o.files {
+        if f.cause is .Hand { out.push(f.clone()) }
+    }
+    out
+}
+
+pub fn own_is_empty(o: Own) -> bool {
+    o.packages.is_empty() && own_by_hand(o).is_empty()
+}
+
+pub fn own_changes(o: Own, slot: Slot) -> Vec<Change> {
+    let cs = package_changes_list(slot, o.packages.clone())
+    for fc in file_changes_list(slot, o) {
+        cs.push(fc.clone())
+    }
+    cs
+}
+
+pub struct Checked {
+    booted: Side,
+    other: Side,
+    booted_own: Own,
+    other_own: Own,
+    alike: Own,
+    based: bool,
+    no_base: str,
+    mounted: Option<Mounted>,
+}
+
+pub fn checked_release_mount(c: Checked) needs { AbSys, std.sys.Stdio, std.mem.Arena } {
+    if c.mounted is .Some(m) { mounted_drop(m) }
+}
+
+pub fn checked_relation(c: Checked) -> Relation {
+    let r = relation_of(!own_is_empty(c.booted_own), !own_is_empty(c.other_own))
+    if r is .Same { return .Same }
+    if !c.based { return .Unknown }
+    r
+}
+
+pub fn checked_changes(c: Checked) -> Vec<Change> {
+    let out = own_changes(c.booted_own, c.booted.slot)
+    for ch in own_changes(c.other_own, c.other.slot) {
+        out.push(ch.clone())
+    }
+    out
+}
+
+pub fn checked_answer(c: Checked) -> Changes {
+    let rel = checked_relation(c.clone())
+    Changes {
+        schema_version: CHANGES_SCHEMA_VERSION,
+        booted: c.booted.slot,
+        other: c.other.slot,
+        relation: rel,
+        changes: checked_changes(c.clone()),
+        note: if rel is .Unknown { .Some(c.no_base.clone()) } else { .None },
+    }
+}
+
+fn no_base_text(r: Running) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    let (def, known) = esp_default_for_everyone(r.esp)?
+    if (known || (def is .Some(_))) && def != .Some(r.booted) {
+        return .Ok("ab has no record of the last copy, so it cannot tell yet which root made which change. After an update by an older ab it starts the record when root ${r.booted.as_str()} becomes the boot default.")
+    }
+    .Ok(NO_BASE_MSG.clone())
+}
+
+// ---- Comparison helpers ----
+
+pub fn changes_same(a: Node, b: Node) -> bool {
+    if a.kind != b.kind || a.uid != b.uid || a.gid != b.gid { return false }
+    if a.kind != "link" && a.mode != b.mode { return false }
+    if !xattrs_eq(a.xattrs, b.xattrs) { return false }
+    let lk_eq = match (a.link, b.link) {
+        (.Some(x), .Some(y)) => bytes_eq(x.view_of(), y.view_of()),
+        (.None, .None) => true,
+        _ => false,
+    }
+    lk_eq && a.content == b.content
+}
+
+pub fn changes_same_in_both(a: Node, b: Node) -> bool {
+    if (a.normalized is .None) || a.normalized != b.normalized {
+        return changes_same(a, b)
+    }
+    let a2 = a.clone()
+    let b2 = b.clone()
+    a2.content = .None
+    b2.content = .None
+    changes_same(a2, b2)
+}
+
+fn kept_by_tools(path: str, n: Node) -> bool {
+    if path == IMMUTABLE_CONFIG
+        || path == ".recipe-target-metadata.json"
+        || path == "etc/ld.so.cache"
+        || path == "usr/lib/recipe/system.json"
+        || path == "usr/lib/recipe/system.json.new"
+        || path == "usr/lib/recipe/change.json"
+        || path == "usr/lib/recipe/effects-due"
+        || path == "usr/lib/recipe/ldconfig-due"
+        || path == "usr/lib/recipe/modes-checked"
+        || path == "usr/lib/recipe/profile"
+    {
+        return true
+    }
+    for part in split_by(path, 47u8) {
+        if part.starts_with(".recipe-write-") || part.starts_with(".recipe-old-") {
+            return true
+        }
+    }
+    if path_file_name(path) == POLICY_FILE { return true }
+    if path == "etc/mtab" && n.kind == "link" { return true }
+    if path == "etc/resolv.conf" {
+        if n.link is .Some(lk) {
+            if bytes_eq_str(lk.view_of(), NM_RESOLV) { return true }
+        }
+    }
+    false
+}
+
+pub fn changes_at_or_below(path: str, folder: str) -> bool {
+    if folder.is_empty() { return true }
+    path_starts_with(path, folder)
+}
+
+pub fn changes_above(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = path.clone()
+    loop {
+        match rsplit_once(cur, 47u8) {
+            .Some((p, _)) => {
+                out.push(p.clone())
+                cur = p
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn changes_shown(path: str) -> str { "/$path" }
+
+pub fn changes_as_copied(verified: Inventory, now: Inventory, clock: Option<str>) -> (Inventory, bool) {
+    let vmap: std.Map<str, Node> = std.Map.new()
+    let nmap: std.Map<str, Node> = std.Map.new()
+    let keys: std.Map<str, u8> = std.Map.new()
+    for n in verified.entries {
+        std.Map.insert(mut vmap, n.path_str.clone(), n.clone())
+        std.Map.insert(mut keys, n.path_str.clone(), 1u8)
+    }
+    for n in now.entries {
+        std.Map.insert(mut nmap, n.path_str.clone(), n.clone())
+        std.Map.insert(mut keys, n.path_str.clone(), 1u8)
+    }
+    let with_abs: std.Set<str> = std.Set.new()
+    let sorted_keys = std.Map.keys(keys)
+    sorted_keys.sort()
+    for p in sorted_keys {
+        let vo = std.Map.get_cloned_str(vmap, p)
+        let no = std.Map.get_cloned_str(nmap, p)
+        let only_node: Option<Node> = match (vo, no) {
+            (.Some(w), .None) => .Some(w),
+            (.None, .Some(i)) => .Some(i),
+            _ => .None,
+        }
+        if only_node is .Some(nd) {
+            let is_tool = kept_by_tools(p, nd.clone())
+                || (p == HWCLOCK_PATH && nd.kind == "file" && nd.mode == 0o644u32 && (clock is .Some(_)) && nd.content == clock)
+                || is_abs_node(nd)
+            if is_tool {
+                for a in changes_above(p) {
+                    let _ = std.Set.insert(mut with_abs, a.clone())
+                }
+            }
+        }
+    }
+    let changed = false
+    let entries: Vec<Node> = []
+    for p in sorted_keys {
+        let vo = std.Map.get_cloned_str(vmap, p)
+        let no = std.Map.get_cloned_str(nmap, p)
+        let wrote = match no {
+            .Some(i) => is_abs_node(i),
+            .None => false,
+        }
+        let copied = if wrote {
+            true
+        } else {
+            match (vo.clone(), no.clone()) {
+                (.Some(w), .Some(i)) => {
+                    let rw = kept_by_tools(p, w.clone()) || (p == HWCLOCK_PATH && w.kind == "file" && w.mode == 0o644u32 && (clock is .Some(_)) && w.content == clock)
+                    let ri = kept_by_tools(p, i.clone()) || (p == HWCLOCK_PATH && i.kind == "file" && i.mode == 0o644u32 && (clock is .Some(_)) && i.content == clock)
+                    changes_same(w, i) || rw || ri
+                },
+                (.Some(nd), .None) => {
+                    kept_by_tools(p, nd.clone())
+                        || (p == HWCLOCK_PATH && nd.kind == "file" && nd.mode == 0o644u32 && (clock is .Some(_)) && nd.content == clock)
+                        || (nd.kind == "dir" && std.Set.contains_str(with_abs, p))
+                },
+                (.None, .Some(nd)) => {
+                    kept_by_tools(p, nd.clone())
+                        || (p == HWCLOCK_PATH && nd.kind == "file" && nd.mode == 0o644u32 && (clock is .Some(_)) && nd.content == clock)
+                        || (nd.kind == "dir" && std.Set.contains_str(with_abs, p))
+                },
+                (.None, .None) => true,
+            }
+        }
+        if !copied { changed = true }
+        let pick = if copied { no } else { vo }
+        if pick is .Some(nd) { entries.push(nd) }
+    }
+    (Inventory { version: now.version, entries }, changed)
+}
+
+fn pkg_changed(was_vs: std.Map<str, PkgVersion>, now_vs: std.Map<str, PkgVersion>, name: str) -> bool {
+    if receipt_is_hidden(name) { return false }
+    match (std.Map.get_cloned_str(was_vs, name), std.Map.get_cloned_str(now_vs, name)) {
+        (.Some(a), .Some(b)) => !pkg_version_eq(a, b),
+        (.None, .None) => false,
+        _ => true,
+    }
+}
+
+fn accounts_explained(
+    was_accs: std.Map<str, std.Map<str, str>>,
+    was_vs: std.Map<str, PkgVersion>,
+    now: Side,
+    path: str,
+) -> bool {
+    let .Some(before) = std.Map.get_cloned_str(was_accs, path) else { return false }
+    let .Some(after) = std.Map.get_cloned_str(now.accounts, path) else { return false }
+    let brought: std.Set<str> = std.Set.new()
+    for pkg in std.Map.keys(now.receipt.accounts) {
+        if pkg_changed(was_vs.clone(), now.receipt.versions.clone(), pkg) {
+            if std.Map.get_cloned_str(now.receipt.accounts, pkg) is .Some(accs) {
+                for a in accs {
+                    let _ = std.Set.insert(mut brought, a.name.clone())
+                    if a.group is .Some(g) { let _ = std.Set.insert(mut brought, g.clone()) }
+                }
+            }
+        }
+    }
+    let names: std.Map<str, u8> = std.Map.new()
+    for k in std.Map.keys(before) { std.Map.insert(mut names, k.clone(), 1u8) }
+    for k in std.Map.keys(after) { std.Map.insert(mut names, k.clone(), 1u8) }
+    let rel_changed = pkg_changed(was_vs, now.receipt.versions, RECEIPT_RELEASE)
+    let any_diff = false
+    for name in std.Map.keys(names) {
+        if std.Map.get_cloned_str(before, name) != std.Map.get_cloned_str(after, name) {
+            any_diff = true
+            let ok = std.Set.contains_str(brought, name) || (rel_changed && !std.Map.contains_str(before, name))
+            if !ok { return false }
+        }
+    }
+    any_diff
+}
+
+fn file_explained(
+    was_rec: Receipt,
+    was_accs: std.Map<str, std.Map<str, str>>,
+    now: Side,
+    path: str,
+    node: Option<Node>,
+) -> bool {
+    let rel_changed = pkg_changed(was_rec.versions.clone(), now.receipt.versions.clone(), RECEIPT_RELEASE)
+    if rel_changed && is_abs_path(path) { return true }
+    for af in account_files() {
+        if path == af {
+            return accounts_explained(was_accs, was_rec.versions, now, path)
+        }
+    }
+    if path.starts_with("etc/") {
+        if strip_suffix(path, ".recipe-new") is .Some(cfg) {
+            let owners = receipt_owners(now.receipt.clone(), cfg)
+            match node {
+                .Some(n) => {
+                    for o in owners {
+                        if pkg_changed(was_rec.versions.clone(), now.receipt.versions.clone(), o.package) && o.file.sha256 == n.content {
+                            return true
+                        }
+                    }
+                    return false
+                },
+                .None => {
+                    for o in owners {
+                        if pkg_changed(was_rec.versions.clone(), now.receipt.versions.clone(), o.package) { return true }
+                    }
+                    for o in receipt_owners(was_rec, cfg) {
+                        if pkg_changed(was_rec.versions.clone(), now.receipt.versions.clone(), o.package) { return true }
+                    }
+                    return false
+                },
+            }
+        }
+    }
+    let owners = receipt_owners(now.receipt.clone(), path)
+    match node {
+        .Some(n) => {
+            for o in owners {
+                if pkg_changed(was_rec.versions.clone(), now.receipt.versions.clone(), o.package) {
+                    if receipt_is_hidden(o.package) || recorded_matches(o.file, n.clone()) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .None => {
+            if !owners.is_empty() { return false }
+            for o in receipt_owners(was_rec.clone(), path) {
+                if pkg_changed(was_rec.versions.clone(), now.receipt.versions.clone(), o.package) { return true }
+            }
+            for folder in changes_above(path) {
+                for o in receipt_owners(was_rec.clone(), folder) {
+                    if pkg_changed(was_rec.versions.clone(), now.receipt.versions.clone(), o.package) && !recorded_is_folder(o.file) {
+                        return true
+                    }
+                }
+                for o in receipt_owners(now.receipt.clone(), folder) {
+                    if pkg_changed(was_rec.versions.clone(), now.receipt.versions.clone(), o.package) && !recorded_is_folder(o.file) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+fn differing_files(
+    was_files: Inventory,
+    was_rec: Receipt,
+    was_accs: std.Map<str, std.Map<str, str>>,
+    now: Side,
+    boundaries: std.Map<str, u8>,
+) -> Vec<FileChange> {
+    let bkeys = std.Map.keys(boundaries)
+    let wmap: std.Map<str, Node> = std.Map.new()
+    let nmap: std.Map<str, Node> = std.Map.new()
+    let keys: std.Map<str, u8> = std.Map.new()
+    for n in was_files.entries {
+        let skipped = false
+        for b in bkeys {
+            if changes_at_or_below(n.path_str, b) { skipped = true; break }
+        }
+        if !skipped {
+            std.Map.insert(mut wmap, n.path_str.clone(), n.clone())
+            std.Map.insert(mut keys, n.path_str.clone(), 1u8)
+        }
+    }
+    for n in now.files.entries {
+        std.Map.insert(mut nmap, n.path_str.clone(), n.clone())
+        std.Map.insert(mut keys, n.path_str.clone(), 1u8)
+    }
+    let found: Vec<FileChange> = []
+    let full_add: std.Set<str> = std.Set.new()
+    let full_rm: std.Set<str> = std.Set.new()
+    let sorted = std.Map.keys(keys)
+    sorted.sort()
+    for p in sorted {
+        let wo = std.Map.get_cloned_str(wmap, p)
+        let no = std.Map.get_cloned_str(nmap, p)
+        let act: Option<ChangeAction> = match (wo.clone(), no.clone()) {
+            (.Some(a), .Some(b)) if changes_same(a, b) => .None,
+            (.Some(_), .Some(_)) => .Some(.Changed),
+            (.None, .Some(_)) => .Some(.Added),
+            (.Some(_), .None) => .Some(.Removed),
+            (.None, .None) => .None,
+        }
+        let .Some(action) = act else { continue }
+        let skip_any = false
+        match (wo.clone(), no.clone()) {
+            (.Some(w), _) if kept_by_tools(p, w) => skip_any = true,
+            (_, .Some(n)) if kept_by_tools(p, n.clone()) || is_abs_node(n) => skip_any = true,
+            _ => (),
+        }
+        if skip_any {
+            for folder in changes_above(p) {
+                if action is .Added { let _ = std.Set.insert(mut full_add, folder.clone()) }
+                if action is .Removed { let _ = std.Set.insert(mut full_rm, folder.clone()) }
+            }
+            continue
+        }
+        let cause: ChangeCause = if file_explained(was_rec.clone(), was_accs.clone(), now.clone(), p, no.clone()) {
+            .Package
+        } else {
+            .Hand
+        }
+        found.push(FileChange {
+            path: p.clone(),
+            path_bytes: vec_u8_from_str(p),
+            action,
+            now: no,
+            was: wo,
+            cause,
+        })
+    }
+    for fc in found {
+        for folder in changes_above(fc.path) {
+            if fc.action is .Added { let _ = std.Set.insert(mut full_add, folder.clone()) }
+            if fc.action is .Removed { let _ = std.Set.insert(mut full_rm, folder.clone()) }
+        }
+    }
+    let dir_set: std.Set<str> = std.Set.new()
+    for n in was_files.entries { if n.kind == "dir" { let _ = std.Set.insert(mut dir_set, n.path_str.clone()) } }
+    for n in now.files.entries { if n.kind == "dir" { let _ = std.Set.insert(mut dir_set, n.path_str.clone()) } }
+    for i in 0..found.len() {
+        let fc = found[i].clone()
+        if (fc.cause is .Hand) && std.Set.contains_str(dir_set, fc.path) {
+            if (fc.action is .Added) && std.Set.contains_str(full_add, fc.path) {
+                found[i].cause = .Contents
+            } else if (fc.action is .Removed) && std.Set.contains_str(full_rm, fc.path) {
+                found[i].cause = .Contents
+            }
+        }
+    }
+    found
+}
+
+pub fn differing_packages(was: std.Map<str, PkgVersion>, now: std.Map<str, PkgVersion>) -> Vec<PackageChange> {
+    let names: std.Map<str, u8> = std.Map.new()
+    for k in std.Map.keys(was) { std.Map.insert(mut names, k.clone(), 1u8) }
+    for k in std.Map.keys(now) { std.Map.insert(mut names, k.clone(), 1u8) }
+    let sorted = std.Map.keys(names)
+    sorted.sort()
+    let out: Vec<PackageChange> = []
+    for name in sorted {
+        if pkg_changed(was.clone(), now.clone(), name) {
+            out.push(PackageChange {
+                name: name.clone(),
+                from: std.Map.get_cloned_str(was, name),
+                to: std.Map.get_cloned_str(now, name),
+            })
+        }
+    }
+    out
+}
+
+pub fn changes_compare(
+    manifest: Option<Manifest>,
+    booted: Side,
+    other: Side,
+    boundaries: std.Map<str, u8>,
+) -> Result<Checked, AbErr> needs { AbSys, std.mem.Arena } {
+    let based = manifest is .Some(_)
+    let (was_rec, was_accs, ra, rb) = match manifest {
+        .Some(m) => {
+            let rec = receipt_read(m.receipt)?
+            (rec, m.accounts.clone(), m.root_a.clone(), m.root_b.clone())
+        },
+        .None => {
+            let r = receipt_read(receipt_text(booted.root)?)?
+            let keep_rec = receipt_empty()
+            for name in std.Map.keys(r.versions) {
+                let va = std.Map.get_cloned_str(booted.receipt.versions, name)
+                let vb = std.Map.get_cloned_str(other.receipt.versions, name)
+                let same_v = match (va, vb) {
+                    (.Some(x), .Some(y)) => pkg_version_eq(x, y),
+                    _ => false,
+                }
+                if same_v {
+                    if std.Map.get_cloned_str(r.versions, name) is .Some(v) {
+                        std.Map.insert(mut keep_rec.versions, name.clone(), v)
+                    }
+                    if std.Map.get_cloned_str(r.accounts, name) is .Some(a) {
+                        std.Map.insert(mut keep_rec.accounts, name.clone(), a)
+                    }
+                }
+            }
+            for p in std.Map.keys(r.owners) {
+                if std.Map.get_cloned_str(r.owners, p) is .Some(os) {
+                    let kept_o: Vec<OwnerRec> = []
+                    for o in os {
+                        if std.Map.contains_str(keep_rec.versions, o.package) {
+                            kept_o.push(o.clone())
+                        }
+                    }
+                    if !kept_o.is_empty() {
+                        std.Map.insert(mut keep_rec.owners, p.clone(), kept_o)
+                    }
+                }
+            }
+            let amap: std.Map<str, Node> = std.Map.new()
+            let bmap: std.Map<str, Node> = std.Map.new()
+            let paths: std.Map<str, u8> = std.Map.new()
+            for n in booted.files.entries {
+                std.Map.insert(mut amap, n.path_str.clone(), n.clone())
+                std.Map.insert(mut paths, n.path_str.clone(), 1u8)
+            }
+            for n in other.files.entries {
+                std.Map.insert(mut bmap, n.path_str.clone(), n.clone())
+                std.Map.insert(mut paths, n.path_str.clone(), 1u8)
+            }
+            let sorted_p = std.Map.keys(paths)
+            sorted_p.sort()
+            let es_boot: Vec<Node> = []
+            let es_oth: Vec<Node> = []
+            for p in sorted_p {
+                let na = std.Map.get_cloned_str(amap, p)
+                let nb = std.Map.get_cloned_str(bmap, p)
+                let pick: Option<Node> = match (na.clone(), nb.clone()) {
+                    (.Some(x), .Some(y)) if changes_same_in_both(x, y) => .Some(x),
+                    _ => {
+                        let owners = receipt_owners(keep_rec.clone(), p)
+                        let found: Option<Node> = .None
+                        if na is .Some(x) {
+                            for o in owners { if recorded_matches(o.file, x.clone()) { found = .Some(x.clone()); break } }
+                        }
+                        if (found is .None) && (nb is .Some(y)) {
+                            for o in owners { if recorded_matches(o.file, y.clone()) { found = .Some(y.clone()); break } }
+                        }
+                        found
+                    },
+                }
+                if pick is .Some(nd) {
+                    es_boot.push(nd.clone())
+                    es_oth.push(nd)
+                }
+            }
+            let inv_boot = Inventory { version: 1u32, entries: es_boot }
+            let inv_oth = Inventory { version: 1u32, entries: es_oth }
+            let (ia, ib): (Option<Inventory>, Option<Inventory>) = match booted.slot {
+                .A => (Option.Some(inv_boot), Option.Some(inv_oth)),
+                .B => (Option.Some(inv_oth), Option.Some(inv_boot)),
+            }
+            (keep_rec, other.accounts.clone(), ia, ib)
+        },
+    }
+    let empty_inv = Inventory { version: 1u32, entries: [] }
+    let boot_was = match booted.slot { .A => ra.clone() ?? empty_inv.clone(), .B => rb.clone() ?? empty_inv.clone() }
+    let oth_was = match other.slot { .A => ra ?? empty_inv, .B => rb ?? empty_inv }
+
+    let (booted_own, alike) = split_own(boot_was, was_rec.clone(), was_accs.clone(), booted.clone(), other.clone(), boundaries.clone())
+    let (other_own, _) = split_own(oth_was, was_rec, was_accs, other.clone(), booted.clone(), boundaries)
+    .Ok(Checked {
+        booted: booted.clone(), other: other.clone(), booted_own, other_own, alike, based,
+        no_base: NO_BASE_MSG.clone(),
+        mounted: .None,
+    })
+}
+
+fn split_own(
+    was_files: Inventory,
+    was_rec: Receipt,
+    was_accs: std.Map<str, std.Map<str, str>>,
+    side: Side,
+    beside: Side,
+    boundaries: std.Map<str, u8>,
+) -> (Own, Own) {
+    let theirs: std.Map<str, Node> = std.Map.new()
+    for n in beside.files.entries { std.Map.insert(mut theirs, n.path_str.clone(), n.clone()) }
+    let own_files: Vec<FileChange> = []
+    let alike_files: Vec<FileChange> = []
+    for fc in differing_files(was_files, was_rec.clone(), was_accs, side.clone(), boundaries) {
+        let is_own = match (fc.now.clone(), std.Map.get_cloned_str(theirs, fc.path)) {
+            (.Some(ours), .Some(th)) => !changes_same_in_both(ours, th),
+            (.None, .None) => false,
+            _ => true,
+        }
+        if is_own { own_files.push(fc.clone()) } else { alike_files.push(fc.clone()) }
+    }
+    let own_pkgs: Vec<PackageChange> = []
+    let alike_pkgs: Vec<PackageChange> = []
+    for pc in differing_packages(was_rec.versions, side.receipt.versions.clone()) {
+        let va = std.Map.get_cloned_str(side.receipt.versions, pc.name)
+        let vb = std.Map.get_cloned_str(beside.receipt.versions, pc.name)
+        let eq = match (va, vb) {
+            (.Some(x), .Some(y)) => pkg_version_eq(x, y),
+            (.None, .None) => true,
+            _ => false,
+        }
+        if eq { alike_pkgs.push(pc.clone()) } else { own_pkgs.push(pc.clone()) }
+    }
+    (Own { packages: own_pkgs, files: own_files }, Own { packages: alike_pkgs, files: alike_files })
+}
+
+// ---- Formatting ----
+
+fn package_changes_list(slot: Slot, packages: Vec<PackageChange>) -> Vec<Change> {
+    let has_rel = false
+    for p in packages { if p.name == RECEIPT_RELEASE { has_rel = true; break } }
+    let along = 0u64
+    for p in packages {
+        if has_rel && p.name != RECEIPT_RELEASE && (pkg_change_action(p.clone()) is .Updated) {
+            if p.to is .Some(tv) { if pkg_version_of_release(tv) { along += 1u64 } }
+        }
+    }
+    let rels: Vec<Change> = []
+    let rest: Vec<Change> = []
+    for p in packages {
+        let is_along = has_rel && p.name != RECEIPT_RELEASE && (pkg_change_action(p.clone()) is .Updated)
+            && match p.to { .Some(tv) => pkg_version_of_release(tv), .None => false }
+        if is_along { continue }
+        let count = if p.name == RECEIPT_RELEASE { 1u64 + along } else { 1u64 }
+        let ch = pkg_change_to_change(p.clone(), slot, count)
+        if ch.kind is .Release { rels.push(ch) } else { rest.push(ch) }
+    }
+    for r in rest { rels.push(r.clone()) }
+    rels
+}
+
+pub fn file_change_entry(slot: Slot, fc: FileChange) -> Change {
+    Change {
+        root: slot,
+        kind: .File,
+        name: changes_shown(fc.path),
+        action: fc.action,
+        from: .None,
+        to: .None,
+        by_hand: true,
+        count: 1u64,
+        paths: [],
+        more: 0u64,
+    }
+}
+
+fn file_changes_list(slot: Slot, own: Own) -> Vec<Change> {
+    let whole: std.Set<str> = std.Set.new()
+    for f in own.files {
+        if f.cause is .Contents {
+            let _ = std.Set.insert(mut whole, "${f.path}\x00${f.action.as_str()}")
+        }
+    }
+    let tagged: Vec<(str, FileChange)> = []
+    for f in own_by_hand(own) {
+        let aboves = changes_above(f.path)
+        let nearest = if aboves.is_empty() { "".clone() } else { aboves[0].clone() }
+        let topmost = nearest.clone()
+        for a in aboves {
+            if std.Set.contains_str(whole, "$a\x00${f.action.as_str()}") {
+                topmost = a.clone()
+            }
+        }
+        tagged.push((topmost, f.clone()))
+    }
+    let depth = 0u64
+    for pair in tagged {
+        let d = if pair.0.is_empty() { 0u64 } else { str_count_char(pair.0, 47u8) + 1u64 }
+        if d > depth { depth = d }
+    }
+    loop {
+        let grouped = group_file_changes(slot, tagged.clone(), depth)
+        if grouped.len() <= CHANGES_LISTED_ENTRIES || depth == 0u64 {
+            return grouped
+        }
+        let next = depth - 1u64
+        depth = if next > 4u64 { 4u64 } else { next }
+    }
+}
+
+fn group_file_changes(slot: Slot, files: Vec<(str, FileChange)>, depth: u64) -> Vec<Change> {
+    let groups: std.Map<str, Vec<FileChange>> = std.Map.new()
+    let group_folder: std.Map<str, str> = std.Map.new()
+    for pair in files {
+        let segs = if pair.0.is_empty() { [] } else { split_by(pair.0, 47u8) }
+        let lim = min_u64(segs.len(), depth)
+        let take: Vec<str> = []
+        for i in 0..lim { take.push(segs[i].clone()) }
+        let folder = str_vec_join(take, "/")
+        let key = "$folder\x00${pair.1.action.rank()}"
+        let list = std.Map.get_cloned_str(groups, key) ?? []
+        list.push(pair.1.clone())
+        std.Map.insert(mut groups, key.clone(), list)
+        std.Map.insert(mut group_folder, key, folder)
+    }
+    let out: Vec<Change> = []
+    for k in std.Map.keys(groups) {
+        let list = std.Map.get_cloned_str(groups, k) ?? []
+        let folder = std.Map.get_cloned_str(group_folder, k) ?? ""
+        if list.len() < CHANGES_GROUPED {
+            for fc in list { out.push(file_change_entry(slot, fc)) }
+        } else {
+            let ps: Vec<str> = []
+            let lim = min_u64(list.len(), CHANGES_LISTED_PATHS)
+            for i in 0..lim { ps.push(changes_shown(list[i].path)) }
+            let more = sat_sub_u64(list.len(), CHANGES_LISTED_PATHS)
+            let base_c = file_change_entry(slot, list[0].clone())
+            out.push(Change {
+                root: base_c.root,
+                kind: .Files,
+                name: changes_shown(folder),
+                action: base_c.action,
+                from: .None,
+                to: .None,
+                by_hand: true,
+                count: list.len(),
+                paths: ps,
+                more,
+            })
+        }
+    }
+    let i = 1u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].name > cur.name {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+// ---- Reading ----
+
+pub fn changes_other_root(r: Running) -> Result<(str, Option<Mounted>), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if running_other_mount(r.clone())? is .Some(pt) {
+        return .Ok((pt, .None))
+    }
+    let dev = other_device(inst_uuid(r.record, r.booted.other()))?
+    let fsdev = luks_open_other(dev, "root ${r.booted.other().as_str()}")?
+    let pt = path_with_file_name(OTHER_MOUNT, "changes")
+    let m = mounted_new(fsdev, pt.clone(), "ro,noload,nosuid,nodev,noexec")?
+    .Ok((pt, .Some(m)))
+}
+
+pub fn changes_check_at(
+    r: Running,
+    point: str,
+    mounted: Option<Mounted>,
+    events: bool,
+) -> Result<Checked, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let source = match running_bare_root(r.clone()) {
+        .Ok(s) => s,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    let bounds = match booted_boundaries(.Some(point.clone())) {
+        .Ok(b) => b,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    let state_dir = r.target.state_dir.clone()
+    let base = match base_read(state_dir, r.booted, r.target.root) {
+        .Ok(b) => b,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    let manifest: Option<Manifest> = match base {
+        .Some(b) => match base_manifest(state_dir, b) {
+            .Ok(m) => m,
+            .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+        },
+        .None => .None,
+    }
+    let mark = mark_take(point)
+
+    if events { stop_step("running", "running") }
+    let b_before: Option<Inventory> = match manifest { .Some(m) => manifest_slot(m, r.booted), .None => .None }
+    let booted_side = match side_read(r.booted, source, bounds.clone(), b_before) {
+        .Ok(s) => s,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    if stop_check() is .Err(e) { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) }
+    if events { stop_step("running", "done") }
+
+    if events { stop_step("other", "running") }
+    let o_before: Option<Inventory> = match manifest { .Some(m) => manifest_slot(m, r.booted.other()), .None => .None }
+    let other_side = match side_read(r.booted.other(), point, bounds.clone(), o_before) {
+        .Ok(s) => s,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    if stop_check() is .Err(e) { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) }
+    if events { stop_step("other", "done") }
+
+    if events { stop_step("compare", "running") }
+    let rec = other_rec_read(state_dir, r.booted.other())
+    if (base is .None) && (rec is .Ok(.Some(rc))) {
+        if changes_unsettled(rc.clone()) {
+            if other_fingerprint(point) is .Ok(now_fp) {
+                if rc.fingerprint == .Some(now_fp) {
+                    let now_map: std.Map<str, Node> = std.Map.new()
+                    for n in booted_side.files.entries { std.Map.insert(mut now_map, n.path_str.clone(), n.clone()) }
+                    let es: Vec<Node> = []
+                    for cp in other_side.files.entries {
+                        match std.Map.get_cloned_str(now_map, cp.path_str) {
+                            .Some(nd) if changes_same_in_both(nd.clone(), cp.clone()) => es.push(nd),
+                            _ => es.push(cp.clone()),
+                        }
+                    }
+                    let to_files = Inventory { version: other_side.files.version, entries: es }
+                    let prog = base_program_id(r.target.root)
+                    if base_write_with(state_dir, other_side.root, other_side.slot, other_side.files.clone(), to_files, prog) is .Ok(()) {
+                        base = match base_read(state_dir, r.booted, r.target.root) { .Ok(b) => b, .Err(_) => .None }
+                        manifest = match base {
+                            .Some(b) => match base_manifest(state_dir, b) { .Ok(m) => m, .Err(_) => .None },
+                            .None => .None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let checked = match changes_compare(manifest, booted_side, other_side, bounds) {
+        .Ok(c) => c,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    if !checked.based {
+        if no_base_text(r.clone()) is .Ok(t) { checked.no_base = t }
+    }
+    checked.mounted = mounted.clone()
+    changes_keep_cache(r, base, checked_answer(checked.clone()), mark)
+    if events { stop_step("compare", "done") }
+    .Ok(checked)
+}
+
+pub fn changes_check(r: Running, events: bool) -> Result<Checked, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let (pt, m) = changes_other_root(r.clone())?
+    changes_check_at(r, pt, m, events)
+}
+
+pub fn changes_unsettled(rec: OtherRec) -> bool {
+    rec.as_copied && !rec.changed_by_hand && (rec.writing is .None)
+}
+
+pub fn changes_settle(r: Running) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let rec = other_rec_read(r.target.state_dir, r.booted.other())?
+    if rec is .Some(rc) {
+        if changes_unsettled(rc) && (base_read(r.target.state_dir, r.booted, r.target.root)? is .None) {
+            let chk = changes_check(r, false)?
+            checked_release_mount(chk)
+        }
+    }
+    .Ok(())
+}
+
+pub fn changes_cmd(events: bool, cmdline: str) -> Result<ChangesAnswer, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("changes")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    if events {
+        stop_plan([
+            ("running", "Read the booted root"),
+            ("other", "Read the other root"),
+            ("compare", "Compare them with the last copy"),
+        ])
+    }
+    let rec = match other_rec_read(r.target.state_dir, r.booted.other()) {
+        .Ok(x) => x,
+        .Err(e) => { lock_release(lock); return .Err(e) },
+    }
+    let no_mount: Option<str> = .None
+    let found: Option<Changes> = if changes_half_written(rec) is .Some(_) {
+        .None
+    } else {
+        match changes_other_root(r.clone()) {
+            .Ok((pt, m)) => match changes_check_at(r.clone(), pt, m, events) {
+                .Ok(chk) => {
+                    let ans = checked_answer(chk.clone())
+                    checked_release_mount(chk)
+                    .Some(ans)
+                },
+                .Err(e) => { lock_release(lock); return .Err(e) },
+            },
+            .Err(e) => {
+                if stop_check() is .Err(se) { lock_release(lock); return .Err(se) }
+                no_mount = .Some("Root ${r.booted.other().as_str()} could not be mounted, so what it holds is not known (${e.message}). If nothing in it matters, 'ab copy --fresh' overwrites it.")
+                .None
+            },
+        }
+    }
+    let status_res = status_of(r)
+    lock_release(lock)
+    let status = status_res?
+    if no_mount is .Some(nm) {
+        status.relation = .Unknown
+        status.relation_note = .Some(nm)
+        status.by_hand_checked = false
+    }
+    let by_hand_checked = found is .Some(_)
+    let out_found = match found {
+        .Some(f) => f,
+        .None => Changes {
+            schema_version: CHANGES_SCHEMA_VERSION,
+            booted: status.booted,
+            other: status.other,
+            relation: status.relation,
+            changes: status.changes.clone(),
+            note: status.relation_note.clone(),
+        },
+    }
+    if events { stop_done() }
+    .Ok(ChangesAnswer { found: out_found, by_hand_checked, unfinished: status.unfinished, status })
+}
+
+// ---- Half-written & quick ----
+
+pub enum Half { Copy, Merge, Recipe(Writing) }
+
+pub fn half_unfinished(h: Half) -> Unfinished {
+    match h { .Copy => .Copy, .Merge => .Copy, .Recipe(_) => .Recipe }
+}
+
+pub fn half_text(h: Half, other: Slot) -> str {
+    match h {
+        .Copy => "A copy into root ${other.as_str()} did not finish. Run 'ab copy' again.",
+        .Merge => "The last copy did not finish: root ${other.as_str()} does not have all of its changes back yet, and ab keeps them. Run 'ab copy' again to finish it.",
+        .Recipe(w) => {
+            let what = match w.by { .Some(b) => " ('$b')", .None => "" }
+            "A system change into root ${other.as_str()} did not finish$what. Run the same command again to finish it."
+        },
+    }
+}
+
+pub fn changes_half_written(rec: Option<OtherRec>) -> Option<Half> {
+    let r = rec?
+    match r.overwriting {
+        .Some(.Merge) => .Some(.Merge),
+        .Some(.Copy) => .Some(.Copy),
+        .None => match r.writing {
+            .Some(w) => .Some(.Recipe(w.clone())),
+            .None => .None,
+        },
+    }
+}
+
+pub struct Quick {
+    relation: Relation,
+    changes: Vec<Change>,
+    by_hand_checked: bool,
+    note: Option<str>,
+    unfinished: Option<Unfinished>,
+}
+
+fn quick_versions(root: str) -> Option<std.Map<str, PkgVersion>> needs { AbSys, std.mem.Arena } {
+    let text = match receipt_text(root) { .Ok(.Some(t)) => t, _ => return .None }
+    match receipt_versions(.Some(text)) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+fn quick_of_slot(
+    slot: Slot,
+    own: Option<std.Map<str, PkgVersion>>,
+    beside: Option<std.Map<str, PkgVersion>>,
+    was: Option<std.Map<str, PkgVersion>>,
+) -> Vec<Change> {
+    let .Some(own_m) = own else { return [] }
+    let base_m: std.Map<str, PkgVersion> = match was {
+        .Some(w) => w,
+        .None => match beside {
+            .Some(bm) => {
+                let common: std.Map<str, PkgVersion> = std.Map.new()
+                for k in std.Map.keys(own_m) {
+                    let own_v = std.Map.get_cloned_str(own_m, k)
+                    let bm_v = std.Map.get_cloned_str(bm, k)
+                    match (own_v, bm_v) {
+                        (.Some(a), .Some(b)) => {
+                            if pkg_version_eq(a.clone(), b) { std.Map.insert(mut common, k.clone(), a) }
+                        },
+                        _ => (),
+                    }
+                }
+                common
+            },
+            .None => return [],
+        },
+    }
+    let pkgs = differing_packages(base_m, own_m.clone())
+    if beside is .Some(bm) {
+        let kept: Vec<PackageChange> = []
+        for pc in pkgs {
+            let eq = match (std.Map.get_cloned_str(own_m, pc.name), std.Map.get_cloned_str(bm, pc.name)) {
+                (.Some(x), .Some(y)) => pkg_version_eq(x, y),
+                (.None, .None) => true,
+                _ => false,
+            }
+            if !eq { kept.push(pc.clone()) }
+        }
+        pkgs = kept
+    }
+    package_changes_list(slot, pkgs)
+}
+
+pub fn changes_quick(r: Running, rec: Option<OtherRec>) -> Result<Quick, AbErr> needs { AbSys, std.mem.Arena } {
+    let base = base_read(r.target.state_dir, r.booted, r.target.root)?
+    let half = changes_half_written(rec.clone())
+    let point = running_other_mount(r.clone())?
+    let kept = changes_read_cache(r.clone(), base.clone())
+    if (kept is .Some(k)) && (half is .None) && k.record == rec_digest(r.target.state_dir) {
+        let bhc = match (point.clone(), k.mark) {
+            (.Some(pt), .Some(mk)) => mark_holds(mk, pt),
+            _ => false,
+        }
+        if bhc || (point is .None) {
+            return .Ok(Quick {
+                relation: k.changes.relation,
+                changes: k.changes.changes.clone(),
+                by_hand_checked: bhc,
+                note: k.changes.note.clone(),
+                unfinished: .None,
+            })
+        }
+    }
+    let booted_v = quick_versions(r.target.root)
+    let other_v: Option<std.Map<str, PkgVersion>> = match point {
+        .Some(pt) if !(half is .Some(.Copy)) => quick_versions(pt),
+        _ => .None,
+    }
+    let was: Option<std.Map<str, PkgVersion>> = match (base.clone(), rec.clone()) {
+        (.Some(b), _) => .Some(b.packages),
+        (.None, .Some(rc)) if changes_unsettled(rc) => other_v.clone(),
+        _ => .None,
+    }
+    let changes = quick_of_slot(r.booted, booted_v.clone(), other_v.clone(), was.clone())
+    for c in quick_of_slot(r.booted.other(), other_v.clone(), booted_v.clone(), was.clone()) {
+        changes.push(c.clone())
+    }
+    if (kept is .Some(k)) && (half is .None) {
+        for c in k.changes.changes {
+            if c.by_hand { changes.push(c.clone()) }
+        }
+    }
+    let has_b = false
+    let has_o = false
+    let has_o_hand = false
+    for c in changes {
+        if c.root == r.booted { has_b = true }
+        if c.root == r.booted.other() {
+            has_o = true
+            if c.by_hand { has_o_hand = true }
+        }
+    }
+    let rel = relation_of(has_b, has_o)
+    let flagged = (match rec { .Some(rc) => rc.changed_by_hand, .None => false }) && !has_o_hand
+    let note: Option<str> = match half { .Some(h) => .Some(half_text(h, r.booted.other())), .None => .None }
+    let unfinished: Option<Unfinished> = match half { .Some(h) => .Some(half_unfinished(h)), .None => .None }
+    let final_rel: Relation = match half {
+        .Some(.Copy) => Relation.Behind,
+        .Some(_) => Relation.Unknown,
+        .None if (booted_v is .None) || (other_v is .None) => {
+            note = .Some("What root ${r.booted.other().as_str()} holds could not be read. 'ab changes' (as root) reads it.")
+            Relation.Unknown
+        },
+        .None if flagged => {
+            note = .Some("Root ${r.booted.other().as_str()} was changed by hand. 'ab changes' (as root) says what.")
+            Relation.Unknown
+        },
+        .None if (was is .None) && !(rel is .Same) => {
+            note = .Some(no_base_text(r)?)
+            Relation.Unknown
+        },
+        .None => rel,
+    }
+    .Ok(Quick { relation: final_rel, changes, by_hand_checked: false, note, unfinished })
+}
+
+struct KeptCache {
+    boot_id: str,
+    base_id: Option<str>,
+    record: str,
+    mark: Option<Mark>,
+    changes: Changes,
+}
+
+fn rec_digest(state_dir: str) -> str needs { AbSys, std.mem.Arena } {
+    let bs = match read_file_bytes(other_rec_path_at(state_dir)) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    sha256_hex_slice(bs.view_of())
+}
+
+fn changes_keep_cache(r: Running, base: Option<Base>, changes: Changes, mark: Option<Mark>) needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let base_id: Option<str> = match base { .Some(b) => .Some(b.id.clone()), .None => .None }
+    let j = JVal.Obj([
+        ("boot_id", .Str(proven_boot_id(r.target))),
+        ("base", jval_opt_str(base_id)),
+        ("record", .Str(rec_digest(r.target.state_dir))),
+        ("mark", match mark { .Some(m) => mark_to_json(m), .None => .Null }),
+        ("changes", changes_to_json(changes)),
+    ])
+    if proven_write_json(CHANGES_CACHE_FILE, j) is .Err(e) {
+        stop_emit("ab: warning: ${e.message}")
+    }
+}
+
+fn changes_read_cache(r: Running, base: Option<Base>) -> Option<KeptCache> needs { AbSys, std.mem.Arena } {
+    let doc = proven_read_json(CHANGES_CACHE_FILE)?
+    let bid = jval_as_str(jval_get(doc.clone(), "boot_id")?)?
+    let base_id: Option<str> = match jval_get(doc.clone(), "base") { .Some(x) => jval_as_str(x), .None => Option.None }
+    let want_base: Option<str> = match base { .Some(b) => .Some(b.id.clone()), .None => .None }
+    let record = jval_as_str(jval_get(doc.clone(), "record")?)?
+    let mark: Option<Mark> = match jval_get(doc.clone(), "mark") {
+        .Some(mv) if !jval_is_null(mv.clone()) => mark_from_json(mv),
+        _ => Option.None,
+    }
+    let ch = changes_from_json(jval_get(doc, "changes")?)?
+    if bid != proven_boot_id(r.target) || base_id != want_base || ch.booted != r.booted {
+        return .None
+    }
+    .Some(KeptCache { boot_id: bid, base_id, record, mark, changes: ch })
+}
+
+pub fn changes_keep_same(r: Running, mark: Option<Mark>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let base = base_read(r.target.state_dir, r.booted, r.target.root)?
+    let same = Changes {
+        schema_version: CHANGES_SCHEMA_VERSION,
+        booted: r.booted,
+        other: r.booted.other(),
+        relation: .Same,
+        changes: [],
+        note: .None,
+    }
+    changes_keep_cache(r, base, same, mark)
+    .Ok(())
+}
+
+pub fn changes_list(changes: Vec<Change>, most: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let lim = min_u64(changes.len(), most)
+    for i in 0..lim {
+        out.push_str("\n  ${changes[i].line()}")
+    }
+    if changes.len() > most {
+        out.push_str("\n  and ${changes.len() - most} more")
+    }
+    out.to_str() catch { _ => "" }
+}

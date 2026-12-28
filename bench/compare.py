@@ -39,11 +39,13 @@ RUST_BIN = {
     "strap": "recstrap",
     "chroot": "recchroot",
     "setup": "recsetup",
+    "ab": "recab",
+    "mcp": "recmcp",
 }
 AGENT_BINS = ["agent", "agent-launcher", "agent-start", "agent-check"]
 BOOT_BINS = ["boot", "init-boot"]
 STRAP_BINS = ["strap", "chroot", "setup"]
-ALL_TOOLS = [*TOOLS, "agent", "firewall", "init", "part", "boot", "strap"]
+ALL_TOOLS = [*TOOLS, "agent", "firewall", "init", "part", "boot", "strap", "ab", "mcp"]
 
 EFI_BOOT = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 EFI_STUB = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
@@ -850,6 +852,168 @@ def run_wave1_benchmarks(work, results, stripped_dir, selected):
         print(f"  {'setup_inspect_missing_json':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
 
 
+def run_ab_parity(work, record, eq_cli):
+    ra_r, ra_b = os.path.join(RUST_DIR, "recab"), os.path.join(BLOOD_DIR, "ab")
+    norm = lambda s: s.replace("recab", "ab").replace("RECAB", "AB")
+    for label, args, as_json in [
+        ("ab --version", ["--version"], False),
+        ("ab --help", ["--help"], False),
+        ("ab status --help", ["status", "--help"], False),
+        ("ab copy --help", ["copy", "--help"], False),
+        ("ab update --help", ["update", "--help"], False),
+        ("ab status", ["status"], False),
+        ("ab status --json", ["status", "--json"], True),
+        ("ab changes --json", ["changes", "--json"], True),
+        ("ab compare --json", ["compare", "--json"], True),
+        ("ab bogus", ["bogus"], False),
+    ]:
+        r = subprocess.run([ra_r, *args], capture_output=True, text=True)
+        b = subprocess.run([ra_b, *args], capture_output=True, text=True)
+        if as_json:
+            try:
+                sr = norm(r.stdout if r.returncode == 0 else r.stderr)
+                sb = b.stdout if b.returncode == 0 else b.stderr
+                jr, jb = json.loads(sr), json.loads(sb)
+                ok = r.returncode == b.returncode and jr == jb
+            except Exception as ex:
+                record(False, label, f"\n    json err={ex}\n    rust=({r.returncode},{r.stdout!r},{r.stderr!r})\n    blood=({b.returncode},{b.stdout!r},{b.stderr!r})")
+                continue
+            record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} json={jr}\n    blood rc={b.returncode} json={jb}")
+        elif args == ["bogus"]:
+            record(r.returncode == b.returncode and bool(b.stderr), label, f"rust={r.returncode} blood={b.returncode}")
+        elif "--help" in args:
+            import re as _re
+            r_flags = set(_re.findall(r'^\s+(?:-[a-zA-Z],\s*)?(--[a-z][a-z0-9-]*)', r.stdout, _re.M))
+            b_flags = set(_re.findall(r'^\s+(?:-[a-zA-Z],\s*)?(--[a-z][a-z0-9-]*)', b.stdout, _re.M))
+            ok = r.returncode == b.returncode == 0 and r_flags <= b_flags
+            record(ok, label, "" if ok else f"missing_flags={sorted(r_flags-b_flags)}")
+        else:
+            ok = r.returncode == b.returncode and norm(r.stdout) == b.stdout and norm(r.stderr) == b.stderr
+            record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
+
+
+def mcp_stdio_exchange(bin_path, requests):
+    payload = "".join(json.dumps(r) + "\n" if not isinstance(r, str) else r for r in requests)
+    p = subprocess.run([bin_path], input=payload, capture_output=True, text=True, timeout=15)
+    lines = [l for l in p.stdout.splitlines() if l.strip()]
+    return p.returncode, [json.loads(l) for l in lines], p.stderr
+
+
+def run_mcp_parity(work, record, eq_cli):
+    rm_r, rm_b = os.path.join(RUST_DIR, "recmcp"), os.path.join(BLOOD_DIR, "mcp")
+    norm = lambda s: s.replace("recmcp", "mcp").replace("RECMCP", "MCP").replace("recagent", "agent")
+    for label, args in [
+        ("mcp --version", ["--version"]),
+        ("mcp --help", ["--help"]),
+        ("mcp allow --help", ["allow", "--help"]),
+        ("mcp connect --help", ["connect", "--help"]),
+        ("mcp bogus", ["bogus"]),
+    ]:
+        r = subprocess.run([rm_r, *args], capture_output=True, text=True)
+        b = subprocess.run([rm_b, *args], capture_output=True, text=True)
+        if args == ["bogus"]:
+            record(r.returncode == b.returncode and bool(b.stderr), label, f"rust={r.returncode} blood={b.returncode}")
+        elif args in (["allow", "--help"], ["connect", "--help"]):
+            import re as _re
+            r_flags = set(_re.findall(r'^\s+(?:-[a-zA-Z],\s*)?(--[a-z][a-z0-9-]*)', r.stdout, _re.M))
+            b_flags = set(_re.findall(r'^\s+(?:-[a-zA-Z],\s*)?(--[a-z][a-z0-9-]*)', b.stdout, _re.M))
+            ok = r.returncode == b.returncode == 0 and r_flags <= b_flags
+            record(ok, label, "" if ok else f"rc=({r.returncode},{b.returncode}) missing_flags={sorted(r_flags-b_flags)}")
+        else:
+            ok = r.returncode == b.returncode and norm(r.stdout) == b.stdout and norm(r.stderr) == b.stderr
+            record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
+
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "parity", "version": "1.0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "no_such_tool_xyz", "arguments": {}}},
+        "not valid json\n",
+    ]
+    r_rc, r_msgs, r_err = mcp_stdio_exchange(rm_r, reqs)
+    b_rc, b_msgs, b_err = mcp_stdio_exchange(rm_b, reqs)
+    record(r_rc == b_rc == 0 and len(r_msgs) == len(b_msgs) == 4,
+           f"mcp stdio RPC framing ({len(b_msgs)} responses)",
+           f"rust=({r_rc},{len(r_msgs)},{r_err!r}) blood=({b_rc},{len(b_msgs)},{b_err!r})")
+    if len(r_msgs) == len(b_msgs) == 4:
+        r_init, b_init = r_msgs[0].get("result", {}), b_msgs[0].get("result", {})
+        record(
+            r_init.get("protocolVersion") == b_init.get("protocolVersion")
+            and r_init.get("serverInfo", {}).get("version") == b_init.get("serverInfo", {}).get("version")
+            and b_init.get("serverInfo", {}).get("name") == "mcp",
+            "mcp initialize parity",
+            f"rust={r_init} blood={b_init}",
+        )
+        r_tools = [t["name"] for t in r_msgs[1].get("result", {}).get("tools", [])]
+        b_tools = [t["name"] for t in b_msgs[1].get("result", {}).get("tools", [])]
+        record(r_tools == b_tools, f"mcp tools/list parity ({len(b_tools)} tools)",
+               "" if r_tools == b_tools else f"only_rust={sorted(set(r_tools)-set(b_tools))} only_blood={sorted(set(b_tools)-set(r_tools))}")
+        r_unk = r_msgs[2]
+        b_unk = b_msgs[2]
+        record(
+            ("error" in r_unk) == ("error" in b_unk) and ("result" in r_unk) == ("result" in b_unk),
+            "mcp unknown tool call error shape",
+            f"rust={r_unk} blood={b_unk}",
+        )
+        r_pe = r_msgs[3].get("error", {}).get("code")
+        b_pe = b_msgs[3].get("error", {}).get("code")
+        record(r_pe == b_pe == -32700, "mcp invalid JSON parse error (-32700)", f"rust={r_pe} blood={b_pe}")
+
+
+def run_wave2_benchmarks(work, results, stripped_dir, selected):
+    bins = [b for b in ["ab", "mcp"] if b in selected]
+    if not bins:
+        return
+    print("\n=== WAVE 2 BINARY SIZES ===")
+    for name in bins:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
+        b_bin = os.path.join(BLOOD_DIR, name)
+        b_strip = os.path.join(stripped_dir, name)
+        shutil.copy2(b_bin, b_strip)
+        subprocess.run(["strip", b_strip], check=True)
+        r_sz, b_sz, bs_sz = os.path.getsize(r_bin), os.path.getsize(b_bin), os.path.getsize(b_strip)
+        results["binaries"][name] = {"rust_bytes": r_sz, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
+        print(f"  {name:22s} rust={r_sz/1024:7.1f} KiB | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
+
+    print("\n=== WAVE 2 COLD STARTUP (--version, 100 runs) ===")
+    for name in bins:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
+        b_bin = os.path.join(BLOOD_DIR, name)
+        rm, rp95 = time_cmd_runs([r_bin, "--version"], warmup=5, runs=100)
+        bm, bp95 = time_cmd_runs([b_bin, "--version"], warmup=5, runs=100)
+        results["startup"][name] = {
+            "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3),
+            "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3),
+        }
+        print(f"  {name:22s} rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+
+    print("\n=== WAVE 2 WORKLOAD BENCHMARKS ===")
+    if "ab" in selected:
+        rm, rp95 = time_cmd_runs([os.path.join(RUST_DIR, "recab"), "status", "--json"], warmup=5, runs=50)
+        bm, bp95 = time_cmd_runs([os.path.join(BLOOD_DIR, "ab"), "status", "--json"], warmup=5, runs=50)
+        results["workloads"]["ab_status_json"] = {"rust_median_ms": round(rm, 3), "blood_median_ms": round(bm, 3)}
+        print(f"  {'ab_status_json':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+    if "mcp" in selected:
+        payload = (
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"b","version":"1"}}}\n'
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
+        )
+        def bench_mcp(bp):
+            for _ in range(5):
+                subprocess.run([bp], input=payload, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ts = []
+            for _ in range(50):
+                t0 = time.perf_counter_ns()
+                subprocess.run([bp], input=payload, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                ts.append((time.perf_counter_ns() - t0) / 1e6)
+            return statistics.median(ts), pct(ts, 95)
+        rm, rp95 = bench_mcp(os.path.join(RUST_DIR, "recmcp"))
+        bm, bp95 = bench_mcp(os.path.join(BLOOD_DIR, "mcp"))
+        results["workloads"]["mcp_init_and_list_tools"] = {"rust_median_ms": round(rm, 3), "blood_median_ms": round(bm, 3)}
+        print(f"  {'mcp_init_and_list_tools':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
+
+
 def run_parity(work, selected):
     passed = 0
     failed = 0
@@ -1119,6 +1283,12 @@ def run_parity(work, selected):
     if "strap" in selected:
         run_strap_parity(work, record, eq_cli)
 
+    if "ab" in selected:
+        run_ab_parity(work, record, eq_cli)
+
+    if "mcp" in selected:
+        run_mcp_parity(work, record, eq_cli)
+
     print(f"Parity total: {passed} passed, {failed} failed\n")
     return passed, failed
 
@@ -1347,6 +1517,8 @@ def run_benchmarks(work, selected):
         run_firewall_benchmarks(work, results, stripped_dir)
 
     run_wave1_benchmarks(work, results, stripped_dir, selected)
+
+    run_wave2_benchmarks(work, results, stripped_dir, selected)
 
     return results
 

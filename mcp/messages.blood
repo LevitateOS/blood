@@ -1,0 +1,396 @@
+/// Push messages to the person via ntfy (`mcp messages` and `mcp tell`)
+/// (ported from tools/recmcp/src/messages.rs). Own config path: `/var/lib/mcp/messages/UID.json`.
+namespace mcp
+
+const MSG_FOLDER: str = "/var/lib/mcp/messages"
+const MSG_SCHEMA: u64 = 1u64
+const MSG_LONGEST_FILE: u64 = 4096u64
+const MSG_PATIENCE_MS: u64 = 20000u64
+const MSG_TELL_WITHIN_MS: u64 = 15000u64
+const MSG_PUBLIC: str = "https://ntfy.sh"
+pub const MSG_LONGEST: u64 = 1000u64
+
+struct Channel {
+    schema_version: u64,
+    uid: u32,
+    name: str,
+    server: str,
+    topic: str,
+}
+
+pub struct MessagesArgs {
+    sub: Option<str>, // "ntfy" | "off"
+    server: Option<str>,
+    new_topic: bool,
+    account: Option<str>,
+}
+
+fn msg_way_on(exe_path: str) -> str needs { McpSys } {
+    "The person can set them up in a terminal: `${this_as_admin(exe_path, "messages ntfy")}`."
+}
+
+fn msg_file(uid: u32) -> str { path_join(MSG_FOLDER, "$uid.json") }
+
+pub fn msg_validate_server(text: str) -> Result<str, str> {
+    let wrong = "give an address without a path, as https://ntfy.example.org"
+    let t = ascii_lower(trim_end_char(text, 47u8))
+    let host = if strip_prefix(t, "https://") is .Some(h) { h }
+        else if strip_prefix(t, "http://") is .Some(h) { h }
+        else { return .Err(wrong) }
+    let (name, port_opt): (str, Option<str>) = match split_once(host, 58u8) {
+        .Some((n, p)) => (n, .Some(p)),
+        .None => (host, .None),
+    }
+    if name.is_empty() || name.len() > 253u64 { return .Err(wrong) }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(is_ascii_alnum(b) || b == 46u8 || b == 45u8) { return .Err(wrong) }
+    }
+    if port_opt is .Some(ps) {
+        if !is_ascii_digits(ps) { return .Err(wrong) }
+        let p = std.num.parse_u64(ps) catch { _ => return .Err(wrong) }
+        if p == 0u64 || p > 65535u64 { return .Err(wrong) }
+    }
+    .Ok(t)
+}
+
+fn msg_find(uid: u32) -> Result<Option<Channel>, str> needs { McpSys } {
+    let path = msg_file(uid)
+    let _ = root_alone(MSG_FOLDER)?
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(path) {
+            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 {
+        let e = McpSys.rm_errno()
+        if e == ENOENT { return .Ok(.None) }
+        return .Err("$path cannot be opened (${errno_text(e)})")
+    }
+    defer { let _ = McpSys.rm_close(fd) }
+    let st = match fstat_fd(fd) { .Ok(s) => s, .Err(e) => return .Err("$path cannot be read (${errno_text(e)})") }
+    if !stat_is_file(st) || st.uid != 0u32 || (st.mode & 0o022u64) != 0u64 {
+        return .Err("$path is not a file that only root can write")
+    }
+    let bs = read_fd_all(fd, MSG_LONGEST_FILE)
+    let text = std.text.from_utf8_slice(bs.view_of()) catch { _ => return .Err("$path is nothing this mcp knows") }
+    let .Some(jv) = jval_parse(text) else { return .Err("$path is nothing this mcp knows") }
+    let .Some(sv) = jval_get_u64(jv, "schema_version") else { return .Err("$path is nothing this mcp knows") }
+    let .Some(cuid) = jval_get_u64(jv, "uid") else { return .Err("$path is nothing this mcp knows") }
+    let .Some(cname) = jval_get_str(jv, "name") else { return .Err("$path is nothing this mcp knows") }
+    let .Some(cserver) = jval_get_str(jv, "server") else { return .Err("$path is nothing this mcp knows") }
+    let .Some(ctopic) = jval_get_str(jv, "topic") else { return .Err("$path is nothing this mcp knows") }
+    if sv != MSG_SCHEMA { return .Err("$path is nothing this mcp knows") }
+    let info_nm = match user_info(uid) { .Some(i) => i.name, .None => "" }
+    if cuid.to_u32() != uid || info_nm != cname {
+        return .Err("$path was made for another account")
+    }
+    .Ok(.Some(Channel { schema_version: sv, uid: cuid.to_u32(), name: cname, server: cserver, topic: ctopic }))
+}
+
+fn msg_send(ch: Channel, title: str, text: str, urgent: bool, deadline_ms: u64) -> Result<(), str> needs { McpSys } {
+    let body = jval_to_compact(.Obj([
+        ("topic", jval_str(ch.topic)),
+        ("title", jval_str(title)),
+        ("message", jval_str(text)),
+        ("priority", jval_i64(if urgent { 5i64 } else { 3i64 })),
+    ]))
+    let quoted_body = body.replace("\\", "\\\\").replace("\"", "\\\"")
+    let cfg = "url = \"${ch.server}/\"\nheader = \"Content-Type: application/json\"\ndata-raw = \"$quoted_body\"\n"
+    let now = McpSys.rm_now_boottime_ms()
+    let rem_ms = if deadline_ms > now { deadline_ms - now } else { 1000u64 }
+    let secs = rem_ms / 1000u64
+    if secs == 0u64 { secs = 1u64 }
+    let curl = ops_tool("curl")
+    let args: Vec<str> = [
+        "-q", "--silent", "--show-error", "--fail", "--globoff",
+        "--max-time", "$secs", "--output", "/dev/null", "--config", "-",
+    ]
+    let cbs = std.bytes.of_str(cfg)
+    let res = run_cmd_full(curl, args, ["LC_ALL=C"], false, "/", cbs.view_of(), rem_ms + 2000u64, false)
+    if res.spawn_err != 0i32 {
+        return .Err("$curl could not be started (${errno_text(res.spawn_err)})")
+    }
+    if !res.ok() {
+        let said = res.stderr_lossy().replace(ch.topic, "TOPIC")
+        return .Err("${ch.server} did not take it (${clean(said.trim(), 300u64)})")
+    }
+    .Ok(())
+}
+
+pub fn msg_tell(exe_path: str, text: str, urgent: bool) -> Result<(), str> needs { McpSys } {
+    let ch = match msg_find(euid()) {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return .Err("Messages to the person are not set up on this computer. ${msg_way_on(exe_path)} Until then, say it in the chat."),
+        .Err(why) => return .Err("Messages to the person do not work here: $why. ${msg_way_on(exe_path)}"),
+    }
+    let title = "${mcp_system_name()}: your agent"
+    match msg_send(ch, title, text, urgent, McpSys.rm_now_boottime_ms() + MSG_PATIENCE_MS) {
+        .Ok(()) => .Ok(()),
+        .Err(why) => .Err("The message was not sent: $why. Say it in the chat instead, or try once more later."),
+    }
+}
+
+pub fn msg_tell_for_cli(exe_path: str, account: str) -> u8 needs { McpSys, std.sys.Fs } {
+    let until = McpSys.rm_now_boottime_ms() + MSG_TELL_WITHIN_MS
+    if euid() != 0u32 {
+        eprintln_err("This needs root. Run `${this_as_admin(exe_path, "tell --user NAME")}`, with the message on standard input.")
+        return 1u8
+    }
+    if as_root() is .Err(e) { eprintln_err(e); return 1u8 }
+    let uid: u32 = match account_named(account) {
+        .Ok(.Some(acc)) => acc.uid,
+        .Ok(.None) => {
+            let parsed = std.num.parse_u64(account) catch { _ => {
+                eprintln_err("There is no account `${clean(account, 64u64)}` here. Name one of this computer, or its number.")
+                return 1u8
+            }}
+            if user_info(parsed.to_u32()).is_none() {
+                eprintln_err("There is no account `${clean(account, 64u64)}` here. Name one of this computer, or its number.")
+                return 1u8
+            }
+            parsed.to_u32()
+        },
+        .Err(e) => { eprintln_err(e); return 1u8 },
+    }
+    let ch = match msg_find(uid) {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => {
+            eprintln_err("No messages are set up for this account. ${msg_way_on(exe_path)}")
+            return 3u8
+        },
+        .Err(why) => {
+            eprintln_err("Messages to the person do not work here: $why. ${msg_way_on(exe_path)}")
+            return 1u8
+        },
+    }
+    let raw = read_stdin_timed(until, MSG_LONGEST * 4u64)
+    let .Ok(bs) = raw else {
+        eprintln_err("Nothing was sent: standard input did not end. Write the message and close it.")
+        return 1u8
+    }
+    let cleaned = chars_take(plain(from_utf8_lossy(bs)).trim(), MSG_LONGEST)
+    if cleaned.is_empty() {
+        eprintln_err("The message is empty. Write it on standard input.")
+        return 1u8
+    }
+    let title = "${mcp_system_name()}: your agent"
+    match msg_send(ch, title, cleaned, false, until) {
+        .Ok(()) => 0u8,
+        .Err(why) => {
+            eprintln_err("The message was not sent: $why. Try once more later.")
+            1u8
+        },
+    }
+}
+
+fn read_stdin_timed(until_ms: u64, most: u64) -> Result<Vec<u8>, str> needs { McpSys } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let buf = [0u8; 4096]
+    while out.len() < most {
+        let now = McpSys.rm_now_boottime_ms()
+        if now >= until_ms { return .Err("timeout") }
+        let rem = (until_ms - now).to_i32()
+        let fds = [0i32; 1]
+        let evs = [POLLIN; 1]
+        let revs = [0i16; 1]
+        let r = McpSys.rm_poll(fds, evs, mut revs, 1u64, rem)
+        if r == 0i32 { return .Err("timeout") }
+        if r < 0i32 { return .Err("poll error") }
+        let n = McpSys.rm_read(0i32, mut buf, 4096u64)
+        if n < 0i64 {
+            if McpSys.rm_errno() == EINTR { continue }
+            return .Err("read error")
+        }
+        if n == 0i64 { break }
+        out.push_bytes(buf[0..n.to_u64()])
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+fn msg_topic() -> Result<str, str> needs { McpSys } {
+    let letters = "abcdefghijkmnpqrstuvwxyz23456789"
+    let bs = random_bytes(16u64)?
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_str("mcp-")
+    for i in 0..bs.len() {
+        out.push_byte(letters.byte((bs[i] % 32u8).to_u64()))
+    }
+    .Ok(out.to_str() catch { _ => "mcp-topic" })
+}
+
+fn msg_shares_group(gid: u32, name: str) -> Result<Option<str>, str> needs { McpSys } {
+    let num = "$gid"
+    let .Some(pw) = read_file_text("/etc/passwd", 0u64) else { return .Err("could not read /etc/passwd") }
+    for line in split_by(pw, 10u8) {
+        let fs = split_by(line, 58u8)
+        if fs.len() >= 4u64 && fs[3] == num && !fs[0].is_empty() && fs[0] != name {
+            return .Ok(.Some("`${fs[0]}`"))
+        }
+    }
+    let .Some(gr) = read_file_text("/etc/group", 0u64) else { return .Err("could not read /etc/group") }
+    for line in split_by(gr, 10u8) {
+        let fs = split_by(line, 58u8)
+        if fs.len() == 4u64 && fs[2] == num {
+            for m in split_by(fs[3], 44u8) {
+                if !m.is_empty() && m != name {
+                    return .Ok(.Some("`$m`"))
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+fn msg_keep(ch: Channel) -> Result<(), str> needs { McpSys } {
+    let .Some(acc) = account_named(ch.name)? else {
+        return .Err("There is no account `${ch.name}` here.")
+    }
+    if msg_shares_group(acc.gid, ch.name)? is .Some(other) {
+        return .Err("Nothing was set up: the topic is a secret of `${ch.name}`, and the group of that account also has $other in it.")
+    }
+    let _ = root_alone(MSG_FOLDER)?
+    make_dir_all_mode(MSG_FOLDER, 0o755u32)?
+    let text = "${jval_to_pretty(.Obj([
+        ("schema_version", jval_u64(ch.schema_version)),
+        ("uid", jval_u64(ch.uid.to_u64())),
+        ("name", jval_str(ch.name)),
+        ("server", jval_str(ch.server)),
+        ("topic", jval_str(ch.topic)),
+    ]))}\n"
+    let path = msg_file(ch.uid)
+    let tmp = "$path.new"
+    let _ = remove_file_path(tmp)
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(tmp) {
+            .Some(cs) => McpSys.rm_open(cs, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 { return .Err("could not write $path: ${errno_text(McpSys.rm_errno())}") }
+    let bs = std.bytes.of_str(text)
+    let ok = McpSys.rm_write_all(fd, bs.view_of(), bs.len()) == 0i32
+        && McpSys.rm_fchown(fd, 0i32, acc.gid.to_i32()) == 0i32
+        && McpSys.rm_fchmod(fd, 0o640u32) == 0i32
+        && McpSys.rm_fsync(fd) == 0i32
+    let _ = McpSys.rm_close(fd)
+    if !ok {
+        let _ = remove_file_path(tmp)
+        return .Err("could not write $path")
+    }
+    rename_path(tmp, path)?
+    sync_dir_of_path(path)
+}
+
+pub fn messages_main_cli(exe_path: str, asked: MessagesArgs) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let .Some(sub) = asked.sub else {
+        let uid: u32 = if euid() == 0u32 {
+            match who_used() {
+                .Some(.Number(u)) => u,
+                .Some(.Name(nm)) => match account_named(nm)? {
+                    .Some(a) if a.uid == 0u32 => 0u32,
+                    _ => account_of(.None)?.0,
+                },
+                .None => {
+                    if env_var("SUDO_UID").is_none() && env_var("DOAS_USER").is_none() { 0u32 } else { account_of(.None)?.0 }
+                },
+            }
+        } else { euid() }
+        match msg_find(uid) {
+            .Ok(.Some(ch)) => {
+                println_out("Your agent can send you messages, through ntfy on ${ch.server}.\n\nShow the topic and send a test message: ${this_as_admin(exe_path, "messages ntfy")}\nTurn them off: ${this_as_admin(exe_path, "messages off")}")
+                return .Ok(())
+            },
+            .Ok(.None) => {
+                println_out("Your agent can send you no messages. ${msg_way_on(exe_path)}")
+                return .Ok(())
+            },
+            .Err(why) => return .Err("Messages do not work here: $why. ${msg_way_on(exe_path)}"),
+        }
+    }
+    if euid() != 0u32 {
+        return .Err("This needs root. Run `${this_as_admin(exe_path, "messages $sub")}`.")
+    }
+    as_root()?
+    if sub == "off" {
+        let (uid, name) = account_of(asked.account)?
+        match remove_file_path(msg_file(uid)) {
+            .Ok(()) => {
+                note(uid, "messages to the person turned off")
+                println_out("The agent of `$name` can send you no messages any more.")
+                return .Ok(())
+            },
+            .Err(e) if e == ENOENT => {
+                println_out("There were no messages set up for `$name`.")
+                return .Ok(())
+            },
+            .Err(e) => return .Err("could not remove ${msg_file(uid)}: ${errno_text(e)}"),
+        }
+    }
+    // ntfy
+    let (uid, name) = account_of(asked.account)?
+    let srv_opt: Option<str> = match asked.server {
+        .Some(s) => .Some(msg_validate_server(s)?),
+        .None => .None,
+    }
+    let existing: Option<Channel> = match msg_find(uid) {
+        .Ok(c) => c,
+        .Err(why) => {
+            eprintln_err("What was set up does not count: $why. It is made anew.")
+            Option.None
+        },
+    }
+    let keep_old = false
+    if existing is .Some(old) {
+        if !asked.new_topic {
+            match srv_opt {
+                .None => keep_old = true,
+                .Some(s) if s == old.server => keep_old = true,
+                _ => (),
+            }
+        }
+    }
+    let ch = if keep_old {
+        match existing { .Some(c) => c, .None => Channel { schema_version: MSG_SCHEMA, uid, name: name.clone(), server: MSG_PUBLIC, topic: msg_topic()? } }
+    } else {
+        let c = Channel {
+            schema_version: MSG_SCHEMA,
+            uid,
+            name: name.clone(),
+            server: srv_opt ?? MSG_PUBLIC,
+            topic: msg_topic()?,
+        }
+        msg_keep(c.clone())?
+        note(uid, "messages to the person go through ntfy on ${c.server}")
+        c
+    }
+    let host_part = match split_once_str(ch.server, "://") { .Some((_, h)) => h, .None => "" }
+    let plain_http = ch.server.starts_with("http://")
+    let link = "ntfy://$host_part/${ch.topic}?display=${mcp_system_name().replace(" ", "-")}${if plain_http { "&secure=false" } else { "" }}"
+    println_out("Your agent can now send messages to your phone.\n")
+    println_out("1. Install the app `ntfy` on your phone.")
+    println_out("2. Subscribe to your topic.")
+    if McpSys.rm_isatty(1i32) == 1i32 {
+        if qr_draw(link) is .Some(drawn) {
+            println_out("   On Android, scan this with the camera:\n\n$drawn")
+        }
+    }
+    println_out("   Or, as on an iPhone, tap + in the app and type the topic:\n\n       ${ch.topic}\n")
+    if ch.server != MSG_PUBLIC {
+        println_out("   Choose another server there: ${ch.server}\n")
+    }
+    println_out("Keep the topic to yourself: whoever knows it can read these messages and send you others.")
+    println_out("The messages go through ${ch.server}, which can read them too.")
+    if plain_http {
+        println_out("That address has no encryption, so everybody on the way can read them.")
+    }
+    println_out("Every program that runs as `$name` can read the topic, not only your agent.\n")
+    let title = "${mcp_system_name()}: messages work"
+    match msg_send(ch, title, "This is the test message of `mcp messages`.", false, McpSys.rm_now_boottime_ms() + MSG_PATIENCE_MS) {
+        .Ok(()) => println_out("A test message was sent. It shows once you are subscribed."),
+        .Err(why) => return .Err("It is set up, but the test message was not sent: $why. Try again with `${this_as_admin(exe_path, "messages ntfy")}`."),
+    }
+    println_out("\nTo turn them off: ${this_as_admin(exe_path, "messages off")}")
+    .Ok(())
+}

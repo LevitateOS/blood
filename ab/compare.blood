@@ -1,0 +1,346 @@
+/// Compare the booted root and the other root (or two mounted trees).
+/// Ported from tools/recab/src/compare.rs.
+namespace ab
+
+const COMPARE_LISTED: u64 = 5000u64
+const COMPARE_FOLDER_DEPTH: u64 = 3u64
+
+fn cmp_parent(path: str) -> Option<str> {
+    if path.is_empty() { return .None }
+    match rsplit_once(path, 47u8) {
+        .Some((p, _)) => .Some(p),
+        .None => .Some("".clone()),
+    }
+}
+
+fn cmp_depth(path: str) -> u64 {
+    if path.is_empty() { 0u64 } else { 1u64 + str_count_char(path, 47u8) }
+}
+
+fn cmp_room(n: Node) -> u64 {
+    if n.kind == "file" && (n.hardlink is .None) { n.size } else { 0u64 }
+}
+
+fn cmp_folder_sizes(inv: Inventory) -> std.Map<str, u64> {
+    let sizes: std.Map<str, u64> = std.Map.new()
+    for n in inv.entries {
+        if n.kind == "dir" && !std.Map.contains_str(sizes, n.path_str) {
+            std.Map.insert(mut sizes, n.path_str.clone(), 0u64)
+        }
+        let bytes = cmp_room(n.clone())
+        let above = cmp_parent(n.path_str)
+        while above is .Some(folder) {
+            let cur = std.Map.get_cloned_str(sizes, folder) ?? 0u64
+            std.Map.insert(mut sizes, folder.clone(), cur + bytes)
+            above = cmp_parent(folder)
+        }
+    }
+    sizes
+}
+
+fn cmp_what(kind: str) -> str {
+    if kind == "dir" { "a folder".clone() }
+    else if kind == "file" { "a file".clone() }
+    else { "a link".clone() }
+}
+
+fn cmp_meta_detail(r: Node, o: Node) -> Option<str> {
+    let detail: Vec<str> = []
+    if r.mode != o.mode {
+        detail.push("mode ${oct_u32(r.mode)} and ${oct_u32(o.mode)}")
+    }
+    if r.uid != o.uid || r.gid != o.gid {
+        detail.push("owner ${r.uid}:${r.gid} and ${o.uid}:${o.gid}")
+    }
+    if !xattrs_eq(r.xattrs, o.xattrs) {
+        detail.push("extended attributes".clone())
+    }
+    let hl_eq = match (r.hardlink, o.hardlink) {
+        (.Some(a), .Some(b)) => bytes_eq(a.view_of(), b.view_of()),
+        (.None, .None) => true,
+        _ => false,
+    }
+    if !hl_eq { detail.push("hard links".clone()) }
+    if (r.modified != o.modified || r.modified_ns != o.modified_ns) && r.kind != "dir" && !is_slot_file(r.path_str) {
+        detail.push("modification time".clone())
+    }
+    if detail.is_empty() { .None } else { .Some(str_vec_join(detail, ", ")) }
+}
+
+fn cmp_whole_size(n: Node, folders: std.Map<str, u64>, ch: DifferenceKind) -> u64 {
+    if n.kind != "dir" { cmp_room(n) }
+    else if ch is .Metadata { 0u64 }
+    else { std.Map.get_cloned_str(folders, n.path_str) ?? 0u64 }
+}
+
+pub fn cmp_set_beside(
+    r_inv: Inventory,
+    o_inv: Inventory,
+    mut running: ComparedSystem,
+    mut other: ComparedSystem,
+) -> Comparison {
+    let r_folders = cmp_folder_sizes(r_inv.clone())
+    let o_folders = cmp_folder_sizes(o_inv.clone())
+    let r_map: std.Map<str, Node> = std.Map.new()
+    let o_map: std.Map<str, Node> = std.Map.new()
+    let paths: std.Map<str, u8> = std.Map.new()
+    for n in r_inv.entries {
+        std.Map.insert(mut r_map, n.path_str.clone(), n.clone())
+        std.Map.insert(mut paths, n.path_str.clone(), 1u8)
+        if n.kind != "dir" { running.files += 1u64; running.bytes += cmp_room(n) }
+    }
+    for n in o_inv.entries {
+        std.Map.insert(mut o_map, n.path_str.clone(), n.clone())
+        std.Map.insert(mut paths, n.path_str.clone(), 1u8)
+        if n.kind != "dir" { other.files += 1u64; other.bytes += cmp_room(n) }
+    }
+    let for_abs: std.Map<str, u8> = std.Map.new()
+    for n in r_inv.entries {
+        if is_abs_node(n.clone()) {
+            for a in changes_above(n.path_str) { std.Map.insert(mut for_abs, a.clone(), 1u8) }
+        }
+    }
+    for n in o_inv.entries {
+        if is_abs_node(n.clone()) {
+            for a in changes_above(n.path_str) { std.Map.insert(mut for_abs, a.clone(), 1u8) }
+        }
+    }
+    let non_abs_above: std.Set<str> = std.Set.new()
+    for n in r_inv.entries {
+        if !is_abs_node(n.clone()) && !std.Map.contains_str(for_abs, n.path_str) {
+            for a in changes_above(n.path_str) { let _ = std.Set.insert(mut non_abs_above, a.clone()) }
+        }
+    }
+    for n in o_inv.entries {
+        if !is_abs_node(n.clone()) && !std.Map.contains_str(for_abs, n.path_str) {
+            for a in changes_above(n.path_str) { let _ = std.Set.insert(mut non_abs_above, a.clone()) }
+        }
+    }
+    let pure_abs: std.Set<str> = std.Set.new()
+    for f in std.Map.keys(for_abs) {
+        if !std.Set.contains_str(non_abs_above, f) { let _ = std.Set.insert(mut pure_abs, f.clone()) }
+    }
+
+    let sorted_p = std.Map.keys(paths)
+    sorted_p.sort()
+    let same_files = 0u64
+    let same_bytes = 0u64
+    let own: Vec<str> = []
+    let diffs: Vec<Difference> = []
+    let more = 0u64
+    let whole_folders: std.Set<str> = std.Set.new()
+
+    for p in sorted_p {
+        let ro = std.Map.get_cloned_str(r_map, p)
+        let oo = std.Map.get_cloned_str(o_map, p)
+        if cmp_parent(p) is .Some(par) {
+            if std.Set.contains_str(whole_folders, par) {
+                let is_d = (match ro { .Some(n) => n.kind == "dir", .None => false })
+                    || (match oo { .Some(n) => n.kind == "dir", .None => false })
+                if is_d { let _ = std.Set.insert(mut whole_folders, p.clone()) }
+                continue
+            }
+        }
+        match (ro.clone(), oo.clone()) {
+            (.Some(nd), .None) if is_abs_node(nd) => { own.push(changes_shown(p)); continue },
+            (.None, .Some(nd)) if is_abs_node(nd) => { own.push(changes_shown(p)); continue },
+            (.Some(_), .None) if std.Set.contains_str(pure_abs, p) => continue,
+            (.None, .Some(_)) if std.Set.contains_str(pure_abs, p) => continue,
+            _ => (),
+        }
+        let diff_pair: Option<(DifferenceKind, Option<str>)> = match (ro.clone(), oo.clone()) {
+            (.Some(_), .None) => .Some((.OnlyRunning, .None)),
+            (.None, .Some(_)) => .Some((.OnlyOther, .None)),
+            (.Some(h), .Some(t)) if h.kind != t.kind => {
+                .Some((.Content, .Some("${cmp_what(h.kind)} in the booted root, ${cmp_what(t.kind)} in the other")))
+            },
+            (.Some(h), .Some(t)) => {
+                let lk_eq = match (h.link, t.link) {
+                    (.Some(a), .Some(b)) => bytes_eq(a.view_of(), b.view_of()),
+                    (.None, .None) => true,
+                    _ => false,
+                }
+                if is_slot_file(p) && (h.normalized is .Some(_)) && h.normalized == t.normalized {
+                    own.push(changes_shown(p))
+                    .None
+                } else if h.content != t.content || !lk_eq {
+                    .Some((.Content, .None))
+                } else {
+                    match cmp_meta_detail(h, t) {
+                        .Some(det) => .Some((.Metadata, .Some(det))),
+                        .None => .None,
+                    }
+                }
+            },
+            (.None, .None) => .None,
+        }
+        let .Some((ch, detail)) = diff_pair else {
+            if ro is .Some(h) {
+                if h.kind != "dir" {
+                    same_files += 1u64
+                    same_bytes += cmp_room(h)
+                }
+            }
+            continue
+        }
+        if !(ch is .Metadata) {
+            let rk = match ro { .Some(n) => n.kind.clone(), .None => "".clone() }
+            let ok = match oo { .Some(n) => n.kind.clone(), .None => "".clone() }
+            if (rk == "dir" || ok == "dir") && rk != ok {
+                let _ = std.Set.insert(mut whole_folders, p.clone())
+            }
+        }
+        if diffs.len() == COMPARE_LISTED {
+            more += 1u64
+            continue
+        }
+        diffs.push(Difference {
+            path: changes_shown(p),
+            change: ch,
+            running_bytes: match ro { .Some(n) => cmp_whole_size(n, r_folders.clone(), ch), .None => 0u64 },
+            other_bytes: match oo { .Some(n) => cmp_whole_size(n, o_folders.clone(), ch), .None => 0u64 },
+            detail,
+        })
+    }
+
+    let fkeys: std.Map<str, u8> = std.Map.new()
+    for p in std.Map.keys(r_folders) { if cmp_depth(p) <= COMPARE_FOLDER_DEPTH { std.Map.insert(mut fkeys, p.clone(), 1u8) } }
+    for p in std.Map.keys(o_folders) { if cmp_depth(p) <= COMPARE_FOLDER_DEPTH { std.Map.insert(mut fkeys, p.clone(), 1u8) } }
+    let fsorted = std.Map.keys(fkeys)
+    fsorted.sort()
+    let folders: Vec<FolderSize> = []
+    for p in fsorted {
+        folders.push(FolderSize {
+            path: changes_shown(p),
+            running_bytes: std.Map.get_cloned_str(r_folders, p) ?? 0u64,
+            other_bytes: std.Map.get_cloned_str(o_folders, p) ?? 0u64,
+        })
+    }
+    Comparison {
+        schema_version: COMPARISON_SCHEMA_VERSION,
+        running: running.clone(), other: other.clone(),
+        same: Same { files: same_files, bytes: same_bytes },
+        not_read: .None,
+        folders, own, differences: diffs, more,
+        hidden_settings: [],
+    }
+}
+
+fn count_not_read(
+    r_inv: Inventory, r_known: Option<std.Map<str, KnownEntry>>,
+    o_inv: Inventory, o_known: Option<std.Map<str, KnownEntry>>,
+) -> Option<NotRead> {
+    let files = 0u64
+    let bytes = 0u64
+    if r_known is .Some(km) {
+        for n in r_inv.entries {
+            if !is_slot_file(n.path_str) {
+                if std.Map.get_cloned_str(km, n.path_str) is .Some(ke) {
+                    if known_matches(ke, n.clone()) { files += 1u64; bytes += cmp_room(n) }
+                }
+            }
+        }
+    }
+    if o_known is .Some(km) {
+        for n in o_inv.entries {
+            if !is_slot_file(n.path_str) {
+                if std.Map.get_cloned_str(km, n.path_str) is .Some(ke) {
+                    if known_matches(ke, n.clone()) { files += 1u64; bytes += cmp_room(n) }
+                }
+            }
+        }
+    }
+    if files > 0u64 {
+        .Some(NotRead {
+            files, bytes,
+            note: "$files files ($bytes bytes) were not read again: by their times they are as the last copy left them. Damage on the disk does not show in them; 'ab compare --read-all' reads every file.",
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn compare_cmd(events: bool, read_all: bool, cmdline: str) -> Result<Comparison, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("compare")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = compare_locked(r, events, read_all)
+    lock_release(lock)
+    res
+}
+
+fn compare_locked(r: Running, events: bool, read_all: bool) -> Result<Comparison, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let source = running_bare_root(r.clone())?
+    let r_dev = tr_device_with_tag("PARTUUID", inst_uuid(r.record.clone(), r.booted))?
+    let o_dev = tr_device_with_tag("PARTUUID", inst_uuid(r.record.clone(), r.booted.other()))?
+    let booted_sys = ComparedSystem { slot: .Some(r.booted), device: r_dev, files: 0u64, bytes: 0u64 }
+    let other_sys = ComparedSystem { slot: .Some(r.booted.other()), device: o_dev, files: 0u64, bytes: 0u64 }
+    if events {
+        stop_plan([
+            ("running", "Read the booted root"),
+            ("other", "Read the other root"),
+            ("compare", "Compare them"),
+        ])
+    }
+    let mounted: Option<Mounted> = .None
+    let point = match running_other_mount(r.clone())? {
+        .Some(p) => p,
+        .None => {
+            fs_private_mounts()?
+            let dev = other_device(inst_uuid(r.record.clone(), r.booted.other()))?
+            let fsdev = luks_open_other(dev, "root ${r.booted.other().as_str()}")?
+            let pt = path_with_file_name(OTHER_MOUNT, "compare")
+            let m = mounted_new(fsdev, pt.clone(), "ro,noload,nosuid,nodev,noexec")?
+            mounted = .Some(m)
+            pt
+        },
+    }
+    let bounds = match booted_boundaries(.Some(point.clone())) {
+        .Ok(b) => b,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    let r_known: Option<std.Map<str, KnownEntry>> = .None
+    let o_known: Option<std.Map<str, KnownEntry>> = .None
+    if !read_all {
+        if base_read(r.target.state_dir, r.booted, r.target.root) is .Ok(.Some(base)) {
+            if base_manifest(r.target.state_dir, base.clone()) is .Ok(.Some(man)) {
+                r_known = manifest_known(man.clone(), base.clone(), r.booted)
+                o_known = manifest_known(man, base, r.booted.other())
+            }
+        }
+    }
+    if events { stop_step("running", "running") }
+    let r_inv = match inv_capture_with_known(source, bounds.clone(), r_known.clone()) {
+        .Ok(i) => i,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    if stop_check() is .Err(e) { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) }
+    if events { stop_step("running", "done") }
+
+    if events { stop_step("other", "running") }
+    let o_inv = match inv_capture_with_known(point, bounds, o_known.clone()) {
+        .Ok(i) => i,
+        .Err(e) => { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) },
+    }
+    if stop_check() is .Err(e) { if mounted is .Some(m) { mounted_drop(m) }; return .Err(e) }
+    if events { stop_step("other", "done") }
+
+    if events { stop_step("compare", "running") }
+    let cmp = cmp_set_beside(r_inv.clone(), o_inv.clone(), mut booted_sys, mut other_sys)
+    cmp.not_read = count_not_read(r_inv, r_known, o_inv, o_known)
+    let hidden_res = settings_hidden(r.target, path_join(source, "etc"))
+    if mounted is .Some(m) { mounted_drop(m) }
+    cmp.hidden_settings = hidden_res?
+    stop_check()?
+    if events { stop_step("compare", "done"); stop_done() }
+    .Ok(cmp)
+}
+
+pub fn compare_roots_cmd(running_path: str, other_path: str) -> Result<Comparison, AbErr> needs { AbSys, std.mem.Arena } {
+    let bounds = fs_boundaries([running_path.clone(), other_path.clone()])?
+    let r_inv = inv_capture(running_path, bounds.clone())?
+    let o_inv = inv_capture(other_path, bounds)?
+    let rs = ComparedSystem { slot: .None, device: .None, files: 0u64, bytes: 0u64 }
+    let os = ComparedSystem { slot: .None, device: .None, files: 0u64, bytes: 0u64 }
+    .Ok(cmp_set_beside(r_inv, o_inv, mut rs, mut os))
+}

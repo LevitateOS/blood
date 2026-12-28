@@ -1,0 +1,319 @@
+/// Recipe operations table (ported from tools/recmcp/src/ops/recipe.rs).
+namespace mcp
+
+pub const RECIPE_JSON_SCHEMA: Schema = .Version(1u64)
+const RECIPE_SYSTEM_STORE: str = "/var/lib/recipe"
+const RECIPE_SYSTEM_STATE: str = "/var/lib/recipe/system-producer/state"
+
+pub fn ops_recipe_all() -> Vec<Op> {
+    let place_r = Argument { name: "place", kind: .Place, required: true }
+    let place_o = Argument { name: "place", kind: .Place, required: false }
+    let name_r = Argument { name: "name", kind: .Name, required: true }
+    let name_o = Argument { name: "name", kind: .Name, required: false }
+    let names_r = Argument { name: "names", kind: .Names, required: true }
+    let names_o = Argument { name: "names", kind: .Names, required: false }
+    let keep_o = Argument { name: "keep", kind: .Bool, required: false }
+    let only_p = Argument { name: "only_program", kind: .Flag, required: false }
+    let what_o = Argument { name: "what", kind: .Cleanup, required: false }
+    let src_o = Argument { name: "source", kind: .Source, required: false }
+    let addr_o = Argument { name: "address", kind: .Address, required: false }
+    let br_o = Argument { name: "branch", kind: .Branch, required: false }
+    let fold_o = Argument { name: "folder", kind: .Folder, required: false }
+    let src_r = Argument { name: "name", kind: .Source, required: true }
+    [
+        Op { name: "recipe.list", arguments: [place_o.clone()], who: .Person, answer: .Json, changes: false },
+        Op { name: "recipe.installed", arguments: [place_r.clone()], who: .MeOrBest, answer: .Json, changes: false },
+        Op { name: "recipe.updates", arguments: [place_r.clone()], who: .MeOrBest, answer: .Json, changes: false },
+        Op { name: "recipe.upstream", arguments: [names_o], who: .Person, answer: .Json, changes: false },
+        Op { name: "recipe.state", arguments: [name_r.clone()], who: .Person, answer: .Json, changes: false },
+        Op { name: "recipe.storage", arguments: [], who: .Person, answer: .Json, changes: false },
+        Op { name: "recipe.history", arguments: [place_r.clone()], who: .MeOrBest, answer: .Json, changes: false },
+        Op { name: "recipe.read", arguments: [name_r.clone(), place_o.clone()], who: .Person, answer: .Text, changes: false },
+        Op { name: "recipe.info", arguments: [name_r.clone(), place_o.clone()], who: .Person, answer: .Json, changes: false },
+        Op { name: "recipe.install-many", arguments: [names_r.clone(), keep_o.clone()], who: .Person, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recipe.remove-many", arguments: [names_r.clone(), only_p.clone()], who: .Person, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recipe.install", arguments: [place_r.clone(), name_r.clone(), keep_o.clone()], who: .MeOrRoot, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recipe.recover", arguments: [], who: .Root, answer: .Run { events: .Stderr, stoppable: false }, changes: true },
+        Op { name: "recipe.download", arguments: [name_r.clone()], who: .Person, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recipe.build", arguments: [name_r.clone(), keep_o.clone()], who: .Person, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recipe.update", arguments: [place_r.clone(), names_r, keep_o], who: .MeOrRoot, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recipe.remove", arguments: [place_r, name_r, only_p], who: .MeOrRoot, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recipe.cleanup", arguments: [place_o.clone(), name_o, what_o], who: .MeOrRoot, answer: .Run { events: .Stderr, stoppable: true }, changes: true },
+        Op { name: "recipe.cleanup-logs", arguments: [place_o.clone()], who: .MeOrRoot, answer: .Run { events: .Stderr, stoppable: false }, changes: true },
+        Op { name: "recipe.remove-image", arguments: [], who: .Person, answer: .Run { events: .Stderr, stoppable: false }, changes: true },
+        Op { name: "recipe.refresh", arguments: [place_o.clone(), src_o], who: .MeOrRoot, answer: .Run { events: .Stderr, stoppable: false }, changes: true },
+        Op { name: "recipe.source-add", arguments: [place_o.clone(), addr_o, br_o, fold_o], who: .MeOrRoot, answer: .Run { events: .Stderr, stoppable: false }, changes: true },
+        Op { name: "recipe.source-remove", arguments: [place_o, src_r], who: .MeOrRoot, answer: .Run { events: .Stderr, stoppable: false }, changes: true },
+    ]
+}
+
+pub fn ops_check_branch(arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(t) = jval_as_str(v) else { return .Err(ops_bad_request("`${arg.name}` is not a branch.")) }
+    if t.is_empty() || t.len() > 128u64 || t.starts_with("-") {
+        return .Err(ops_bad_request("`${arg.name}` is not a branch."))
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !(is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 47u8 || b == 45u8) {
+            return .Err(ops_bad_request("`${arg.name}` is not a branch."))
+        }
+    }
+    .Ok(jval_str(t))
+}
+
+pub fn ops_recipe_program(ctx: OpContext) -> str needs { McpSys } {
+    ops_context_named(ctx, "RECIPE") ?? ops_tool("recipe")
+}
+
+pub fn ops_recipe_store(ctx: OpContext) -> Option<str> needs { McpSys } {
+    match ops_context_named(ctx, "RECIPE_STORE") {
+        .Some(s) => .Some(s),
+        .None => ctx.store.clone(),
+    }
+}
+
+fn recipe_with_catalog(mut args: Vec<str>, store: Option<str>, everyone: bool) -> Vec<str> {
+    match store {
+        .Some(s) => { args.push("--package-root"); args.push(s.clone()) },
+        .None if everyone => { args.push("--package-root"); args.push(RECIPE_SYSTEM_STORE.clone()) },
+        .None => (),
+    }
+    args.clone()
+}
+
+fn recipe_system(everyone: bool, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if everyone { out.push("--system") }
+    for r in rest { out.push(r.clone()) }
+    out
+}
+
+fn recipe_keep_words(keep: Option<bool>) -> Vec<str> {
+    match keep {
+        .Some(true) => ["--keep"],
+        .Some(false) => ["--no-keep"],
+        .None => [],
+    }
+}
+
+fn recipe_seen(ctx: OpContext) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in ctx.approvals {
+        out.push("--approve")
+        out.push("${p.0}=${p.1}")
+    }
+    out
+}
+
+fn recipe_run(prog: str, call: OpCall, args: Vec<str>, title: str, stoppable: bool) -> Prepared {
+    let cmd: Vec<str> = [prog.clone()]
+    for a in args { cmd.push(a.clone()) }
+    .Run(RunTask {
+        op: call.op.name.clone(),
+        args: jval_clone(call.args),
+        title: title.clone(),
+        command: move cmd,
+        events: .Stderr,
+        stoppable,
+        by: call.by,
+        shell: .None,
+        confirmed_by: .None,
+    })
+}
+
+fn recipe_read(prog: str, args: Vec<str>, reading: Single, limit_secs: u64) -> Prepared {
+    let cmd: Vec<str> = [prog.clone()]
+    for a in args { cmd.push(a.clone()) }
+    read_one(reading, cmd, limit_secs)
+}
+
+pub fn ops_recipe_build(call: OpCall, ctx: OpContext) -> Result<Prepared, Failure> needs { McpSys } {
+    let everyone = call_everyone(call)
+    let keep = call_given(call, "keep")
+    if everyone && keep.is_some() {
+        return .Err(ops_bad_request("`${call.op.name}` takes `keep` only for your own software (`place` `me`); Recipe refuses it for everyone."))
+    }
+    if everyone && call.op.name == "recipe.cleanup" && call_text(call, "name").is_some() {
+        return .Err(ops_bad_request("`recipe.cleanup` for everyone takes no `name`: the recipe's own cleanup would run as root. Clean up without a name, which cleans all of it."))
+    }
+    if call.op.name == "recipe.source-add" {
+        if call_text(call, "address").is_some() == call_text(call, "folder").is_some() {
+            return .Err(ops_bad_request("`recipe.source-add` takes `address` or `folder`, one of the two."))
+        }
+        if call_text(call, "folder").is_some() && call_text(call, "branch").is_some() {
+            return .Err(ops_bad_request("`branch` goes with `address`; a folder has none."))
+        }
+    }
+    if (call.op.name == "recipe.update" || call.op.name == "recipe.install-many" || call.op.name == "recipe.remove-many")
+        && call_texts(call, "names").is_empty()
+    {
+        return .Err(ops_bad_request("`${call.op.name}` needs at least one name."))
+    }
+    let prog = ops_recipe_program(ctx)
+    let store = ops_recipe_store(ctx)
+    let seen = recipe_seen(ctx)
+    let kw = recipe_keep_words(keep)
+    let name = call_text(call, "name") ?? ""
+
+    match call.op.name {
+        "recipe.list" => {
+            let la: Vec<str> = ["list", "--json"]
+            .Ok(recipe_read(prog, recipe_with_catalog(mut la, store, everyone), .Json(RECIPE_JSON_SCHEMA), OPS_READ_LIMIT_SECS))
+        },
+        "recipe.installed" => .Ok(recipe_read(prog, recipe_system(everyone, ["installed", "--json"]), .Json(RECIPE_JSON_SCHEMA), OPS_READ_LIMIT_SECS)),
+        "recipe.updates" => .Ok(recipe_read(prog, recipe_system(everyone, ["updates", "--json"]), .Json(RECIPE_JSON_SCHEMA), OPS_READ_LIMIT_SECS)),
+        "recipe.upstream" => {
+            let args: Vec<str> = ["updates", "--upstream", "--json"]
+            for n in call_texts(call, "names") { args.push(n.clone()) }
+            .Ok(recipe_read(prog, args, .Json(RECIPE_JSON_SCHEMA), OPS_UPSTREAM_LIMIT_SECS))
+        },
+        "recipe.state" => .Ok(recipe_read(prog, ["state", name, "--json"], .Json(RECIPE_JSON_SCHEMA), OPS_READ_LIMIT_SECS)),
+        "recipe.storage" => .Ok(recipe_read(prog, ["storage", "--json"], .Json(RECIPE_JSON_SCHEMA), OPS_READ_LIMIT_SECS)),
+        "recipe.history" => .Ok(recipe_read(prog, recipe_system(everyone, ["history", "--json"]), .Json(RECIPE_JSON_SCHEMA), OPS_READ_LIMIT_SECS)),
+        "recipe.read" => {
+            let ra: Vec<str> = ["info", name, "--json"]
+            .Ok(recipe_read(prog, recipe_with_catalog(mut ra, store, everyone), .RecipeText, OPS_READ_LIMIT_SECS))
+        },
+        "recipe.info" => {
+            let ia: Vec<str> = ["info", name, "--json"]
+            .Ok(recipe_read(prog, recipe_with_catalog(mut ia, store, everyone), .Json(RECIPE_JSON_SCHEMA), OPS_READ_LIMIT_SECS))
+        },
+        "recipe.install-many" => {
+            let names = call_texts(call, "names")
+            let args: Vec<str> = ["install"]
+            for n in names { args.push(n.clone()) }
+            args.push("--machine-events"); args.push("--json")
+            for w in kw { args.push(w.clone()) }
+            for w in seen { args.push(w.clone()) }
+            args.push("--stop-on-stdin-close")
+            .Ok(recipe_run(prog, call, args, "Installing ${std.text.join(names, ", ")}", true))
+        },
+        "recipe.remove-many" => {
+            let names = call_texts(call, "names")
+            let args: Vec<str> = ["remove"]
+            for n in names { args.push(n.clone()) }
+            args.push("--machine-events"); args.push("--json")
+            if call_flag(call, "only_program") { args.push("--keep") }
+            args.push("--stop-on-stdin-close")
+            .Ok(recipe_run(prog, call, args, "Removing ${std.text.join(names, ", ")}", true))
+        },
+        "recipe.install" => {
+            let args = recipe_system(everyone, ["install", name.clone(), "--machine-events"])
+            for w in kw { args.push(w.clone()) }
+            for w in seen { args.push(w.clone()) }
+            args.push("--stop-on-stdin-close")
+            .Ok(recipe_run(prog, call, args, "Installing $name", true))
+        },
+        "recipe.recover" => .Ok(recipe_run(prog, call, ["--system", "recover", "--machine-events"], "Finishing or undoing the system change that was cut off", false)),
+        "recipe.download" => {
+            let args: Vec<str> = ["download", name.clone(), "--machine-events"]
+            for w in seen { args.push(w.clone()) }
+            args.push("--stop-on-stdin-close")
+            .Ok(recipe_run(prog, call, args, "Downloading $name", true))
+        },
+        "recipe.build" => {
+            let args: Vec<str> = ["build", name.clone(), "--machine-events"]
+            for w in kw { args.push(w.clone()) }
+            for w in seen { args.push(w.clone()) }
+            args.push("--stop-on-stdin-close")
+            .Ok(recipe_run(prog, call, args, "Building $name", true))
+        },
+        "recipe.update" => {
+            let names = call_texts(call, "names")
+            let args = recipe_system(everyone, ["update"])
+            for n in names { args.push(n.clone()) }
+            args.push("--machine-events")
+            if !everyone { args.push("--json") }
+            for w in kw { args.push(w.clone()) }
+            for w in seen { args.push(w.clone()) }
+            args.push("--stop-on-stdin-close")
+            .Ok(recipe_run(prog, call, args, "Updating ${std.text.join(names, ", ")}", true))
+        },
+        "recipe.remove" => {
+            let args = recipe_system(everyone, ["remove", name.clone(), "--machine-events"])
+            if call_flag(call, "only_program") { args.push("--keep") }
+            args.push("--stop-on-stdin-close")
+            .Ok(recipe_run(prog, call, args, "Removing $name", true))
+        },
+        "recipe.cleanup" => {
+            let part = match call_text(call, "what") {
+                .Some("downloads") => "downloads",
+                .Some("build") => "build material",
+                _ => "downloads and build material",
+            }
+            let args: Vec<str> = ["cleanup"]
+            let title = if name.is_empty() {
+                args.push("--machine-events")
+                "Deleting the $part of everything that is not installed"
+            } else {
+                args.push(name.clone())
+                args.push("--machine-events")
+                "Deleting the $part of $name"
+            }
+            match call_text(call, "what") {
+                .Some("downloads") => args.push("--downloads"),
+                .Some("build") => args.push("--build"),
+                _ => (),
+            }
+            for w in seen { args.push(w.clone()) }
+            if everyone {
+                args.push("--state-dir"); args.push(RECIPE_SYSTEM_STATE.clone())
+                title = "$title, for everyone"
+            }
+            args.push("--stop-on-stdin-close")
+            .Ok(recipe_run(prog, call, args, title, true))
+        },
+        "recipe.cleanup-logs" => {
+            let args: Vec<str> = ["cleanup", "--logs"]
+            let title = "Deleting the logs"
+            if everyone {
+                args.push("--state-dir"); args.push(RECIPE_SYSTEM_STATE.clone())
+                title = "Deleting the logs, for everyone"
+            }
+            .Ok(recipe_run(prog, call, args, title, false))
+        },
+        "recipe.remove-image" => .Ok(recipe_run(prog, call, ["runtime", "remove"], "Deleting the build image", false)),
+        "recipe.refresh" => {
+            let args: Vec<str> = ["refresh"]
+            let title = "Fetching every source's list"
+            if call_text(call, "source") is .Some(src) {
+                args.push(src.clone())
+                title = "Fetching the list of $src"
+            }
+            .Ok(recipe_run(prog, call, recipe_with_catalog(mut args, store, everyone), title, false))
+        },
+        "recipe.source-add" => {
+            let args: Vec<str> = ["source", "add"]
+            match (call_text(call, "address"), call_text(call, "folder")) {
+                (.Some(addr), .None) => {
+                    args.push(addr)
+                    if call_text(call, "branch") is .Some(br) { args.push("--branch"); args.push(br) }
+                },
+                (.None, .Some(fold)) => { args.push("--path"); args.push(fold) },
+                _ => return .Err(ops_bad_request("`recipe.source-add` names no source.")),
+            }
+            .Ok(recipe_run(prog, call, recipe_with_catalog(mut args, store, everyone), "Adding the source", false))
+        },
+        "recipe.source-remove" => {
+            let src = call_text(call, "name") ?? ""
+            let sargs: Vec<str> = ["source", "remove", src.clone()]
+            .Ok(recipe_run(prog, call, recipe_with_catalog(mut sargs, store, everyone), "Removing the source $src", false))
+        },
+        _ => .Err(ops_bad_request("`${call.op.name}` has no Recipe command.")),
+    }
+}
+
+pub fn ops_recipe_file_behind_info(argv: Vec<str>, stdout: str) -> Result<JVal, Failure> needs { McpSys } {
+    let info = ops_json_answer(argv, stdout, RECIPE_JSON_SCHEMA)?
+    let .Some(path) = jval_get_str(info, "path") else {
+        return .Err(ops_with_cmd(ops_failed("`recipe info` did not say which file it is."), argv))
+    }
+    if !path.starts_with("/") {
+        return .Err(ops_with_cmd(ops_failed("`recipe info` did not say which file it is."), argv))
+    }
+    let bs = match ops_read_regular(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ops_with_cmd(ops_failed("`recipe info` named $path, which cannot be read: $e"), argv)),
+    }
+    .Ok(jval_str(from_utf8_lossy(bs)))
+}

@@ -1,0 +1,672 @@
+/// Top-level commands for a running A/B system: status, copy_locked,
+/// boot-other, started, keep, health, install-unit.
+/// Ported from tools/recab/src/ab.rs.
+namespace ab
+
+const BOOT_OTHER_NAMED: u64 = 12u64
+
+pub struct Running {
+    target: Target,
+    record: Installation,
+    esp: Esp,
+    booted: Slot,
+}
+
+pub fn running_read() -> Result<Running, AbErr> needs { AbSys, std.mem.Arena } {
+    let target = target_running()?
+    let opened = root_open(target.root)?
+    let has_marker = root_metadata(opened.clone(), IMMUTABLE_CONFIG)
+    root_close(opened)
+    match has_marker? {
+        .Some(_) => (),
+        .None => return .Err(err_refuse(
+            "this is not an A/B system: it has no root marker (/$IMMUTABLE_CONFIG), so it has one root and no root A or B. ab is in the base of every system, but its commands work only on A/B installations. Here, change /etc directly and update with 'recupdate apply'"
+        )),
+    }
+    let record = inst_require(target.clone())?
+    let esp = esp_new(target.clone())?
+    let booted = inst_slot_of(record.clone(), esp_booted_root(esp.clone())?)?
+    .Ok(Running { target, record, esp, booted })
+}
+
+pub fn running_other_mount(r: Running) -> Result<Option<str>, AbErr> needs { AbSys, std.mem.Arena } {
+    let table = target_mount_table(r.target.clone())?
+    let root_st = match sys_stat(r.target.root) { .Ok(s) => s, .Err(c) => return .Err(err_io("stat '/'", c)) }
+    let i = table.len()
+    while i > 0u64 {
+        i -= 1u64
+        let m = table[i].clone()
+        if m.mount_point == OTHER_MOUNT {
+            let mdev = AbSys.rab_makedev(m.dev_major, m.dev_minor)
+            if mdev != root_st.dev { return .Ok(.Some(OTHER_MOUNT.clone())) }
+            return .Ok(.None)
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn running_bare_root(r: Running) -> Result<str, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    booted_bare_root(r.target)
+}
+
+pub fn status_of(r: Running) -> Result<Status, AbErr> needs { AbSys, std.mem.Arena } {
+    let settings = settings_state(r.target.clone())?
+    let rec = other_rec_read(r.target.state_dir, r.booted.other())?
+    let st = proven_started_state(r.target.clone())
+    let hl = proven_cached_health(r.target.clone())
+    let quick = changes_quick(r.clone(), rec.clone())?
+    let (boot_default, files_read) = esp_default_for_everyone(r.esp.clone())?
+    let other_bootable: Option<bool> = if files_read {
+        .Some(esp_missing_boot_file(r.esp.clone(), r.booted.other())? is .None)
+    } else {
+        .None
+    }
+    let enc_dev = luks_mapper_device(inst_uuid(r.record.clone(), r.booted))
+    let encryption = match sys_stat(enc_dev) { .Ok(_) => "luks2".clone(), .Err(_) => "none".clone() }
+    let booted_is_default: Option<bool> = if (other_bootable is .Some(_)) || (boot_default is .Some(_)) {
+        .Some(boot_default == .Some(r.booted))
+    } else {
+        .None
+    }
+    .Ok(Status {
+        schema_version: STATUS_SCHEMA_VERSION,
+        booted: r.booted,
+        other: r.booted.other(),
+        other_mount: running_other_mount(r.clone())?,
+        other_bootable,
+        boot_default,
+        next_boot_once: esp_one_time_pick(r.esp)?,
+        settings: settings.settings,
+        settings_reason: settings.reason,
+        settings_set_aside: settings.set_aside,
+        settings_saved: settings.saved,
+        settings_save_points: settings.save_points,
+        settings_requests: settings.requests,
+        relation: quick.relation,
+        changes: quick.changes,
+        by_hand_checked: quick.by_hand_checked,
+        relation_note: quick.note,
+        unfinished: quick.unfinished,
+        other_holds: match rec.clone() { .Some(rc) => rc.holds, .None => .None },
+        other_serial: match rec.clone() { .Some(rc) => rc.serial, .None => .None },
+        other_recorded: match rec.clone() { .Some(rc) => .Some(rc.written.clone()), .None => .None },
+        other_changed: match rec.clone() { .Some(rc) => rc.changed_by_hand, .None => false },
+        other_writing: match rec { .Some(rc) => rc.writing, .None => .None },
+        booted_is_default,
+        startup: match st.clone() { .Some(s) => s.verdict, .None => "unknown".clone() },
+        new_failures: match st { .Some(s) => s.new_failures, .None => [] },
+        other_healthy: match hl.clone() { .Some(h) => .Some(h.healthy), .None => .None },
+        other_problems: match hl.clone() { .Some(h) => h.problems, .None => [] },
+        other_notes: match hl { .Some(h) => h.notes, .None => [] },
+        encryption,
+    })
+}
+
+pub fn status_cmd() -> Result<Status, AbErr> needs { AbSys, std.mem.Arena } {
+    status_of(running_read()?)
+}
+
+fn same_files_inv(a: Inventory, b: Inventory) -> bool {
+    let amap: std.Map<str, Node> = std.Map.new()
+    for n in a.entries { std.Map.insert(mut amap, n.path_str.clone(), n.clone()) }
+    if a.entries.len() != b.entries.len() { return false }
+    for n in b.entries {
+        match std.Map.get_cloned_str(amap, n.path_str) {
+            .Some(an) => if !changes_same(an, n.clone()) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+pub fn copy_locked(
+    r: Running,
+    fresh: bool,
+    quiet: bool,
+    events: bool,
+    merge: bool,
+    seen: Option<Inventory>,
+    looked: Option<Inventory>,
+) -> Result<(Copied, bool), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if events { stop_step("copy", "running") }
+    let from = r.booted
+    let to = r.booted.other()
+    let to_uuid = inst_uuid(r.record.clone(), to)
+    let from_uuid = inst_uuid(r.record.clone(), from)
+    let dev = other_device(to_uuid)?
+    let fsdev = luks_open_other(dev, "root ${to.as_str()}")?
+    let f_st = match sys_stat(fsdev) { .Ok(s) => s, .Err(c) => return .Err(err_io("stat '$fsdev'", c)) }
+    let r_st = match sys_stat(r.target.root) { .Ok(s) => s, .Err(c) => return .Err(err_io("stat '/'", c)) }
+    if f_st.rdev == r_st.dev {
+        return .Err(err_refuse("the other root's partition is the booted root".clone()))
+    }
+    let mounted = other_mounted(fsdev)?
+    if mounted is .Some((at, _)) {
+        if at != OTHER_MOUNT {
+            return .Err(err_refuse("root ${to.as_str()} is mounted at '$at'; unmount it there"))
+        }
+    }
+    let source = running_bare_root(r.clone())?
+    other_unlock(fsdev)?
+    let mounted_here = false
+    if mounted is .None {
+        match other_mount_to_read(fsdev, OTHER_MOUNT) {
+            .Ok(true) => mounted_here = true,
+            .Ok(false) => (),
+            .Err(_) if fresh => (),
+            .Err(e) => return .Err(err_or_class(e, .StateOrDetection)),
+        }
+    }
+    let readable = (mounted is .Some(_)) || mounted_here
+    let read_only = (match mounted { .Some((_, ro)) => ro, .None => false }) || mounted_here
+
+    let checked = copy_locked_check(r.clone(), source, from, to, from_uuid, to_uuid, fsdev, readable, fresh, quiet, looked, seen)
+    let (prep, sync_opt, recreate_why, booted_files) = match checked {
+        .Ok(x) => x,
+        .Err(e) => {
+            if mounted_here { let _ = other_unmount(OTHER_MOUNT) }
+            return .Err(e)
+        },
+    }
+
+    proven_forget_health()
+    other_rec_begin_overwrite(r.clone(), if merge { .Merge } else { .Copy })?
+    esp_remove_entry(r.esp.clone(), to)?
+
+    let written = copy_locked_write(r.clone(), source, from, to, fsdev, read_only, quiet, prep, sync_opt, recreate_why, booted_files)
+    let (rep, rec_why, changed, notes) = match written {
+        .Ok(x) => x,
+        .Err(e) => {
+            match e.class {
+                .Some(.PartialUpdate) => return .Err(e),
+                .Some(.Stopped) => return .Err(e),
+                _ => return .Err(err_classified(.PartialUpdate, "root ${to.as_str()} is half-written and has no boot entry, so it cannot be started; nothing on the booted root, its entry or the boot default changed; run 'ab copy' again: ${e.message}")),
+            }
+        },
+    }
+    if rec_why is .Some(rw) {
+        notes.push("root ${to.as_str()}'s filesystem was created anew: $rw")
+    }
+    if changed {
+        let line = "files in root ${to.as_str()} were changed while it was copied; they were left as they are, and 'ab changes' lists them"
+        stop_emit("ab: $line")
+        notes.push(line)
+    }
+    if events { stop_step("copy", "done") }
+    let copied = copied_new(from)
+    copied.recreated = rec_why is .Some(_)
+    copied.recreated_because = rec_why
+    copied.notes = notes
+    copied.report = rep
+    .Ok((copied, changed))
+}
+
+fn copy_locked_check(
+    r: Running,
+    source: str,
+    from: Slot,
+    to: Slot,
+    from_uuid: str,
+    to_uuid: str,
+    fsdev: str,
+    readable: bool,
+    fresh: bool,
+    quiet: bool,
+    looked: Option<Inventory>,
+    seen: Option<Inventory>,
+) -> Result<(PreparedSync, Option<Synchronization>, Option<str>, Inventory), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let bounds = booted_boundaries(if readable { .Some(OTHER_MOUNT) } else { .None })?
+    stop_say(quiet, "reading the booted root ${from.as_str()} at $source")
+    let known: Option<std.Map<str, KnownEntry>> = match looked { .Some(l) => .Some(inv_known(l)), .None => .None }
+    let desired = inv_capture_with_known(source, bounds.clone(), known)?
+    let booted_files = desired.clone()
+    let prep = sync_prepare(source, mut desired, bounds.clone(), to, to_uuid, from_uuid)?
+    let sync_opt: Option<Synchronization> = .None
+    let recreate_why: Option<str> = .None
+    if fresh {
+        recreate_why = .Some("'--fresh' was given".clone())
+    } else if !readable {
+        recreate_why = .Some("root ${to.as_str()} cannot be mounted")
+    } else {
+        match sync_observe(OTHER_MOUNT, bounds) {
+            .Err(e) if err_is_damaged(e.clone()) || (e.destination is .Some(_)) => {
+                recreate_why = .Some("root ${to.as_str()} cannot be read (${e.message})")
+            },
+            .Err(e) if e.class is .Some(.Stopped) => return .Err(e),
+            .Err(e) => return .Err(err_or_class(e, .StateOrDetection)),
+            .Ok(obs) => {
+                if seen is .Some(sn) {
+                    if !same_files_inv(sn, obs.inventory.clone()) {
+                        root_close(obs.root)
+                        return .Err(err_refuse("root ${to.as_str()} changed while it was read, so it was left as it was; run the command again"))
+                    }
+                }
+                match sync_plan(prep.clone(), obs) {
+                    .Ok(s) => sync_opt = .Some(s),
+                    .Err(e) => match e.destination {
+                        .Some(.Contents) => recreate_why = .Some(e.message),
+                        .Some(.Space) => {
+                            let fit = sync_fits_new_filesystem(prep.clone(), OTHER_MOUNT)?
+                            if !fit.fits {
+                                return .Err(err_refuse("${e.message}. The booted root needs up to ${fit.bytes} bytes and ${fit.inodes} inodes, more than even a new filesystem on root ${to.as_str()}'s partition holds (${fit.room_bytes} bytes, ${fit.room_inodes} inodes), so root ${to.as_str()} was left as it was."))
+                            }
+                            recreate_why = .Some("the copy does not fit into root ${to.as_str()} as it is (${e.message}), but it fits a new filesystem on that partition")
+                        },
+                        .None => return .Err(e),
+                    },
+                }
+            },
+        }
+    }
+    if (recreate_why is .Some(_)) && !fresh {
+        other_require_fresh_or_ext4(fsdev, to)?
+    }
+    if (recreate_why is .Some(_)) && !readable {
+        other_require_not_in_use(fsdev, to)?
+    }
+    esp_require_esp_room(r.esp.clone(), esp_boot_file_sizes(r.esp.clone(), from)?)?
+    stop_check()?
+    .Ok((prep, sync_opt, recreate_why, booted_files))
+}
+
+fn copy_locked_write(
+    r: Running,
+    source: str,
+    from: Slot,
+    to: Slot,
+    fsdev: str,
+    read_only: bool,
+    quiet: bool,
+    prep: PreparedSync,
+    sync_opt: Option<Synchronization>,
+    recreate_why: Option<str>,
+    booted_files: Inventory,
+) -> Result<(SyncReport, Option<str>, bool, Vec<str>), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let notes: Vec<str> = []
+    let rec_why = recreate_why.clone()
+    let active_sync = match sync_opt {
+        .Some(s) => {
+            if read_only { other_remount_writable(OTHER_MOUNT)? }
+            s
+        },
+        .None => {
+            let why = rec_why ?? "recreating filesystem".clone()
+            stop_say(quiet, "creating root ${to.as_str()}'s filesystem anew: $why")
+            if other_mounted(fsdev)? is .Some(_) { other_unmount(OTHER_MOUNT)? }
+            other_make_filesystem(fsdev)?
+            other_mount(fsdev, OTHER_MOUNT)?
+            let obs = sync_observe(OTHER_MOUNT, prep.boundaries.clone())?
+            sync_plan(prep.clone(), obs)?
+        },
+    }
+    stop_say(quiet, "copying root ${from.as_str()} to root ${to.as_str()} at $OTHER_MOUNT")
+    let (rep, verified_inv) = match sync_apply(mut active_sync.clone()) {
+        .Ok(rp) => {
+            let vi = sync_verify(active_sync.clone(), OTHER_MOUNT)
+            sync_close(active_sync)
+            (rp, vi?)
+        },
+        .Err(e) if (rec_why is .None) && (e.destination is .Some(.Contents)) => {
+            sync_close(active_sync)
+            let why2 = "${e.message}; root ${to.as_str()} is half-written, so it is made anew and copied again"
+            stop_say(quiet, "creating root ${to.as_str()}'s filesystem anew: $why2")
+            if other_mounted(fsdev)? is .Some(_) { other_unmount(OTHER_MOUNT)? }
+            other_make_filesystem(fsdev)?
+            other_mount(fsdev, OTHER_MOUNT)?
+            let obs2 = sync_observe(OTHER_MOUNT, prep.boundaries.clone())?
+            let again = sync_plan(prep.clone(), obs2)?
+            let rp2 = sync_apply(mut again.clone())
+            if rp2 is .Err(e2) { sync_close(again); return .Err(e2.clone()) }
+            let vi2 = sync_verify(again.clone(), OTHER_MOUNT)
+            sync_close(again)
+            rec_why = .Some(why2)
+            (rp2?, vi2?)
+        },
+        .Err(e) => { sync_close(active_sync); return .Err(e) },
+    }
+    for n in runtime_apply_to_other(OTHER_MOUNT) {
+        stop_say(quiet, n)
+        notes.push(n.clone())
+    }
+    let pr = root_open(OTHER_MOUNT)?
+    let fl = fs_flush(pr.clone())
+    root_close(pr)
+    fl?
+    let now_inv = inv_capture_with_known(OTHER_MOUNT, prep.boundaries.clone(), .Some(inv_known(verified_inv.clone())))?
+    let clock = runtime_clock_without_block(source)?
+    let (to_files, changed) = changes_as_copied(verified_inv, now_inv, clock)
+    base_write(r.target.state_dir, source, from, booted_files, to_files)?
+    .Ok((rep, rec_why, changed, notes))
+}
+
+pub enum Picked { Next(Slot), ChooseInMenu(str) }
+
+fn require_entry(r: Running) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let other = r.booted.other()
+    if esp_entry(r.esp.clone(), .Some(other))? is .None {
+        let rec = other_rec_read(r.target.state_dir, other)?
+        let why = match changes_half_written(rec) {
+            .Some(h) => half_text(h, other),
+            .None => "Run 'ab copy' to write it.".clone(),
+        }
+        return .Err(err_refuse("root ${other.as_str()} has no boot entry. $why"))
+    }
+    if esp_missing_boot_file(r.esp, other)? is .Some(miss) {
+        return .Err(err_refuse("root ${other.as_str()}'s entry loads '$miss', which is missing; run 'ab copy' to give it the booted root's boot files"))
+    }
+    .Ok(())
+}
+
+pub fn pick_other(r: Running) -> Result<Picked, AbErr> needs { AbSys, std.mem.Arena } {
+    require_entry(r.clone())?
+    let other = r.booted.other()
+    if esp_firmware_unwritable(r.esp.clone()) is .Some(why) {
+        let title = esp_title(r.esp, other)?
+        return .Ok(.ChooseInMenu("the firmware variables cannot be changed here ($why). To start root ${other.as_str()} once: restart, and choose '$title' in the boot menu (it shows for a second; press any key to stop the timer). If root ${other.as_str()} finishes starting, it becomes the default."))
+    }
+    match esp_set_one_time_pick(r.esp.clone(), .Some(other)) {
+        .Ok(()) => .Ok(.Next(other)),
+        .Err(e) if e.class is .Some(.BackendUnavailable) => {
+            let title = esp_title(r.esp, other)?
+            .Ok(.ChooseInMenu("the firmware variables cannot be changed here (${e.message}). To start root ${other.as_str()} once: restart, and choose '$title' in the boot menu (it shows for a second; press any key to stop the timer). If root ${other.as_str()} finishes starting, it becomes the default."))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn require_not_older(r: Running) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let booted = r.booted
+    let other = r.booted.other()
+    let chk = match changes_check(r, false) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if e.class is .Some(.Stopped) { return .Err(e) }
+            return .Err(err_refuse("Root ${other.as_str()} could not be compared with root ${booted.as_str()} (${e.message}). 'ab boot-other --older' starts it all the same."))
+        },
+    }
+    let missing: Vec<Change> = []
+    for c in checked_changes(chk.clone()) {
+        if c.root == booted { missing.push(c.clone()) }
+    }
+    checked_release_mount(chk)
+    if missing.is_empty() { return .Ok(()) }
+    .Err(err_refuse(
+        "Root ${other.as_str()} is older: it does not have these changes of root ${booted.as_str()}:${changes_list(missing, BOOT_OTHER_NAMED)}\n'ab copy' brings them over and keeps what only root ${other.as_str()} has, and 'ab boot-other --older' starts it as it is."
+    ))
+}
+
+pub fn boot_other_cmd(cancel: bool, unchecked: bool, older: bool, cmdline: str) -> Result<BootOther, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("boot-other")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = boot_other_locked(r, cancel, unchecked, older)
+    lock_release(lock)
+    res
+}
+
+fn boot_other_locked(r: Running, cancel: bool, unchecked: bool, older: bool) -> Result<BootOther, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if cancel {
+        esp_set_one_time_pick(r.esp, .None)?
+        return .Ok(BootOther { schema_version: 1u32, next_boot_once: .None, notes: [] })
+    }
+    let notes: Vec<str> = []
+    if unchecked {
+        notes.push("--unchecked: root ${r.booted.other().as_str()}'s filesystem, slot marker, init and unfinished writes were not checked")
+    } else {
+        let h = proven_check_other(r.clone())?
+        if !h.healthy {
+            return .Err(err_refuse("root ${r.booted.other().as_str()} should not be started:\n  ${str_vec_join(h.problems, "\n  ")}\n'ab boot-other --unchecked' picks it anyway."))
+        }
+        notes = h.notes
+    }
+    if !older {
+        require_entry(r.clone())?
+        require_not_older(r.clone())?
+    }
+    match pick_other(r)? {
+        .Next(slot) => .Ok(BootOther { schema_version: 1u32, next_boot_once: .Some(slot), notes }),
+        .ChooseInMenu(t) => .Err(err_classified(.BackendUnavailable, t)),
+    }
+}
+
+fn recovery_boot(t: Target) -> Result<bool, AbErr> needs { AbSys, std.mem.Arena } {
+    let p = target_cmdline_path(t)
+    let cmd = match read_file_text(p) { .Ok(s) => s, .Err(c) => return .Err(err_io("reading '$p'", c)) }
+    .Ok(str_vec_contains(split_ws(cmd), SETTINGS_TEMPORARY_OPTION))
+}
+
+fn check_other_once(r: Running) needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let other = r.booted.other()
+    match esp_entry(r.esp.clone(), .Some(other)) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return,
+        .Err(e) => { eprintln_err("ab: warning: root ${other.as_str()}'s entry could not be read: ${e.message}"); return },
+    }
+    match proven_check_other(r) {
+        .Ok(h) => {
+            for p in h.problems { eprintln_err("ab: root ${other.as_str()}: $p") }
+        },
+        .Err(e) => eprintln_err("ab: warning: root ${other.as_str()} could not be checked: ${e.message}"),
+    }
+}
+
+pub fn started_cmd(timeout_secs: u64, cmdline: str) -> Result<Started, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("started")?
+    let r = running_read()?
+    let bid = proven_boot_id(r.target.clone())
+    if proven_write_started_state(started_state_default(bid.clone(), "starting".clone())) is .Err(e) {
+        eprintln_err("ab: warning: ${e.message}")
+    }
+    let health = init_health(r.target.clone(), timeout_secs)?
+    let result = Started {
+        booted: r.booted,
+        health: health.clone(),
+        made_default: false,
+        held_back: false,
+        new_failures: [],
+        restarting: false,
+        entries_reconciled: false,
+        recovery: false,
+    }
+    if recovery_boot(r.target.clone())? {
+        result.recovery = true
+        let v = if esp_default_slot(r.esp)? == .Some(r.booted) { "default" } else { "inconclusive" }
+        let s = started_state_default(bid, v.clone())
+        s.failed = health.failed
+        s.failed_unlisted = health.failed_unlisted
+        s.init = .Some(health.init.as_str())
+        let _ = proven_write_started_state(s)
+        return .Ok(result)
+    }
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let kept = match proven_started_state(r.target.clone()) { .Some(s) => s.kept, .None => false }
+    match esp_reconcile_entries(r.esp.clone(), r.booted) {
+        .Ok(done) => {
+            if !done.is_empty() { result.entries_reconciled = true }
+            for l in done { eprintln_err("ab: $l") }
+        },
+        .Err(e) => eprintln_err("ab: warning: the boot entries could not be put in order (${e.message}); 'ab copy' writes the other root's again"),
+    }
+    match settings_prune_set_aside(r.target.clone()) {
+        .Ok(rem) => { for p in rem { eprintln_err("ab: removed the older set-aside settings $p") } },
+        .Err(e) => eprintln_err("ab: warning: older set-aside settings could not be removed: ${e.message}"),
+    }
+    let booted = r.booted
+    let other = r.booted.other()
+    let init_s = health.init.as_str()
+    let def = match esp_default(r.esp.clone()) {
+        .Ok(d) => d,
+        .Err(e) => { lock_release(lock); return .Err(e) },
+    }
+    let is_def = match def { .Root(s) => s == booted, _ => false }
+    let verdict = started_state_default(bid, "inconclusive".clone())
+    verdict.kept = kept
+    verdict.failed = health.failed.clone()
+    verdict.failed_unlisted = health.failed_unlisted.clone()
+    verdict.init = .Some(init_s.clone())
+
+    if ((health.startup is .Running) || (health.startup is .Failed)) && is_def {
+        verdict.verdict = "default".clone()
+        if proven_write_last_good(r.clone(), init_s, health.failed.clone()) is .Err(e) {
+            eprintln_err("ab: warning: the baseline of this start could not be written: ${e.message}")
+        }
+        match other_rec_last_at(r.target.state_dir) {
+            .Ok(.Some(lr)) if lr.slot == booted => {
+                if other_rec_record_previous(r.clone()) is .Err(e) {
+                    eprintln_err("ab: warning: recording that root ${other.as_str()} is the previous system failed: ${e.message}")
+                }
+            },
+            .Ok(_) => (),
+            .Err(e) => eprintln_err("ab: warning: ${e.message}"),
+        }
+    } else if (health.startup is .Running) || (health.startup is .Failed) {
+        let def_slot: Option<Slot> = match def { .Root(s) => .Some(s), _ => .None }
+        let new_opt: Option<Vec<str>> = match def_slot {
+            .Some(d) => proven_new_failures(r.target.state_dir, d, init_s, health.failed.clone(), health.failed_unlisted.clone()),
+            .None => .None,
+        }
+        let new_f: Vec<str> = match new_opt {
+            .Some(nf) => nf,
+            .None => match health.failed_unlisted.clone() {
+                .Some(why) => ["(failed services could not be listed: $why)"],
+                .None => [],
+            },
+        }
+        if !new_f.is_empty() && !kept {
+            eprintln_err("ab: root ${booted.as_str()} finished starting, but ${str_vec_join(new_f, ", ")} failed, which started on root ${other.as_str()}. Root ${booted.as_str()} stays running until the next start, which goes back to root ${other.as_str()}. To keep root ${booted.as_str()}, run 'ab keep'.")
+            if proven_write_fell_back(r.clone(), def_slot, "next_start", new_f.clone()) is .Err(e) {
+                eprintln_err("ab: warning: the record of this fall back could not be written: ${e.message}")
+            }
+            result.held_back = true
+            result.new_failures = new_f.clone()
+            verdict.verdict = "held_back".clone()
+            verdict.new_failures = new_f
+            verdict.baseline_slot = def_slot
+        } else {
+            if esp_make_default(r.esp.clone(), booted) is .Err(e) {
+                let _ = proven_write_started_state(verdict)
+                AbSys.rab_step_back()
+                check_other_once(r)
+                lock_release(lock)
+                return .Err(e)
+            }
+            result.made_default = true
+            if other_rec_record_previous(r.clone()) is .Err(e) {
+                eprintln_err("ab: warning: root ${other.as_str()} is the previous system now, but recording that failed: ${e.message}")
+            }
+            if proven_write_last_good(r.clone(), init_s, health.failed.clone()) is .Err(e) {
+                eprintln_err("ab: warning: the baseline of this start could not be written: ${e.message}")
+            }
+            verdict.verdict = "made_default".clone()
+        }
+    } else if ((health.startup is .Emergency) || (health.startup is .TimedOut)) && !is_def {
+        let tgt_desc: Option<str> = match def {
+            .Root(s) => .Some("root ${s.as_str()}"),
+            .Foreign(id) => .Some("the entry '$id'"),
+            .None => .None,
+        }
+        match tgt_desc {
+            .Some(td) => {
+                eprintln_err("ab: root ${booted.as_str()} ${health.describe(timeout_secs)}; it is not the boot default, so the machine restarts into the default ($td)")
+                verdict.verdict = "restarting".clone()
+                let _ = proven_write_started_state(verdict)
+                let back_to: Option<Slot> = match def { .Root(s) => .Some(s), _ => .None }
+                if proven_write_fell_back(r.clone(), back_to, "restarted", health.failed) is .Err(e) {
+                    eprintln_err("ab: warning: the record of this fall back could not be written: ${e.message}")
+                }
+                let reb: Result<(), AbErr> = match target_init(r.target) {
+                    .Ok(i) => init_reboot(i),
+                    .Err(e) => Result.Err(e),
+                }
+                lock_release(lock)
+                reb?
+                result.restarting = true
+                return .Ok(result)
+            },
+            .None => {
+                eprintln_err("ab: root ${booted.as_str()} ${health.describe(timeout_secs)}; no other root or system is set to start by default, so the machine stays here for repair. 'ab copy' from a working root, or start the live medium.")
+            },
+        }
+    }
+    if proven_write_started_state(verdict.clone()) is .Err(e) {
+        eprintln_err("ab: warning: ${e.message}")
+    }
+    match esp_reconcile_trial(r.esp.clone()) {
+        .Ok(ch) => if ch { result.entries_reconciled = true },
+        .Err(e) => eprintln_err("ab: warning: the trial option of the boot entries could not be put in order (${e.message})"),
+    }
+    let good = verdict.verdict == "default" || verdict.verdict == "made_default"
+    if good { AbSys.rab_step_back() }
+    check_other_once(r.clone())
+    let merging = match other_rec_read(r.target.state_dir, other) {
+        .Ok(.Some(rc)) => rc.overwriting is .Some(.Merge),
+        .Ok(.None) => false,
+        .Err(e) => { eprintln_err("ab: warning: ${e.message}"); true },
+    }
+    if !merging {
+        if copy_forget(r.clone()) is .Err(e) { eprintln_err("ab: warning: ${e.message}") }
+    }
+    lock_release(lock)
+    if good {
+        stop_arm_signals()
+        match target_lock(r.target.clone(), cmdline) {
+            .Ok(l2) => {
+                if changes_settle(r) is .Err(e) {
+                    eprintln_err("ab: warning: the two roots were not compared after the update; the next change or 'ab changes' does that: ${e.message}")
+                }
+                lock_release(l2)
+            },
+            .Err(e) => eprintln_err("ab: warning: the two roots were not compared after the update: ${e.message}"),
+        }
+    }
+    .Ok(result)
+}
+
+pub fn keep_cmd(cmdline: str) -> Result<Kept, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("keep")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = keep_locked(r)
+    lock_release(lock)
+    res
+}
+
+fn keep_locked(r: Running) -> Result<Kept, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let booted = r.booted
+    let other = r.booted.other()
+    let made = esp_default_slot(r.esp.clone())? != .Some(booted)
+    if made {
+        esp_make_default(r.esp, booted)?
+        if other_rec_record_previous(r.clone()) is .Err(e) {
+            eprintln_err("ab: warning: root ${other.as_str()} is the previous system now, but recording that failed: ${e.message}")
+        }
+    }
+    if proven_forget_fell_back(r.clone()) is .Err(e) {
+        eprintln_err("ab: warning: the record that root ${booted.as_str()} did not start well could not be removed: ${e.message}")
+    }
+    let before = proven_started_state(r.target.clone())
+    let after = before.clone() ?? started_state_default(proven_boot_id(r.target.clone()), "made_default".clone())
+    after.kept = true
+    after.new_failures = []
+    match before {
+        .Some(b) if b.verdict != "starting" => {
+            if b.init is .Some(init_s) {
+                proven_write_last_good(r, init_s, b.failed)?
+            }
+            after.verdict = "made_default".clone()
+        },
+        _ => {
+            if after.verdict != "starting" { after.verdict = "made_default".clone() }
+        },
+    }
+    proven_write_started_state(after)?
+    .Ok(Kept { schema_version: 1u32, booted, previous: other, made_default: made })
+}
+
+pub fn health_cmd(timeout_secs: u64) -> Result<Health, AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    init_health(target_running()?, timeout_secs)
+}
+
+pub fn install_unit_cmd(root: str, init: InitSystem, bin: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    pkg_write(root, init, bin)
+}

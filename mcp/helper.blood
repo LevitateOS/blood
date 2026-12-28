@@ -1,0 +1,507 @@
+/// Root helper (`mcp root-helper` and `mcp put-recipe`)
+/// (ported from tools/recmcp/src/helper.rs). Own lock/state files under `/run/mcp*`.
+namespace mcp
+
+const HELPER_ONE_CHANGE: str = "/run/mcp.lock"
+const HELPER_SETTINGS_CHANGED: str = "/run/mcp.settings-changed"
+const HELPER_SPARE: str = "/run/recab/other"
+pub const HELPER_STORE: str = "/var/lib/recipe"
+const HELPER_ONE_STRETCH_SECS: u64 = 3600u64
+const HELPER_TALKING_SECS: u32 = 10u32
+const HELPER_ANSWERING_SECS: u32 = 90u32
+const HELPER_COMPARING_SECS: u32 = 330u32
+const HELPER_SAVING_SECS: u64 = 25u64
+const HELPER_LONGEST_REQ: u64 = 65536u64
+const HELPER_PATIENCE_MS: u64 = 5000u64
+
+pub struct HelperDo {
+    op: str,
+    args: JVal,
+    by: By,
+    confirmed_by: Option<str>,
+}
+
+struct HelperRow {
+    name: str,
+    two: Option<Level>,
+    one: Option<Level>,
+    allowed_args: Vec<str>,
+}
+
+fn helper_table() -> Vec<HelperRow> {
+    let p: Option<Level> = .Some(.Prepare)
+    let c: Option<Level> = .Some(.Change)
+    let n: Option<Level> = .None
+    [
+        HelperRow { name: "recab.status", two: p, one: n, allowed_args: [] },
+        HelperRow { name: "recab.changes", two: p, one: n, allowed_args: [] },
+        HelperRow { name: "recab.copy-plan", two: p, one: n, allowed_args: [] },
+        HelperRow { name: "recboot.status", two: p, one: c, allowed_args: [] },
+        HelperRow { name: "recab.copy", two: p, one: n, allowed_args: ["take_a", "take_b", "fresh"] },
+        HelperRow { name: "recab.update", two: p, one: n, allowed_args: ["reinstall", "take_a", "take_b", "fresh"] },
+        HelperRow { name: "release.apply", two: n, one: c, allowed_args: ["reinstall"] },
+        HelperRow { name: "recab.boot-other", two: c, one: n, allowed_args: ["cancel", "older"] },
+        HelperRow { name: "recab.keep", two: c, one: n, allowed_args: [] },
+        HelperRow { name: "recab.settings-reset", two: c, one: n, allowed_args: ["path"] },
+        HelperRow { name: "recipe.install", two: p, one: c, allowed_args: ["place", "name"] },
+        HelperRow { name: "recipe.update", two: p, one: c, allowed_args: ["place", "names"] },
+        HelperRow { name: "recipe.remove", two: p, one: c, allowed_args: ["place", "name"] },
+        HelperRow { name: "recipe.recover", two: p, one: c, allowed_args: [] },
+        HelperRow { name: "recipe.source-add", two: c, one: c, allowed_args: ["place", "address", "branch", "folder"] },
+        HelperRow { name: "recipe.source-remove", two: c, one: c, allowed_args: ["place", "name"] },
+        HelperRow { name: "recipe.refresh", two: c, one: c, allowed_args: ["place", "source"] },
+        HelperRow { name: "recipe.cleanup", two: p, one: c, allowed_args: ["place", "what"] },
+        HelperRow { name: "recipe.cleanup-logs", two: p, one: c, allowed_args: ["place"] },
+        HelperRow { name: "services.do", two: c, one: c, allowed_args: ["action", "unit"] },
+        HelperRow { name: "firewall.read", two: c, one: c, allowed_args: [] },
+        HelperRow { name: "firewall.check", two: c, one: c, allowed_args: ["port", "from"] },
+        HelperRow { name: "firewall.change", two: c, one: c, allowed_args: ["action", "port", "from", "why"] },
+        HelperRow { name: "recipes.put", two: c, one: c, allowed_args: ["name", "text"] },
+        HelperRow { name: "system.restart", two: c, one: c, allowed_args: [] },
+    ]
+}
+
+fn helper_row(name: str, args: JVal) -> Result<(Op, Level), Failure> needs { McpSys } {
+    let other = firewalld_instead()
+    let rows = helper_table()
+    if other {
+        rows.push(HelperRow { name: "network.read", two: .Some(.Change), one: .Some(.Change), allowed_args: [] })
+        rows.push(HelperRow { name: "network.port", two: .Some(.Change), one: .Some(.Change), allowed_args: ["open", "zone", "port"] })
+        rows.push(HelperRow { name: "network.service", two: .Some(.Change), one: .Some(.Change), allowed_args: ["open", "zone", "name"] })
+    }
+    let found_row: Option<HelperRow> = .None
+    for r in rows {
+        if other && r.name.starts_with("firewall.") { continue }
+        if r.name == name { found_row = .Some(r.clone()); break }
+    }
+    let op_opt = ops_find(name)
+    let (.Some(row), .Some(op)) = (found_row, op_opt) else {
+        return .Err(failure_new(.NeedsAdmin, "Nothing was changed: no grant of this mcp covers `${chars_take(name, 64u64)}`. The person can do it, with ${admin_name(detect_admin())} in a terminal or in the web console."))
+    }
+    let roots = match grant_roots() { .Ok(r) => r, .Err(w) => return .Err(failure_new(.Refused, "Nothing was changed: $w.")) }
+    let needed_opt = if roots == .Two { row.two } else { row.one }
+    let .Some(needed) = needed_opt else {
+        let has = if roots == .Two { "two roots" } else { "one root" }
+        let other_r = if roots == .Two { "one" } else { "two" }
+        return .Err(failure_new(.Refused, "Nothing was changed: this computer has $has, and `$name` is for those with $other_r."))
+    }
+    let fields: Vec<(str, JVal)> = match args {
+        .Null => [],
+        .Obj(fs) => fs,
+        _ => return .Err(ops_bad_request("the arguments must be one JSON object")),
+    }
+    for f in fields {
+        if !str_vec_contains(row.allowed_args, f.0) {
+            if f.0 == "allow_no_unlock" {
+                return .Err(failure_new(.Refused, "Nothing was changed: no grant covers `${f.0}`. The person does this themselves, in a terminal: `${ask_in_terminal(name, args)}`."))
+            }
+            return .Err(ops_bad_request("`$name` takes no argument `${chars_take(f.0, 64u64)}` here."))
+        }
+    }
+    if str_vec_contains(row.allowed_args, "place") {
+        if jval_get_str(args, "place") != .Some("everyone") {
+            return .Err(ops_bad_request("`$name` is done here only with `place` `everyone`. The account's own software needs no root."))
+        }
+    }
+    .Ok((op, needed))
+}
+
+fn helper_grant_of(uid: u32, needed: Level, exe_path: str) -> Result<Grant, Failure> needs { McpSys } {
+    let g = match grant_found_valid(grant_find(uid), needed, exe_path) {
+        .Ok(g) => g,
+        .Err(why) => return .Err(failure_new(.NeedsAdmin, "Nothing was changed. $why")),
+    }
+    if level_lt(g.level, needed) {
+        return .Err(failure_new(.NeedsAdmin, "Nothing was changed. This needs a grant of the level `${level_str(needed)}`, and this account's is `${level_str(g.level)}`. ${level_way_on(needed, exe_path)}"))
+    }
+    .Ok(g)
+}
+
+pub fn helper_may(app: AppState, op: Op, args: JVal) -> Result<Level, Failure> needs { McpSys } {
+    let (_, needed) = helper_row(op.name, args)?
+    let g = helper_grant_of(euid(), needed, app.exe_path)?
+    if grant_other_program(app.exe_path, g) is .Some(why) {
+        return .Err(failure_new(.NeedsAdmin, "Nothing was changed. $why"))
+    }
+    .Ok(needed)
+}
+
+pub fn helper_everyone_source(args: JVal) -> Result<(), str> needs { McpSys } {
+    if jval_get_str(args, "address") is .Some(addr) {
+        if !addr.starts_with("https://") {
+            return .Err("a source for everyone is fetched over https only, and `${chars_take(addr, 64u64)}` is not: root would take recipes from whoever answers there. Name the address with `https://`, or the person can add it with `${as_admin("recipe source add")}`")
+        }
+    }
+    if jval_get_str(args, "folder") is .Some(folder) {
+        let _ = root_alone(folder)?
+    }
+    .Ok(())
+}
+
+pub fn helper_put_recipe_cli(name: str, text: str) -> Result<(), str> needs { McpSys } {
+    if euid() != 0u32 {
+        return .Err("put-recipe writes the system's own recipes; root's helper runs it")
+    }
+    if !sys_is_recipe_name(name) {
+        return .Err("`$name` is no name for a recipe of the system's own")
+    }
+    if sys_recipe_text_fault(text) is .Some(f) {
+        return .Err("the recipe $name $f")
+    }
+    let folder = path_join(HELPER_STORE, "recipes")
+    make_dir_all_mode(folder, 0o755u32)?
+    let verified = root_alone(folder)?
+    let path = path_join(verified, "$name.rhai")
+    let bs = std.bytes.of_str(text)
+    write_atomic_mode(path, bs.view_of(), 0o644u32)?
+    println_out(jval_to_compact(.Obj([("put", jval_str(path)), ("bytes", jval_u64(bs.len()))])))
+    .Ok(())
+}
+
+fn helper_answer_line(ok_val: Option<JVal>, fail: Option<Failure>) -> str {
+    match (ok_val, fail) {
+        (.Some(v), _) => "${jval_to_compact(JVal.Obj([("ok", jval_clone(v))]))}\n",
+        (_, .Some(f)) => "${jval_to_compact(JVal.Obj([("failure", failure_to_json(f))]))}\n",
+        _ => "{\"failure\":{\"kind\":\"failed\",\"text\":\"no answer\"}}\n",
+    }
+}
+
+fn helper_hear() -> Result<str, Failure> needs { McpSys } {
+    let until = McpSys.rm_now_boottime_ms() + HELPER_PATIENCE_MS
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let buf = [0u8; 4096]
+    while true {
+        let now = McpSys.rm_now_boottime_ms()
+        if now >= until {
+            return .Err(ops_bad_request("The helper waited 5 seconds for its request, and no whole line came."))
+        }
+        let fds = [0i32; 1]; let evs = [POLLIN; 1]; let revs = [0i16; 1]
+        let r = McpSys.rm_poll(fds, evs, mut revs, 1u64, (until - now).to_i32())
+        if r == 0i32 {
+            return .Err(ops_bad_request("The helper waited 5 seconds for its request, and no whole line came."))
+        }
+        if r < 0i32 { continue }
+        let n = McpSys.rm_read(0i32, mut buf, 4096u64)
+        if n < 0i64 {
+            let e = McpSys.rm_errno()
+            if e == EINTR || e == EAGAIN { continue }
+            return .Err(ops_bad_request("The helper could not read its request."))
+        }
+        if n == 0i64 { break }
+        let view = buf[0..n.to_u64()]
+        let nl = -1i64
+        for i in 0..view.len() { if view[i] == 10u8 { nl = i.to_i64(); break } }
+        let take = if nl >= 0i64 { nl.to_u64() } else { view.len() }
+        out.push_bytes(view[0..take])
+        if out.len() > HELPER_LONGEST_REQ {
+            return .Err(ops_bad_request("The request is longer than 64 KiB."))
+        }
+        if nl >= 0i64 { break }
+    }
+    .Ok(from_utf8_lossy_slice(out.view_of()))
+}
+
+fn helper_who_asks(exe_path: str, named: Option<u32>) -> Result<u32, Failure> needs { McpSys } {
+    let ru = [0u32; 1]; let eu = [0u32; 1]; let su = [0u32; 1]
+    let rd = McpSys.rm_getresuid(mut ru, mut eu, mut su)
+    let uid_opt: Option<u32> = match named {
+        .Some(u) => .Some(u),
+        .None => match detect_admin() {
+            .Sudo => match who_used() { .Some(.Number(u)) => .Some(u), _ => .None },
+            .Doas => match account_of(.None) { .Ok((u, _)) => .Some(u), .Err(_) => .None },
+        },
+    }
+    match uid_opt {
+        .Some(u) if u != 0u32 && rd == 0i32 && ru[0] == 0u32 && eu[0] == 0u32 && su[0] == 0u32 => .Ok(u),
+        _ => .Err(failure_new(.Refused, "This is the part of mcp that runs as root for an agent. mcp starts it itself, as `${admin_name(detect_admin())} -n $exe_path $HELPER_ARG`, for an account that has a grant: `${this_as_admin(exe_path, "allow")}`.")),
+    }
+}
+
+fn helper_one_change() -> Result<i32, Failure> needs { McpSys, std.sys.Fs } {
+    let fd = match grant_lock(HELPER_ONE_CHANGE, 0u64) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(ops_failed("Nothing was changed: $HELPER_ONE_CHANGE cannot be locked: $e")),
+    }
+    if fd >= 0i32 {
+        let _ = McpSys.rm_ftruncate(fd, 0u64)
+        return .Ok(fd)
+    }
+    let held = read_file_text(HELPER_ONE_CHANGE, 4096u64) ?? ""
+    for r in run_list() {
+        if r.running && r.record.by_helper() {
+            return .Err(failure_new(.Refused, "Nothing was changed: one change of the system goes on at a time, and run ${r.record.id} (${r.record.title}, for `${r.record.user}`) has not ended. Follow it to its end and then ask again, or stop it."))
+        }
+    }
+    if !held.is_empty() {
+        return .Err(failure_new(.Refused, "Nothing was changed: one change of the system goes on at a time, and one has not ended: $held."))
+    }
+    .Err(failure_new(.Refused, "Nothing was changed: one change of the system goes on at a time, and another one is just starting or ending. Ask again in a moment."))
+}
+
+fn helper_logged_args(args: JVal) -> str {
+    let copy = jval_clone(args)
+    if jval_get_str(args, "text") is .Some(tx) {
+        let bs = std.bytes.of_str(tx)
+        copy = jval_set(copy, "text", jval_str("${bs.len()} bytes, sha256 ${container_sha256_hex(bs.view_of())}"))
+    }
+    chars_take(jval_to_compact(copy), 500u64)
+}
+
+fn helper_save_settings(uid: u32, ctx: OpContext) -> Result<bool, Failure> needs { McpSys } {
+    if lstat_path(HELPER_SETTINGS_CHANGED) is .Ok(st) {
+        let now = McpSys.rm_now_unix_secs()
+        if now >= st.mtime && (now - st.mtime) < HELPER_ONE_STRETCH_SECS {
+            if grant_lock(HELPER_SETTINGS_CHANGED, 0u64) is .Ok(fd) {
+                if fd >= 0i32 { let _ = McpSys.rm_set_mtime_now(fd); let _ = McpSys.rm_close(fd) }
+            }
+            return .Ok(false)
+        }
+    }
+    let recab = system_programs_read(ctx).recab
+    if root_alone(recab) is .Err(why) {
+        return .Err(failure_new(.Refused, "Nothing was changed: the settings in /etc could not be saved first, because $why."))
+    }
+    let lfd = limits_nobody_writes()?
+    if lfd >= 0i32 { let _ = McpSys.rm_close(lfd) }
+    let dl = McpSys.rm_now_boottime_ms() + HELPER_SAVING_SECS * 1000u64
+    let out = match ops_exec([recab, "settings", "save", "--json"], dl) {
+        .Ok(o) => o,
+        .Err((_, f)) => return .Err(failure_new(.Refused, "Nothing was changed: the settings in /etc could not be saved first, because ${f.text}.")),
+    }
+    if !exec_out_ok(out) {
+        return .Err(failure_new(.Refused, "Nothing was changed: the settings in /etc could not be saved first, because ${ops_what_it_said(out).text}."))
+    }
+    if jval_parse(out.stdout.trim()) is .Some(jv) {
+        if jval_get_str(jv, "name") is .Some(nm) {
+            note(uid, "settings in /etc saved as $nm")
+            if grant_lock(HELPER_SETTINGS_CHANGED, 0u64) is .Ok(fd) {
+                if fd >= 0i32 { let _ = McpSys.rm_set_mtime_now(fd); let _ = McpSys.rm_close(fd) }
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn helper_answer(app: AppState, account: Option<u32>) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
+    McpSys.rm_reset_sigalrm_and_alarm(HELPER_ANSWERING_SECS)
+    let uid = helper_who_asks(app.exe_path, account)?
+    let line = helper_hear()?
+    let .Some(req) = jval_parse(line) else {
+        return .Err(ops_bad_request("The request is not one JSON line of the form {\"op\": NAME, \"args\": {…}, \"by\": \"agent\" or \"page\", \"confirmed_by\": \"person\" or \"host\"} or {\"stop\": RUN}."))
+    }
+    if jval_get_str(req, "stop") is .Some(stop_id) {
+        let g = helper_grant_of(uid, grant_least(), app.exe_path)?
+        let ok_own = false
+        if run_valid_id(stop_id) {
+            if run_read_record(path_join(ROOT_RUNS, stop_id)) is .Some(rec) {
+                if rec.by_helper() && rec.user == g.name { ok_own = true }
+            }
+        }
+        if !ok_own {
+            return .Err(failure_new(.Refused, "Nothing was stopped: `${chars_take(stop_id, 64u64)}` is no run that this account's agent started with root's rights."))
+        }
+        run_stop(app, stop_id)?
+        note(uid, "$stop_id stopped, level ${level_str(g.level)}")
+        return .Ok(jval_empty_obj())
+    }
+    let .Some(op_name) = jval_get_str(req, "op") else {
+        return .Err(ops_bad_request("The request is missing `op`."))
+    }
+    if op_name == "recab.changes" || op_name == "recab.copy-plan" || op_name == "recab.boot-other" || op_name == "firewall.change" {
+        McpSys.rm_reset_sigalrm_and_alarm(HELPER_COMPARING_SECS)
+    }
+    let args = jval_get(req, "args") ?? jval_empty_obj()
+    let by = by_parse(jval_get_str(req, "by") ?? "agent") ?? .Agent
+    if by == .Browser {
+        return .Err(ops_bad_request("`by` is `agent` or `page`."))
+    }
+    let cb = jval_get_str(req, "confirmed_by")
+    if cb is .Some(c) {
+        if c != "person" && c != "host" {
+            return .Err(ops_bad_request("`confirmed_by` is `person`, `host` or not there."))
+        }
+    }
+    let (op, needed) = helper_row(op_name, args)?
+    let g = helper_grant_of(uid, needed, app.exe_path)?
+    let ctx = OpContext { program: "mcp", exe_path: app.exe_path.clone(), dev: false, by, store: .None, approvals: [] }
+    let prepared = ops_prepare(op, args, ctx)?
+    if !op.changes {
+        if op_name == "recab.changes" || op_name == "recab.copy-plan" {
+            let lfd = limits_nobody_writes()?
+            if lfd >= 0i32 { let _ = McpSys.rm_close(lfd) }
+        }
+        match prepared {
+            .Read(r) => return ops_read_run(r),
+            .Run(_) => return .Err(ops_failed("read started a run")),
+        }
+    }
+    let lock_fd = helper_one_change()?
+    defer { if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) } }
+    let progs: Vec<str> = match prepared {
+        .Run(t) => if !t.command.is_empty() { [t.command[0].clone()] } else { [] },
+        .Read(r) => read_programs(r),
+    }
+    if progs.is_empty() {
+        return .Err(failure_new(.Refused, "Nothing was changed: `$op_name` names no program."))
+    }
+    for p in progs {
+        if root_alone(p) is .Err(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: $why."))
+        }
+    }
+    if op_name == "recipe.source-add" {
+        if helper_everyone_source(args) is .Err(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: $why."))
+        }
+    } else if !(op_name == "recab.copy" || op_name == "recab.update" || op_name == "recipe.install" || op_name == "recipe.update" || op_name == "recipe.remove" || op_name == "recipe.recover" || op_name == "recipe.source-remove" || op_name == "recipe.refresh" || op_name == "recipe.cleanup" || op_name == "recipe.cleanup-logs" || op_name == "release.apply") {
+        limits_check(op_name, args, uid)?
+    }
+    let _ = helper_grant_of(uid, needed, app.exe_path)?
+    match prepared {
+        .Run(task) => {
+            let t = RunTask { confirmed_by: cb, ..task }
+            let id = match run_detach(t, Beginner { whose: Whose { root: true, user: .Some(g.name.clone()), root_runs: .None }, level: .Some(g.level) }) {
+                .Ok(i) => i,
+                .Err(e) => return .Err(ops_failed("The change could not start: $e")),
+            }
+            note(uid, "$op_name started as $id, level ${level_str(g.level)}, with ${helper_logged_args(args)}")
+            .Ok(.Obj([("run", jval_str(id))]))
+        },
+        .Read(r) => {
+            if op_name == "system.restart" {
+                let held = limits_all_rests()?
+                note(uid, "system.restart begins, level ${level_str(g.level)}")
+                McpSys.rm_sleep_ms((LIMITS_BEFORE_RESTART_SECS * 1000u64).to_u32())
+                let _ = ops_read_run(r)
+                for h in held { let _ = McpSys.rm_close(h) }
+                return .Ok(.Obj([("restarts_in_secs", jval_u64(LIMITS_BEFORE_RESTART_SECS))]))
+            }
+            let ch_settings = op_name == "firewall.change" || firewalld_changes(op_name)
+                || (op_name == "services.do" && (jval_get_str(args, "action") == .Some("enable") || jval_get_str(args, "action") == .Some("disable")))
+            if ch_settings && grant_roots() == .Ok(.Two) {
+                let _ = helper_save_settings(uid, ctx)?
+            }
+            note(uid, "$op_name begins, level ${level_str(g.level)}, with ${helper_logged_args(args)}")
+            let v = ops_read_run(r)?
+            .Ok(v)
+        },
+    }
+}
+
+pub fn helper_main_cli(app: AppState, account: Option<u32>) -> u8 needs { McpSys, std.sys.Fs } {
+    if account.is_none() {
+        McpSys.rm_reset_sigalrm_and_alarm(HELPER_TALKING_SECS)
+        let is_orc = detect_init() == .Openrc
+        if is_orc { apart_loosen() }
+        let uid = match helper_who_asks(app.exe_path, .None) {
+            .Ok(u) => u,
+            .Err(f) => { print_out(helper_answer_line(.None, .Some(f))); return 0u8 },
+        }
+        if grant_can_work() is .Err(w) {
+            print_out(helper_answer_line(.None, .Some(failure_new(.Refused, "Nothing was changed: $w."))))
+            return 0u8
+        }
+        let req = match helper_hear() {
+            .Ok(r) => r,
+            .Err(f) => { print_out(helper_answer_line(.None, .Some(f))); return 0u8 },
+        }
+        McpSys.rm_reset_sigalrm_and_alarm(HELPER_COMPARING_SECS)
+        let in_bs = std.bytes.of_str("$req\n")
+        let cmd: Vec<str> = if is_orc {
+            [app.exe_path.clone(), HELPER_ARG, "$uid"]
+        } else {
+            [
+                ops_tool("systemd-run"), "--quiet", "--pipe", "--collect",
+                "--property=ExitType=cgroup", "--property=OOMPolicy=continue",
+                "--setenv=HOME=/root", "--setenv=LC_ALL=C.UTF-8",
+                app.exe_path.clone(), HELPER_ARG, "$uid",
+            ]
+        }
+        let exe = cmd[0].clone()
+        let args: Vec<str> = []
+        for i in 1..cmd.len() { args.push(cmd[i].clone()) }
+        let res = run_cmd_full(exe, args, ["HOME=/root", "LC_ALL=C.UTF-8", "PATH=$USUAL_PATH"], true, "/", in_bs.view_of(), (HELPER_COMPARING_SECS.to_u64() + 10u64) * 1000u64, is_orc)
+        let out_s = res.stdout_lossy()
+        if out_s.contains("\n") {
+            print_out(out_s)
+        } else {
+            print_out(helper_answer_line(.None, .Some(ops_failed("The helper ended without an answer. What was asked for may have started: look at the list of runs before you ask again."))))
+        }
+        return 0u8
+    }
+    if detect_init() != .Systemd {
+        if apart_settle() is .Err(why) {
+            print_out(helper_answer_line(.None, .Some(failure_new(.Refused, "Nothing was changed: $why."))))
+            return 0u8
+        }
+    }
+    match helper_answer(app, account) {
+        .Ok(v) => print_out(helper_answer_line(.Some(v), .None)),
+        .Err(f) => print_out(helper_answer_line(.None, .Some(f))),
+    }
+    0u8
+}
+
+// ------------------------------------------------------------ client side
+
+fn helper_ask(app: AppState, req: JVal) -> Result<JVal, Failure> needs { McpSys } {
+    let g = helper_grant_of(euid(), grant_least(), app.exe_path)?
+    if grant_other_program(app.exe_path, g.clone()) is .Some(why) {
+        return .Err(failure_new(.NeedsAdmin, "Nothing was changed. $why"))
+    }
+    let st = starter()
+    let with = admin_name(st)
+    let line = "${jval_to_compact(req)}\n"
+    let lbs = std.bytes.of_str(line)
+    let res = run_cmd_full(ops_tool(with), ["-n", app.exe_path.clone(), HELPER_ARG], [], false, "/", lbs.view_of(), 360000u64, false)
+    let out = res.stdout_lossy().trim()
+    if jval_parse(out) is .Some(jv) {
+        if jval_get(jv, "ok") is .Some(okv) { return .Ok(okv) }
+        if jval_get(jv, "failure") is .Some(fv) {
+            if failure_from_json(fv) is .Some(f) { return .Err(f) }
+        }
+    }
+    if res.status == 1i32 && out.is_empty() {
+        return .Err(failure_new(.NeedsAdmin, "Nothing was changed: $with did not start the helper. It said: ${ops_tail(res.stderr_lossy()) ?? "nothing"}\nThe person can write its rule anew: `${grant_allow_command(app.exe_path, level_str(g.level))}`."))
+    }
+    .Err(ops_failed("The helper ended without an answer. What was asked for may have started: look at the list of runs before you ask again."))
+}
+
+pub fn helper_read(app: AppState, name: str) -> Result<JVal, Failure> needs { McpSys } {
+    helper_read_with(app, name, jval_empty_obj())
+}
+
+pub fn helper_read_with(app: AppState, name: str, args: JVal) -> Result<JVal, Failure> needs { McpSys } {
+    let .Some(op) = ops_find(name) else { return .Err(ops_bad_request("`$name` is no read.")) }
+    if op.changes { return .Err(ops_bad_request("`$name` is no read.")) }
+    helper_ask(app, .Obj([("op", jval_str(name)), ("args", jval_clone(args)), ("by", jval_str("agent"))]))
+}
+
+pub fn helper_start(app: AppState, task: RunTask) -> Result<str, Failure> needs { McpSys } {
+    let fs: Vec<(str, JVal)> = [
+        ("op", jval_str(task.op)),
+        ("args", jval_clone(task.args)),
+        ("by", jval_str(by_str(task.by))),
+    ]
+    if task.confirmed_by is .Some(cb) { fs.push(("confirmed_by", jval_str(cb))) }
+    let ans = helper_ask(app, .Obj(move fs))?
+    match jval_get_str(ans, "run") {
+        .Some(id) => .Ok(id),
+        .None => .Err(ops_failed("The helper did not say what the run is called. The list of runs has it.")),
+    }
+}
+
+pub fn helper_change(app: AppState, asked: HelperDo) -> Result<JVal, Failure> needs { McpSys } {
+    let fs: Vec<(str, JVal)> = [
+        ("op", jval_str(asked.op)),
+        ("args", jval_clone(asked.args)),
+        ("by", jval_str(by_str(asked.by))),
+    ]
+    if asked.confirmed_by is .Some(cb) { fs.push(("confirmed_by", jval_str(cb))) }
+    helper_ask(app, .Obj(move fs))
+}
+
+pub fn helper_stop(app: AppState, id: str) -> Result<(), Failure> needs { McpSys } {
+    let _ = helper_ask(app, .Obj([("stop", jval_str(id))]))?
+    .Ok(())
+}

@@ -1,0 +1,574 @@
+/// ab update: install a release into the other root and pick it once.
+/// Unpacks boot.tar.zst using pure Blood std.compress.zstd + std.crypto.Sha256
+/// + inline POSIX/ustar tar reader (zero external tar/zstd subprocesses).
+/// Ported from tools/recab/src/update.rs.
+namespace ab
+
+const UPDATE_STEPS: u32 = 5u32
+const RECUPDATE_CACHE: str = "/var/cache/recupdate"
+const BOOT_FILES_DIR: str = "/run/ab/boot-files"
+
+pub fn update_find_on_path(name: str) -> Result<str, str> needs { AbSys, std.mem.Arena } {
+    let searched = get_env("PATH") ?? "".clone()
+    for dir in split_by(searched, 58u8) {
+        if !dir.is_empty() && dir.byte(0u64) == 47u8 {
+            let p = path_join(dir, name)
+            if cstr_of(p) is .Some(cs) {
+                if AbSys.rab_stat_is_exec_file(cs) != 0i32 {
+                    return .Ok(p)
+                }
+            }
+        }
+    }
+    .Err(searched)
+}
+
+pub fn update_resolve(name: str, command: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    match update_find_on_path(name) {
+        .Ok(p) => .Ok(p),
+        .Err(searched) => {
+            let has_abs = false
+            for d in split_by(searched, 58u8) {
+                if !d.is_empty() && d.byte(0u64) == 47u8 { has_abs = true; break }
+            }
+            let detail = if has_abs { "searched: $searched" } else { "PATH is empty".clone() }
+            .Err(err_refuse(
+                "$command needs '$name' on PATH ($detail). It is part of the base system; nothing was changed. Run it from a root shell whose PATH includes /usr/bin."
+            ))
+        },
+    }
+}
+
+fn rep_line(json: bool, obj: JVal) needs { AbSys, std.sys.Stdio } {
+    if json { stop_output(jval_to_compact(obj)) }
+}
+
+fn rep_step(json: bool, n: u32, text: str) needs { AbSys, std.sys.Stdio } {
+    if json {
+        rep_line(json, .Obj([
+            ("event", .Str("step")),
+            ("n", .Num("$n")),
+            ("of", .Num("$UPDATE_STEPS")),
+            ("text", .Str(text.clone())),
+        ]))
+    } else {
+        stop_output("Step $n of $UPDATE_STEPS: $text")
+    }
+}
+
+fn rep_note(json: bool, text: str) needs { AbSys, std.sys.Stdio } {
+    if json {
+        rep_line(json, .Obj([("event", .Str("note")), ("text", .Str(text.clone()))]))
+    } else {
+        stop_output(text)
+    }
+}
+
+fn rep_hidden_settings(json: bool, version: str, entries: Vec<HiddenSetting>) needs { AbSys, std.sys.Stdio } {
+    if json {
+        let es: Vec<JVal> = []
+        for e in entries { es.push(hidden_setting_to_json(e.clone())) }
+        rep_line(json, .Obj([
+            ("event", .Str("hidden_settings")),
+            ("version", .Str(version.clone())),
+            ("entries", .Arr(move es)),
+        ]))
+    } else if !entries.is_empty() {
+        let ps: Vec<str> = []
+        for e in entries { ps.push(e.path.clone()) }
+        stop_output("${entries.len()} of your settings hide files release $version ships: ${str_vec_join(ps, ", ")}. Your versions stay in use; 'ab settings reset <path>' brings back the shipped file at the next boot.")
+    }
+}
+
+pub fn reporter_done(json: bool, u: Updated) needs { AbSys, std.sys.Stdio } {
+    if json {
+        rep_line(json, .Obj([
+            ("event", .Str("done")),
+            ("restart_needed", .Bool(!u.up_to_date)),
+            ("up_to_date", .Bool(u.up_to_date)),
+            ("version", .Str(u.version.clone())),
+            ("serial", .Num("${u.serial}")),
+            ("root", .Str(u.root.as_str())),
+            ("previous", .Str(u.previous.as_str())),
+            ("next_boot", jval_opt_str(u.next_boot)),
+            ("menu", jval_opt_str(u.menu)),
+        ]))
+    } else if u.up_to_date {
+        let prev_note = if u.other_is_previous { " (the previous system)" } else { "" }
+        stop_output("${u.os_name} ${u.version} is up to date. Root ${u.root.as_str()}$prev_note was not touched. 'ab update --reinstall' applies the release again.")
+    } else {
+        let promise = if u.previous_is_default {
+            "If it does not finish starting, the computer starts root ${u.previous.as_str()} again on its own. If it finishes starting with a service failing that worked on root ${u.previous.as_str()}, it stays running but is not kept: the next start goes back to root ${u.previous.as_str()}, unless you choose to keep it ('ab keep')."
+        } else {
+            "".clone()
+        }
+        match u.menu {
+            .Some(menu) => stop_output("Root ${u.root.as_str()} holds release ${u.version} (serial ${u.serial}). It was not picked for the next boot: $menu $promise"),
+            .None => stop_output("Root ${u.root.as_str()} holds release ${u.version} (serial ${u.serial}) and starts at the next boot, once. Reboot when ready. $promise"),
+        }
+    }
+}
+
+pub fn reporter_failed(json: bool, e: AbErr) needs { AbSys, std.sys.Stdio } {
+    if json {
+        rep_line(json, .Obj([
+            ("event", .Str("failed")),
+            ("error", .Str(replace_all(e.message, "\n", " "))),
+            ("class", match e.class { .Some(c) => .Str(c.name()), .None => .Null }),
+            ("code", .Num("${stable_exit_code(e)}")),
+        ]))
+    }
+}
+
+// ---- Streaming child runner ----
+
+fn update_run_stream(
+    json: bool,
+    exe: str,
+    args: Vec<str>,
+    pass_lock_fd: i32,
+    remove_lock_env: bool,
+) -> Result<Option<JVal>, AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let source = path_file_name(exe)
+    let sslot = match spawn_stream(exe, args, pass_lock_fd, remove_lock_env, false) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(err_io("cannot run '$exe'", e)),
+    }
+    let failure: Option<str> = .None
+    let done_obj: Option<JVal> = .None
+    loop {
+        match stream_read_line(sslot) {
+            .Ok(.Some(line)) => {
+                match jval_parse(line) {
+                    .Some(v) if jval_is_obj(v.clone()) => {
+                        let ev = match jval_get(v.clone(), "event") { .Some(x) => jval_as_str(x) ?? "", .None => "" }
+                        if ev == "progress" {
+                            if json {
+                                let fs: Vec<(str, JVal)> = [
+                                    ("event", .Str("progress")),
+                                    ("source", .Str(source.clone())),
+                                ]
+                                if v is .Obj(vfs) {
+                                    for vf in vfs {
+                                        if vf.0 != "event" && vf.0 != "source" { fs.push(vf.clone()) }
+                                    }
+                                }
+                                rep_line(json, .Obj(move fs))
+                            }
+                        } else if ev == "step" {
+                            if !json {
+                                if jval_get(v, "text") is .Some(tv) {
+                                    if jval_as_str(tv) is .Some(tx) { stop_output("  $tx") }
+                                }
+                            }
+                        } else if ev == "failed" {
+                            if jval_get(v, "error") is .Some(ev_msg) {
+                                failure = jval_as_str(ev_msg)
+                            }
+                        } else if ev == "done" {
+                            done_obj = .Some(v)
+                        }
+                    },
+                    _ => {
+                        if json { stop_emit(line) } else { stop_output(line) }
+                    },
+                }
+            },
+            .Ok(.None) => break,
+            .Err(e) => {
+                AbSys.rab_stream_kill_and_close(sslot)
+                return .Err(err_io("reading output of '$exe'", e))
+            },
+        }
+    }
+    let rc = AbSys.rab_stream_wait(sslot)
+    stop_check()?
+    if rc == 0i32 { return .Ok(done_obj) }
+    match failure {
+        .Some(msg) => .Err(err_generic("'$exe' failed: $msg")),
+        .None => .Err(err_generic("'$exe' failed (exit status: $rc)")),
+    }
+}
+
+struct UpdateRelease { version: str, serial: u64 }
+struct UpdateChecked { installed: UpdateRelease, available: Option<UpdateRelease>, unfinished: Vec<str> }
+
+fn update_check(recupdate: str) -> Result<UpdateChecked, AbErr> needs { AbSys, std.mem.Arena } {
+    let out = run_capture_full(recupdate, ["check", "--json"], [], -1i32, 0i32, EXEC_STDIN_NULL | EXEC_REMOVE_LOCK_ENV | EXEC_INHERIT_STDERR)
+    if out.spawn_err is .Some(e) { return .Err(err_io("cannot run '$recupdate'", e)) }
+    if !out.ok {
+        return .Err(err_refuse("'$recupdate check --json' failed (${out.status_text()}); nothing was changed. Check the network and the update channel, then run ab update again"))
+    }
+    let .Some(doc) = jval_parse(out.stdout) else {
+        return .Err(err_generic("'$recupdate check --json' did not print one JSON object"))
+    }
+    let .Some(inst_v) = jval_get(doc.clone(), "installed") else { return .Err(err_refuse("check output has no installed".clone())) }
+    let .Some(iv) = jval_get(inst_v.clone(), "version") else { return .Err(err_refuse("'installed' has no version".clone())) }
+    let .Some(is) = jval_get(inst_v, "serial") else { return .Err(err_refuse("'installed' has no serial".clone())) }
+    let installed = UpdateRelease {
+        version: jval_as_str(iv) ?? "",
+        serial: jval_as_u64(is) ?? 0u64,
+    }
+    let available: Option<UpdateRelease> = .None
+    let unfinished: Vec<str> = []
+    if jval_get(doc, "available") is .Some(av) {
+        if !jval_is_null(av.clone()) {
+            let aver: Option<str> = match jval_get(av.clone(), "version") { .Some(x) => jval_as_str(x), .None => Option.None }
+            let aser: Option<u64> = match jval_get(av.clone(), "serial") { .Some(x) => jval_as_u64(x), .None => Option.None }
+            if (aver is .Some(v)) && (aser is .Some(s)) {
+                available = .Some(UpdateRelease { version: v, serial: s })
+            }
+            if jval_get(av, "unfinished") is .Some(.Arr(xs)) {
+                for x in xs { if jval_as_str(x) is .Some(u) { unfinished.push(u) } }
+            }
+        }
+    }
+    .Ok(UpdateChecked { installed, available, unfinished })
+}
+
+struct FetchedRelease { version: str, serial: u64, folder: str }
+
+fn update_fetch(json: bool, recupdate: str, wanted: u64, reinstall: bool) -> Result<FetchedRelease, AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    let args: Vec<str> = ["fetch", "--json"]
+    if reinstall { args.push("--reinstall".clone()) }
+    let done_opt = update_run_stream(json, recupdate, args, -1i32, true)?
+    let .Some(done) = done_opt else {
+        return .Err(err_refuse("recupdate fetch finished without a 'done' line naming the release".clone()))
+    }
+    let ver_opt: Option<str> = match jval_get(done.clone(), "version") { .Some(x) => jval_as_str(x), .None => Option.None }
+    let .Some(version) = ver_opt else {
+        return .Err(err_refuse("recupdate fetch's 'done' line has no version".clone()))
+    }
+    let ser_opt: Option<u64> = match jval_get(done, "serial") { .Some(x) => jval_as_u64(x), .None => Option.None }
+    let .Some(serial) = ser_opt else {
+        return .Err(err_refuse("recupdate fetch's 'done' line has no serial".clone()))
+    }
+    if serial != wanted {
+        return .Err(err_refuse("recupdate fetch returned release serial $serial, but the check named serial $wanted; refusing to write the other root with a release the check did not name"))
+    }
+    let cache = match get_env("RECUPDATE_CACHE_DIR") {
+        .Some(c) if !c.is_empty() => c,
+        _ => RECUPDATE_CACHE.clone(),
+    }
+    .Ok(FetchedRelease { version, serial, folder: path_join(cache, "$serial") })
+}
+
+// ---- Inline POSIX/ustar tar reader + pure Blood zstd + SHA-256 ----
+
+fn tar_parse_octal(bs: [u8]) -> Option<u64> {
+    let v = 0u64
+    let seen = false
+    for b in bs {
+        if b == 0u8 || b == 32u8 {
+            if seen { break }
+            continue
+        }
+        if b < 48u8 || b > 55u8 { return .None }
+        seen = true
+        v = (v << 3u64) | (b - 48u8).to_u64()
+    }
+    .Some(v)
+}
+
+fn tar_cstr(bs: [u8]) -> str {
+    let end = 0u64
+    while end < bs.len() && bs[end] != 0u8 { end += 1u64 }
+    utf8_lossy(bs[0..end])
+}
+
+fn tar_all_zero(bs: [u8]) -> bool {
+    for b in bs { if b != 0u8 { return false } }
+    true
+}
+
+fn unpack_boot(fetched: FetchedRelease) -> Result<(str, str, str), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    let mpath = path_join(fetched.folder, "release.json")
+    let mtext = match read_file_text(mpath) {
+        .Ok(s) => s,
+        .Err(c) => return .Err(err_io("reading '$mpath'", c)),
+    }
+    let .Some(manifest) = jval_parse(mtext) else {
+        return .Err(err_generic("'$mpath' is not JSON"))
+    }
+    let m_ser: Option<u64> = match jval_get(manifest.clone(), "serial") { .Some(x) => jval_as_u64(x), .None => Option.None }
+    if m_ser != .Some(fetched.serial) {
+        return .Err(err_refuse("'$mpath' is not release serial ${fetched.serial} that recupdate fetched"))
+    }
+    let expected = match jval_get(manifest, "boot") {
+        .Some(b) => match jval_get(b, "sha256") {
+            .Some(s) => match jval_as_str(s) { .Some(h) => ascii_lower(h), .None => "" },
+            .None => "",
+        },
+        .None => "",
+    }
+    if expected.is_empty() {
+        return .Err(err_refuse("'$mpath' has no boot.sha256"))
+    }
+    let archive = path_join(fetched.folder, "boot.tar.zst")
+    let raw = match read_file_bytes(archive) {
+        .Ok(b) => b,
+        .Err(c) => return .Err(err_io("opening '$archive'", c)),
+    }
+    // Verify SHA-256 of the compressed archive bytes using pure Blood std.crypto.Sha256
+    let actual = sha256_hex_slice(raw.view_of())
+    if actual != expected {
+        return .Err(err_refuse("'$archive' has SHA-256 $actual, but release.json says $expected"))
+    }
+    // Decompress with pure Blood std.compress.zstd (max 512 MiB)
+    let tar_bytes = std.compress.zstd.decompress(raw.view_of(), 536870912u64) catch {
+        _ => return .Err(err_refuse("'$archive' is not a valid zstd stream")),
+    }
+
+    if cstr_of(BOOT_FILES_DIR) is .Some(cs) {
+        let rc = AbSys.rab_remove_dir_all(cs)
+        if rc < 0i32 && -rc != ENOENT {
+            return .Err(err_io("removing '$BOOT_FILES_DIR'", -rc))
+        }
+    }
+    match sys_mkdir_all(BOOT_FILES_DIR) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(err_io("creating '$BOOT_FILES_DIR'", e)),
+    }
+
+    // Inline POSIX/ustar tar reader
+    let view = tar_bytes.view_of()
+    let pos = 0u64
+    let n = view.len()
+    let found: Vec<str> = []
+    while pos + 512u64 <= n {
+        let hdr = view[pos..(pos + 512u64)]
+        if tar_all_zero(hdr) { break }
+        let name_part = tar_cstr(hdr[0..100])
+        let prefix_part = tar_cstr(hdr[345..500])
+        let full_path = if prefix_part.is_empty() { name_part } else { "$prefix_part/$name_part" }
+        let .Some(size) = tar_parse_octal(hdr[124..136]) else {
+            cleanup_boot_files()
+            return .Err(err_refuse("'$archive' has invalid tar entry size"))
+        }
+        let typeflag = hdr[156]
+        pos += 512u64
+        let padded = div_ceil_u64(size, 512u64) * 512u64
+        if pos + padded > n {
+            cleanup_boot_files()
+            return .Err(err_refuse("'$archive' is truncated"))
+        }
+        let clean = strip_prefix(full_path, "./") ?? full_path.clone()
+        clean = trim_end_char(clean, 47u8)
+        let is_dir = typeflag == 53u8 // '5'
+        let is_file = typeflag == 0u8 || typeflag == 48u8 // '\0' or '0'
+        if (clean.is_empty() || clean == ".") && is_dir {
+            pos += padded
+            continue
+        }
+        if !is_file || (clean != KERNEL_FILE && clean != INITRD_FILE) || str_vec_contains(found.clone(), clean) {
+            cleanup_boot_files()
+            return .Err(err_refuse("'$archive' holds '$full_path'; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
+        }
+        let dest = path_join(BOOT_FILES_DIR, clean)
+        if tr_write_durable_bytes(dest, view[pos..(pos + size)], .Some(0o644u32)) is .Err(e) {
+            cleanup_boot_files()
+            return .Err(err_context(e, "unpacking '$clean' from '$archive'"))
+        }
+        found.push(clean)
+        pos += padded
+    }
+    if !str_vec_contains(found.clone(), KERNEL_FILE) {
+        cleanup_boot_files()
+        return .Err(err_refuse("'$archive' has no $KERNEL_FILE; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
+    }
+    if !str_vec_contains(found, INITRD_FILE) {
+        cleanup_boot_files()
+        return .Err(err_refuse("'$archive' has no $INITRD_FILE; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
+    }
+    .Ok((BOOT_FILES_DIR.clone(), path_join(BOOT_FILES_DIR, KERNEL_FILE), path_join(BOOT_FILES_DIR, INITRD_FILE)))
+}
+
+fn cleanup_boot_files() needs { AbSys, std.mem.Arena } {
+    if cstr_of(BOOT_FILES_DIR) is .Some(cs) {
+        let _ = AbSys.rab_remove_dir_all(cs)
+    }
+}
+
+fn other_left(to: Slot, e: AbErr) -> AbErr {
+    if e.class is .Some(.Stopped) { return e.clone() }
+    err_classified(.PartialUpdate, "${e.message}; the booted root, its boot entry and the boot default did not change; system accounts the release needs may already be added to this computer's settings. Root ${to.as_str()} is half-written and has no boot entry, so it cannot be started; run 'ab update' again, or 'ab copy' to go on without the release")
+}
+
+fn start_once(json: bool, r: Running, version: str) -> Result<Picked, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let to = r.booted.other()
+    rep_step(json, 5u32, "Checking the other root and starting it at the next boot, once")
+    let health = match proven_check_other(r.clone()) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(err_classified(.PartialUpdate, "root ${to.as_str()} holds release $version and its boot entries, but its checks failed (${e.message}); it was not picked for the next boot")),
+    }
+    for n in health.notes { rep_note(json, n) }
+    if !health.healthy {
+        return .Err(err_classified(.PartialUpdate, "root ${to.as_str()} holds release $version and its boot entries, but its checks found problems: ${str_vec_join(health.problems, "; ")}. After fixing them, 'ab boot-other' starts it once; it was not picked for the next boot"))
+    }
+    match pick_other(r) {
+        .Ok(p) => .Ok(p),
+        .Err(e) => .Err(err_classified(.PartialUpdate, "root ${to.as_str()} holds release $version and its boot entries, but picking it failed (${e.message}); run 'ab boot-other'; it was not picked for the next boot")),
+    }
+}
+
+pub fn update_cmd(json: bool, opts: UpdateOptions, cmdline: str) -> Result<Updated, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("update")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = update_locked(json, r, lock.clone(), opts)
+    lock_release(lock)
+    res
+}
+
+fn update_locked(json: bool, r: Running, lock: Lock, opts: UpdateOptions) -> Result<Updated, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let from = r.booted
+    let to = r.booted.other()
+    let recupdate = update_resolve("recupdate", "ab update")?
+    let recipe = update_resolve("recipe", "ab update")?
+    let os_name = target_os_name(r.target.clone())?
+    let rec = other_rec_read(r.target.state_dir, to)?
+    let other_is_prev = match rec.clone() { .Some(rc) => rc.holds is .Some(.Previous), .None => false }
+    let prev_is_def = match esp_default_slot(r.esp.clone()) { .Ok(.Some(s)) => s == from, _ => false }
+
+    let checked = match update_check(recupdate) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(err_or_class(e, .StateOrDetection)),
+    }
+    let wanted = match checked.available {
+        .Some(rel) => rel,
+        .None if !opts.reinstall => {
+            return .Ok(Updated {
+                up_to_date: true, os_name, other_is_previous: other_is_prev,
+                version: checked.installed.version, serial: checked.installed.serial,
+                root: to, previous: from, next_boot: .None, menu: .None,
+                previous_is_default: prev_is_def,
+            })
+        },
+        .None => checked.installed,
+    }
+
+    if !opts.reinstall && !opts.copy.fresh {
+        if rec is .Some(rc) {
+            if (rc.holds is .Some(.Update)) && rc.serial == .Some(wanted.serial) && !rc.changed_by_hand {
+                let unchanged = match rc.fingerprint {
+                    .Some(fp) => other_current_fingerprint(r.clone())? == .Some(fp),
+                    .None => false,
+                }
+                if unchanged && esp_bootable(r.esp.clone(), to)? {
+                    rep_note(json, "Root ${to.as_str()} already holds release ${wanted.version} (serial ${wanted.serial}) and was not changed since; it is picked for the next boot.")
+                    let picked = start_once(json, r, wanted.version)?
+                    let (nb, menu): (Option<str>, Option<str>) = match picked {
+                        .Next(_) => (Option.Some("picked".clone()), Option.None),
+                        .ChooseInMenu(t) => (Option.Some("choose-in-menu".clone()), Option.Some(t)),
+                    }
+                    return .Ok(Updated {
+                        up_to_date: false, os_name, other_is_previous: other_is_prev,
+                        version: wanted.version, serial: wanted.serial,
+                        root: to, previous: from, next_boot: nb, menu,
+                        previous_is_default: prev_is_def,
+                    })
+                }
+            }
+        }
+    }
+
+    let first_prep = copy_prepare(r.clone(), opts.copy.clone())?
+    if first_prep.checked is .Some(chk) { checked_release_mount(chk) }
+
+    if !checked.unfinished.is_empty() {
+        rep_note(json, "Release ${wanted.version} (serial ${wanted.serial}) is only partly installed in root ${from.as_str()}: ${str_vec_join(checked.unfinished, ", ")} still have to be updated. This update finishes it in root ${to.as_str()}.")
+    }
+
+    stop_check()?
+    rep_step(json, 1u32, "Downloading and checking the release ($recupdate)")
+    let fetched = match update_fetch(json, recupdate, wanted.serial, opts.reinstall) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(err_or_class(e, .StateOrDetection)),
+    }
+    let (_, kernel_p, initrd_p) = match unpack_boot(fetched.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(err_or_class(e, .StateOrDetection)),
+    }
+    let k_st = match sys_stat(kernel_p) { .Ok(s) => s, .Err(c) => { cleanup_boot_files(); return .Err(err_or_class(err_io("reading kernel", c), .StateOrDetection)) } }
+    let i_st = match sys_stat(initrd_p) { .Ok(s) => s, .Err(c) => { cleanup_boot_files(); return .Err(err_or_class(err_io("reading initrd", c), .StateOrDetection)) } }
+    if esp_require_esp_room(r.esp.clone(), k_st.size + i_st.size) is .Err(e) {
+        cleanup_boot_files()
+        return .Err(err_or_class(e, .StateOrDetection))
+    }
+    let enc = luks_is_luks(other_device(inst_uuid(r.record.clone(), from))?)?
+    if enc && !opts.allow_initramfs_without_unlock {
+        if init_check_luks_unlock_initramfs(initrd_p) is .Err(why) {
+            cleanup_boot_files()
+            return .Err(err_refuse("This release's initramfs cannot unlock an encrypted root ($why); the other root would not boot. Nothing was changed. Override: --allow-initramfs-without-unlock"))
+        }
+    }
+    for note in settings_save_upper(r.target.clone(), fetched.serial)? {
+        rep_note(json, note)
+    }
+
+    rep_step(json, 2u32, "Making the other root a copy of the booted root")
+    if stop_check() is .Err(e) { cleanup_boot_files(); return .Err(e) }
+    let prep = match copy_prepare(r.clone(), opts.copy.clone()) {
+        .Ok(p) => p,
+        .Err(e) => { cleanup_boot_files(); return .Err(e) },
+    }
+    let (_, _, merge) = match copy_fill(r.clone(), lock.clone(), prep, json, false) {
+        .Ok(x) => x,
+        .Err(e) => { cleanup_boot_files(); return .Err(e) },
+    }
+    if merge is .Some(m) {
+        let m_local = m.clone()
+        merge = .Some(match merge_begin_again(mut m_local) {
+            .Ok(m2) => m2,
+            .Err(e) => { cleanup_boot_files(); return .Err(e) },
+        })
+    }
+
+    rep_step(json, 3u32, "Applying the release to the other root ($recipe)")
+    if stop_check() is .Err(e) { cleanup_boot_files(); return .Err(e) }
+    let rargs: Vec<str> = ["--system", "apply-release", fetched.folder.clone()]
+    if opts.reinstall { rargs.push("--reinstall".clone()) }
+    if update_run_stream(json, recipe, rargs, lock_passed_fd(lock), false) is .Err(e) {
+        cleanup_boot_files()
+        return .Err(other_left(to, e))
+    }
+    if merge is .Some(m) {
+        if merge_place_all(m) is .Err(e) { cleanup_boot_files(); return .Err(e) }
+    }
+    match settings_hidden(r.target.clone(), path_join(OTHER_MOUNT, "etc")) {
+        .Ok(es) => rep_hidden_settings(json, fetched.version, es),
+        .Err(e) => rep_note(json, "warning: the settings that hide what release ${fetched.version} ships could not be listed (${e.message}); 'ab compare' lists them after the restart"),
+    }
+    for note in runtime_apply_by_its_own(OTHER_MOUNT) {
+        rep_note(json, note)
+    }
+
+    rep_step(json, 4u32, "Writing the other root's boot files")
+    if stop_check() is .Err(e) { cleanup_boot_files(); return .Err(e) }
+    let to_uuid = inst_uuid(r.record.clone(), to)
+    let bres = update_install_boot(r.esp.clone(), from, to, to_uuid, kernel_p, initrd_p)
+    cleanup_boot_files()
+    if bres is .Err(e) { return .Err(other_left(to, e)) }
+    if other_rec_record_written(r.clone(), .Update, .Some(fetched.serial)) is .Err(e) {
+        return .Err(err_classified(.PartialUpdate, "root ${to.as_str()} holds release ${fetched.version} and its boot entries, but recording that failed (${e.message}); it was not picked for the next boot. Run 'ab boot-other' to start it once"))
+    }
+    copy_forget(r.clone())?
+    let picked = start_once(json, r, fetched.version)?
+    let (nb, menu): (Option<str>, Option<str>) = match picked {
+        .Next(_) => (Option.Some("picked".clone()), Option.None),
+        .ChooseInMenu(t) => (Option.Some("choose-in-menu".clone()), Option.Some(t)),
+    }
+    .Ok(Updated {
+        up_to_date: false, os_name, other_is_previous: other_is_prev,
+        version: fetched.version, serial: fetched.serial,
+        root: to, previous: from, next_boot: nb, menu,
+        previous_is_default: prev_is_def,
+    })
+}
+
+fn update_install_boot(esp: Esp, from: Slot, to: Slot, to_uuid: str, kernel_p: str, initrd_p: str) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    esp_install_boot_files(esp.clone(), from, to, to_uuid, kernel_p, initrd_p)?
+    esp_require_bootable(esp.clone(), to)?
+    let _ = esp_reconcile_trial(esp)?
+    .Ok(())
+}
