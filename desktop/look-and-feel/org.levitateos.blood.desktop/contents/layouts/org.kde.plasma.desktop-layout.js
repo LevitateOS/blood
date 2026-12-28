@@ -6,9 +6,7 @@ panel.height = 122;
 panel.floating = false;
 panel.hiding = "none";
 
-var drop = panel.addWidget("org.kde.plasma.kickoff");
-drop.currentConfigGroup = ["General"];
-drop.writeConfig("icon", "blood-drop");
+panel.addWidget("org.levitateos.blood.launcher");
 
 // The gap of the drawing between the drop and the first program.
 var gap = panel.addWidget("org.kde.plasma.panelspacer");

@@ -35,7 +35,7 @@ Item {
             readonly property Item widget: box.panel.itemFor ? box.panel.itemFor(modelData) : null
             // Widgets that show everything in the panel count as open all the time.
             readonly property bool open: (widget?.expanded ?? false) && widget.preferredRepresentation !== widget.fullRepresentation
-            readonly property real extra: modelData.pluginName === "org.kde.plasma.kickoff" ? 9 : 0
+            readonly property real extra: ["org.levitateos.blood.launcher", "org.kde.plasma.kickoff"].includes(modelData.pluginName) ? 9 : 0
 
             visible: open
             y: box.height - 71
