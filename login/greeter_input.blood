@@ -1,0 +1,179 @@
+/// libinput + libxkbcommon wrapper over `sys_shim.c`
+/// (ported from tools/reclogin/src/bin/reclogin-greeter/input.rs).
+namespace login
+
+pub enum InputEvent {
+    KeyEv(Key),
+    CapsLockEv(bool),
+    PointerMove(f64, f64),
+    PointerPress(f64, f64),
+    PointerRelease,
+    TouchDown(f64, f64),
+    TouchMove(f64, f64),
+    TouchUp,
+    LidEv(bool),
+}
+
+pub struct InputCtx {
+    pub li: u64,
+    pub xkb: u64,
+    pub osk_table: OskTable,
+    pub added_nodes: Vec<str>,
+    pub caps: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub ptr_x: f64,
+    pub ptr_y: f64,
+}
+
+pub fn input_open(sock_fd: i32, layout: Option<Layout>) -> Result<InputCtx, str> needs { LoginSys, std.mem.Arena } {
+    let li: [u64; 1] = [0u64]
+    if LoginSys.rl_input_create(sock_fd, mut li) < 0i32 {
+        return .Err("failed to create libinput context (libinput.so.10 required)")
+    }
+    let xkb = compile_xkb(layout)
+    let osk = osk_from_xkb(xkb)
+    let ctx = InputCtx {
+        li: li[0],
+        xkb,
+        osk_table: osk,
+        added_nodes: [],
+        caps: false,
+        ctrl: false,
+        alt: false,
+        ptr_x: 0.0,
+        ptr_y: 0.0,
+    }
+    input_scan_devices(mut ctx)
+    .Ok(ctx)
+}
+
+fn compile_xkb(layout: Option<Layout>) -> u64 needs { LoginSys, std.mem.Arena } {
+    let h: [u64; 1] = [0u64]
+    let (m, l, v, o) = match layout {
+        .Some(lay) => (lay.xkb_model.clone(), lay.xkb_layout.clone(), lay.xkb_variant.clone(), lay.xkb_options.clone()),
+        .None => ("", "us", "", ""),
+    }
+    if LoginSys.rl_xkb_create(cstr_of(m), cstr_of(l), cstr_of(v), cstr_of(o), mut h) == 0i32 {
+        h[0]
+    } else {
+        0u64
+    }
+}
+
+pub fn input_set_layout(mut ctx: InputCtx, layout: Layout) needs { LoginSys, std.mem.Arena } {
+    if ctx.xkb != 0u64 { LoginSys.rl_xkb_destroy(ctx.xkb) }
+    ctx.xkb = compile_xkb(.Some(layout.clone()))
+    ctx.osk_table = osk_from_xkb(ctx.xkb)
+}
+
+pub fn input_scan_devices(mut ctx: InputCtx) needs { LoginSys, std.mem.Arena } {
+    let names = list_dir_names("/dev/input")
+    for i in 0..names.len() {
+        let nm = names[i]
+        if !nm.starts_with("event") { continue }
+        let path = "/dev/input/$nm"
+        let seen = false
+        for j in 0..ctx.added_nodes.len() {
+            if ctx.added_nodes[j] == path { seen = true; break }
+        }
+        if seen { continue }
+        if LoginSys.rl_input_add_device(ctx.li, cstr_of(path)) == 0i32 {
+            ctx.added_nodes.push(path)
+        }
+    }
+}
+
+pub fn input_fd(ctx: InputCtx) -> i32 needs { LoginSys, std.mem.Arena } {
+    LoginSys.rl_input_fd(ctx.li)
+}
+
+pub fn input_destroy(mut ctx: InputCtx) needs { LoginSys, std.mem.Arena } {
+    if ctx.xkb != 0u64 { LoginSys.rl_xkb_destroy(ctx.xkb); ctx.xkb = 0u64 }
+    if ctx.li != 0u64 { LoginSys.rl_input_destroy(ctx.li); ctx.li = 0u64 }
+}
+
+pub fn input_poll_events(mut ctx: InputCtx, sw: u32, sh: u32) -> Vec<InputEvent> needs { LoginSys, std.mem.Arena } {
+    let out: Vec<InputEvent> = []
+    let _ = LoginSys.rl_input_dispatch(ctx.li)
+    loop {
+        let kind: [i32; 1] = [0i32]
+        let code: [u32; 1] = [0u32]
+        let val: [i32; 1] = [0i32]
+        let ox: [f64; 1] = [0.0]
+        let oy: [f64; 1] = [0.0]
+        let got = LoginSys.rl_input_next_event(ctx.li, sw, sh, mut kind, mut code, mut val, mut ox, mut oy)
+        if got <= 0i32 || kind[0] == 0i32 { break }
+        match kind[0] {
+            1i32 => {
+                let pressed = val[0] != 0i32
+                if ctx.xkb != 0u64 {
+                    let sym: [u32; 1] = [0u32]
+                    let mods: [i32; 1] = [0i32]
+                    let ubuf = std.Vec.filled(32u64, 0u8)
+                    let ulen = LoginSys.rl_xkb_key(ctx.xkb, code[0], val[0], mut sym, mut mods, mut ubuf, 32u64)
+                    ctx.ctrl = (mods[0] & 1i32) != 0i32
+                    ctx.alt = (mods[0] & 2i32) != 0i32
+                    let new_caps = (mods[0] & 8i32) != 0i32
+                    if new_caps != ctx.caps {
+                        ctx.caps = new_caps
+                        out.push(.CapsLockEv(new_caps))
+                    }
+                    if !pressed { continue }
+                    // XKB keysyms: F1=0xFFBE..F12=0xFFC9, Return=0xFF0D, BackSpace=0xFF08, Escape=0xFF1B, Tab=0xFF09, LeftTab=0xFE20, Up=0xFF52, Down=0xFF54, Left=0xFF51, Right=0xFF53
+                    let s = sym[0]
+                    if ctx.ctrl && ctx.alt && s >= 65470u32 && s <= 65481u32 {
+                        out.push(.KeyEv(.CtrlAltF((s - 65470u32) + 1u32)))
+                    } else if s == 65470u32 {
+                        out.push(.KeyEv(.F1))
+                    } else if s == 65293u32 || s == 65421u32 {
+                        out.push(.KeyEv(.Enter))
+                    } else if s == 65288u32 {
+                        out.push(.KeyEv(.Backspace))
+                    } else if s == 65307u32 {
+                        out.push(.KeyEv(.Escape))
+                    } else if s == 65289u32 {
+                        if (mods[0] & 4i32) != 0i32 { out.push(.KeyEv(.BackTab)) } else { out.push(.KeyEv(.Tab)) }
+                    } else if s == 65056u32 {
+                        out.push(.KeyEv(.BackTab))
+                    } else if s == 65362u32 {
+                        out.push(.KeyEv(.Up))
+                    } else if s == 65364u32 {
+                        out.push(.KeyEv(.Down))
+                    } else if s == 65361u32 {
+                        out.push(.KeyEv(.Left))
+                    } else if s == 65363u32 {
+                        out.push(.KeyEv(.Right))
+                    } else if ulen > 0i32 {
+                        let txt = std.text.from_utf8_slice(ubuf.view_of()[0..ulen.to_u64()]) catch { _ => "" }
+                        if !txt.is_empty() && txt.byte(0u64) >= 32u8 {
+                            out.push(.KeyEv(.Char(txt)))
+                        }
+                    }
+                }
+            },
+            2i32 => {
+                ctx.ptr_x += ox[0]
+                ctx.ptr_y += oy[0]
+                if ctx.ptr_x < 0.0 { ctx.ptr_x = 0.0 }
+                if ctx.ptr_y < 0.0 { ctx.ptr_y = 0.0 }
+                if ctx.ptr_x > sw.to_f64() { ctx.ptr_x = sw.to_f64() }
+                if ctx.ptr_y > sh.to_f64() { ctx.ptr_y = sh.to_f64() }
+                out.push(.PointerMove(ctx.ptr_x, ctx.ptr_y))
+            },
+            3i32 => {
+                // BTN_LEFT
+                if code[0] == 272u32 {
+                    if val[0] != 0i32 { out.push(.PointerPress(ctx.ptr_x, ctx.ptr_y)) }
+                    else { out.push(.PointerRelease) }
+                }
+            },
+            4i32 => out.push(.TouchDown(ox[0], oy[0])),
+            5i32 => out.push(.TouchMove(ox[0], oy[0])),
+            6i32 => out.push(.TouchUp),
+            7i32 => out.push(.LidEv(val[0] != 0i32)),
+            _ => {},
+        }
+    }
+    out
+}

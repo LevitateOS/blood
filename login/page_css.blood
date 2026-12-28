@@ -1,0 +1,1175 @@
+/// Line/column-tracking CSS parser, allowlist validator, static H16/P2 checker,
+/// cascade + custom-property resolver, colors, and lengths for Agent Page 0.1
+/// (ported from tools/reclogin/src/page/css.rs).
+namespace login
+
+pub struct CssDecl {
+    pub name: str,
+    pub value: str,
+    pub line: u64,
+    pub column: u64,
+}
+
+@derive(Copy, Eq)
+pub enum MediaKind {
+    MinWidth,
+    MaxWidth,
+    MinHeight,
+    MaxHeight,
+    MinAspectRatio,
+    MaxAspectRatio,
+}
+
+@derive(Copy)
+pub struct MediaCond {
+    pub kind: MediaKind,
+    pub val: f64,
+}
+
+pub struct MediaQuery {
+    pub conds: Vec<MediaCond>,
+}
+
+pub fn media_matches(mq: MediaQuery, w: f64, h: f64) -> bool {
+    let ar = if h > 0.0 { w / h } else { 1.0 }
+    for i in 0..mq.conds.len() {
+        let c = mq.conds[i]
+        let ok = match c.kind {
+            .MinWidth => w >= c.val,
+            .MaxWidth => w <= c.val,
+            .MinHeight => h >= c.val,
+            .MaxHeight => h <= c.val,
+            .MinAspectRatio => ar + 0.0001 >= c.val,
+            .MaxAspectRatio => ar - 0.0001 <= c.val,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Combinator {
+    Descendant,
+    Child,
+}
+
+@derive(Copy, Eq)
+pub enum AttrOp {
+    Exists,
+    Equals,
+    ContainsWord,
+    Prefix,
+}
+
+pub struct AttrMatcher {
+    pub name: str,
+    pub op: AttrOp,
+    pub value: Option<str>,
+}
+
+pub struct CompoundSel {
+    pub tag: Option<str>,
+    pub universal: bool,
+    pub is_root: bool,
+    pub id: Option<str>,
+    pub classes: Vec<str>,
+    pub attrs: Vec<AttrMatcher>,
+}
+
+pub struct SelPart {
+    pub comb: Option<Combinator>,
+    pub comp: CompoundSel,
+}
+
+pub struct Selector {
+    pub parts: Vec<SelPart>,
+    pub spec_id: u32,
+    pub spec_cls: u32,
+    pub spec_tag: u32,
+}
+
+pub struct CssRule {
+    pub selectors: Vec<Selector>,
+    pub declarations: Vec<CssDecl>,
+    pub media: Option<MediaQuery>,
+    pub order: u64,
+}
+
+pub struct Stylesheet {
+    pub rules: Vec<CssRule>,
+}
+
+@derive(Copy, Eq)
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn rgba_transparent() -> Rgba { Rgba { r: 0u8, g: 0u8, b: 0u8, a: 0u8 } }
+pub fn rgba_rgb(r: u8, g: u8, b: u8) -> Rgba { Rgba { r, g, b, a: 255u8 } }
+pub fn rgba_to_rgb(c: Rgba) -> Rgb { Rgb { r: c.r, g: c.g, b: c.b } }
+
+fn srgb_lin(c: u8) -> f64 needs { LoginSys, std.mem.Arena } {
+    let s = c.to_f64() / 255.0
+    if s <= 0.03928 { s / 12.92 } else { LoginSys.rl_pow_f64((s + 0.055) / 1.055, 2.4) }
+}
+
+pub fn rgba_luminance(c: Rgba) -> f64 needs { LoginSys, std.mem.Arena } {
+    0.2126 * srgb_lin(c.r) + 0.7152 * srgb_lin(c.g) + 0.0722 * srgb_lin(c.b)
+}
+
+pub fn rgba_contrast(a: Rgba, b: Rgba) -> f64 needs { LoginSys, std.mem.Arena } {
+    let l1 = rgba_luminance(a)
+    let l2 = rgba_luminance(b)
+    let hi = if l1 > l2 { l1 } else { l2 }
+    let lo = if l1 > l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn strip_comments(src: str) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        if i + 1u64 < n && src.byte(i) == 47u8 && src.byte(i + 1u64) == 42u8 {
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i += 2u64
+            while i < n {
+                if i + 1u64 < n && src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8 {
+                    out.push_byte(32u8)
+                    out.push_byte(32u8)
+                    i += 2u64
+                    break
+                }
+                if src.byte(i) == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                i += 1u64
+            }
+            continue
+        }
+        out.push_byte(src.byte(i))
+        i += 1u64
+    }
+    out.to_str() catch { _ => src.clone() }
+}
+
+fn find_matching_brace(src: str, open: u64, end: u64) -> Option<u64> {
+    let depth = 0u64
+    let quote = 0u8
+    let i = open
+    while i < end {
+        let b = src.byte(i)
+        if quote != 0u8 {
+            if b == quote && (i == open || src.byte(i - 1u64) != 92u8) { quote = 0u8 }
+        } else {
+            if b == 34u8 || b == 39u8 { quote = b }
+            else if b == 123u8 { depth += 1u64 }
+            else if b == 125u8 {
+                if depth > 0u64 { depth -= 1u64 }
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn find_next_outside_quotes(src: str, start: u64, end: u64, ch: u8) -> Option<u64> {
+    let quote = 0u8
+    let i = start
+    while i < end {
+        let b = src.byte(i)
+        if quote != 0u8 {
+            if b == quote && (i == start || src.byte(i - 1u64) != 92u8) { quote = 0u8 }
+        } else {
+            if b == 34u8 || b == 39u8 { quote = b }
+            else if b == ch { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn parse_px_plain(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t == "0" { return .Some(0.0) }
+    let .Some(num) = strip_suffix(t, "px") else { return .None }
+    let v = std.num.parse_f64(num.trim()) catch { _ => return .None }
+    .Some(v)
+}
+
+fn parse_ratio(s: str) -> Option<f64> {
+    match split_once_char(s, 47u8) {
+        .Some((a, b)) => {
+            let num = std.num.parse_f64(a.trim()) catch { _ => return .None }
+            let den = std.num.parse_f64(b.trim()) catch { _ => return .None }
+            if den > 0.0 { .Some(num / den) } else { .None }
+        },
+        .None => {
+            let v = std.num.parse_f64(s.trim()) catch { _ => return .None }
+            .Some(v)
+        },
+    }
+}
+
+fn parse_media_query(header: str) -> Result<MediaQuery, str> {
+    let conds: Vec<MediaCond> = []
+    let parts = header.split("and")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        let tl = to_ascii_lower(t)
+        if t.is_empty() || tl == "screen" || tl == "all" { continue }
+        if !t.starts_with("(") || !t.ends_with(")") || t.len() < 3u64 {
+            return .Err("Unsupported `@media` condition `$t`.")
+        }
+        let inner = t[1u64..(t.len() - 1u64)].clone()
+        let .Some((rf, rv)) = split_once_char(inner, 58u8) else {
+            return .Err("Unsupported `@media` condition `$t`.")
+        }
+        let f = to_ascii_lower(rf.trim())
+        let v = rv.trim()
+        match f {
+            "min-width" => conds.push(MediaCond { kind: .MinWidth, val: parse_px_plain(v) ?? return .Err("Invalid min-width `$v`.") }),
+            "max-width" => conds.push(MediaCond { kind: .MaxWidth, val: parse_px_plain(v) ?? return .Err("Invalid max-width `$v`.") }),
+            "min-height" => conds.push(MediaCond { kind: .MinHeight, val: parse_px_plain(v) ?? return .Err("Invalid min-height `$v`.") }),
+            "max-height" => conds.push(MediaCond { kind: .MaxHeight, val: parse_px_plain(v) ?? return .Err("Invalid max-height `$v`.") }),
+            "min-aspect-ratio" => conds.push(MediaCond { kind: .MinAspectRatio, val: parse_ratio(v) ?? return .Err("Invalid min-aspect-ratio `$v`.") }),
+            "max-aspect-ratio" => conds.push(MediaCond { kind: .MaxAspectRatio, val: parse_ratio(v) ?? return .Err("Invalid max-aspect-ratio `$v`.") }),
+            other => return .Err("Unsupported `@media` feature `$other`. Allowed: min-width, max-width, min-height, max-height, min-aspect-ratio, max-aspect-ratio."),
+        }
+    }
+    .Ok(MediaQuery { conds })
+}
+
+fn split_top_level_char(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let bracket = 0u64
+    let paren = 0u64
+    let quote = 0u8
+    let start = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+            continue
+        }
+        if b == 34u8 || b == 39u8 { quote = b }
+        else if b == 91u8 { bracket += 1u64 }
+        else if b == 93u8 { if bracket > 0u64 { bracket -= 1u64 } }
+        else if b == 40u8 { paren += 1u64 }
+        else if b == 41u8 { if paren > 0u64 { paren -= 1u64 } }
+        else if b == sep && bracket == 0u64 && paren == 0u64 {
+            parts.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    parts.push(s[start..s.len()].clone())
+    parts
+}
+
+fn unquote_str(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1u64..(t.len() - 1u64)].clone()
+    }
+    t.clone()
+}
+
+fn parse_attr_matcher(inner: str) -> Option<AttrMatcher> {
+    if split_once_str(inner, "~=") is .Some((n, v)) {
+        return .Some(AttrMatcher { name: to_ascii_lower(n.trim()), op: .ContainsWord, value: .Some(unquote_str(v)) })
+    }
+    if split_once_str(inner, "^=") is .Some((n, v)) {
+        return .Some(AttrMatcher { name: to_ascii_lower(n.trim()), op: .Prefix, value: .Some(unquote_str(v)) })
+    }
+    if split_once_char(inner, 61u8) is .Some((n, v)) {
+        return .Some(AttrMatcher { name: to_ascii_lower(n.trim()), op: .Equals, value: .Some(unquote_str(v)) })
+    }
+    if inner.trim().is_empty() { return .None }
+    .Some(AttrMatcher { name: to_ascii_lower(inner.trim()), op: .Exists, value: .None })
+}
+
+fn parse_compound(text: str) -> Option<CompoundSel> {
+    let comp = CompoundSel { tag: .None, universal: false, is_root: false, id: .None, classes: [], attrs: [] }
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 42u8 {
+            comp.universal = true
+            i += 1u64
+        } else if b == 46u8 {
+            i += 1u64
+            let s = i
+            while i < n && (is_ascii_alnum(text.byte(i)) || text.byte(i) == 45u8 || text.byte(i) == 95u8) { i += 1u64 }
+            if i == s { return .None }
+            comp.classes.push(text[s..i].clone())
+        } else if b == 35u8 {
+            i += 1u64
+            let s = i
+            while i < n && (is_ascii_alnum(text.byte(i)) || text.byte(i) == 45u8 || text.byte(i) == 95u8) { i += 1u64 }
+            if i == s { return .None }
+            comp.id = .Some(text[s..i].clone())
+        } else if b == 91u8 {
+            let close = text.find_from("]", i) catch { _ => return .None }
+            let m = parse_attr_matcher(text[(i + 1u64)..close].clone()) ?? return .None
+            comp.attrs.push(m)
+            i = close + 1u64
+        } else if b == 58u8 {
+            i += 1u64
+            let s = i
+            while i < n && (is_ascii_alnum(text.byte(i)) || text.byte(i) == 45u8 || text.byte(i) == 95u8) { i += 1u64 }
+            let pseudo = to_ascii_lower(text[s..i].clone())
+            if pseudo == "root" { comp.is_root = true } else { return .None }
+        } else if is_ascii_alpha(b) || b == 95u8 {
+            let s = i
+            while i < n && (is_ascii_alnum(text.byte(i)) || text.byte(i) == 45u8 || text.byte(i) == 95u8) { i += 1u64 }
+            comp.tag = .Some(to_ascii_lower(text[s..i].clone()))
+        } else {
+            return .None
+        }
+    }
+    .Some(comp)
+}
+
+fn parse_selector(text: str) -> Option<Selector> {
+    if text.contains("::") { return .None }
+    let tokens: Vec<(Option<Combinator>, str)> = []
+    let cur = std.bytes.Bytes.new()
+    let pending: Option<Combinator> = .None
+    let bracket = 0u64
+    let quote = 0u8
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if quote != 0u8 {
+            cur.push_byte(b)
+            if b == quote { quote = 0u8 }
+            continue
+        }
+        if b == 34u8 || b == 39u8 { quote = b; cur.push_byte(b) }
+        else if b == 91u8 { bracket += 1u64; cur.push_byte(b) }
+        else if b == 93u8 { if bracket > 0u64 { bracket -= 1u64 }; cur.push_byte(b) }
+        else if b == 62u8 && bracket == 0u64 {
+            let ts = (cur.to_str() catch { _ => "" }).trim()
+            if !ts.is_empty() { tokens.push((pending, ts)); cur.clear() }
+            pending = .Some(.Child)
+        } else if (b == 43u8 || b == 126u8) && bracket == 0u64 {
+            return .None
+        } else if is_ascii_ws(b) && bracket == 0u64 {
+            let ts = (cur.to_str() catch { _ => "" }).trim()
+            if !ts.is_empty() { tokens.push((pending, ts)); cur.clear(); pending = .Some(.Descendant) }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    let last = (cur.to_str() catch { _ => "" }).trim()
+    if !last.is_empty() { tokens.push((pending, last)) }
+    if tokens.is_empty() { return .None }
+    let parts: Vec<SelPart> = []
+    let sid = 0u32
+    let scls = 0u32
+    let stag = 0u32
+    for i in 0..tokens.len() {
+        let comp = parse_compound(tokens[i].1) ?? return .None
+        if comp.id.is_some() { sid += 1u32 }
+        scls += comp.classes.len().to_u32() + comp.attrs.len().to_u32() + (if comp.is_root { 1u32 } else { 0u32 })
+        if comp.tag.is_some() { stag += 1u32 }
+        parts.push(SelPart { comb: tokens[i].0, comp })
+    }
+    .Some(Selector { parts, spec_id: sid, spec_cls: scls, spec_tag: stag })
+}
+
+fn validate_css_value(prop: str, val: str, line: u64, col: u64, mut errors: ProblemBag) -> bool {
+    let lower = to_ascii_lower(val)
+    if lower.contains("javascript:") || lower.contains("vbscript:") || lower.contains("expression(") {
+        problem_bag_push(mut errors, problem_new("unsafe-css-value", "Unsafe CSS value `$val` on `$prop`.", line, col))
+        return false
+    }
+    if lower.contains("image-set(") {
+        problem_bag_push(mut errors, problem_new("css-image-set-not-allowed", "`image-set()` is not allowed (Standard H13). Use `url(\"brand/...\")` or `url(\"assets/...\")`.", line, col))
+        return false
+    }
+    let pos = 0u64
+    while pos < lower.len() {
+        let idx = lower.find_from("url(", pos) catch { _ => break }
+        let after = idx + 4u64
+        let close = val.find_from(")", after) catch { _ => {
+            problem_bag_push(mut errors, problem_new("malformed-url", "Unclosed `url(` on `$prop`.", line, col))
+            return false
+        } }
+        let raw_url = unquote_str(val[after..close].clone())
+        if is_safe_local_asset_url(raw_url) is .Err(why) {
+            problem_bag_push(mut errors, problem_new("css-url-not-allowed", "CSS `url(\"$raw_url\")` on `$prop` refused: $why.", line, col))
+            return false
+        }
+        pos = close + 1u64
+    }
+    true
+}
+
+fn parse_decls(orig: str, src: str, start: u64, end: u64, mut errors: ProblemBag, mut warnings: ProblemBag) -> Vec<CssDecl> {
+    let decls: Vec<CssDecl> = []
+    let p = start
+    while p < end {
+        while p < end && is_ascii_ws(src.byte(p)) { p += 1u64 }
+        if p >= end { break }
+        let ds = p
+        let semi = p
+        let quote = 0u8
+        let paren = 0u64
+        while semi < end {
+            let b = src.byte(semi)
+            if quote != 0u8 {
+                if b == quote && (semi == ds || src.byte(semi - 1u64) != 92u8) { quote = 0u8 }
+            } else {
+                if b == 34u8 || b == 39u8 { quote = b }
+                else if b == 40u8 { paren += 1u64 }
+                else if b == 41u8 { if paren > 0u64 { paren -= 1u64 } }
+                else if b == 59u8 && paren == 0u64 { break }
+            }
+            semi += 1u64
+        }
+        let chunk = src[ds..semi].clone().trim()
+        p = if semi < end { semi + 1u64 } else { end }
+        if chunk.is_empty() { continue }
+        let (ln, cl) = line_col(orig, ds)
+        let .Some((rn, rv)) = split_once_char(chunk, 58u8) else {
+            problem_bag_push(mut errors, problem_new("malformed-declaration", "CSS declaration `$chunk` is missing `:`. Use `property: value;`.", ln, cl))
+            continue
+        }
+        let name = to_ascii_lower(rn.trim())
+        let tv = rv.trim()
+        let val = tv.clone()
+        if strip_suffix(tv, "!important") is .Some(clean_v) {
+            val = clean_v.trim()
+            problem_bag_push(mut warnings, problem_new("important-ignored", "`!important` on `$name` is stripped; use selector specificity instead.", ln, cl))
+        }
+        if name == "content" {
+            problem_bag_push(mut errors, problem_new("css-content-not-allowed", "`content` is not allowed in Agent Pages (Standard H19). Put all visible text in the HTML.", ln, cl))
+            continue
+        }
+        if !is_allowed_css_property(name) {
+            problem_bag_push(mut errors, problem_with_str(problem_new("css-property-not-allowed", "CSS property `$name` is not supported by the reclogin Agent Page guide.", ln, cl), "property", name))
+            continue
+        }
+        if name == "position" && to_ascii_lower(val) == "fixed" {
+            problem_bag_push(mut errors, problem_new("position-fixed-not-allowed", "`position: fixed` is not allowed (Standard H15). Use `position: absolute` inside `.ap-page`, Flexbox, or CSS Grid.", ln, cl))
+            continue
+        }
+        if !validate_css_value(name, val, ln, cl, mut errors) { continue }
+        decls.push(CssDecl { name, value: val, line: ln, column: cl })
+    }
+    decls
+}
+
+fn parse_css_block(
+    orig: str,
+    src: str,
+    start: u64,
+    end: u64,
+    media: Option<MediaQuery>,
+    mut rules: Vec<CssRule>,
+    mut order: u64,
+    mut errors: ProblemBag,
+    mut warnings: ProblemBag,
+) {
+    let p = start
+    while p < end {
+        while p < end && is_ascii_ws(src.byte(p)) { p += 1u64 }
+        if p >= end { break }
+        if src.byte(p) == 64u8 {
+            let (ln, cl) = line_col(orig, p)
+            let ne = p + 1u64
+            while ne < end && (is_ascii_alnum(src.byte(ne)) || src.byte(ne) == 45u8) { ne += 1u64 }
+            let at_name = to_ascii_lower(src[(p + 1u64)..ne].clone())
+            let q = ne
+            while q < end && src.byte(q) != 59u8 && src.byte(q) != 123u8 { q += 1u64 }
+            if q >= end {
+                problem_bag_push(mut errors, problem_new("malformed-at-rule", "At-rule `@$at_name` is incomplete.", ln, cl))
+                break
+            }
+            if src.byte(q) == 59u8 {
+                let code = if at_name == "import" { "css-import-not-allowed" } else { "at-rule-not-allowed" }
+                problem_bag_push(mut errors, problem_new(code, "`@$at_name` is not allowed in an Agent Page stylesheet.", ln, cl))
+                p = q + 1u64
+                continue
+            }
+            let header = src[ne..q].clone().trim()
+            let .Some(close) = find_matching_brace(src, q, end) else {
+                problem_bag_push(mut errors, problem_new("unclosed-block", "At-rule `@$at_name` is missing its closing `}`.", ln, cl))
+                break
+            }
+            if at_name == "media" {
+                match parse_media_query(header) {
+                    .Ok(mq) => {
+                        let comb = match media {
+                            .Some(par) => {
+                                let cs = par.conds.clone()
+                                for k in 0..mq.conds.len() { cs.push(mq.conds[k]) }
+                                MediaQuery { conds: move cs }
+                            },
+                            .None => mq,
+                        }
+                        parse_css_block(orig, src, q + 1u64, close, .Some(comb), mut rules, mut order, mut errors, mut warnings)
+                    },
+                    .Err(msg) => problem_bag_push(mut errors, problem_new("unsupported-media-query", msg, ln, cl)),
+                }
+            } else if at_name == "font-face" {
+                problem_bag_push(mut errors, problem_new("css-font-face-not-allowed", "`@font-face` is not allowed in `page.css`; use the installed OS brand fonts (serif, serif-display, sans, monospace).", ln, cl))
+            } else if at_name == "keyframes" {
+                problem_bag_push(mut warnings, problem_new("css-keyframes-ignored", "`@keyframes` animations are not played on the static KMS login screen and will be ignored.", ln, cl))
+            } else {
+                problem_bag_push(mut errors, problem_new("at-rule-not-allowed", "`@$at_name` is not allowed in an Agent Page stylesheet.", ln, cl))
+            }
+            p = close + 1u64
+            continue
+        }
+        let ss = p
+        let .Some(open) = find_next_outside_quotes(src, p, end, 123u8) else {
+            if !src[p..end].clone().trim().is_empty() {
+                let (ln, cl) = line_col(orig, p)
+                problem_bag_push(mut errors, problem_new("malformed-css-rule", "Expected `{` to open a CSS rule.", ln, cl))
+            }
+            break
+        }
+        let .Some(close) = find_matching_brace(src, open, end) else {
+            let (ln, cl) = line_col(orig, open)
+            problem_bag_push(mut errors, problem_new("unclosed-block", "CSS rule is missing its closing `}`.", ln, cl))
+            break
+        }
+        let sel_text = src[ss..open].clone().trim()
+        let (sl, sc) = line_col(orig, ss)
+        let sels: Vec<Selector> = []
+        let sparts = split_top_level_char(sel_text, 44u8)
+        for i in 0..sparts.len() {
+            let t = sparts[i].trim()
+            if t.is_empty() { continue }
+            match parse_selector(t) {
+                .Some(s) => sels.push(s),
+                .None => problem_bag_push(mut errors, problem_new("unsupported-selector", "Unsupported CSS selector `$t`. Use tag, `.class`, `#id`, `[attr=\"val\"]`, `:root`, `*`, descendant (` `), or child (`>`).", sl, sc)),
+            }
+        }
+        let decls = parse_decls(orig, src, open + 1u64, close, mut errors, mut warnings)
+        if !sels.is_empty() {
+            rules.push(CssRule { selectors: sels, declarations: decls, media: media.clone(), order })
+            order += 1u64
+        }
+        p = close + 1u64
+    }
+}
+
+pub fn css_parse_and_validate(source: str, mut errors: ProblemBag, mut warnings: ProblemBag) -> Option<Stylesheet> {
+    if source.len() > MAX_CSS_BYTES {
+        let p = problem_new("css-too-large", "CSS is ${source.len()} bytes; the maximum allowed is $MAX_CSS_BYTES bytes.", 0u64, 0u64)
+        p = problem_with_u64(p, "bytes", source.len())
+        p = problem_with_u64(p, "max", MAX_CSS_BYTES)
+        problem_bag_push(mut errors, p)
+    }
+    let stripped = strip_comments(source)
+    let rules: Vec<CssRule> = []
+    let order = 0u64
+    parse_css_block(source, stripped, 0u64, stripped.len(), .None, mut rules, mut order, mut errors, mut warnings)
+    if !errors.items.is_empty() { return .None }
+    .Some(Stylesheet { rules })
+}
+
+// -------------------- Selector matching & style cascade --------------------
+
+fn lookup_kv(xs: [(str, str)], key: str) -> Option<str> {
+    for i in 0..xs.len() {
+        if xs[i].0 == key { return .Some(xs[i].1.clone()) }
+    }
+    .None
+}
+
+fn set_kv(xs: [(str, str)], key: str, val: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let found = false
+    for i in 0..xs.len() {
+        if xs[i].0 == key {
+            out.push((key.clone(), val.clone()))
+            found = true
+        } else {
+            out.push((xs[i].0.clone(), xs[i].1.clone()))
+        }
+    }
+    if !found { out.push((key.clone(), val.clone())) }
+    out
+}
+
+fn matches_compound(comp: CompoundSel, el: HtmlEl, is_root: bool, state_attrs: [(str, str)]) -> bool {
+    if comp.is_root && !is_root { return false }
+    if comp.tag is .Some(t) { if el.tag != t { return false } }
+    if comp.id is .Some(id) {
+        if el_id(el) is .Some(eid) { if eid != id { return false } } else { return false }
+    }
+    for i in 0..comp.classes.len() {
+        if !el_has_class(el, comp.classes[i]) { return false }
+    }
+    for i in 0..comp.attrs.len() {
+        let m = comp.attrs[i]
+        let val: Option<str> = match el_attr(el, m.name) {
+            .Some(v) => .Some(v),
+            .None => if is_root { lookup_kv(state_attrs, m.name) } else { .None },
+        }
+        let .Some(actual) = val else { return false }
+        match m.op {
+            .Exists => {},
+            .Equals => if m.value is .Some(want) { if actual != want { return false } },
+            .ContainsWord => {
+                if m.value is .Some(want) {
+                    let ws = split_ws(actual)
+                    let ok = false
+                    for w in 0..ws.len() { if ws[w] == want { ok = true; break } }
+                    if !ok { return false }
+                }
+            },
+            .Prefix => {
+                if m.value is .Some(want) { if !actual.starts_with(want) { return false } }
+            },
+        }
+    }
+    true
+}
+
+fn matches_part(sel: Selector, pidx: u64, chain: [HtmlEl], eidx: u64, state_attrs: [(str, str)]) -> bool {
+    let part = sel.parts[pidx]
+    if !matches_compound(part.comp, chain[eidx], eidx == 0u64, state_attrs) { return false }
+    if pidx == 0u64 { return true }
+    match part.comb {
+        .Some(.Child) => {
+            if eidx == 0u64 { return false }
+            matches_part(sel, pidx - 1u64, chain, eidx - 1u64, state_attrs)
+        },
+        _ => {
+            let k = eidx
+            while k > 0u64 {
+                k -= 1u64
+                if matches_part(sel, pidx - 1u64, chain, k, state_attrs) { return true }
+            }
+            false
+        },
+    }
+}
+
+pub fn matches_selector(sel: Selector, chain: [HtmlEl], state_attrs: [(str, str)]) -> bool {
+    if chain.is_empty() || sel.parts.is_empty() { return false }
+    matches_part(sel, sel.parts.len() - 1u64, chain, chain.len() - 1u64, state_attrs)
+}
+
+pub struct ComputedStyle {
+    pub raw: Vec<(str, str)>,
+    pub vars: Vec<(str, str)>,
+    pub display: Option<str>,
+    pub visibility: Option<str>,
+    pub opacity: Option<f64>,
+    pub pointer_events: Option<str>,
+    pub color: Option<Rgba>,
+    pub background_color: Option<Rgba>,
+    pub font_size: Option<f64>,
+}
+
+pub fn style_get_resolved(st: ComputedStyle, name: str) -> Option<str> {
+    let .Some(v) = lookup_kv(st.raw.view_of(), name) else { return .None }
+    .Some(resolve_vars(v, st.vars.view_of(), 0u64))
+}
+
+pub fn style_get_var(st: ComputedStyle, name: str) -> Option<str> {
+    let .Some(v) = lookup_kv(st.vars.view_of(), name) else { return .None }
+    .Some(resolve_vars(v, st.vars.view_of(), 0u64))
+}
+
+pub fn resolve_vars(input: str, vars: [(str, str)], depth: u64) -> str {
+    if depth > 8u64 || !input.contains("var(") { return input.clone() }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos = 0u64
+    let lower = to_ascii_lower(input)
+    while pos < input.len() {
+        let idx = lower.find_from("var(", pos) catch { _ => {
+            out.push_str(input[pos..input.len()].clone())
+            break
+        } }
+        out.push_str(input[pos..idx].clone())
+        let after = idx + 4u64
+        let pd = 1u64
+        let close = after
+        let found = false
+        while close < input.len() {
+            let b = input.byte(close)
+            if b == 40u8 { pd += 1u64 }
+            else if b == 41u8 {
+                pd -= 1u64
+                if pd == 0u64 { found = true; break }
+            }
+            close += 1u64
+        }
+        if !found {
+            out.push_str(input[idx..input.len()].clone())
+            break
+        }
+        let inside = input[after..close].clone()
+        let parts = split_top_level_char(inside, 44u8)
+        let key = parts[0].trim()
+        if lookup_kv(vars, key) is .Some(val) {
+            out.push_str(resolve_vars(val, vars, depth + 1u64))
+        } else if parts.len() > 1u64 {
+            let fb = std.bytes.Bytes.new()
+            for j in 1..parts.len() {
+                if j > 1u64 { fb.push_byte(44u8) }
+                fb.push_str(parts[j])
+            }
+            out.push_str(resolve_vars((fb.to_str() catch { _ => "" }).trim(), vars, depth + 1u64))
+        }
+        pos = close + 1u64
+    }
+    out.to_str() catch { _ => input.clone() }
+}
+
+fn is_inherited_prop(name: str) -> bool {
+    match name {
+        "color" | "font-family" | "font-size" | "font-weight" | "font-style"
+        | "line-height" | "letter-spacing" | "text-align" | "text-transform"
+        | "white-space" | "visibility" | "pointer-events" => true,
+        _ => false,
+    }
+}
+
+struct MatchedDecl {
+    spec_id: u32,
+    spec_cls: u32,
+    spec_tag: u32,
+    order: u64,
+    name: str,
+    value: str,
+}
+
+fn md_less(a: MatchedDecl, b: MatchedDecl) -> bool {
+    if a.spec_id != b.spec_id { return a.spec_id < b.spec_id }
+    if a.spec_cls != b.spec_cls { return a.spec_cls < b.spec_cls }
+    if a.spec_tag != b.spec_tag { return a.spec_tag < b.spec_tag }
+    a.order < b.order
+}
+
+pub fn resolve_style(
+    chain: [HtmlEl],
+    sheet: Stylesheet,
+    vw: f64,
+    vh: f64,
+    state_attrs: [(str, str)],
+    parent: Option<ComputedStyle>,
+) -> ComputedStyle needs { LoginSys, std.mem.Arena } {
+    let vars: Vec<(str, str)> = match parent { .Some(p) => p.vars.clone(), .None => [] }
+    let raw: Vec<(str, str)> = []
+    if parent is .Some(p) {
+        for i in 0..p.raw.len() {
+            if is_inherited_prop(p.raw[i].0) {
+                raw.push((p.raw[i].0.clone(), p.raw[i].1.clone()))
+            }
+        }
+    }
+    let matched: Vec<MatchedDecl> = []
+    for i in 0..sheet.rules.len() {
+        let rule = sheet.rules[i]
+        if rule.media is .Some(mq) {
+            if !media_matches(mq, vw, vh) { continue }
+        }
+        let has_match = false
+        let bid = 0u32
+        let bcls = 0u32
+        let btag = 0u32
+        for j in 0..rule.selectors.len() {
+            let sel = rule.selectors[j]
+            if matches_selector(sel, chain, state_attrs) {
+                if !has_match
+                    || sel.spec_id > bid
+                    || (sel.spec_id == bid && sel.spec_cls > bcls)
+                    || (sel.spec_id == bid && sel.spec_cls == bcls && sel.spec_tag > btag)
+                {
+                    has_match = true
+                    bid = sel.spec_id
+                    bcls = sel.spec_cls
+                    btag = sel.spec_tag
+                }
+            }
+        }
+        if has_match {
+            for d in 0..rule.declarations.len() {
+                let decl = rule.declarations[d]
+                matched.push(MatchedDecl {
+                    spec_id: bid, spec_cls: bcls, spec_tag: btag, order: rule.order,
+                    name: decl.name.clone(), value: decl.value.clone(),
+                })
+            }
+        }
+    }
+    // Stable insertion sort by (spec, order)
+    for i in 1..matched.len() {
+        let cur = matched[i].clone()
+        let j = i
+        while j > 0u64 && md_less(cur, matched[j - 1u64]) {
+            matched[j] = matched[j - 1u64].clone()
+            j -= 1u64
+        }
+        matched[j] = cur
+    }
+    for i in 0..matched.len() {
+        let m = matched[i]
+        if m.name.starts_with("--") {
+            vars = set_kv(vars.view_of(), m.name, m.value)
+        } else {
+            raw = set_kv(raw.view_of(), m.name, m.value)
+        }
+    }
+    let display: Option<str> = match lookup_kv(raw.view_of(), "display") { .Some(v) => .Some(to_ascii_lower(resolve_vars(v, vars.view_of(), 0u64))), .None => .None }
+    let visibility: Option<str> = match lookup_kv(raw.view_of(), "visibility") { .Some(v) => .Some(to_ascii_lower(resolve_vars(v, vars.view_of(), 0u64))), .None => .None }
+    let opacity: Option<f64> = match lookup_kv(raw.view_of(), "opacity") {
+        .Some(v) => {
+            let s = resolve_vars(v, vars.view_of(), 0u64)
+            let f = std.num.parse_f64(s.trim()) catch { _ => -1.0 }
+            if f >= 0.0 {
+                let c = if f > 1.0 { 1.0 } else { f }
+                Option.Some(c)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+    let pointer_events: Option<str> = match lookup_kv(raw.view_of(), "pointer-events") { .Some(v) => .Some(to_ascii_lower(resolve_vars(v, vars.view_of(), 0u64))), .None => .None }
+    let color: Option<Rgba> = match lookup_kv(raw.view_of(), "color") { .Some(v) => parse_color(resolve_vars(v, vars.view_of(), 0u64)), .None => .None }
+    let bg_raw: Option<str> = match lookup_kv(raw.view_of(), "background-color") { .Some(v) => .Some(v), .None => lookup_kv(raw.view_of(), "background") }
+    let background_color: Option<Rgba> = match bg_raw { .Some(v) => extract_bg_color(resolve_vars(v, vars.view_of(), 0u64)), .None => .None }
+    let pfs = match parent { .Some(p) => p.font_size ?? 16.0, .None => 16.0 }
+    let font_size: Option<f64> = match lookup_kv(raw.view_of(), "font-size") {
+        .Some(v) => parse_length_px(resolve_vars(v, vars.view_of(), 0u64), pfs, vw, vh),
+        .None => .None,
+    }
+    ComputedStyle { raw, vars, display, visibility, opacity, pointer_events, color, background_color, font_size }
+}
+
+fn extract_bg_color(val: str) -> Option<Rgba> needs { LoginSys, std.mem.Arena } {
+    let t = val.trim()
+    if parse_color(t) is .Some(c) { return .Some(c) }
+    if t.contains("gradient(") || t.contains("url(") { return .None }
+    let toks = split_ws(t)
+    for i in 0..toks.len() {
+        if parse_color(toks[i]) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+pub fn parse_length_px(raw: str, font_size: f64, vw: f64, vh: f64) -> Option<f64> {
+    let s = to_ascii_lower(raw.trim())
+    if s == "0" { return .Some(0.0) }
+    if s == "auto" { return .None }
+    if s.starts_with("min(") && s.ends_with(")") {
+        let inner = s[4u64..(s.len() - 1u64)].clone()
+        let ps = split_top_level_char(inner, 44u8)
+        let best: Option<f64> = .None
+        for i in 0..ps.len() {
+            if parse_length_px(ps[i], font_size, vw, vh) is .Some(v) {
+                best = match best { .Some(b) => .Some(if v < b { v } else { b }), .None => .Some(v) }
+            }
+        }
+        return best
+    }
+    if s.starts_with("max(") && s.ends_with(")") {
+        let inner = s[4u64..(s.len() - 1u64)].clone()
+        let ps = split_top_level_char(inner, 44u8)
+        let best: Option<f64> = .None
+        for i in 0..ps.len() {
+            if parse_length_px(ps[i], font_size, vw, vh) is .Some(v) {
+                best = match best { .Some(b) => .Some(if v > b { v } else { b }), .None => .Some(v) }
+            }
+        }
+        return best
+    }
+    if s.starts_with("clamp(") && s.ends_with(")") {
+        let inner = s[6u64..(s.len() - 1u64)].clone()
+        let ps = split_top_level_char(inner, 44u8)
+        if ps.len() == 3u64 {
+            let lo = parse_length_px(ps[0], font_size, vw, vh) ?? return .None
+            let mid = parse_length_px(ps[1], font_size, vw, vh) ?? return .None
+            let hi = parse_length_px(ps[2], font_size, vw, vh) ?? return .None
+            let c = if mid < lo { lo } else if mid > hi { hi } else { mid }
+            return .Some(c)
+        }
+    }
+    if s.starts_with("calc(") && s.ends_with(")") {
+        return eval_calc(s[5u64..(s.len() - 1u64)].clone(), font_size, vw, vh)
+    }
+    if strip_suffix(s, "px") is .Some(n) { return parse_f64_opt(n) }
+    if strip_suffix(s, "rem") is .Some(n) { return match parse_f64_opt(n) { .Some(v) => .Some(v * 16.0), .None => .None } }
+    if strip_suffix(s, "em") is .Some(n) { return match parse_f64_opt(n) { .Some(v) => .Some(v * font_size), .None => .None } }
+    if strip_suffix(s, "vw") is .Some(n) { return match parse_f64_opt(n) { .Some(v) => .Some(v * vw / 100.0), .None => .None } }
+    if strip_suffix(s, "cqw") is .Some(n) { return match parse_f64_opt(n) { .Some(v) => .Some(v * vw / 100.0), .None => .None } }
+    if strip_suffix(s, "vh") is .Some(n) { return match parse_f64_opt(n) { .Some(v) => .Some(v * vh / 100.0), .None => .None } }
+    if strip_suffix(s, "cqh") is .Some(n) { return match parse_f64_opt(n) { .Some(v) => .Some(v * vh / 100.0), .None => .None } }
+    if strip_suffix(s, "vmin") is .Some(n) { let m = if vw < vh { vw } else { vh }; return match parse_f64_opt(n) { .Some(v) => .Some(v * m / 100.0), .None => .None } }
+    if strip_suffix(s, "vmax") is .Some(n) { let m = if vw > vh { vw } else { vh }; return match parse_f64_opt(n) { .Some(v) => .Some(v * m / 100.0), .None => .None } }
+    .None
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    let v = std.num.parse_f64(s.trim()) catch { _ => return .None }
+    .Some(v)
+}
+
+fn eval_calc(expr: str, font_size: f64, vw: f64, vh: f64) -> Option<f64> {
+    let t = expr.trim()
+    if split_once_str(t, " + ") is .Some((a, b)) {
+        return .Some((eval_calc(a, font_size, vw, vh) ?? return .None) + (eval_calc(b, font_size, vw, vh) ?? return .None))
+    }
+    if split_once_str(t, " - ") is .Some((a, b)) {
+        return .Some((eval_calc(a, font_size, vw, vh) ?? return .None) - (eval_calc(b, font_size, vw, vh) ?? return .None))
+    }
+    if split_once_str(t, " * ") is .Some((a, b)) {
+        if parse_f64_opt(b) is .Some(k) { return .Some((eval_calc(a, font_size, vw, vh) ?? return .None) * k) }
+        if parse_f64_opt(a) is .Some(k) { return .Some((eval_calc(b, font_size, vw, vh) ?? return .None) * k) }
+    }
+    if split_once_str(t, " / ") is .Some((a, b)) {
+        if parse_f64_opt(b) is .Some(den) {
+            if den > 0.000001 || den < -0.000001 {
+                return .Some((eval_calc(a, font_size, vw, vh) ?? return .None) / den)
+            }
+        }
+    }
+    match parse_length_px(t, font_size, vw, vh) {
+        .Some(v) => .Some(v),
+        .None => parse_f64_opt(t),
+    }
+}
+
+pub fn parse_color(raw: str) -> Option<Rgba> needs { LoginSys, std.mem.Arena } {
+    let s = to_ascii_lower(raw.trim())
+    if s == "transparent" { return .Some(rgba_transparent()) }
+    if strip_prefix(s, "#") is .Some(hex) {
+        if hex.len() == 3u64 {
+            let r = (parse_hex_u64(hex[0u64..1u64].clone()) ?? return .None) * 17u64
+            let g = (parse_hex_u64(hex[1u64..2u64].clone()) ?? return .None) * 17u64
+            let b = (parse_hex_u64(hex[2u64..3u64].clone()) ?? return .None) * 17u64
+            return .Some(Rgba { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: 255u8 })
+        }
+        if hex.len() == 4u64 {
+            let r = (parse_hex_u64(hex[0u64..1u64].clone()) ?? return .None) * 17u64
+            let g = (parse_hex_u64(hex[1u64..2u64].clone()) ?? return .None) * 17u64
+            let b = (parse_hex_u64(hex[2u64..3u64].clone()) ?? return .None) * 17u64
+            let a = (parse_hex_u64(hex[3u64..4u64].clone()) ?? return .None) * 17u64
+            return .Some(Rgba { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: a.to_u8() })
+        }
+        if hex.len() == 6u64 {
+            let r = parse_hex_u64(hex[0u64..2u64].clone()) ?? return .None
+            let g = parse_hex_u64(hex[2u64..4u64].clone()) ?? return .None
+            let b = parse_hex_u64(hex[4u64..6u64].clone()) ?? return .None
+            return .Some(Rgba { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: 255u8 })
+        }
+        if hex.len() == 8u64 {
+            let r = parse_hex_u64(hex[0u64..2u64].clone()) ?? return .None
+            let g = parse_hex_u64(hex[2u64..4u64].clone()) ?? return .None
+            let b = parse_hex_u64(hex[4u64..6u64].clone()) ?? return .None
+            let a = parse_hex_u64(hex[6u64..8u64].clone()) ?? return .None
+            return .Some(Rgba { r: r.to_u8(), g: g.to_u8(), b: b.to_u8(), a: a.to_u8() })
+        }
+        return .None
+    }
+    if (s.starts_with("rgba(") || s.starts_with("rgb(")) && s.ends_with(")") {
+        let start = if s.starts_with("rgba(") { 5u64 } else { 4u64 }
+        let inner = s[start..(s.len() - 1u64)].clone()
+        let rgb_p = ""
+        let alpha_p: Option<str> = .None
+        match split_once_char(inner, 47u8) {
+            .Some((l, r)) => { rgb_p = l.trim(); alpha_p = .Some(r.trim()) },
+            .None => rgb_p = inner.trim(),
+        }
+        let vals = if rgb_p.contains(",") { rgb_p.split(",") } else { split_ws(rgb_p) }
+        if vals.len() < 3u64 { return .None }
+        let r = parse_chan(vals[0].trim()) ?? return .None
+        let g = parse_chan(vals[1].trim()) ?? return .None
+        let b = parse_chan(vals[2].trim()) ?? return .None
+        let a_s: Option<str> = match alpha_p {
+            .Some(x) => .Some(x),
+            .None => if vals.len() >= 4u64 { .Some(vals[3].trim()) } else { .None },
+        }
+        let a: u8 = match a_s { .Some(x) => parse_alpha(x), .None => 255u8 }
+        return .Some(Rgba { r, g, b, a })
+    }
+    if (s.starts_with("hsla(") || s.starts_with("hsl(")) && s.ends_with(")") {
+        let start = if s.starts_with("hsla(") { 5u64 } else { 4u64 }
+        let inner = s[start..(s.len() - 1u64)].clone()
+        let hp = ""
+        let ap: Option<str> = .None
+        match split_once_char(inner, 47u8) {
+            .Some((l, r)) => { hp = l.trim(); ap = .Some(r.trim()) },
+            .None => hp = inner.trim(),
+        }
+        let vals = if hp.contains(",") { hp.split(",") } else { split_ws(hp) }
+        if vals.len() < 3u64 { return .None }
+        let h_raw = parse_f64_opt(match strip_suffix(vals[0].trim(), "deg") { .Some(x) => x, .None => vals[0].trim() }) ?? return .None
+        let h = LoginSys.rl_fmod_f64(h_raw, 360.0)
+        if h < 0.0 { h += 360.0 }
+        let sat = clamp_f64((parse_f64_opt(match strip_suffix(vals[1].trim(), "%") { .Some(x) => x, .None => vals[1].trim() }) ?? return .None) / 100.0, 0.0, 1.0)
+        let lig = clamp_f64((parse_f64_opt(match strip_suffix(vals[2].trim(), "%") { .Some(x) => x, .None => vals[2].trim() }) ?? return .None) / 100.0, 0.0, 1.0)
+        let a_s: Option<str> = match ap {
+            .Some(x) => .Some(x),
+            .None => if vals.len() >= 4u64 { .Some(vals[3].trim()) } else { .None },
+        }
+        let a: u8 = match a_s { .Some(x) => parse_alpha(x), .None => 255u8 }
+        let c = (1.0 - LoginSys.rl_abs_f64(2.0 * lig - 1.0)) * sat
+        let x = c * (1.0 - LoginSys.rl_abs_f64(LoginSys.rl_fmod_f64(h / 60.0, 2.0) - 1.0))
+        let m = lig - c * 0.5
+        let z: f64 = 0.0
+        let (r1, g1, b1) = if h < 60.0 { (c, x, z) }
+            else if h < 120.0 { (x, c, z) }
+            else if h < 180.0 { (z, c, x) }
+            else if h < 240.0 { (z, x, c) }
+            else if h < 300.0 { (x, z, c) }
+            else { (c, z, x) }
+        return .Some(Rgba {
+            r: LoginSys.rl_round_f64((r1 + m) * 255.0).to_u8(),
+            g: LoginSys.rl_round_f64((g1 + m) * 255.0).to_u8(),
+            b: LoginSys.rl_round_f64((b1 + m) * 255.0).to_u8(),
+            a,
+        })
+    }
+    match s {
+        "black" => .Some(rgba_rgb(0u8, 0u8, 0u8)),
+        "white" => .Some(rgba_rgb(255u8, 255u8, 255u8)),
+        "red" => .Some(rgba_rgb(255u8, 0u8, 0u8)),
+        "green" => .Some(rgba_rgb(0u8, 128u8, 0u8)),
+        "blue" => .Some(rgba_rgb(0u8, 0u8, 255u8)),
+        "yellow" => .Some(rgba_rgb(255u8, 255u8, 0u8)),
+        "gray" | "grey" => .Some(rgba_rgb(128u8, 128u8, 128u8)),
+        "silver" => .Some(rgba_rgb(192u8, 192u8, 192u8)),
+        "navy" => .Some(rgba_rgb(0u8, 0u8, 128u8)),
+        "teal" => .Some(rgba_rgb(0u8, 128u8, 128u8)),
+        "orange" => .Some(rgba_rgb(255u8, 165u8, 0u8)),
+        _ => .None,
+    }
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn parse_chan(v: str) -> Option<u8> needs { LoginSys, std.mem.Arena } {
+    if strip_suffix(v, "%") is .Some(p) {
+        let f = parse_f64_opt(p) ?? return .None
+        return .Some(LoginSys.rl_round_f64(clamp_f64(f, 0.0, 100.0) * 2.55).to_u8())
+    }
+    let f = parse_f64_opt(v) ?? return .None
+    .Some(LoginSys.rl_round_f64(clamp_f64(f, 0.0, 255.0)).to_u8())
+}
+
+fn parse_alpha(v: str) -> u8 needs { LoginSys, std.mem.Arena } {
+    if strip_suffix(v, "%") is .Some(p) {
+        let f = parse_f64_opt(p) ?? return 255u8
+        return LoginSys.rl_round_f64(clamp_f64(f, 0.0, 100.0) * 2.55).to_u8()
+    }
+    let f = parse_f64_opt(v) ?? return 255u8
+    LoginSys.rl_round_f64(clamp_f64(f, 0.0, 1.0) * 255.0).to_u8()
+}
+
+// -------------------- Static H16 & P2 checks --------------------
+
+fn has_descendant_slot(el: HtmlEl) -> bool {
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(c) {
+            if c.tag == "ap-slot" || has_descendant_slot(c) { return true }
+        }
+    }
+    false
+}
+
+fn check_node_static(
+    el: HtmlEl,
+    ancestors: [HtmlEl],
+    sheet: Stylesheet,
+    vw: f64,
+    vh: f64,
+    report_warnings: bool,
+    mut errors: ProblemBag,
+    mut warnings: ProblemBag,
+) needs { LoginSys, std.mem.Arena } {
+    let chain = ancestors.to_vec()
+    chain.push(el.clone())
+    let st = resolve_style(chain.view_of(), sheet, vw, vh, [], .None)
+    let is_slot = el.tag == "ap-slot"
+    let contains_slot = has_descendant_slot(el)
+    if is_slot || contains_slot {
+        let sname = el_attr(el, "name") ?? "?"
+        let what = if is_slot {
+            "Protected slot `<ap-slot name=\"$sname\">`"
+        } else {
+            "Ancestor `<${el.tag}>` of a protected `<ap-slot>`"
+        }
+        if st.display is .Some("none") {
+            problem_bag_push(mut errors, problem_new("slot-hidden", "$what cannot have `display: none`.", el.line, el.column))
+        }
+        if st.visibility is .Some("hidden") {
+            problem_bag_push(mut errors, problem_new("slot-hidden", "$what cannot have `visibility: hidden`.", el.line, el.column))
+        }
+        if st.opacity is .Some(op) {
+            if op < 0.85 {
+                problem_bag_push(mut errors, problem_new("slot-faded", "$what has `opacity: $op`; protected slots must have opacity >= 0.85.", el.line, el.column))
+            }
+        }
+        if st.pointer_events is .Some("none") {
+            problem_bag_push(mut errors, problem_new("slot-disabled", "$what cannot have `pointer-events: none`.", el.line, el.column))
+        }
+    }
+    if is_slot {
+        if st.font_size is .Some(fs) {
+            if fs < 10.0 {
+                let sname2 = el_attr(el, "name") ?? "?"
+                problem_bag_push(mut errors, problem_new("slot-text-too-small", "Protected slot `<ap-slot name=\"$sname2\">` has `font-size: ${fs}px`; minimum is 10px.", el.line, el.column))
+            }
+        }
+        let fg: Option<Rgba> = match style_get_var(st, "--reclogin-text") {
+            .Some(v) => parse_color(v),
+            .None => st.color,
+        }
+        let bg: Option<Rgba> = match style_get_var(st, "--reclogin-surface") {
+            .Some(v) => parse_color(v),
+            .None => st.background_color,
+        }
+        if fg is .Some(f) && bg is .Some(b) {
+            if f.a >= 200u8 && b.a >= 200u8 {
+                let ratio = rgba_contrast(f, b)
+                if ratio < 3.0 {
+                    let sname3 = el_attr(el, "name") ?? "?"
+                    problem_bag_push(mut errors, problem_new("slot-low-contrast", "Protected slot `<ap-slot name=\"$sname3\">` has contrast below 3.0:1 between text and background.", el.line, el.column))
+                }
+            }
+        }
+    } else if report_warnings && (vw - 1920.0) < 1.0 && (vw - 1920.0) > -1.0 {
+        let has_text = false
+        for i in 0..el.children.len() {
+            if el.children[i] is .Text(tx) { if !tx.trim().is_empty() { has_text = true; break } }
+        }
+        if has_text {
+            if st.color is .Some(f) && st.background_color is .Some(b) {
+                if f.a >= 200u8 && b.a >= 200u8 && rgba_contrast(f, b) < 4.5 {
+                    problem_bag_push(mut warnings, problem_new("low-contrast", "`<${el.tag}>` text contrast is below 4.5:1 (WCAG P2).", el.line, el.column))
+                }
+            }
+        }
+    }
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(c) {
+            if c.tag != "svg" {
+                check_node_static(c, chain.view_of(), sheet, vw, vh, report_warnings, mut errors, mut warnings)
+            }
+        }
+    }
+}
+
+pub fn css_check_static_rules(doc: HtmlDoc, sheet: Stylesheet, mut errors: ProblemBag, mut warnings: ProblemBag) needs { LoginSys, std.mem.Arena } {
+    for i in 0..doc.roots.len() {
+        if doc.roots[i] is .El(el) {
+            check_node_static(el, [], sheet, 1920.0, 1080.0, true, mut errors, mut warnings)
+            check_node_static(el, [], sheet, 1280.0, 800.0, false, mut errors, mut warnings)
+        }
+    }
+}

@@ -1,0 +1,186 @@
+/// DRM/KMS wrapper over `dlopen("libdrm.so.2")` in `sys_shim.c`
+/// (ported from tools/reclogin/src/bin/reclogin-greeter/kms.rs).
+namespace login
+
+pub struct KmsConnector {
+    pub id: u32,
+    pub conn_type: u32,
+    pub connected: bool,
+    pub width: u32,
+    pub height: u32,
+    pub dpms_prop: u32,
+    pub edid_blob: u64,
+}
+
+pub struct KmsOutput {
+    pub conn_id: u32,
+    pub conn_type: u32,
+    pub handle: u64,
+    pub width: u32,
+    pub height: u32,
+    pub shown: bool,
+    pub edid_blob: u64,
+    pub drawn_fp: str,
+}
+
+pub struct KmsScreen {
+    pub fd: i32,
+    pub outputs: Vec<KmsOutput>,
+    pub primary: u64,
+    pub asleep: bool,
+    pub lid_closed: bool,
+    pub gone_since_ms: Option<u64>,
+}
+
+fn is_internal_conn(conn_type: u32) -> bool {
+    // DRM_MODE_CONNECTOR_LVDS=7, eDP=14, DSI=16
+    conn_type == 7u32 || conn_type == 14u32 || conn_type == 16u32
+}
+
+pub fn kms_list_connectors(fd: i32, force: bool) -> Result<Vec<KmsConnector>, str> needs { LoginSys, std.mem.Arena } {
+    let h: [u64; 1] = [0u64]
+    let l: [u64; 1] = [0u64]
+    let fi = if force { 1i32 } else { 0i32 }
+    if LoginSys.rl_drm_list_connectors_dyn(fd, fi, mut h, mut l) < 0i32 {
+        return .Err("reading DRM connectors failed")
+    }
+    if l[0] == 0u64 || h[0] == 0u64 { return .Ok([]) }
+    let buf = std.Vec.filled(l[0], 0u8)
+    LoginSys.rl_buf_copy_free(h[0], mut buf, l[0])
+    let s = std.text.from_utf8(buf) catch { _ => return .Ok([]) }
+    let out: Vec<KmsConnector> = []
+    let lines = s.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln.is_empty() { continue }
+        let fs = ln.split("\t")
+        if fs.len() < 7u64 { continue }
+        let id = (std.num.parse_u64(fs[0]) catch { _ => continue }).to_u32()
+        let ct = (std.num.parse_u64(fs[1]) catch { _ => 0u64 }).to_u32()
+        let conn = (std.num.parse_i64(fs[2]) catch { _ => 2i64 }) == 1i64
+        let w = (std.num.parse_u64(fs[3]) catch { _ => 0u64 }).to_u32()
+        let hh = (std.num.parse_u64(fs[4]) catch { _ => 0u64 }).to_u32()
+        let dp = (std.num.parse_u64(fs[5]) catch { _ => 0u64 }).to_u32()
+        let eb = std.num.parse_u64(fs[6]) catch { _ => 0u64 }
+        out.push(KmsConnector { id, conn_type: ct, connected: conn, width: w, height: hh, dpms_prop: dp, edid_blob: eb })
+    }
+    .Ok(out)
+}
+
+fn choose_primary(outputs: [KmsOutput], lid_closed: bool) -> u64 {
+    if outputs.is_empty() { return 0u64 }
+    if lid_closed {
+        for i in 0..outputs.len() {
+            if !is_internal_conn(outputs[i].conn_type) { return i }
+        }
+        return 0u64
+    }
+    for i in 0..outputs.len() {
+        if is_internal_conn(outputs[i].conn_type) { return i }
+    }
+    0u64
+}
+
+pub fn kms_rescan(mut scr: KmsScreen, force: bool) -> Result<bool, str> needs { LoginSys, std.mem.Arena } {
+    let conns = kms_list_connectors(scr.fd, force)?
+    let any_connected = false
+    let next: Vec<KmsOutput> = []
+    for i in 0..conns.len() {
+        let c = conns[i]
+        if !c.connected { continue }
+        any_connected = true
+        let reused = false
+        for j in 0..scr.outputs.len() {
+            let ex = scr.outputs[j]
+            if ex.conn_id == c.id && ex.edid_blob == c.edid_blob {
+                next.push(KmsOutput {
+                    conn_id: ex.conn_id,
+                    conn_type: ex.conn_type,
+                    handle: ex.handle,
+                    width: ex.width,
+                    height: ex.height,
+                    shown: ex.shown,
+                    edid_blob: ex.edid_blob,
+                    drawn_fp: ex.drawn_fp.clone(),
+                })
+                scr.outputs[j].handle = 0u64
+                reused = true
+                break
+            }
+        }
+        if !reused {
+            let oh: [u64; 1] = [0u64]
+            let ow: [u32; 1] = [0u32]
+            let ohh: [u32; 1] = [0u32]
+            if LoginSys.rl_drm_output_open(scr.fd, c.id, mut oh, mut ow, mut ohh) == 0i32 {
+                next.push(KmsOutput {
+                    conn_id: c.id,
+                    conn_type: c.conn_type,
+                    handle: oh[0],
+                    width: ow[0],
+                    height: ohh[0],
+                    shown: false,
+                    edid_blob: c.edid_blob,
+                    drawn_fp: "",
+                })
+            }
+        }
+    }
+    // Close any removed outputs
+    for j in 0..scr.outputs.len() {
+        if scr.outputs[j].handle != 0u64 {
+            LoginSys.rl_drm_output_close(scr.fd, scr.outputs[j].handle)
+        }
+    }
+    if !any_connected {
+        if scr.gone_since_ms.is_none() {
+            scr.gone_since_ms = .Some(LoginSys.rl_now_mono_ms())
+        }
+        scr.outputs = next
+        return .Ok(false)
+    }
+    scr.gone_since_ms = .None
+    let old_prim_id = if scr.primary < scr.outputs.len() { scr.outputs[scr.primary].conn_id } else { 0u32 }
+    scr.outputs = next
+    scr.primary = choose_primary(scr.outputs.view_of(), scr.lid_closed)
+    let changed = scr.primary < scr.outputs.len() && scr.outputs[scr.primary].conn_id != old_prim_id
+    .Ok(changed)
+}
+
+pub fn kms_open(fd: i32) -> Result<KmsScreen, str> needs { LoginSys, std.mem.Arena } {
+    let scr = KmsScreen { fd, outputs: [], primary: 0u64, asleep: false, lid_closed: false, gone_since_ms: .None }
+    let _ = kms_rescan(mut scr, true)?
+    if scr.outputs.is_empty() {
+        if scr.gone_since_ms.is_some() { return .Err("NO_SCREEN") }
+        return .Err("NO_MODE")
+    }
+    .Ok(scr)
+}
+
+pub fn kms_close(mut scr: KmsScreen) needs { LoginSys, std.mem.Arena } {
+    for i in 0..scr.outputs.len() {
+        if scr.outputs[i].handle != 0u64 {
+            LoginSys.rl_drm_output_close(scr.fd, scr.outputs[i].handle)
+            scr.outputs[i].handle = 0u64
+        }
+    }
+    let _ = LoginSys.rl_close(scr.fd)
+}
+
+pub fn kms_set_power(mut scr: KmsScreen, on: bool) needs { LoginSys, std.mem.Arena } {
+    scr.asleep = !on
+    let v = if on { 1i32 } else { 0i32 }
+    for i in 0..scr.outputs.len() {
+        if scr.outputs[i].handle != 0u64 {
+            let _ = LoginSys.rl_drm_output_dpms(scr.fd, scr.outputs[i].handle, v)
+            if !on { scr.outputs[i].shown = false }
+        }
+    }
+}
+
+pub fn kms_mark_hidden(mut scr: KmsScreen) {
+    for i in 0..scr.outputs.len() {
+        scr.outputs[i].shown = false
+        scr.outputs[i].drawn_fp = ""
+    }
+}

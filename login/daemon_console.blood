@@ -1,0 +1,149 @@
+/// VT console management: graphics mode, process-switched VT signals, active VT check,
+/// and `--reset-console N` recovery (ported from tools/reclogin/src/bin/reclogind/console.rs).
+namespace login
+
+pub const K_XLATE: i32 = 1i32
+pub const K_UNICODE: i32 = 3i32
+pub const KD_TEXT: i32 = 0i32
+pub const KD_GRAPHICS: i32 = 1i32
+pub const K_OFF: i32 = 4i32
+pub const VT_ACKACQ: i32 = 2i32
+
+pub struct Console {
+    pub tty0_fd: i32,
+    pub tty_fd: i32,
+    pub number: u32,
+    pub previous: u32,
+    pub keyboard_mode: i32,
+    pub restored: bool,
+}
+
+pub fn console_open(number: u32) -> Result<Console, str> needs { LoginSys, std.mem.Arena } {
+    if number < 1u32 || number > 63u32 {
+        return .Err("console $number does not exist (1 to 63)")
+    }
+    let tty0 = LoginSys.rl_open(cstr_of("/dev/tty0"), O_RDWR | O_NOCTTY | O_CLOEXEC, 0u32)
+    if tty0 < 0i32 { return .Err("opening /dev/tty0: ${errno_str(LoginSys.rl_errno())}") }
+    let active = LoginSys.rl_vt_get_active(tty0)
+    if active < 0i32 {
+        let e = errno_str(LoginSys.rl_errno())
+        let _ = LoginSys.rl_close(tty0)
+        return .Err("asking which console is shown: $e")
+    }
+    let path = "/dev/tty$number"
+    let tty = LoginSys.rl_open(cstr_of(path), O_RDWR | O_NOCTTY | O_CLOEXEC, 0u32)
+    if tty < 0i32 {
+        let e = errno_str(LoginSys.rl_errno())
+        let _ = LoginSys.rl_close(tty0)
+        return .Err("opening $path: $e")
+    }
+    let km: [i32; 1] = [K_UNICODE]
+    if LoginSys.rl_kd_getkbmode(tty, mut km) < 0i32 {
+        km[0] = K_UNICODE
+    }
+    .Ok(Console {
+        tty0_fd: tty0,
+        tty_fd: tty,
+        number,
+        previous: active.to_u32(),
+        keyboard_mode: km[0],
+        restored: true,
+    })
+}
+
+pub fn console_active(c: Console) -> Option<u32> needs { LoginSys, std.mem.Arena } {
+    let a = LoginSys.rl_vt_get_active(c.tty0_fd)
+    if a > 0i32 { .Some(a.to_u32()) } else { .None }
+}
+
+pub fn console_is_shown(c: Console) -> bool needs { LoginSys, std.mem.Arena } {
+    match console_active(c) { .Some(a) => a == c.number, .None => false }
+}
+
+pub fn console_show(c: Console, number: u32) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    if LoginSys.rl_vt_activate(c.tty0_fd, number.to_i32()) < 0i32 {
+        return .Err("VT_ACTIVATE($number): ${errno_str(LoginSys.rl_errno())}")
+    }
+    if LoginSys.rl_vt_waitactive(c.tty0_fd, number.to_i32()) < 0i32 {
+        return .Err("VT_WAITACTIVE($number): ${errno_str(LoginSys.rl_errno())}")
+    }
+    .Ok(())
+}
+
+pub fn console_switch_to(c: Console, number: u32) needs { LoginSys, std.mem.Arena } {
+    let _ = LoginSys.rl_vt_activate(c.tty0_fd, number.to_i32())
+}
+
+pub fn console_allow_release(c: Console) needs { LoginSys, std.mem.Arena } {
+    let _ = LoginSys.rl_vt_reldisp(c.tty_fd, 1i32)
+}
+
+pub fn console_ack_acquire(c: Console) needs { LoginSys, std.mem.Arena } {
+    let _ = LoginSys.rl_vt_reldisp(c.tty_fd, VT_ACKACQ)
+}
+
+pub fn console_hold(mut c: Console, switch_now: bool) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    if console_active(c) is .Some(a) {
+        if a != c.number || c.previous == 0u32 { c.previous = a }
+    }
+    c.restored = false
+    if LoginSys.rl_vt_setmode_process(c.tty_fd, SIGUSR1, SIGUSR2) < 0i32 {
+        let e = errno_str(LoginSys.rl_errno())
+        console_restore(mut c)
+        return .Err("switching consoles by signal: $e")
+    }
+    if switch_now {
+        if console_show(c, c.number) is .Err(e) {
+            console_restore(mut c)
+            return .Err("showing the login console: $e")
+        }
+    }
+    if LoginSys.rl_kd_setmode(c.tty_fd, KD_GRAPHICS) < 0i32 {
+        let e = errno_str(LoginSys.rl_errno())
+        console_restore(mut c)
+        return .Err("console to graphics mode: $e")
+    }
+    if LoginSys.rl_kd_setkbmode(c.tty_fd, K_OFF) < 0i32 {
+        let e = errno_str(LoginSys.rl_errno())
+        console_restore(mut c)
+        return .Err("console keyboard off: $e")
+    }
+    log_msg("logind", "took console ${c.number} (console ${c.previous} was shown)")
+    .Ok(())
+}
+
+pub fn console_restore(mut c: Console) needs { LoginSys, std.mem.Arena } {
+    if c.restored { return }
+    c.restored = true
+    let _ = LoginSys.rl_vt_setmode_auto(c.tty_fd)
+    let _ = LoginSys.rl_kd_setkbmode(c.tty_fd, c.keyboard_mode)
+    let _ = LoginSys.rl_kd_setmode(c.tty_fd, KD_TEXT)
+    if c.previous >= 1u32 && c.previous <= 63u32 && c.previous != c.number {
+        let _ = LoginSys.rl_vt_activate(c.tty0_fd, c.previous.to_i32())
+    }
+}
+
+pub fn console_close(mut c: Console) needs { LoginSys, std.mem.Arena } {
+    console_restore(mut c)
+    let _ = LoginSys.rl_close(c.tty_fd)
+    let _ = LoginSys.rl_close(c.tty0_fd)
+}
+
+pub fn reset_console_number(number: u32) -> u8 needs { LoginSys, std.mem.Arena } {
+    let path = "/dev/tty$number"
+    let tty = LoginSys.rl_open(cstr_of(path), O_RDWR | O_NOCTTY | O_CLOEXEC, 0u32)
+    if tty < 0i32 { return 1u8 }
+    let mode: [i32; 1] = [0i32]
+    if LoginSys.rl_kd_getmode(tty, mut mode) == 0i32 && mode[0] == KD_GRAPHICS {
+        let _ = LoginSys.rl_vt_setmode_auto(tty)
+        let _ = LoginSys.rl_kd_setkbmode(tty, K_UNICODE)
+        let _ = LoginSys.rl_kd_setmode(tty, KD_TEXT)
+        let tty0 = LoginSys.rl_open(cstr_of("/dev/tty0"), O_RDWR | O_NOCTTY | O_CLOEXEC, 0u32)
+        if tty0 >= 0i32 {
+            let _ = LoginSys.rl_vt_activate(tty0, 1i32)
+            let _ = LoginSys.rl_close(tty0)
+        }
+    }
+    let _ = LoginSys.rl_close(tty)
+    0u8
+}

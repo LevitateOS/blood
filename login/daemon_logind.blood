@@ -1,0 +1,271 @@
+/// Login-service D-Bus helper (`--login-service`, `--end-user UID`) using
+/// `dlopen("libdbus-1.so.3")` against `org.freedesktop.login1` (systemd-logind/elogind),
+/// plus parent-side helper supervisor
+/// (ported from tools/reclogin/src/bin/reclogind/{logind,loginhelper}.rs).
+namespace login
+
+pub const LOGIN_SERVICE_SWITCH: str = "--login-service"
+pub const END_USER_SWITCH: str = "--end-user"
+pub const HELPER_SOCKET_FD: i32 = 3i32
+
+pub struct SeatSession {
+    pub id: str,
+    pub user: str,
+    pub uid: u32,
+    pub console: u32,
+    pub kind: str,
+    pub state: str,
+    pub desktop: str,
+    pub since: Option<i64>,
+    pub seat: str,
+    pub remote: bool,
+}
+
+pub fn seat_is_local(s: SeatSession) -> bool {
+    s.seat == "seat0" && s.console != 0u32
+}
+
+pub struct LoginView {
+    pub available: bool,
+    pub sessions: Vec<SeatSession>,
+    pub power: Power,
+}
+
+pub fn login_view_empty() -> LoginView {
+    LoginView {
+        available: false,
+        sessions: [],
+        power: Power { sleep: false, restart: false, shut_down: false },
+    }
+}
+
+pub fn login_view_people(v: LoginView) -> Vec<LoggedIn> {
+    let out: Vec<LoggedIn> = []
+    for i in 0..v.sessions.len() {
+        let s = v.sessions[i]
+        let found = false
+        for j in 0..out.len() {
+            if out[j].user == s.user {
+                out[j].remote = out[j].remote && s.remote
+                found = true
+                break
+            }
+        }
+        if !found { out.push(LoggedIn { user: s.user.clone(), remote: s.remote }) }
+    }
+    out
+}
+
+pub fn login_view_newest_local(v: LoginView, user: str) -> Option<SeatSession> {
+    let best: Option<SeatSession> = .None
+    for i in 0..v.sessions.len() {
+        let s = v.sessions[i]
+        if s.user == user && seat_is_local(s) {
+            best = match best {
+                .Some(cur) => {
+                    let cs = cur.since ?? 0i64
+                    let ns = s.since ?? 0i64
+                    if ns >= cs { .Some(s.clone()) } else { .Some(cur) }
+                },
+                .None => .Some(s.clone()),
+            }
+        }
+    }
+    best
+}
+
+pub fn login_view_to_json(v: LoginView) -> JVal {
+    let ss: Vec<JVal> = []
+    for i in 0..v.sessions.len() {
+        let s = v.sessions[i]
+        let fs: Vec<(str, JVal)> = [
+            ("id", jstr(s.id)),
+            ("user", jstr(s.user)),
+            ("uid", jint(s.uid.to_i64())),
+            ("console", jint(s.console.to_i64())),
+            ("kind", jstr(s.kind)),
+            ("state", jstr(s.state)),
+            ("desktop", jstr(s.desktop)),
+            ("seat", jstr(s.seat)),
+            ("remote", jbool(s.remote)),
+        ]
+        if s.since is .Some(ts) { fs.push(("since", jint(ts))) }
+        ss.push(jobj(fs))
+    }
+    jobj([
+        ("type", jstr("report")),
+        ("available", jbool(v.available)),
+        ("sessions", jarr(ss)),
+        ("power", jobj([
+            ("sleep", jbool(v.power.sleep)),
+            ("restart", jbool(v.power.restart)),
+            ("shut_down", jbool(v.power.shut_down)),
+        ])),
+    ])
+}
+
+pub fn login_view_from_json(v: JVal) -> LoginView {
+    let avail = jget_bool(v, "available") ?? false
+    let power = match jget(v, "power") {
+        .Some(pv) => Power {
+            sleep: jget_bool(pv, "sleep") ?? false,
+            restart: jget_bool(pv, "restart") ?? false,
+            shut_down: jget_bool(pv, "shut_down") ?? false,
+        },
+        .None => Power { sleep: false, restart: false, shut_down: false },
+    }
+    let sessions: Vec<SeatSession> = []
+    if jget_arr(v, "sessions") is .Some(sa) {
+        for i in 0..sa.len() {
+            let s = sa[i].clone()
+            sessions.push(SeatSession {
+                id: jget_str(s, "id") ?? continue,
+                user: jget_str(s, "user") ?? "",
+                uid: (jget_i64(s, "uid") ?? 0i64).to_u32(),
+                console: (jget_i64(s, "console") ?? 0i64).to_u32(),
+                kind: jget_str(s, "kind") ?? "",
+                state: jget_str(s, "state") ?? "",
+                desktop: jget_str(s, "desktop") ?? "",
+                since: jget_i64(s, "since"),
+                seat: jget_str(s, "seat") ?? "",
+                remote: jget_bool(s, "remote") ?? false,
+            })
+        }
+    }
+    LoginView { available: avail, sessions, power }
+}
+
+fn query_login1_view(conn: u64) -> Option<LoginView> needs { LoginSys, std.mem.Arena } {
+    let h: [u64; 1] = [0u64]
+    let l: [u64; 1] = [0u64]
+    if LoginSys.rl_login1_query_dyn(conn, mut h, mut l) < 0i32 || l[0] == 0u64 {
+        return .None
+    }
+    let buf = std.Vec.filled(l[0], 0u8)
+    LoginSys.rl_buf_copy_free(h[0], mut buf, l[0])
+    let s = std.text.from_utf8(buf) catch { _ => return .None }
+    let lines = s.lines()
+    if lines.is_empty() { return .None }
+    let hdr = lines[0].split("\t")
+    if hdr.len() < 4u64 { return .None }
+    let power = Power {
+        sleep: hdr[1] == "1",
+        restart: hdr[2] == "1",
+        shut_down: hdr[3] == "1",
+    }
+    let sessions: Vec<SeatSession> = []
+    for i in 1..lines.len() {
+        let ln = lines[i]
+        if ln.is_empty() { continue }
+        let fs = ln.split("\t")
+        if fs.len() < 10u64 { continue }
+        let since_u = std.num.parse_i64(fs[7]) catch { _ => 0i64 }
+        sessions.push(SeatSession {
+            id: fs[0].clone(),
+            user: fs[1].clone(),
+            uid: (std.num.parse_u64(fs[2]) catch { _ => 0u64 }).to_u32(),
+            console: (std.num.parse_u64(fs[3]) catch { _ => 0u64 }).to_u32(),
+            kind: fs[4].clone(),
+            state: fs[5].clone(),
+            desktop: fs[6].clone(),
+            since: if since_u > 0i64 { .Some(since_u) } else { .None },
+            seat: fs[8].clone(),
+            remote: fs[9] == "1",
+        })
+    }
+    .Some(LoginView { available: true, sessions, power })
+}
+
+pub fn loginhelper_end_user(uid_str: str) -> u8 needs { LoginSys, std.mem.Arena } {
+    let uid = (std.num.parse_u64(uid_str) catch { _ => return 1u8 }).to_u32()
+    if LoginSys.rl_login1_terminate_user(uid) == 0i32 { 0u8 } else { 1u8 }
+}
+
+pub fn loginhelper_run() -> u8 needs { LoginSys, std.mem.Arena } {
+    let ch = Channel { fd: HELPER_SOCKET_FD }
+    let conn = 0u64
+    let last_json = ""
+    let last_query_ms = 0u64
+    let paused = false
+    loop {
+        if conn == 0u64 {
+            let c: [u64; 1] = [0u64]
+            if LoginSys.rl_login1_open(mut c) == 0i32 {
+                conn = c[0]
+            } else {
+                let rep = "${jencode(login_view_to_json(login_view_empty()))}\n"
+                if rep != last_json {
+                    let _ = channel_send_raw(ch, rep, [])
+                    last_json = rep
+                }
+            }
+        }
+        let now_ms = LoginSys.rl_now_mono_ms()
+        if conn != 0u64 && !paused && (last_query_ms == 0u64 || now_ms - last_query_ms >= 5000u64) {
+            last_query_ms = now_ms
+            match query_login1_view(conn) {
+                .Some(v) => {
+                    let rep = "${jencode(login_view_to_json(v))}\n"
+                    if rep != last_json {
+                        let _ = channel_send_raw(ch, rep, [])
+                        last_json = rep
+                    }
+                },
+                .None => {
+                    LoginSys.rl_login1_close(conn)
+                    conn = 0u64
+                },
+            }
+        }
+        let dbus_fd = if conn != 0u64 { LoginSys.rl_login1_fd(conn) } else { -1i32 }
+        if dbus_fd >= 0i32 {
+            let fds: [i32; 2] = [ch.fd, dbus_fd]
+            let evs: [i16; 2] = [POLLIN, POLLIN]
+            let rev: [i16; 2] = [0i16, 0i16]
+            let _ = LoginSys.rl_poll(fds, evs, mut rev, 2u64, 1000i32)
+            if (rev[1] & POLLIN) != 0i16 {
+                if LoginSys.rl_login1_drain_signals(conn) != 0i32 {
+                    last_query_ms = 0u64
+                }
+            }
+            if (rev[0] & (POLLIN | POLLHUP | POLLERR)) == 0i16 { continue }
+        } else {
+            let fds: [i32; 1] = [ch.fd]
+            let evs: [i16; 1] = [POLLIN]
+            let rev: [i16; 1] = [0i16]
+            let _ = LoginSys.rl_poll(fds, evs, mut rev, 1u64, 2000i32)
+            if (rev[0] & (POLLIN | POLLHUP | POLLERR)) == 0i16 { continue }
+        }
+        let pkt = match channel_recv_raw(ch) {
+            .Ok(.Some(p)) => p,
+            _ => break,
+        }
+        for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+        let msg = match jparse(pkt.text.trim()) { .Ok(v) => v, .Err(_) => continue }
+        let kind = jget_str(msg, "type") ?? ""
+        match kind {
+            "refresh" => last_query_ms = 0u64,
+            "paused" => paused = jget_bool(msg, "on") ?? false,
+            "activate" => {
+                let req = jget_i64(msg, "request") ?? 0i64
+                let sid = jget_str(msg, "id") ?? ""
+                let ebuf = std.Vec.filled(256u64, 0u8)
+                let ok = conn != 0u64 && LoginSys.rl_login1_activate(conn, cstr_of(sid), mut ebuf, 256u64) == 0i32
+                let etxt = if ok { "" } else { "The login service is not available." }
+                let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("done")), ("request", jint(req)), ("ok", jbool(ok)), ("text", jstr(etxt))]))}\n", [])
+            },
+            "power" => {
+                let req = jget_i64(msg, "request") ?? 0i64
+                let act = power_action_parse(jget_str(msg, "action") ?? "") ?? .ShutDown
+                let acode = match act { .Sleep => 0i32, .Restart => 1i32, .ShutDown => 2i32 }
+                let ebuf = std.Vec.filled(256u64, 0u8)
+                let ok = conn != 0u64 && LoginSys.rl_login1_power(conn, acode, mut ebuf, 256u64) == 0i32
+                let etxt = if ok { "" } else { "The login service is not available." }
+                let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("done")), ("request", jint(req)), ("ok", jbool(ok)), ("text", jstr(etxt))]))}\n", [])
+            },
+            _ => {},
+        }
+    }
+    if conn != 0u64 { LoginSys.rl_login1_close(conn) }
+    0u8
+}

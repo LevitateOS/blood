@@ -1,0 +1,786 @@
+/// Line/column-tracking HTML/SVG parser, allowlist validator, and canonical serializer
+/// for Agent Page Standard 0.1 (ported from tools/reclogin/src/page/html.rs).
+namespace login
+
+pub struct SlotLocation {
+    pub line: u64,
+    pub column: u64,
+}
+
+pub struct HtmlEl {
+    pub tag: str,
+    pub attrs: Vec<(str, str)>,
+    pub children: Vec<HtmlNode>,
+    pub svg_markup: Option<str>,
+    pub line: u64,
+    pub column: u64,
+}
+
+pub enum HtmlNode {
+    El(HtmlEl),
+    Text(str),
+}
+
+pub struct HtmlDoc {
+    pub roots: Vec<HtmlNode>,
+    pub slots: Vec<(str, SlotLocation)>,
+    pub disclosure: Option<Disclosure>,
+}
+
+pub fn el_attr(el: HtmlEl, name: str) -> Option<str> {
+    for i in 0..el.attrs.len() {
+        if el.attrs[i].0 == name { return .Some(el.attrs[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn el_id(el: HtmlEl) -> Option<str> {
+    el_attr(el, "id")
+}
+
+pub fn el_has_class(el: HtmlEl, cls: str) -> bool {
+    let .Some(cval) = el_attr(el, "class") else { return false }
+    let parts = split_ws(cval)
+    for i in 0..parts.len() {
+        if parts[i] == cls { return true }
+    }
+    false
+}
+
+pub fn doc_has_slot(doc: HtmlDoc, name: str) -> bool {
+    for i in 0..doc.slots.len() {
+        if doc.slots[i].0 == name { return true }
+    }
+    false
+}
+
+pub fn is_safe_local_asset_url(raw: str) -> Result<(str, str), str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err("empty URL") }
+    let lower = to_ascii_lower(trimmed)
+    if lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("file:")
+        || lower.starts_with("//")
+        || trimmed.starts_with("/")
+    {
+        return .Err("only local `brand/<file>` or `assets/<file>` paths are allowed (no remote, data:, javascript:, or absolute paths)")
+    }
+    let .Some((prefix, file)) = split_once_char(trimmed, 47u8) else {
+        return .Err("asset URL must start with `brand/` or `assets/`")
+    }
+    if prefix != "brand" && prefix != "assets" {
+        return .Err("asset URL must start with `brand/` or `assets/`")
+    }
+    if file.is_empty() || file.contains("/") || file.contains("\\") || file.contains("..") || file.starts_with(".") {
+        return .Err("asset file name must be a plain file name with no path traversal")
+    }
+    for i in 0..file.len() {
+        let c = file.byte(i)
+        if !is_ascii_alnum(c) && c != 46u8 && c != 45u8 && c != 95u8 {
+            return .Err("asset file name must be a plain file name with no path traversal")
+        }
+    }
+    if !lower.ends_with(".png") && !lower.ends_with(".svg") {
+        return .Err("only `.png` and `.svg` local image assets are supported")
+    }
+    .Ok((prefix, file))
+}
+
+struct OpenFrame {
+    el: HtmlEl,
+    is_svg: bool,
+    svg_bad: bool,
+    start_offset: u64,
+}
+
+struct ParsedAttr {
+    name: str,
+    val: str,
+    line: u64,
+    col: u64,
+}
+
+struct ParsedTag {
+    name: str,
+    attrs: Vec<ParsedAttr>,
+    self_closing: bool,
+    end_pos: u64,
+}
+
+struct HtmlParserState {
+    src: str,
+    pos: u64,
+    element_count: u64,
+    image_count: u64,
+    slots: Vec<(str, SlotLocation)>,
+    h1_count: u64,
+    last_heading: Option<u64>,
+}
+
+fn has_slot_name(slots: [(str, SlotLocation)], name: str) -> bool {
+    for i in 0..slots.len() {
+        if slots[i].0 == name { return true }
+    }
+    false
+}
+
+fn heading_level(tag: str) -> Option<u64> {
+    match tag {
+        "h1" => .Some(1u64),
+        "h2" => .Some(2u64),
+        "h3" => .Some(3u64),
+        "h4" => .Some(4u64),
+        "h5" => .Some(5u64),
+        "h6" => .Some(6u64),
+        _ => .None,
+    }
+}
+
+fn decode_entities(input: str) -> str {
+    if !input.contains("&") { return input.clone() }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i = 0u64
+    let n = input.len()
+    while i < n {
+        if input.byte(i) != 38u8 {
+            out.push_byte(input.byte(i))
+            i += 1u64
+            continue
+        }
+        let semi = 0u64
+        let found = false
+        let j = i + 1u64
+        while j < n && j <= i + 13u64 {
+            if input.byte(j) == 59u8 { semi = j; found = true; break }
+            j += 1u64
+        }
+        if found {
+            let ent = input[(i + 1u64)..semi].clone()
+            let rep: Option<str> = match ent {
+                "amp" => .Some("&"),
+                "lt" => .Some("<"),
+                "gt" => .Some(">"),
+                "quot" => .Some("\""),
+                "apos" | "#39" => .Some("'"),
+                "nbsp" => .Some("\u{00a0}"),
+                "middot" => .Some("·"),
+                "mdash" => .Some("—"),
+                "ndash" => .Some("–"),
+                "hellip" => .Some("…"),
+                "copy" => .Some("©"),
+                _ => {
+                    if ent.starts_with("#x") || ent.starts_with("#X") {
+                        match parse_hex_u64(ent[2u64..ent.len()].clone()) {
+                            .Some(cp) if cp > 0u64 && cp <= 1114111u64 => {
+                                let tb = std.bytes.Bytes.with_capacity(4u64)
+                                push_utf8(mut tb, cp.to_u32())
+                                .Some(tb.to_str() catch { _ => "&" })
+                            },
+                            _ => .None,
+                        }
+                    } else if ent.starts_with("#") {
+                        let dec = ent[1u64..ent.len()].clone()
+                        let cp = std.num.parse_u64(dec) catch { _ => 0u64 }
+                        if cp > 0u64 && cp <= 1114111u64 {
+                            let tb = std.bytes.Bytes.with_capacity(4u64)
+                            push_utf8(mut tb, cp.to_u32())
+                            .Some(tb.to_str() catch { _ => "&" })
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                },
+            }
+            if rep is .Some(r) {
+                out.push_str(r)
+                i = semi + 1u64
+                continue
+            }
+        }
+        out.push_byte(38u8)
+        i += 1u64
+    }
+    out.to_str() catch { _ => input.clone() }
+}
+
+fn read_end_tag(mut st: HtmlParserState, start: u64, mut errors: ProblemBag) -> (str, u64) {
+    let p = start + 2u64
+    let n = st.src.len()
+    while p < n && is_ascii_ws(st.src.byte(p)) { p += 1u64 }
+    let ns = p
+    while p < n && !is_ascii_ws(st.src.byte(p)) && st.src.byte(p) != 62u8 && st.src.byte(p) != 47u8 {
+        p += 1u64
+    }
+    let name = st.src[ns..p].clone()
+    while p < n && st.src.byte(p) != 62u8 { p += 1u64 }
+    if p >= n {
+        let (ln, cl) = line_col(st.src, start)
+        problem_bag_push(mut errors, problem_new("unclosed-tag", "Closing tag is missing `>`.", ln, cl))
+        return (name, n)
+    }
+    (name, p + 1u64)
+}
+
+fn read_start_tag(st: HtmlParserState, start: u64, mut errors: ProblemBag) -> Option<ParsedTag> {
+    let src = st.src
+    let n = src.len()
+    let p = start + 1u64
+    let ns = p
+    while p < n && (is_ascii_alnum(src.byte(p)) || src.byte(p) == 45u8 || src.byte(p) == 95u8 || src.byte(p) == 58u8) {
+        p += 1u64
+    }
+    if p == ns {
+        let (ln, cl) = line_col(src, start)
+        problem_bag_push(mut errors, problem_new("malformed-tag", "Expected an element name after `<` (escape literal `<` as `&lt;`).", ln, cl))
+        return .None
+    }
+    let name = src[ns..p].clone()
+    let attrs: Vec<ParsedAttr> = []
+    let self_closing = false
+    loop {
+        while p < n && is_ascii_ws(src.byte(p)) { p += 1u64 }
+        if p >= n {
+            let (ln, cl) = line_col(src, start)
+            problem_bag_push(mut errors, problem_new("unclosed-tag", "Start tag `<$name` is missing `>`.", ln, cl))
+            return .Some(ParsedTag { name, attrs, self_closing: true, end_pos: n })
+        }
+        if src.byte(p) == 62u8 { p += 1u64; break }
+        if src.byte(p) == 47u8 {
+            p += 1u64
+            while p < n && is_ascii_ws(src.byte(p)) { p += 1u64 }
+            if p < n && src.byte(p) == 62u8 {
+                self_closing = true
+                p += 1u64
+                break
+            }
+            let (ln, cl) = line_col(src, p - 1u64)
+            problem_bag_push(mut errors, problem_new("malformed-tag", "Unexpected `/` inside start tag; separate attributes with spaces.", ln, cl))
+            continue
+        }
+        let astart = p
+        let (al, ac) = line_col(src, astart)
+        while p < n && !is_ascii_ws(src.byte(p)) && src.byte(p) != 61u8 && src.byte(p) != 62u8 && src.byte(p) != 47u8 {
+            p += 1u64
+        }
+        if p == astart { p += 1u64; continue }
+        let aname = src[astart..p].clone()
+        while p < n && is_ascii_ws(src.byte(p)) { p += 1u64 }
+        let aval = ""
+        if p < n && src.byte(p) == 61u8 {
+            p += 1u64
+            while p < n && is_ascii_ws(src.byte(p)) { p += 1u64 }
+            if p < n && (src.byte(p) == 34u8 || src.byte(p) == 39u8) {
+                let q = src.byte(p)
+                p += 1u64
+                let vs = p
+                while p < n && src.byte(p) != q { p += 1u64 }
+                aval = decode_entities(src[vs..p].clone())
+                if p < n { p += 1u64 } else {
+                    problem_bag_push(mut errors, problem_new("unclosed-attr-quote", "Attribute `$aname` is missing its closing quote.", al, ac))
+                }
+            } else {
+                let vs = p
+                while p < n && !is_ascii_ws(src.byte(p)) && src.byte(p) != 62u8 { p += 1u64 }
+                aval = decode_entities(src[vs..p].clone())
+            }
+        }
+        attrs.push(ParsedAttr { name: aname, val: aval, line: al, col: ac })
+    }
+    .Some(ParsedTag { name, attrs, self_closing, end_pos: p })
+}
+
+fn validate_html_tag(
+    mut st: HtmlParserState,
+    tag: str,
+    attrs: [ParsedAttr],
+    inside_slot: bool,
+    line: u64,
+    col: u64,
+    mut errors: ProblemBag,
+    mut warnings: ProblemBag,
+) {
+    if !is_allowed_html_element(tag) {
+        let code = match tag {
+            "script" => "script-not-allowed",
+            "form" | "input" | "textarea" | "select" | "button" | "option" | "fieldset" => "form-not-allowed",
+            "style" => "style-element-not-allowed",
+            "iframe" | "object" | "embed" | "frame" => "embed-not-allowed",
+            _ => "element-not-allowed",
+        }
+        let msg = match tag {
+            "script" => "`<script>` is never allowed in an Agent Page. Use declarative HTML and CSS only.",
+            "form" | "input" | "textarea" | "select" | "button" | "option" | "fieldset" => "`<$tag>` is not allowed. Login inputs and buttons come only from `<ap-slot name=\"auth\">` and other host slots.",
+            "style" => "`<style>` tags are not allowed inside HTML. Put all styles in `page.css`.",
+            "iframe" | "object" | "embed" | "frame" => "`<$tag>` embeds are not allowed on the login screen.",
+            "base" | "meta" | "link" | "noscript" | "template" | "head" | "html" | "body" => "`<$tag>` is not allowed in an Agent Page fragment. Start directly with your layout root (e.g. `<main class=\"ap-page\">`).",
+            _ => "Element `<$tag>` is not allowed by the reclogin Agent Page guide.",
+        }
+        problem_bag_push(mut errors, problem_with_str(problem_new(code, msg, line, col), "tag", tag))
+        return
+    }
+    if inside_slot {
+        problem_bag_push(mut errors, problem_new(
+            "content-inside-slot",
+            "Element `<$tag>` cannot be placed inside `<ap-slot>`. Leave `<ap-slot>` empty; reclogin draws the host widget inside it.",
+            line, col,
+        ))
+    }
+    if heading_level(tag) is .Some(lv) {
+        if lv == 1u64 { st.h1_count += 1u64 }
+        if st.last_heading is .Some(prev) {
+            if lv > prev + 1u64 {
+                problem_bag_push(mut warnings, problem_new("heading-order-skipped", "Heading `<h$lv>` skips a level after `<h$prev>`.", line, col))
+            }
+        }
+        st.last_heading = .Some(lv)
+    }
+    let seen: Vec<str> = []
+    let has_slot_name_attr = false
+    let has_alt = false
+    for i in 0..attrs.len() {
+        let a = attrs[i]
+        let lower = to_ascii_lower(a.name)
+        let dup = false
+        for j in 0..seen.len() {
+            if seen[j] == lower { dup = true; break }
+        }
+        if dup {
+            problem_bag_push(mut errors, problem_new("duplicate-attr", "Duplicate attribute `$lower` on `<$tag>`.", a.line, a.col))
+            continue
+        }
+        seen.push(lower.clone())
+        if lower == "name" && tag == "ap-slot" { has_slot_name_attr = true }
+        if lower == "alt" { has_alt = true }
+        if lower.starts_with("on") {
+            problem_bag_push(mut errors, problem_new("event-handler-not-allowed", "Event handler attribute `$lower` is never allowed in an Agent Page.", a.line, a.col))
+            continue
+        }
+        if lower.starts_with("hx-") || lower.starts_with("data-hx-") || lower.starts_with("x-on:") || lower.starts_with("x-") {
+            problem_bag_push(mut errors, problem_new("framework-attr-not-allowed", "Framework attribute `$lower` is not allowed in an Agent Page.", a.line, a.col))
+            continue
+        }
+        if lower == "style" {
+            problem_bag_push(mut errors, problem_new("inline-style-not-allowed", "Inline `style=\"...\"` attributes are not allowed. Put all styles in `page.css`.", a.line, a.col))
+            continue
+        }
+        if lower == "srcset" {
+            problem_bag_push(mut errors, problem_new("attr-not-allowed", "`srcset` is not allowed; use `src=\"brand/...\"` or `src=\"assets/...\"`.", a.line, a.col))
+            continue
+        }
+        if lower == "ai-disclosure" {
+            if disclosure_parse(a.val).is_none() {
+                problem_bag_push(mut errors, problem_new("invalid-disclosure", "`ai-disclosure` must be `human-only`, `ai-assisted`, or `ai-autonomous`.", a.line, a.col))
+            }
+            continue
+        }
+        if !is_global_attr(lower) && !is_allowed_extra_attr(tag, lower) {
+            let p = problem_new("attr-not-allowed", "Attribute `$lower` is not allowed on `<$tag>`.", a.line, a.col)
+            p = problem_with_str(p, "tag", tag)
+            p = problem_with_str(p, "attr", lower)
+            problem_bag_push(mut errors, p)
+            continue
+        }
+        if tag == "img" && lower == "src" {
+            if is_safe_local_asset_url(a.val) is .Err(why) {
+                problem_bag_push(mut errors, problem_new("url-not-allowed", "Image `src=\"${a.val}\"` refused: $why.", a.line, a.col))
+            }
+        }
+        if tag == "ap-slot" && lower == "name" {
+            let sname = a.val.trim()
+            if find_slot(sname).is_none() {
+                problem_bag_push(mut errors, problem_with_str(problem_new("unknown-slot", "Unknown `<ap-slot name=\"$sname\">`. Valid slots: users, auth, power, session, clock, brand, layout, osk.", a.line, a.col), "slot", sname))
+            } else if has_slot_name(st.slots.view_of(), sname) {
+                problem_bag_push(mut errors, problem_with_str(problem_new("duplicate-slot", "Slot `<ap-slot name=\"$sname\">` may only appear once.", a.line, a.col), "slot", sname))
+            } else {
+                st.slots.push((sname.clone(), SlotLocation { line: a.line, column: a.col }))
+            }
+        }
+    }
+    if tag == "ap-slot" && !has_slot_name_attr {
+        problem_bag_push(mut errors, problem_new("missing-slot-name", "`<ap-slot>` requires a `name` attribute (e.g. `<ap-slot name=\"auth\"></ap-slot>`).", line, col))
+    }
+    if tag == "img" {
+        st.image_count += 1u64
+        if st.image_count > MAX_IMAGES {
+            problem_bag_push(mut errors, problem_new("too-many-images", "Page has more than $MAX_IMAGES `<img>` elements.", line, col))
+        }
+        if !has_alt {
+            problem_bag_push(mut warnings, problem_new("img-missing-alt", "`<img>` is missing an `alt` attribute (use `alt=\"\"` for decorative images) — WCAG P2.", line, col))
+        }
+    }
+}
+
+fn validate_svg_tag(tag: str, attrs: [ParsedAttr], line: u64, col: u64, mut errors: ProblemBag) -> bool {
+    let ok = true
+    if !is_allowed_svg_element(tag) {
+        let code = match tag {
+            "script" => "svg-script-not-allowed",
+            "foreignobject" => "svg-foreign-object-not-allowed",
+            "animate" | "animatetransform" | "animatemotion" | "set" => "svg-animation-not-allowed",
+            _ => "svg-element-not-allowed",
+        }
+        problem_bag_push(mut errors, problem_with_str(problem_new(code, "SVG element `<$tag>` is not allowed in an Agent Page.", line, col), "tag", tag))
+        ok = false
+    }
+    for i in 0..attrs.len() {
+        let a = attrs[i]
+        let lower = to_ascii_lower(a.name)
+        if lower.starts_with("on") {
+            problem_bag_push(mut errors, problem_new("svg-event-handler-not-allowed", "SVG event handler `$lower` is never allowed.", a.line, a.col))
+            ok = false
+            continue
+        }
+        if lower == "href" || lower == "xlink:href" {
+            let vlow = to_ascii_lower(a.val.trim())
+            let code = if vlow.starts_with("javascript:") || vlow.starts_with("data:") || vlow.starts_with("http:") || vlow.starts_with("https:") || vlow.starts_with("//") {
+                "svg-external-ref-not-allowed"
+            } else {
+                "svg-attr-not-allowed"
+            }
+            problem_bag_push(mut errors, problem_new(code, "SVG `$lower` URL `${a.val}` is not allowed.", a.line, a.col))
+            ok = false
+            continue
+        }
+        if !is_allowed_svg_attr(lower) {
+            problem_bag_push(mut errors, problem_new("svg-attr-not-allowed", "SVG attribute `$lower` is not allowed on `<$tag>`.", a.line, a.col))
+            ok = false
+            continue
+        }
+        let vlow = to_ascii_lower(a.val)
+        if vlow.contains("javascript:") || (vlow.contains("url(") && !vlow.contains("url(#")) {
+            problem_bag_push(mut errors, problem_new("svg-url-not-allowed", "SVG attribute `$lower` may only reference local `#id` fragments, not `${a.val}`.", a.line, a.col))
+            ok = false
+        }
+    }
+    ok
+}
+
+fn canonical_svg_tag(lower: str) -> str {
+    match lower {
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "clippath" => "clipPath",
+        other => other.clone(),
+    }
+}
+
+fn canonical_svg_attr(lower: str) -> str {
+    match lower {
+        "viewbox" => "viewBox",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "gradientunits" => "gradientUnits",
+        "gradienttransform" => "gradientTransform",
+        "spreadmethod" => "spreadMethod",
+        other => other.clone(),
+    }
+}
+
+fn escape_html_text(mut out: std.bytes.Bytes, text: str) {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 38u8 { out.push_str("&amp;") }
+        else if c == 60u8 { out.push_str("&lt;") }
+        else if c == 62u8 { out.push_str("&gt;") }
+        else { out.push_byte(c) }
+    }
+}
+
+fn escape_html_attr(mut out: std.bytes.Bytes, text: str) {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 38u8 { out.push_str("&amp;") }
+        else if c == 60u8 { out.push_str("&lt;") }
+        else if c == 62u8 { out.push_str("&gt;") }
+        else if c == 34u8 { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+    }
+}
+
+fn write_svg_node(mut out: std.bytes.Bytes, el: HtmlEl, is_root: bool) {
+    let t = canonical_svg_tag(el.tag)
+    out.push_str("<$t")
+    if is_root && el_attr(el, "xmlns").is_none() {
+        out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"")
+    }
+    for i in 0..el.attrs.len() {
+        let k = el.attrs[i].0
+        if !is_allowed_svg_attr(k) { continue }
+        out.push_str(" ${canonical_svg_attr(k)}=\"")
+        escape_html_attr(mut out, el.attrs[i].1)
+        out.push_byte(34u8)
+    }
+    out.push_byte(62u8)
+    for i in 0..el.children.len() {
+        match el.children[i] {
+            .Text(tx) => escape_html_text(mut out, tx),
+            .El(ch) => write_svg_node(mut out, ch, false),
+        }
+    }
+    out.push_str("</$t>")
+}
+
+fn serialize_svg_element(el: HtmlEl) -> str {
+    let out = std.bytes.Bytes.new()
+    write_svg_node(mut out, el, true)
+    out.to_str() catch { _ => "" }
+}
+
+fn write_html_el(mut out: std.bytes.Bytes, el: HtmlEl, disc: Option<Disclosure>) {
+    out.push_str("<${el.tag}")
+    for i in 0..el.attrs.len() {
+        out.push_str(" ${el.attrs[i].0}=\"")
+        escape_html_attr(mut out, el.attrs[i].1)
+        out.push_byte(34u8)
+    }
+    if disc is .Some(d) {
+        out.push_str(" ai-disclosure=\"${disclosure_str(d)}\"")
+    }
+    if is_void_element(el.tag) {
+        out.push_str(" />")
+        return
+    }
+    out.push_byte(62u8)
+    for i in 0..el.children.len() {
+        match el.children[i] {
+            .Text(tx) => escape_html_text(mut out, tx),
+            .El(ch) => write_html_el(mut out, ch, .None),
+        }
+    }
+    out.push_str("</${el.tag}>")
+}
+
+pub fn serialize_canonical(doc: HtmlDoc) -> str {
+    let out = std.bytes.Bytes.new()
+    let stamped = false
+    for i in 0..doc.roots.len() {
+        match doc.roots[i] {
+            .El(el) => {
+                if !stamped {
+                    write_html_el(mut out, el, doc.disclosure)
+                    stamped = true
+                } else {
+                    write_html_el(mut out, el, .None)
+                }
+            },
+            .Text(tx) => escape_html_text(mut out, tx),
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn stack_has_svg(stack: [OpenFrame]) -> bool {
+    for i in 0..stack.len() { if stack[i].is_svg { return true } }
+    false
+}
+
+fn stack_in_slot(stack: [OpenFrame]) -> bool {
+    for i in 0..stack.len() { if stack[i].el.tag == "ap-slot" { return true } }
+    false
+}
+
+pub fn html_parse_and_validate(
+    source: str,
+    disclosure: Option<Disclosure>,
+    mut errors: ProblemBag,
+    mut warnings: ProblemBag,
+) -> Option<HtmlDoc> {
+    if source.len() > MAX_HTML_BYTES {
+        let p = problem_new("html-too-large", "HTML is ${source.len()} bytes; the maximum allowed is $MAX_HTML_BYTES bytes.", 0u64, 0u64)
+        p = problem_with_u64(p, "bytes", source.len())
+        p = problem_with_u64(p, "max", MAX_HTML_BYTES)
+        problem_bag_push(mut errors, p)
+    }
+    let st = HtmlParserState {
+        src: source.clone(),
+        pos: 0u64,
+        element_count: 0u64,
+        image_count: 0u64,
+        slots: [],
+        h1_count: 0u64,
+        last_heading: .None,
+    }
+    let roots: Vec<HtmlNode> = []
+    let stack: Vec<OpenFrame> = []
+    let n = st.src.len()
+    while st.pos < n {
+        let rest = st.src[st.pos..n].clone()
+        if rest.starts_with("<!--") {
+            let start = st.pos
+            let end_idx = st.src.find_from("-->", start + 4u64) catch { _ => {
+                let (ln, cl) = line_col(st.src, start)
+                problem_bag_push(mut errors, problem_new("unclosed-comment", "HTML comment `<!--` is missing its closing `-->`.", ln, cl))
+                st.pos = n
+                continue
+            } }
+            st.pos = end_idx + 3u64
+            continue
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            let start = st.pos
+            let (ln, cl) = line_col(st.src, start)
+            problem_bag_push(mut errors, problem_new(
+                "markup-declaration-not-allowed",
+                "DOCTYPE and processing instructions are not allowed in an Agent Page fragment. Start directly with your root element (e.g. `<main class=\"ap-page\">`).",
+                ln, cl,
+            ))
+            let gt = st.src.find_from(">", start) catch { _ => { st.pos = n; continue } }
+            st.pos = gt + 1u64
+            continue
+        }
+        if st.src.byte(st.pos) == 60u8 {
+            let start = st.pos
+            let in_svg = stack_has_svg(stack.view_of())
+            let in_slot = stack_in_slot(stack.view_of())
+            if rest.starts_with("</") {
+                let (name, end_pos) = read_end_tag(mut st, start, mut errors)
+                st.pos = end_pos
+                if name.is_empty() { continue }
+                let lower = to_ascii_lower(name)
+                let match_idx = 0u64
+                let found = false
+                for k in 0..stack.len() {
+                    let idx = stack.len() - 1u64 - k
+                    if stack[idx].el.tag == lower { match_idx = idx; found = true; break }
+                }
+                if found {
+                    if match_idx + 1u64 != stack.len() {
+                        let (ln, cl) = line_col(st.src, start)
+                        let top_tag = stack[stack.len() - 1u64].el.tag
+                        problem_bag_push(mut errors, problem_new("mismatched-closing-tag", "Closing tag `</$lower>` does not match open element `<$top_tag>`.", ln, cl))
+                    }
+                    let cur: Option<HtmlEl> = .None
+                    while stack.len() > match_idx {
+                        let frame = stack.pop() catch { _ => break }
+                        if cur is .Some(ch) { frame.el.children.push(.El(ch)) }
+                        if frame.el.tag == "svg" && !frame.svg_bad {
+                            let svg_len = st.pos - frame.start_offset
+                            if svg_len > MAX_SVG_BYTES {
+                                problem_bag_push(mut errors, problem_new("svg-too-large", "Inline `<svg>` is $svg_len bytes; the maximum allowed is $MAX_SVG_BYTES bytes.", frame.el.line, frame.el.column))
+                            } else {
+                                frame.el.svg_markup = .Some(serialize_svg_element(frame.el))
+                            }
+                        }
+                        cur = .Some(frame.el)
+                    }
+                    if cur is .Some(el) {
+                        if !stack.is_empty() {
+                            let top = stack.len() - 1u64
+                            stack[top].el.children.push(.El(el))
+                        } else {
+                            roots.push(.El(el))
+                        }
+                    }
+                } else {
+                    let (ln, cl) = line_col(st.src, start)
+                    problem_bag_push(mut errors, problem_new("unexpected-closing-tag", "Unexpected closing tag `</$lower>` with no matching open element.", ln, cl))
+                }
+                continue
+            }
+            let .Some(pt) = read_start_tag(st, start, mut errors) else {
+                st.pos = start + 1u64
+                continue
+            }
+            st.pos = pt.end_pos
+            let (ln, cl) = line_col(st.src, start)
+            let tag_lower = to_ascii_lower(pt.name)
+            let depth = stack.len() + 1u64
+            st.element_count += 1u64
+            if st.element_count > MAX_ELEMENTS {
+                problem_bag_push(mut errors, problem_with_u64(problem_new("too-many-elements", "Page has more than $MAX_ELEMENTS elements; simplify the markup.", ln, cl), "max", MAX_ELEMENTS))
+            }
+            if depth > MAX_DEPTH {
+                let p = problem_new("too-deep", "Element `<$tag_lower>` is nested $depth levels deep; maximum allowed is $MAX_DEPTH.", ln, cl)
+                p = problem_with_u64(p, "depth", depth)
+                p = problem_with_u64(p, "max", MAX_DEPTH)
+                problem_bag_push(mut errors, p)
+            }
+            let svg_bad = if in_svg || tag_lower == "svg" {
+                !validate_svg_tag(tag_lower, pt.attrs.view_of(), ln, cl, mut errors)
+            } else {
+                validate_html_tag(mut st, tag_lower, pt.attrs.view_of(), in_slot, ln, cl, mut errors, mut warnings)
+                false
+            }
+            let clean_attrs: Vec<(str, str)> = []
+            for i in 0..pt.attrs.len() {
+                let kl = to_ascii_lower(pt.attrs[i].name)
+                if kl == "ai-disclosure" { continue }
+                let replaced = false
+                for j in 0..clean_attrs.len() {
+                    if clean_attrs[j].0 == kl {
+                        clean_attrs[j] = (kl.clone(), pt.attrs[i].val.clone())
+                        replaced = true
+                        break
+                    }
+                }
+                if !replaced { clean_attrs.push((kl, pt.attrs[i].val.clone())) }
+            }
+            let el = HtmlEl { tag: tag_lower.clone(), attrs: clean_attrs, children: [], svg_markup: .None, line: ln, column: cl }
+            let is_void = !in_svg && is_void_element(tag_lower)
+            if pt.self_closing || is_void {
+                if tag_lower == "svg" && !svg_bad {
+                    el.svg_markup = .Some(serialize_svg_element(el))
+                }
+                if !stack.is_empty() {
+                    let top = stack.len() - 1u64
+                    if svg_bad { stack[top].svg_bad = true }
+                    stack[top].el.children.push(.El(el))
+                } else {
+                    roots.push(.El(el))
+                }
+            } else {
+                stack.push(OpenFrame { el, is_svg: in_svg || tag_lower == "svg", svg_bad, start_offset: start })
+            }
+        } else {
+            let start = st.pos
+            let next_lt = st.src.find_from("<", start) catch { _ => n }
+            let decoded = decode_entities(st.src[start..next_lt].clone())
+            st.pos = next_lt
+            if !decoded.is_empty() {
+                if !stack.is_empty() {
+                    let top = stack.len() - 1u64
+                    stack[top].el.children.push(.Text(decoded))
+                } else if !decoded.trim().is_empty() {
+                    roots.push(.Text(decoded))
+                }
+            }
+        }
+    }
+    while !stack.is_empty() {
+        let frame = stack.pop() catch { _ => break }
+        problem_bag_push(mut errors, problem_new("unclosed-element", "Element `<${frame.el.tag}>` was never closed.", frame.el.line, frame.el.column))
+        if !stack.is_empty() {
+            let top = stack.len() - 1u64
+            stack[top].el.children.push(.El(frame.el))
+        } else {
+            roots.push(.El(frame.el))
+        }
+    }
+    let slots_def = all_slots()
+    for i in 0..slots_def.len() {
+        if slots_def[i].required && !has_slot_name(st.slots.view_of(), slots_def[i].name) {
+            problem_bag_push(mut errors, problem_with_str(problem_new(
+                "missing-required-slot",
+                "Required login slot `<ap-slot name=\"${slots_def[i].name}\"></ap-slot>` is missing.",
+                0u64, 0u64,
+            ), "slot", slots_def[i].name))
+        }
+    }
+    let root_els = 0u64
+    for i in 0..roots.len() {
+        if roots[i] is .El(_) { root_els += 1u64 }
+    }
+    if root_els == 0u64 {
+        problem_bag_push(mut errors, problem_new("empty-page", "The Agent Page HTML contains no elements.", 0u64, 0u64))
+    }
+    if st.h1_count > 1u64 {
+        problem_bag_push(mut warnings, problem_new("multiple-h1", "Page contains ${st.h1_count} `<h1>` elements; Standard P6 recommends exactly one `<h1>`.", 0u64, 0u64))
+    }
+    if !errors.items.is_empty() { return .None }
+    .Some(HtmlDoc { roots, slots: st.slots, disclosure })
+}

@@ -1,0 +1,502 @@
+/// On-disk storage for Agent Pages: live system page, per-user pages, version
+/// history (H26), and private expiring previews (H24, H25)
+/// (ported from tools/reclogin/src/page/storage.rs).
+namespace login
+
+pub const SYSTEM_PAGE_DIR: str = "/var/lib/reclogin/page"
+pub const USER_PAGES_DIR: str = "/var/lib/reclogin/pages"
+
+pub fn default_page_dir(brand_dir: str) -> str {
+    path_join(brand_dir, "page")
+}
+
+@derive(Eq)
+pub enum PageTarget {
+    System,
+    User(str),
+}
+
+pub fn page_target_parse(raw: str) -> Result<PageTarget, str> {
+    let s = raw.trim()
+    if s == "system" { return .Ok(.System) }
+    let user = match strip_prefix(s, "user:") { .Some(u) => u, .None => s.clone() }
+    validate_username(user)?
+    .Ok(.User(user))
+}
+
+pub fn page_target_label(t: PageTarget) -> str {
+    match t { .System => "system", .User(u) => "user:$u" }
+}
+
+pub fn page_target_live_dir(t: PageTarget) -> str {
+    match t { .System => SYSTEM_PAGE_DIR, .User(u) => path_join(USER_PAGES_DIR, u) }
+}
+
+pub fn validate_username(name: str) -> Result<(), str> {
+    if name.is_empty() || name.len() > 64u64 || name.starts_with("-") || name.starts_with(".") {
+        return .Err("invalid account name '$name'")
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !is_ascii_alnum(c) && c != 95u8 && c != 45u8 {
+            return .Err("invalid account name '$name'")
+        }
+    }
+    .Ok(())
+}
+
+pub fn validate_id(id: str, kind: str) -> Result<(), str> {
+    if id.len() < 4u64 || id.len() > 64u64 || id.starts_with("-") {
+        return .Err("invalid $kind id '$id'")
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !is_ascii_alnum(c) && c != 95u8 && c != 45u8 {
+            return .Err("invalid $kind id '$id'")
+        }
+    }
+    .Ok(())
+}
+
+pub fn content_sha256(html: str, css: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(html.len() + 1u64 + css.len())
+    b.push_str(html)
+    b.push_byte(0u8)
+    b.push_str(css)
+    sha256_hex(b.view_of())
+}
+
+pub fn random_id(prefix: str) -> str needs { LoginSys, std.mem.Arena } {
+    let r = random_u64()
+    let hex_b = std.bytes.Bytes.with_capacity(16u64)
+    let digits = "0123456789abcdef"
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        hex_b.push_byte(digits.byte(((r >> shift) & 15u64)))
+    }
+    let hex = hex_b.to_str() catch { _ => "0000000000000000" }
+    let ts = LoginSys.rl_now_secs()
+    "$prefix-$ts-$hex"
+}
+
+pub fn default_preview_dir() -> Result<str, str> needs { std.sys.Env } {
+    if env_var("XDG_STATE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return .Ok(path_join(xdg, "reclogin/previews")) }
+    }
+    if env_var("HOME") is .Some(home) {
+        if !home.is_empty() { return .Ok(path_join(home, ".local/state/reclogin/previews")) }
+    }
+    .Err("cannot determine preview directory: neither XDG_STATE_HOME nor HOME is set")
+}
+
+pub fn reject_symlink(path: str) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    if is_symlink(path) {
+        return .Err("refusing symlink at $path")
+    }
+    .Ok(())
+}
+
+pub struct LiveMeta {
+    pub standard: str,
+    pub target: str,
+    pub version_id: str,
+    pub sha256: str,
+    pub disclosure: Option<Disclosure>,
+    pub preview_id: Option<str>,
+    pub updated_at: str,
+}
+
+pub fn live_meta_to_json(m: LiveMeta) -> JVal {
+    let fs: Vec<(str, JVal)> = [
+        ("standard", jstr(m.standard)),
+        ("target", jstr(m.target)),
+        ("version_id", jstr(m.version_id)),
+        ("sha256", jstr(m.sha256)),
+    ]
+    if m.disclosure is .Some(d) { fs.push(("disclosure", jstr(disclosure_str(d)))) }
+    if m.preview_id is .Some(p) { fs.push(("preview_id", jstr(p))) }
+    fs.push(("updated_at", jstr(m.updated_at)))
+    jobj(fs)
+}
+
+fn live_meta_from_json(v: JVal) -> Option<LiveMeta> {
+    let standard = jget_str(v, "standard") ?? STANDARD_VERSION
+    let target = jget_str(v, "target") ?? "system"
+    let version_id = jget_str(v, "version_id") ?? return .None
+    let sha256 = jget_str(v, "sha256") ?? ""
+    let disclosure: Option<Disclosure> = match jget_str(v, "disclosure") { .Some(s) => disclosure_parse(s), .None => .None }
+    let preview_id = jget_str(v, "preview_id")
+    let updated_at = jget_str(v, "updated_at") ?? ""
+    .Some(LiveMeta { standard, target, version_id, sha256, disclosure, preview_id, updated_at })
+}
+
+pub struct PreviewMeta {
+    pub id: str,
+    pub standard: str,
+    pub target: str,
+    pub sha256: str,
+    pub disclosure: Option<Disclosure>,
+    pub based_on: Option<str>,
+    pub created_at: str,
+    pub expires_at: str,
+    pub expires_epoch: i64,
+    pub assets_dir: Option<str>,
+}
+
+pub fn preview_meta_to_json(m: PreviewMeta) -> JVal {
+    let fs: Vec<(str, JVal)> = [
+        ("id", jstr(m.id)),
+        ("standard", jstr(m.standard)),
+        ("target", jstr(m.target)),
+        ("sha256", jstr(m.sha256)),
+    ]
+    if m.disclosure is .Some(d) { fs.push(("disclosure", jstr(disclosure_str(d)))) }
+    if m.based_on is .Some(b) { fs.push(("based_on", jstr(b))) }
+    fs.push(("created_at", jstr(m.created_at)))
+    fs.push(("expires_at", jstr(m.expires_at)))
+    fs.push(("expires_epoch", jint(m.expires_epoch)))
+    if m.assets_dir is .Some(a) { fs.push(("assets_dir", jstr(a))) }
+    jobj(fs)
+}
+
+fn preview_meta_from_json(v: JVal) -> Option<PreviewMeta> {
+    let id = jget_str(v, "id") ?? return .None
+    let standard = jget_str(v, "standard") ?? STANDARD_VERSION
+    let target = jget_str(v, "target") ?? "system"
+    let sha256 = jget_str(v, "sha256") ?? ""
+    let disclosure: Option<Disclosure> = match jget_str(v, "disclosure") { .Some(s) => disclosure_parse(s), .None => .None }
+    let based_on = jget_str(v, "based_on")
+    let created_at = jget_str(v, "created_at") ?? ""
+    let expires_at = jget_str(v, "expires_at") ?? ""
+    let expires_epoch = jget_i64(v, "expires_epoch") ?? 0i64
+    let assets_dir = jget_str(v, "assets_dir")
+    .Some(PreviewMeta { id, standard, target, sha256, disclosure, based_on, created_at, expires_at, expires_epoch, assets_dir })
+}
+
+pub struct LoadedFiles {
+    pub html: str,
+    pub css: str,
+    pub meta: Option<LiveMeta>,
+    pub assets_dir: Option<str>,
+}
+
+pub struct VersionSummary {
+    pub id: str,
+    pub updated_at: str,
+    pub disclosure: Option<Disclosure>,
+    pub sha256: str,
+}
+
+pub fn load_live(dir: str) -> Result<Option<LoadedFiles>, str> needs { LoginSys, std.mem.Arena } {
+    let html_p = path_join(dir, "page.html")
+    let css_p = path_join(dir, "page.css")
+    if !path_exists(html_p) && !path_exists(css_p) {
+        return .Ok(.None)
+    }
+    reject_symlink(dir)?
+    reject_symlink(html_p)?
+    reject_symlink(css_p)?
+    let html = read_file_text(html_p)?
+    let css = read_file_text(css_p)?
+    let meta_p = path_join(dir, "meta.json")
+    let meta: Option<LiveMeta> = if is_file(meta_p) && !is_symlink(meta_p) {
+        match read_file_text(meta_p) {
+            .Ok(raw) => match jparse(raw) { .Ok(v) => live_meta_from_json(v), .Err(_) => .None },
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let adir = path_join(dir, "assets")
+    let assets_dir: Option<str> = if is_dir(adir) { .Some(adir) } else { .None }
+    .Ok(.Some(LoadedFiles { html, css, meta, assets_dir }))
+}
+
+pub fn list_assets(assets_dir: Option<str>) -> Vec<str> needs { LoginSys, std.mem.Arena } {
+    let .Some(dir) = assets_dir else { return [] }
+    if !is_dir(dir) { return [] }
+    let raw = list_dir_names(dir)
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let name = raw[i]
+        let lower = to_ascii_lower(name)
+        if !name.starts_with(".") && (lower.ends_with(".png") || lower.ends_with(".svg")) {
+            let full = path_join(dir, name)
+            if is_file(full) && !is_symlink(full) { out.push(name.clone()) }
+        }
+    }
+    vec_sort_str(out)
+}
+
+fn copy_safe_assets(src_dir: str, dst_dir: str) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    mkdir_all(dst_dir, 493u32)?
+    let names = list_assets(.Some(src_dir.clone()))
+    for i in 0..names.len() {
+        let src = path_join(src_dir, names[i])
+        if is_symlink(src) { continue }
+        let sz = lstat_size(src)
+        if sz < 0i64 || sz.to_u64() > MAX_IMAGE_BYTES { continue }
+        let data = read_file_bytes(src, MAX_IMAGE_BYTES)?
+        let dst = path_join(dst_dir, names[i])
+        write_file_mode(dst, data.view_of(), 420u32)?
+    }
+    .Ok(())
+}
+
+pub fn save_preview(
+    preview_root: str,
+    target: PageTarget,
+    html: str,
+    css: str,
+    png_bytes: [u8],
+    disclosure: Option<Disclosure>,
+    based_on: Option<str>,
+    assets_dir: Option<str>,
+) -> Result<(PreviewMeta, str), str> needs { LoginSys, std.mem.Arena } {
+    mkdir_all(preview_root, 448u32)?
+    let _ = LoginSys.rl_chmod(cstr_of(preview_root), 448u32)
+    reject_symlink(preview_root)?
+    let id = random_id("prv")
+    let dir = path_join(preview_root, id)
+    if LoginSys.rl_mkdir(cstr_of(dir), 448u32) < 0i32 {
+        return .Err("creating $dir: ${errno_str(LoginSys.rl_errno())}")
+    }
+    let _ = LoginSys.rl_chmod(cstr_of(dir), 448u32)
+    let now = LoginSys.rl_now_secs()
+    let expires = now + PREVIEW_TTL_SECS
+    let sha = content_sha256(html, css)
+    let copied_assets: Option<str> = match assets_dir {
+        .Some(ad) => {
+            if is_dir(ad) {
+                let dst = path_join(dir, "assets")
+                copy_safe_assets(ad, dst)?
+                .Some(dst)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let meta = PreviewMeta {
+        id,
+        standard: STANDARD_VERSION,
+        target: page_target_label(target),
+        sha256: sha,
+        disclosure,
+        based_on: based_on.clone(),
+        created_at: rfc3339_utc(now),
+        expires_at: rfc3339_utc(expires),
+        expires_epoch: expires,
+        assets_dir: copied_assets,
+    }
+    let hbytes = std.bytes.of_str(html)
+    let cbytes = std.bytes.of_str(css)
+    let mbytes = std.bytes.of_str(jencode_pretty(preview_meta_to_json(meta)))
+    write_file_mode(path_join(dir, "page.html"), hbytes.view_of(), 384u32)?
+    write_file_mode(path_join(dir, "page.css"), cbytes.view_of(), 384u32)?
+    write_file_mode(path_join(dir, "preview.png"), png_bytes, 384u32)?
+    write_file_mode(path_join(dir, "meta.json"), mbytes.view_of(), 384u32)?
+    .Ok((meta, path_join(dir, "preview.png")))
+}
+
+pub fn load_preview(preview_root: str, preview_id: str, expected_target: Option<PageTarget>) -> Result<(PreviewMeta, str, str, str), str> needs { LoginSys, std.mem.Arena } {
+    validate_id(preview_id, "preview")?
+    let dir = path_join(preview_root, preview_id)
+    reject_symlink(dir)?
+    if !is_dir(dir) { return .Err("preview $preview_id was not found") }
+    let mraw = read_file_text(path_join(dir, "meta.json"))?
+    let mv = jparse(mraw)?
+    let .Some(meta) = preview_meta_from_json(mv) else { return .Err("invalid preview metadata") }
+    if expected_target is .Some(t) {
+        let want = page_target_label(t)
+        if meta.target != want {
+            return .Err("preview $preview_id belongs to ${meta.target}, not $want")
+        }
+    }
+    if meta.expires_epoch > 0i64 && LoginSys.rl_now_secs() > meta.expires_epoch {
+        return .Err("preview $preview_id has expired; generate a fresh preview")
+    }
+    let hp = path_join(dir, "page.html")
+    let cp = path_join(dir, "page.css")
+    reject_symlink(hp)?
+    reject_symlink(cp)?
+    let html = read_file_text(hp)?
+    let css = read_file_text(cp)?
+    let actual_sha = content_sha256(html, css)
+    if actual_sha != meta.sha256 {
+        return .Err("preview $preview_id files were modified after previewing (SHA-256 mismatch)")
+    }
+    .Ok((meta, html, css, path_join(dir, "preview.png")))
+}
+
+fn snapshot_live_to_versions(live_dir: str) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    let hp = path_join(live_dir, "page.html")
+    if !is_file(hp) { return .Ok(()) }
+    let vdir = path_join(live_dir, "versions")
+    mkdir_all(vdir, 493u32)?
+    let mp = path_join(live_dir, "meta.json")
+    let existing_id: Option<str> = if is_file(mp) {
+        match read_file_text(mp) {
+            .Ok(raw) => match jparse(raw) { .Ok(v) => jget_str(v, "version_id"), .Err(_) => .None },
+            .Err(_) => .None,
+        }
+    } else { .None }
+    let ver_id = existing_id ?? random_id("ver")
+    let dst = path_join(vdir, ver_id)
+    if !path_exists(dst) {
+        mkdir_all(dst, 493u32)?
+        let names: [str; 3] = ["page.html", "page.css", "meta.json"]
+        for i in 0..3u64 {
+            let s = path_join(live_dir, names[i])
+            if is_file(s) {
+                let d = read_file_bytes(s, 16777216u64)?
+                write_file_mode(path_join(dst, names[i]), d.view_of(), 420u32)?
+            }
+        }
+        let sa = path_join(live_dir, "assets")
+        if is_dir(sa) { let _ = copy_safe_assets(sa, path_join(dst, "assets")) }
+    }
+    prune_versions(vdir)
+    .Ok(())
+}
+
+fn prune_versions(vdir: str) needs { LoginSys, std.mem.Arena } {
+    let names = list_dir_names(vdir)
+    let pairs: Vec<(i64, str)> = []
+    for i in 0..names.len() {
+        let p = path_join(vdir, names[i])
+        if is_dir(p) {
+            pairs.push((lstat_mtime(p), p))
+        }
+    }
+    // Sort newest first
+    for i in 0..pairs.len() {
+        let best = i
+        for j in (i + 1u64)..pairs.len() {
+            if pairs[j].0 > pairs[best].0 { best = j }
+        }
+        if best != i {
+            let tmp = pairs[i].clone()
+            pairs[i] = pairs[best].clone()
+            pairs[best] = tmp
+        }
+    }
+    let idx = MAX_VERSIONS_KEPT
+    while idx < pairs.len() {
+        let _ = LoginSys.rl_remove_tree(cstr_of(pairs[idx].1))
+        idx += 1u64
+    }
+}
+
+pub fn publish_to_live(
+    live_dir: str,
+    target: PageTarget,
+    canonical_html: str,
+    css: str,
+    disclosure: Option<Disclosure>,
+    preview_id: Option<str>,
+    assets_dir: Option<str>,
+) -> Result<LiveMeta, str> needs { LoginSys, std.mem.Arena } {
+    let parent = path_parent(live_dir)
+    if !parent.is_empty() && parent != "/" { mkdir_all(parent, 493u32)? }
+    mkdir_all(live_dir, 493u32)?
+    reject_symlink(live_dir)?
+    snapshot_live_to_versions(live_dir)?
+    let meta = LiveMeta {
+        standard: STANDARD_VERSION,
+        target: page_target_label(target),
+        version_id: random_id("ver"),
+        sha256: content_sha256(canonical_html, css),
+        disclosure,
+        preview_id: preview_id.clone(),
+        updated_at: rfc3339_utc(LoginSys.rl_now_secs()),
+    }
+    let hbytes = std.bytes.of_str(canonical_html)
+    let cbytes = std.bytes.of_str(css)
+    let mbytes = std.bytes.of_str(jencode_pretty(live_meta_to_json(meta)))
+    write_file_atomic(path_join(live_dir, "page.html"), hbytes.view_of(), 420u32)?
+    write_file_atomic(path_join(live_dir, "page.css"), cbytes.view_of(), 420u32)?
+    write_file_atomic(path_join(live_dir, "meta.json"), mbytes.view_of(), 420u32)?
+    let dst_assets = path_join(live_dir, "assets")
+    match assets_dir {
+        .Some(sa) => {
+            if is_dir(sa) {
+                if sa != dst_assets {
+                    let tmp_a = path_join(live_dir, ".assets.new")
+                    let _ = LoginSys.rl_remove_tree(cstr_of(tmp_a))
+                    copy_safe_assets(sa, tmp_a)?
+                    let _ = LoginSys.rl_remove_tree(cstr_of(dst_assets))
+                    let _ = LoginSys.rl_rename(cstr_of(tmp_a), cstr_of(dst_assets))
+                }
+            } else if path_exists(dst_assets) {
+                let _ = LoginSys.rl_remove_tree(cstr_of(dst_assets))
+            }
+        },
+        .None => {
+            if path_exists(dst_assets) { let _ = LoginSys.rl_remove_tree(cstr_of(dst_assets)) }
+        },
+    }
+    .Ok(meta)
+}
+
+pub fn remove_live(live_dir: str) -> Result<bool, str> needs { LoginSys, std.mem.Arena } {
+    if !path_exists(path_join(live_dir, "page.html")) && !path_exists(path_join(live_dir, "page.css")) {
+        return .Ok(false)
+    }
+    reject_symlink(live_dir)?
+    snapshot_live_to_versions(live_dir)?
+    let names: [str; 3] = ["page.html", "page.css", "meta.json"]
+    for i in 0..3u64 {
+        let p = path_join(live_dir, names[i])
+        if path_exists(p) { let _ = LoginSys.rl_unlink(cstr_of(p)) }
+    }
+    let a = path_join(live_dir, "assets")
+    if is_dir(a) { let _ = LoginSys.rl_remove_tree(cstr_of(a)) }
+    .Ok(true)
+}
+
+pub fn list_versions(live_dir: str) -> Vec<VersionSummary> needs { LoginSys, std.mem.Arena } {
+    let vdir = path_join(live_dir, "versions")
+    if !is_dir(vdir) { return [] }
+    let names = list_dir_names(vdir)
+    let out: Vec<VersionSummary> = []
+    for i in 0..names.len() {
+        let id = names[i]
+        let p = path_join(vdir, id)
+        if !is_dir(p) { continue }
+        let mp = path_join(p, "meta.json")
+        if is_file(mp) {
+            if read_file_text(mp) is .Ok(raw) {
+                if jparse(raw) is .Ok(v) {
+                    if live_meta_from_json(v) is .Some(m) {
+                        out.push(VersionSummary { id: id.clone(), updated_at: m.updated_at, disclosure: m.disclosure, sha256: m.sha256 })
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(VersionSummary { id: id.clone(), updated_at: "", disclosure: .None, sha256: "" })
+    }
+    out
+}
+
+pub fn load_version(live_dir: str, version_id: str) -> Result<LoadedFiles, str> needs { LoginSys, std.mem.Arena } {
+    validate_id(version_id, "version")?
+    let dir = path_join(path_join(live_dir, "versions"), version_id)
+    reject_symlink(dir)?
+    match load_live(dir)? {
+        .Some(f) => .Ok(f),
+        .None => .Err("version $version_id was not found"),
+    }
+}
+
+pub fn versions_to_json(vs: [VersionSummary]) -> JVal {
+    let arr: Vec<JVal> = []
+    for i in 0..vs.len() {
+        let v = vs[i]
+        let fs: Vec<(str, JVal)> = [("id", jstr(v.id)), ("updated_at", jstr(v.updated_at)), ("sha256", jstr(v.sha256))]
+        if v.disclosure is .Some(d) { fs.push(("disclosure", jstr(disclosure_str(d)))) }
+        arr.push(jobj(fs))
+    }
+    jarr(arr)
+}

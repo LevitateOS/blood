@@ -1,0 +1,135 @@
+/// `SOCK_SEQPACKET` + `SCM_RIGHTS` channel framing with raw zeroized secret packets
+/// (ported from tools/reclogin/src/wire.rs).
+namespace login
+
+pub const MESSAGE_MAX: u64 = 131072u64
+const SECRET_MARK: u8 = 83u8 // 'S'
+
+pub struct Channel {
+    pub fd: i32,
+}
+
+pub fn channel_pair() -> Result<(Channel, Channel), str> needs { LoginSys, std.mem.Arena } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    if LoginSys.rl_socketpair_seqpacket(mut fds) < 0i32 {
+        return .Err("socketpair: ${errno_str(LoginSys.rl_errno())}")
+    }
+    .Ok((Channel { fd: fds[0] }, Channel { fd: fds[1] }))
+}
+
+pub fn channel_set_nonblocking(ch: Channel) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    if LoginSys.rl_set_nonblock(ch.fd, 1i32) < 0i32 {
+        return .Err("fcntl O_NONBLOCK: ${errno_str(LoginSys.rl_errno())}")
+    }
+    .Ok(())
+}
+
+pub fn channel_close(ch: Channel) needs { LoginSys, std.mem.Arena } {
+    if ch.fd >= 0i32 {
+        let _ = LoginSys.rl_close(ch.fd)
+    }
+}
+
+pub fn channel_send_raw(ch: Channel, msg: str, fds: [i32]) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    let bs = std.bytes.of_str(msg)
+    if bs.len() >= MESSAGE_MAX {
+        return .Err("message too long")
+    }
+    if fds.len() > 4u64 {
+        return .Err("too many handles")
+    }
+    let sent = LoginSys.rl_send_seqpacket(ch.fd, bs.view_of(), bs.len(), fds, fds.len())
+    if sent < 0i64 {
+        return .Err("sendmsg: ${errno_str(LoginSys.rl_errno())}")
+    }
+    .Ok(())
+}
+
+pub fn channel_send_secret(ch: Channel, secret_text: str) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    let src = std.bytes.of_str(secret_text)
+    let len = src.len()
+    if len > SECRET_MAX { len = SECRET_MAX }
+    let pkt = std.Vec.filled(len + 1u64, 0u8)
+    pkt[0] = SECRET_MARK
+    for i in 0..len {
+        pkt[i + 1u64] = src[i]
+    }
+    let plen = pkt.len()
+    let sent = LoginSys.rl_send_seqpacket(ch.fd, pkt.view_of(), plen, [], 0u64)
+    LoginSys.rl_zeroize(mut pkt, plen)
+    if sent < 0i64 {
+        return .Err("send_secret: ${errno_str(LoginSys.rl_errno())}")
+    }
+    .Ok(())
+}
+
+pub struct RawPacket {
+    pub text: str,
+    pub fds: Vec<i32>,
+}
+
+pub fn channel_recv_raw(ch: Channel) -> Result<Option<RawPacket>, str> needs { LoginSys, std.mem.Arena } {
+    let buf = std.Vec.filled(MESSAGE_MAX, 0u8)
+    let fds: [i32; 4] = [-1i32, -1i32, -1i32, -1i32]
+    let nfds: [i32; 1] = [0i32]
+    let trunc: [i32; 1] = [0i32]
+    let got = LoginSys.rl_recv_seqpacket(ch.fd, mut buf, MESSAGE_MAX, mut fds, mut nfds, mut trunc)
+    if got < 0i64 {
+        let e = LoginSys.rl_errno()
+        if e == EAGAIN { return .Err("EAGAIN") }
+        return .Err("recvmsg: ${errno_str(e)}")
+    }
+    if trunc[0] != 0i32 {
+        for i in 0..nfds[0].to_u64() { let _ = LoginSys.rl_close(fds[i]) }
+        LoginSys.rl_zeroize(mut buf, MESSAGE_MAX)
+        return .Err("message or handles cut off")
+    }
+    if got == 0i64 {
+        for i in 0..nfds[0].to_u64() { let _ = LoginSys.rl_close(fds[i]) }
+        return .Ok(.None)
+    }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..got.to_u64()]) catch { _ => {
+        for i in 0..nfds[0].to_u64() { let _ = LoginSys.rl_close(fds[i]) }
+        LoginSys.rl_zeroize(mut buf, got.to_u64())
+        return .Err("invalid UTF-8 packet")
+    } }
+    LoginSys.rl_zeroize(mut buf, got.to_u64())
+    let out_fds: Vec<i32> = []
+    for i in 0..nfds[0].to_u64() { out_fds.push(fds[i]) }
+    .Ok(.Some(RawPacket { text, fds: move out_fds }))
+}
+
+pub fn channel_recv_secret_bytes(ch: Channel) -> Result<Option<Vec<u8>>, str> needs { LoginSys, std.mem.Arena } {
+    let cap = SECRET_MAX + 2u64
+    let buf = std.Vec.filled(cap, 0u8)
+    let fds: [i32; 4] = [-1i32, -1i32, -1i32, -1i32]
+    let nfds: [i32; 1] = [0i32]
+    let trunc: [i32; 1] = [0i32]
+    let got = LoginSys.rl_recv_seqpacket(ch.fd, mut buf, cap, mut fds, mut nfds, mut trunc)
+    for i in 0..nfds[0].to_u64() { let _ = LoginSys.rl_close(fds[i]) }
+    if got < 0i64 {
+        LoginSys.rl_zeroize(mut buf, cap)
+        return .Err("recv_secret: ${errno_str(LoginSys.rl_errno())}")
+    }
+    if trunc[0] != 0i32 || nfds[0] != 0i32 {
+        LoginSys.rl_zeroize(mut buf, cap)
+        return .Err("secret packet truncated or carried handles")
+    }
+    if got == 0i64 { return .Ok(.None) }
+    if buf[0] != SECRET_MARK || (got.to_u64() - 1u64) > SECRET_MAX {
+        LoginSys.rl_zeroize(mut buf, cap)
+        return .Err("not a secret packet")
+    }
+    let out = buf.slice(1u64, got.to_u64())
+    LoginSys.rl_zeroize(mut buf, cap)
+    .Ok(.Some(move out))
+}
+
+pub fn channel_wait_readable(ch: Channel, timeout_ms: i32) -> Result<bool, str> needs { LoginSys, std.mem.Arena } {
+    let fds: [i32; 1] = [ch.fd]
+    let evs: [i16; 1] = [POLLIN]
+    let rev: [i16; 1] = [0i16]
+    let n = LoginSys.rl_poll(fds, evs, mut rev, 1u64, timeout_ms)
+    if n < 0i32 { return .Err("poll: ${errno_str(LoginSys.rl_errno())}") }
+    .Ok(n > 0i32)
+}

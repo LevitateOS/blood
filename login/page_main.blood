@@ -1,0 +1,808 @@
+/// `login-page`: CLI and standalone stdio MCP server for managing Agent Pages
+/// (Standard 0.1, `madebyagent.page/standard/0.1`)
+/// (ported from tools/reclogin/src/bin/reclogin-page/main.rs).
+namespace login
+
+const PAGE_USAGE: str = "usage: login-page <guide|check|get|list|images|preview|publish|remove|mcp> [options]
+
+Commands:
+  guide    Print the Agent Page Standard 0.1 design guide (single source of truth).
+  check    Validate an HTML/CSS pair and report every error with code, line, column.
+  get      Read the current live page, a preview, or version history.
+  list     List editable login pages (system + calling user).
+  images   List local images available for `brand/...` and `assets/...`.
+  preview  Validate, render a PNG preview, and save it privately (24h expiry).
+  publish  Re-validate and atomically publish an exact preview id.
+  remove   Archive and remove the live page, restoring the built-in login screen.
+  mcp      Run a standalone stdio MCP server with Standard §6 tool names."
+
+struct Flags {
+    vals: Vec<(str, str)>,
+    bools: Vec<str>,
+}
+
+fn parse_flags(args: [str]) -> Result<Flags, str> {
+    let vals: Vec<(str, str)> = []
+    let bools: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" || a == "--confirm" || a == "--help" || a == "-h" {
+            bools.push(a.clone())
+            i += 1u64
+            continue
+        }
+        if split_once_char(a, 61u8) is .Some((k, v)) {
+            if k.starts_with("--") {
+                vals.push((k, v))
+                i += 1u64
+                continue
+            }
+        }
+        if a.starts_with("--") {
+            i += 1u64
+            if i >= args.len() { return .Err("$a requires a value") }
+            vals.push((a.clone(), args[i].clone()))
+            i += 1u64
+            continue
+        }
+        return .Err("unexpected argument '$a'")
+    }
+    .Ok(Flags { vals, bools })
+}
+
+fn flag_has(f: Flags, k: str) -> bool {
+    for i in 0..f.bools.len() { if f.bools[i] == k { return true } }
+    false
+}
+
+fn flag_get(f: Flags, k: str) -> Option<str> {
+    for i in 0..f.vals.len() { if f.vals[i].0 == k { return .Some(f.vals[i].1.clone()) } }
+    .None
+}
+
+fn flag_brand_dir(f: Flags) -> str {
+    flag_get(f, "--brand-dir") ?? DEFAULT_BRAND_DIR
+}
+
+fn flag_preview_dir(f: Flags) -> Result<str, str> needs { std.sys.Env } {
+    match flag_get(f, "--preview-dir") {
+        .Some(p) => .Ok(p),
+        .None => default_preview_dir(),
+    }
+}
+
+fn resolve_target(raw: str) -> Result<PageTarget, str> needs { LoginSys, std.mem.Arena } {
+    if raw == "me" {
+        let u = current_username()?
+        return page_target_parse("user:$u")
+    }
+    page_target_parse(raw)
+}
+
+fn flag_target(f: Flags) -> Result<PageTarget, str> needs { LoginSys, std.mem.Arena } {
+    resolve_target(flag_get(f, "--target") ?? "system")
+}
+
+fn brand_images(brand_dir: str) -> Vec<str> needs { LoginSys, std.mem.Arena } {
+    match brand_load(brand_dir) {
+        .Ok(b) => b.backgrounds,
+        .Err(_) => [],
+    }
+}
+
+fn cmd_guide(args: [str]) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
+    let f = parse_flags(args)?
+    let tools = match flag_get(f, "--mcp-names") ?? "standard" {
+        "recmcp" => tool_names_recmcp(),
+        "standard" => tool_names_standard(),
+        other => return .Err("--mcp-names must be `standard` or `recmcp`, not '$other'"),
+    }
+    let bdir = flag_brand_dir(f)
+    let tgt: PageTarget = match flag_target(f) { .Ok(t) => t, .Err(_) => .System }
+    let assets = list_assets(.Some(path_join(page_target_live_dir(tgt), "assets")))
+    let guide = generate_guide(tools, brand_images(bdir).view_of(), assets.view_of())
+    if flag_has(f, "--json") {
+        out_println(jencode(jobj([
+            ("status", jstr("ok")),
+            ("standard", jstr(STANDARD_VERSION)),
+            ("guide", jstr(guide)),
+        ])))
+    } else {
+        out_print(guide)
+    }
+    .Ok(0u8)
+}
+
+fn cmd_check(args: [str]) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
+    let f = parse_flags(args)?
+    let html_p = flag_get(f, "--html") ?? return .Err("--html is required")
+    let css_p = flag_get(f, "--css") ?? return .Err("--css is required")
+    let html = read_file_text(html_p)?
+    let css = read_file_text(css_p)?
+    let disc: Option<Disclosure> = match flag_get(f, "--disclosure") {
+        .Some(v) => .Some(disclosure_parse(v) ?? return .Err("invalid --disclosure")),
+        .None => .None,
+    }
+    let checked = page_check(html, css, disc)
+    let ok = check_report_is_ok(checked.report)
+    if flag_has(f, "--json") {
+        out_println(jencode_pretty(check_report_to_json(checked.report)))
+    } else if ok {
+        out_println("OK (Standard $STANDARD_VERSION)")
+        for i in 0..checked.report.warnings.len() {
+            let w = checked.report.warnings[i]
+            out_println("  warning [${w.code}] ${w.line}:${w.column}: ${w.message}")
+        }
+    } else {
+        for i in 0..checked.report.html_errors.len() {
+            let p = checked.report.html_errors[i]
+            out_println("error [${p.code}] ${p.line}:${p.column}: ${p.message}")
+        }
+        for i in 0..checked.report.css_errors.len() {
+            let p = checked.report.css_errors[i]
+            out_println("error [${p.code}] ${p.line}:${p.column}: ${p.message}")
+        }
+        for i in 0..checked.report.warnings.len() {
+            let w = checked.report.warnings[i]
+            out_println("warning [${w.code}] ${w.line}:${w.column}: ${w.message}")
+        }
+    }
+    .Ok(if ok { 0u8 } else { 1u8 })
+}
+
+fn cmd_get(args: [str]) -> Result<u8, str> needs { LoginSys, std.sys.Env, std.mem.Arena } {
+    let f = parse_flags(args)?
+    if flag_get(f, "--preview") is .Some(pid) {
+        let pdir = flag_preview_dir(f)?
+        let (meta, html, css, png_p) = load_preview(pdir, pid, .None)?
+        let fs: Vec<(str, JVal)> = [
+            ("status", jstr("ok")),
+            ("preview_id", jstr(meta.id)),
+            ("target", jstr(meta.target)),
+            ("sha256", jstr(meta.sha256)),
+            ("expires_at", jstr(meta.expires_at)),
+            ("preview_png", jstr(png_p)),
+            ("html", jstr(html)),
+            ("css", jstr(css)),
+        ]
+        if meta.disclosure is .Some(d) { fs.push(("disclosure", jstr(disclosure_str(d)))) }
+        out_println(jencode_pretty(jobj(fs)))
+        return .Ok(0u8)
+    }
+    let target = flag_target(f)?
+    let bdir = flag_brand_dir(f)
+    let live_dir = page_target_live_dir(target)
+    if flag_get(f, "--version") is .Some(vid) {
+        let files = load_version(live_dir, vid)?
+        let fs: Vec<(str, JVal)> = [
+            ("status", jstr("ok")),
+            ("target", jstr(page_target_label(target))),
+            ("version_id", jstr(vid)),
+            ("html", jstr(files.html)),
+            ("css", jstr(files.css)),
+        ]
+        if files.meta is .Some(m) {
+            if m.disclosure is .Some(d) { fs.push(("disclosure", jstr(disclosure_str(d)))) }
+        }
+        out_println(jencode_pretty(jobj(fs)))
+        return .Ok(0u8)
+    }
+    let versions = list_versions(live_dir)
+    let live = load_live(live_dir)?
+    let out = match live {
+        .Some(files) => {
+            let fs: Vec<(str, JVal)> = [
+                ("status", jstr("ok")),
+                ("target", jstr(page_target_label(target))),
+                ("source", jstr("live")),
+                ("live", jbool(true)),
+                ("html", jstr(files.html)),
+                ("css", jstr(files.css)),
+                ("versions", versions_to_json(versions.view_of())),
+            ]
+            if files.meta is .Some(m) { fs.push(("meta", live_meta_to_json(m))) }
+            jobj(fs)
+        },
+        .None => match load_live(default_page_dir(bdir))? {
+            .Some(files) => jobj([
+                ("status", jstr("ok")),
+                ("target", jstr(page_target_label(target))),
+                ("source", jstr("default")),
+                ("live", jbool(false)),
+                ("html", jstr(files.html)),
+                ("css", jstr(files.css)),
+                ("versions", versions_to_json(versions.view_of())),
+            ]),
+            .None => jobj([
+                ("status", jstr("ok")),
+                ("target", jstr(page_target_label(target))),
+                ("live", jbool(false)),
+                ("versions", versions_to_json(versions.view_of())),
+            ]),
+        },
+    }
+    out_println(jencode_pretty(out))
+    .Ok(0u8)
+}
+
+fn cmd_list(args: [str]) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
+    let f = parse_flags(args)?
+    let sys_live = match load_live(SYSTEM_PAGE_DIR) { .Ok(.Some(_)) => true, _ => false }
+    let pages: Vec<JVal> = [jobj([
+        ("target", jstr("system")),
+        ("title", jstr("System login screen")),
+        ("live", jbool(sys_live)),
+    ])]
+    if current_username() is .Ok(user) {
+        let udir = path_join(USER_PAGES_DIR, user)
+        let ulive = match load_live(udir) { .Ok(.Some(_)) => true, _ => false }
+        pages.push(jobj([
+            ("target", jstr("me")),
+            ("account", jstr(user)),
+            ("title", jstr("Personal login screen ($user)")),
+            ("live", jbool(ulive)),
+        ]))
+    }
+    if flag_has(f, "--json") {
+        out_println(jencode_pretty(jobj([("status", jstr("ok")), ("pages", jarr(pages))])))
+    } else {
+        for i in 0..pages.len() {
+            let t = jget_str(pages[i], "target") ?? ""
+            let l = jget_bool(pages[i], "live") ?? false
+            out_println("$t (live: $l)")
+        }
+    }
+    .Ok(0u8)
+}
+
+fn cmd_images(args: [str]) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
+    let f = parse_flags(args)?
+    let bdir = flag_brand_dir(f)
+    let tgt = flag_target(f)?
+    let imgs: Vec<JVal> = []
+    let bnames = brand_images(bdir)
+    for i in 0..bnames.len() {
+        imgs.push(jobj([("src", jstr("brand/${bnames[i]}")), ("source", jstr("brand"))]))
+    }
+    let anames = list_assets(.Some(path_join(page_target_live_dir(tgt), "assets")))
+    for i in 0..anames.len() {
+        imgs.push(jobj([("src", jstr("assets/${anames[i]}")), ("source", jstr("page"))]))
+    }
+    if flag_has(f, "--json") {
+        out_println(jencode_pretty(jobj([("status", jstr("ok")), ("images", jarr(imgs))])))
+    } else {
+        for i in 0..imgs.len() {
+            out_println(jget_str(imgs[i], "src") ?? "")
+        }
+    }
+    .Ok(0u8)
+}
+
+fn cmd_preview(args: [str]) -> Result<u8, str> needs { LoginSys, std.sys.Env, std.mem.Arena } {
+    let f = parse_flags(args)?
+    let tgt = flag_target(f)?
+    let live_dir = page_target_live_dir(tgt)
+    let bdir = flag_brand_dir(f)
+    let pdir = flag_preview_dir(f)?
+    let (w, h) = match flag_get(f, "--size") { .Some(s) => parse_size_wxh(s)?, .None => (1280u32, 800u32) }
+    let disc: Option<Disclosure> = match flag_get(f, "--disclosure") {
+        .Some(v) => .Some(disclosure_parse(v) ?? return .Err("invalid --disclosure")),
+        .None => .None,
+    }
+    let html = ""
+    let css = ""
+    let based_on: Option<str> = .None
+    let res_disc: Option<Disclosure> = disc
+    let base_assets: Option<str> = .None
+    if flag_get(f, "--edits") is .Some(ep) {
+        let base_opt = load_live(live_dir)?
+        let (base, lbl) = match base_opt {
+            .Some(lv) => {
+                let l: Option<str> = match lv.meta { .Some(m) => .Some(m.version_id.clone()), .None => .None }
+                (lv, l)
+            },
+            .None => {
+                let dopt = load_live(default_page_dir(bdir))?
+                let .Some(def) = dopt else { return .Err("cannot apply edits: no live or shipped default Agent Page exists") }
+                let def_lbl: Option<str> = .Some("default")
+                (def, def_lbl)
+            },
+        }
+        let ej = jparse(read_file_text(ep)?)?
+        let edits = edits_from_json(ej)?
+        match apply_edits(base.html, base.css, edits.view_of()) {
+            .Ok((nh, nc)) => {
+                html = nh
+                css = nc
+                based_on = lbl
+                if res_disc.is_none() {
+                    if base.meta is .Some(m) { res_disc = m.disclosure }
+                }
+                base_assets = base.assets_dir
+            },
+            .Err(errs) => {
+                let efs: Vec<(str, JVal)> = []
+                for i in 0..errs.len() { efs.push((errs[i].0.clone(), jstr(errs[i].1))) }
+                out_println(jencode_pretty(jobj([("status", jstr("invalid")), ("errors", jobj(efs))])))
+                return .Ok(1u8)
+            },
+        }
+    } else if flag_get(f, "--version") is .Some(vid) {
+        let files = load_version(live_dir, vid)?
+        html = files.html
+        css = files.css
+        based_on = .Some(vid)
+        if res_disc.is_none() {
+            if files.meta is .Some(m) { res_disc = m.disclosure }
+        }
+        base_assets = files.assets_dir
+    } else {
+        let hp = flag_get(f, "--html") ?? return .Err("--html is required (or use --edits / --version)")
+        let cp = flag_get(f, "--css") ?? return .Err("--css is required (or use --edits / --version)")
+        html = read_file_text(hp)?
+        css = read_file_text(cp)?
+    }
+    let assets_dir: Option<str> = match flag_get(f, "--assets-dir") {
+        .Some(ad) => Option.Some(ad),
+        .None => match base_assets {
+            .Some(ad) => Option.Some(ad),
+            .None => {
+                let p = path_join(live_dir, "assets")
+                if is_dir(p) { Option.Some(p) } else { Option.None }
+            },
+        },
+    }
+    if flag_get(f, "--preset").is_some() && flag_get(f, "--state").is_some() {
+        return .Err("pass either --preset or --state, not both")
+    }
+    let preset: Option<PreviewPreset> = match flag_get(f, "--preset") {
+        .Some(raw) => .Some(preset_parse(raw) ?? return .Err("unknown --preset '$raw'; expected one of: $PRESET_NAMES_CSV")),
+        .None => .None,
+    }
+    let checked = page_check(html, css, res_disc)
+    if !check_report_is_ok(checked.report) {
+        out_println(jencode_pretty(check_report_to_json(checked.report)))
+        return .Ok(1u8)
+    }
+    let .Some(doc) = checked.doc else { return .Err("internal validation failure") }
+    let .Some(sheet) = checked.sheet else { return .Err("internal validation failure") }
+    let .Some(canonical) = checked.canonical_html else { return .Err("internal validation failure") }
+    let now_epoch = match flag_get(f, "--at") {
+        .Some(s) => parse_local_datetime(s)?,
+        .None => LoginSys.rl_now_secs(),
+    }
+    let brand = brand_load(bdir)?
+    let (state, form, second_screen) = match flag_get(f, "--state") {
+        .Some(sp) => {
+            let (st, fm) = load_state_file(sp)?
+            (st, fm, false)
+        },
+        .None => preset_build(preset ?? .Login, brand.name, now_epoch),
+    }
+    let page = LoadedPage {
+        has_session_slot: doc_has_slot(doc, "session"),
+        has_layout_slot: doc_has_slot(doc, "layout"),
+        has_osk_slot: doc_has_slot(doc, "osk"),
+        doc, sheet, brand_dir: bdir.clone(), assets_dir: assets_dir.clone(), fingerprint: content_sha256(canonical, css),
+    }
+    let png = render_page_png_bytes(page, brand, state, form, second_screen, now_epoch, w, h)?
+    let (meta, png_p) = save_preview(pdir, tgt, canonical, css, png.view_of(), res_disc, based_on, assets_dir)?
+    let state_label = match preset {
+        .Some(pr) => preset_str(pr),
+        .None => if flag_get(f, "--state").is_some() { "custom" } else { "login" },
+    }
+    let fs: Vec<(str, JVal)> = [
+        ("status", jstr("ok")),
+        ("preview_id", jstr(meta.id)),
+        ("preview_url", jstr("file://$png_p")),
+        ("preview_png", jstr(png_p)),
+        ("target", jstr(meta.target)),
+        ("state", jstr(state_label)),
+        ("sha256", jstr(meta.sha256)),
+        ("expires_at", jstr(meta.expires_at)),
+        ("warnings", problems_to_json(checked.report.warnings.view_of())),
+    ]
+    if meta.based_on is .Some(bo) { fs.push(("based_on", jstr(bo))) }
+    if meta.disclosure is .Some(d) { fs.push(("disclosure", jstr(disclosure_str(d)))) }
+    out_println(jencode_pretty(jobj(fs)))
+    .Ok(0u8)
+}
+
+fn cmd_publish(args: [str]) -> Result<u8, str> needs { LoginSys, std.sys.Env, std.mem.Arena } {
+    let f = parse_flags(args)?
+    let pid = flag_get(f, "--preview") ?? return .Err("--preview is required")
+    let tgt = flag_target(f)?
+    let pdir = flag_preview_dir(f)?
+    let (meta, html, css, _) = load_preview(pdir, pid, .Some(tgt.clone()))?
+    let checked = page_check(html, css, meta.disclosure)
+    if !check_report_is_ok(checked.report) {
+        out_println(jencode_pretty(check_report_to_json(checked.report)))
+        return .Ok(1u8)
+    }
+    let canonical = checked.canonical_html ?? return .Err("missing canonical HTML after validation")
+    let live_dir = page_target_live_dir(tgt)
+    let mid = meta.id.clone()
+    let live_meta = publish_to_live(live_dir, tgt, canonical, css, meta.disclosure, .Some(mid), meta.assets_dir)?
+    out_println(jencode_pretty(jobj([
+        ("status", jstr("ok")),
+        ("target", jstr(page_target_label(tgt))),
+        ("version_id", jstr(live_meta.version_id)),
+        ("sha256", jstr(live_meta.sha256)),
+        ("preview_id", jstr(meta.id)),
+        ("live_dir", jstr(live_dir)),
+        ("warnings", problems_to_json(checked.report.warnings.view_of())),
+    ])))
+    .Ok(0u8)
+}
+
+fn cmd_remove(args: [str]) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
+    let f = parse_flags(args)?
+    if !flag_has(f, "--confirm") {
+        out_println(jencode_pretty(jobj([
+            ("status", jstr("invalid")),
+            ("errors", jobj([("confirm", jstr("Pass --confirm to archive and remove the live Agent Page."))])),
+        ])))
+        return .Ok(1u8)
+    }
+    let tgt = flag_target(f)?
+    let removed = remove_live(page_target_live_dir(tgt))?
+    out_println(jencode_pretty(jobj([
+        ("status", jstr("ok")),
+        ("target", jstr(page_target_label(tgt))),
+        ("removed", jbool(removed)),
+    ])))
+    .Ok(0u8)
+}
+
+// -------------------- Standalone stdio MCP server (§6) --------------------
+
+fn mcp_tool_list() -> JVal {
+    let state_enum: Vec<JVal> = [
+        jstr("login"), jstr("wrong-password"), jstr("return"), jstr("guest"),
+        jstr("guest-running"), jstr("other"), jstr("no-users"), jstr("expired-password"),
+        jstr("shutdown"), jstr("keyboard"), jstr("session-menu"), jstr("caps-lock"), jstr("second-screen"),
+    ]
+    jarr([
+        jobj([
+            ("name", jstr("get_design_guide")),
+            ("description", jstr("Read the complete reclogin Agent Page Standard 0.1 guide before writing HTML or CSS.")),
+            ("inputSchema", jobj([("type", jstr("object")), ("properties", jobj([("page", jobj([("type", jstr("string"))]))]))])),
+            ("annotations", jobj([("readOnlyHint", jbool(true)), ("destructiveHint", jbool(false))])),
+        ]),
+        jobj([
+            ("name", jstr("list_design_pages")),
+            ("description", jstr("List editable reclogin Agent Pages (system and current user).")),
+            ("inputSchema", jobj([("type", jstr("object")), ("properties", jobj([]))])),
+            ("annotations", jobj([("readOnlyHint", jbool(true)), ("destructiveHint", jbool(false))])),
+        ]),
+        jobj([
+            ("name", jstr("list_design_images")),
+            ("description", jstr("List local brand/ and assets/ images allowed in the login page.")),
+            ("inputSchema", jobj([("type", jstr("object")), ("properties", jobj([("page", jobj([("type", jstr("string"))]))]))])),
+            ("annotations", jobj([("readOnlyHint", jbool(true)), ("destructiveHint", jbool(false))])),
+        ]),
+        jobj([
+            ("name", jstr("get_design")),
+            ("description", jstr("Read the live HTML/CSS, version history, or a saved preview.")),
+            ("inputSchema", jobj([("type", jstr("object")), ("properties", jobj([
+                ("page", jobj([("type", jstr("string"))])),
+                ("preview_id", jobj([("type", jstr("string"))])),
+                ("version_id", jobj([("type", jstr("string"))])),
+            ]))])),
+            ("annotations", jobj([("readOnlyHint", jbool(true)), ("destructiveHint", jbool(false))])),
+        ]),
+        jobj([
+            ("name", jstr("preview_design")),
+            ("description", jstr("Validate HTML+CSS (or atomic edits), run drawn-page H16 checks, and render a PNG preview.")),
+            ("inputSchema", jobj([("type", jstr("object")), ("properties", jobj([
+                ("page", jobj([("type", jstr("string"))])),
+                ("html", jobj([("type", jstr("string"))])),
+                ("css", jobj([("type", jstr("string"))])),
+                ("edits", jobj([("type", jstr("array"))])),
+                ("disclosure", jobj([("type", jstr("string")), ("enum", jarr([jstr("human-only"), jstr("ai-assisted"), jstr("ai-autonomous")]))])),
+                ("state", jobj([("type", jstr("string")), ("enum", jarr(state_enum))])),
+                ("size", jobj([("type", jstr("string"))])),
+            ]))])),
+            ("annotations", jobj([("readOnlyHint", jbool(false)), ("destructiveHint", jbool(false))])),
+        ]),
+        jobj([
+            ("name", jstr("publish_design")),
+            ("description", jstr("Re-validate and atomically publish an exact preview_id.")),
+            ("inputSchema", jobj([
+                ("type", jstr("object")),
+                ("properties", jobj([("page", jobj([("type", jstr("string"))])), ("preview_id", jobj([("type", jstr("string"))]))])),
+                ("required", jarr([jstr("preview_id")])),
+            ])),
+            ("annotations", jobj([("readOnlyHint", jbool(false)), ("destructiveHint", jbool(false))])),
+        ]),
+        jobj([
+            ("name", jstr("remove_design")),
+            ("description", jstr("Archive and remove the live Agent Page, restoring the built-in login screen.")),
+            ("inputSchema", jobj([
+                ("type", jstr("object")),
+                ("properties", jobj([("page", jobj([("type", jstr("string"))])), ("confirm", jobj([("type", jstr("boolean"))]))])),
+                ("required", jarr([jstr("confirm")])),
+            ])),
+            ("annotations", jobj([("readOnlyHint", jbool(false)), ("destructiveHint", jbool(true))])),
+        ]),
+    ])
+}
+
+fn mcp_text_res(is_err: bool, text: str) -> JVal {
+    jobj([("isError", jbool(is_err)), ("content", jarr([jobj([("type", jstr("text")), ("text", jstr(text))])]))])
+}
+
+fn mcp_call(name: str, args: JVal, brand_dir: str, preview_root: str) -> JVal needs { LoginSys, std.mem.Arena } {
+    let target_raw = jget_str(args, "page") ?? "system"
+    let tgt = match resolve_target(target_raw) {
+        .Ok(t) => t,
+        .Err(e) => return mcp_text_res(true, e),
+    }
+    match name {
+        "get_design_guide" => {
+            let assets = list_assets(.Some(path_join(page_target_live_dir(tgt), "assets")))
+            let guide = generate_guide(tool_names_standard(), brand_images(brand_dir).view_of(), assets.view_of())
+            mcp_text_res(false, guide)
+        },
+        "list_design_pages" => {
+            let sys_live = match load_live(SYSTEM_PAGE_DIR) { .Ok(.Some(_)) => true, _ => false }
+            let val = jobj([("status", jstr("ok")), ("pages", jarr([jobj([("target", jstr("system")), ("live", jbool(sys_live))])]))])
+            mcp_text_res(false, jencode(val))
+        },
+        "list_design_images" => {
+            let imgs: Vec<JVal> = []
+            let bs = brand_images(brand_dir)
+            for i in 0..bs.len() { imgs.push(jobj([("src", jstr("brand/${bs[i]}"))])) }
+            let as_ = list_assets(.Some(path_join(page_target_live_dir(tgt), "assets")))
+            for i in 0..as_.len() { imgs.push(jobj([("src", jstr("assets/${as_[i]}"))])) }
+            mcp_text_res(false, jencode(jobj([("status", jstr("ok")), ("images", jarr(imgs))])))
+        },
+        "get_design" => {
+            let ldir = page_target_live_dir(tgt)
+            if jget_str(args, "preview_id") is .Some(pid) {
+                return match load_preview(preview_root, pid, .Some(tgt)) {
+                    .Ok((m, h, c, p)) => mcp_text_res(false, jencode(jobj([
+                        ("status", jstr("ok")), ("preview_id", jstr(m.id)), ("html", jstr(h)), ("css", jstr(c)), ("preview_png", jstr(p)),
+                    ]))),
+                    .Err(e) => mcp_text_res(true, jencode(jobj([("status", jstr("not_found")), ("errors", jobj([("preview_id", jstr(e))]))]))),
+                }
+            }
+            let versions = versions_to_json(list_versions(ldir).view_of())
+            match load_live(ldir) {
+                .Ok(.Some(f)) => mcp_text_res(false, jencode(jobj([
+                    ("status", jstr("ok")), ("source", jstr("live")), ("live", jbool(true)), ("html", jstr(f.html)), ("css", jstr(f.css)), ("versions", versions),
+                ]))),
+                .Ok(.None) => match load_live(default_page_dir(brand_dir)) {
+                    .Ok(.Some(f)) => mcp_text_res(false, jencode(jobj([
+                        ("status", jstr("ok")), ("source", jstr("default")), ("live", jbool(false)), ("html", jstr(f.html)), ("css", jstr(f.css)), ("versions", versions),
+                    ]))),
+                    .Ok(.None) => mcp_text_res(false, jencode(jobj([("status", jstr("ok")), ("live", jbool(false)), ("versions", versions)]))),
+                    .Err(e) => mcp_text_res(true, jencode(jobj([("status", jstr("try_again_later")), ("errors", jobj([("page", jstr(e))]))]))),
+                },
+                .Err(e) => mcp_text_res(true, jencode(jobj([("status", jstr("try_again_later")), ("errors", jobj([("page", jstr(e))]))]))),
+            }
+        },
+        "preview_design" => {
+            let ldir = page_target_live_dir(tgt)
+            let disc: Option<Disclosure> = match jget_str(args, "disclosure") { .Some(s) => disclosure_parse(s), .None => .None }
+            let html = ""
+            let css = ""
+            let based_on: Option<str> = .None
+            let res_disc: Option<Disclosure> = disc
+            if jget(args, "edits") is .Some(ev) {
+                let edits = match edits_from_json(ev) { .Ok(es) => es, .Err(e) => return mcp_text_res(true, "invalid edits: $e") }
+                let (base, lbl) = match load_live(ldir) {
+                    .Ok(.Some(f)) => {
+                        let l: Option<str> = match f.meta { .Some(m) => .Some(m.version_id.clone()), .None => .None }
+                        (f, l)
+                    },
+                    .Ok(.None) => match load_live(default_page_dir(brand_dir)) {
+                        .Ok(.Some(f)) => { let def_lbl: Option<str> = .Some("default"); (f, def_lbl) },
+                        _ => return mcp_text_res(true, "no live or default page available for edits"),
+                    },
+                    .Err(e) => return mcp_text_res(true, e),
+                }
+                match apply_edits(base.html, base.css, edits.view_of()) {
+                    .Ok((nh, nc)) => {
+                        html = nh; css = nc; based_on = lbl
+                        if res_disc.is_none() { if base.meta is .Some(m) { res_disc = m.disclosure } }
+                    },
+                    .Err(errs) => {
+                        let efs: Vec<(str, JVal)> = []
+                        for i in 0..errs.len() { efs.push((errs[i].0.clone(), jstr(errs[i].1))) }
+                        return mcp_text_res(true, jencode(jobj([("status", jstr("invalid")), ("errors", jobj(efs))])))
+                    },
+                }
+            } else {
+                html = jget_str(args, "html") ?? ""
+                css = jget_str(args, "css") ?? ""
+            }
+            let preset: PreviewPreset = match jget_str(args, "state") {
+                .Some(raw) => match preset_parse(raw) {
+                    .Some(p) => p,
+                    .None => return mcp_text_res(true, "unknown state '$raw'; expected one of: $PRESET_NAMES_CSV"),
+                },
+                .None => .Login,
+            }
+            let checked = page_check(html, css, res_disc)
+            if !check_report_is_ok(checked.report) {
+                return mcp_text_res(true, jencode_pretty(check_report_to_json(checked.report)))
+            }
+            let .Some(doc) = checked.doc else { return mcp_text_res(true, "validation failed") }
+            let .Some(sheet) = checked.sheet else { return mcp_text_res(true, "validation failed") }
+            let .Some(canonical) = checked.canonical_html else { return mcp_text_res(true, "validation failed") }
+            let (w, h) = match jget_str(args, "size") {
+                .Some(s) => match parse_size_wxh(s) { .Ok(sz) => sz, .Err(_) => (1280u32, 800u32) },
+                .None => (1280u32, 800u32),
+            }
+            let brand = match brand_load(brand_dir) { .Ok(b) => b, .Err(e) => return mcp_text_res(true, e) }
+            let now = LoginSys.rl_now_secs()
+            let (st, fm, sec) = preset_build(preset, brand.name, now)
+            let page = LoadedPage {
+                has_session_slot: doc_has_slot(doc, "session"),
+                has_layout_slot: doc_has_slot(doc, "layout"),
+                has_osk_slot: doc_has_slot(doc, "osk"),
+                doc, sheet, brand_dir: brand_dir.clone(), assets_dir: .None, fingerprint: content_sha256(canonical, css),
+            }
+            let png = match render_page_png_bytes(page, brand, st, fm, sec, now, w, h) { .Ok(bs) => bs, .Err(e) => return mcp_text_res(true, e) }
+            let (meta, _) = match save_preview(preview_root, tgt, canonical, css, png.view_of(), res_disc, based_on, .None) {
+                .Ok(r) => r,
+                .Err(e) => return mcp_text_res(true, e),
+            }
+            let b64 = base64_encode(png.view_of())
+            let sfs: Vec<(str, JVal)> = [
+                ("status", jstr("ok")),
+                ("preview_id", jstr(meta.id)),
+                ("target", jstr(meta.target)),
+                ("state", jstr(preset_str(preset))),
+                ("expires_at", jstr(meta.expires_at)),
+                ("warnings", problems_to_json(checked.report.warnings.view_of())),
+            ]
+            if meta.based_on is .Some(bo) { sfs.push(("based_on", jstr(bo))) }
+            jobj([
+                ("isError", jbool(false)),
+                ("content", jarr([
+                    jobj([("type", jstr("text")), ("text", jstr(jencode_pretty(jobj(sfs))))]),
+                    jobj([("type", jstr("image")), ("data", jstr(b64)), ("mimeType", jstr("image/png"))]),
+                ])),
+            ])
+        },
+        "publish_design" => {
+            let .Some(pid) = jget_str(args, "preview_id") else { return mcp_text_res(true, "preview_id is required") }
+            match load_preview(preview_root, pid, .Some(tgt.clone())) {
+                .Ok((m, h, c, _)) => {
+                    let checked = page_check(h, c, m.disclosure)
+                    if !check_report_is_ok(checked.report) { return mcp_text_res(true, "preview failed re-validation") }
+                    let canon = checked.canonical_html ?? h
+                    let mid = m.id.clone()
+                    match publish_to_live(page_target_live_dir(tgt), tgt, canon, c, m.disclosure, .Some(mid), m.assets_dir) {
+                        .Ok(live) => mcp_text_res(false, jencode(jobj([("status", jstr("ok")), ("version_id", jstr(live.version_id)), ("target", jstr(page_target_label(tgt)))]))),
+                        .Err(e) => mcp_text_res(true, e),
+                    }
+                },
+                .Err(e) => mcp_text_res(true, e),
+            }
+        },
+        "remove_design" => {
+            if jget_bool(args, "confirm") != .Some(true) { return mcp_text_res(true, "confirm: true is required") }
+            match remove_live(page_target_live_dir(tgt)) {
+                .Ok(rem) => mcp_text_res(false, jencode(jobj([("status", jstr("ok")), ("removed", jbool(rem))]))),
+                .Err(e) => mcp_text_res(true, e),
+            }
+        },
+        other => mcp_text_res(true, "unknown tool $other"),
+    }
+}
+
+fn read_stdin_line(mut pending: std.bytes.Bytes) -> Option<str> needs { LoginSys, std.mem.Arena } {
+    loop {
+        let pv = pending.view_of()
+        for i in 0..pv.len() {
+            if pv[i] == 10u8 {
+                let line = std.text.from_utf8_slice(pv[0..i]) catch { _ => "" }
+                let rem = pv[(i + 1u64)..pv.len()].to_vec()
+                pending.clear()
+                pending.push_bytes(rem.view_of())
+                return .Some(line)
+            }
+        }
+        let chunk = std.Vec.filled(4096u64, 0u8)
+        let n = LoginSys.rl_read(0i32, mut chunk, 4096u64)
+        if n <= 0i64 {
+            if pending.len() > 0u64 {
+                let last = pending.to_str() catch { _ => "" }
+                pending.clear()
+                return .Some(last)
+            }
+            return .None
+        }
+        pending.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+}
+
+fn cmd_mcp(args: [str]) -> Result<u8, str> needs { LoginSys, std.sys.Env, std.mem.Arena } {
+    let f = parse_flags(args)?
+    let bdir = flag_brand_dir(f)
+    let pdir = flag_preview_dir(f)?
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let .Some(line) = read_stdin_line(mut pending) else { break }
+        if line.trim().is_empty() { continue }
+        let req = match jparse(line) { .Ok(v) => v, .Err(_) => continue }
+        let .Some(id) = jget(req, "id") else { continue }
+        let method = jget_str(req, "method") ?? ""
+        let params = jget(req, "params") ?? jobj([])
+        let reply = match method {
+            "initialize" => jobj([
+                ("jsonrpc", jstr("2.0")),
+                ("id", id),
+                ("result", jobj([
+                    ("protocolVersion", jstr("2025-11-25")),
+                    ("capabilities", jobj([("tools", jobj([]))])),
+                    ("serverInfo", jobj([("name", jstr("login-page")), ("version", jstr(VERSION))])),
+                ])),
+            ]),
+            "tools/list" => jobj([
+                ("jsonrpc", jstr("2.0")),
+                ("id", id),
+                ("result", jobj([("tools", mcp_tool_list())])),
+            ]),
+            "tools/call" => {
+                let tname = jget_str(params, "name") ?? ""
+                let targs = jget(params, "arguments") ?? jobj([])
+                jobj([
+                    ("jsonrpc", jstr("2.0")),
+                    ("id", id),
+                    ("result", mcp_call(tname, targs, bdir, pdir)),
+                ])
+            },
+            other => jobj([
+                ("jsonrpc", jstr("2.0")),
+                ("id", id),
+                ("error", jobj([("code", jint(-32601i64)), ("message", jstr("unknown method $other"))])),
+            ]),
+        }
+        out_println(jencode(reply))
+    }
+    .Ok(0u8)
+}
+
+pub fn run_page_main() -> u8 needs { LoginSys, std.sys.Env, std.mem.Arena } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        out_println(PAGE_USAGE)
+        return 0u8
+    }
+    if args[0] == "-V" || args[0] == "--version" {
+        out_println("login-page $VERSION")
+        return 0u8
+    }
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    let res: Result<u8, str> = match args[0] {
+        "guide" => cmd_guide(rest.view_of()),
+        "check" => cmd_check(rest.view_of()),
+        "get" => cmd_get(rest.view_of()),
+        "list" => cmd_list(rest.view_of()),
+        "images" => cmd_images(rest.view_of()),
+        "preview" => cmd_preview(rest.view_of()),
+        "publish" => cmd_publish(rest.view_of()),
+        "remove" => cmd_remove(rest.view_of()),
+        "mcp" => cmd_mcp(rest.view_of()),
+        other => .Err("unknown command '$other'\n$PAGE_USAGE"),
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(e) => {
+            let as_json = false
+            for i in 0..rest.len() { if rest[i] == "--json" { as_json = true; break } }
+            if as_json {
+                out_println(jencode(jobj([("status", jstr("invalid")), ("errors", jobj([("request", jstr(e))]))])))
+            } else {
+                err_println("login-page: $e")
+            }
+            1u8
+        },
+    }
+}

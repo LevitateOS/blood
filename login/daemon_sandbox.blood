@@ -1,0 +1,107 @@
+/// Greeter lock-down applied between `fork` and `exec`: network namespace,
+/// rlimits, dropped capabilities, account switch, no-new-privileges, and Landlock
+/// (ported from tools/reclogin/src/bin/reclogind/sandbox.rs).
+namespace login
+
+const GREETER_NOFILE: u64 = 256u64
+const GREETER_NPROC: u64 = 32u64
+
+const LL_FS_EXECUTE: u64 = 1u64
+const LL_FS_READ_FILE: u64 = 4u64
+const LL_FS_READ_DIR: u64 = 8u64
+const LL_FS_ABI1: u64 = 8191u64
+const LL_FS_REFER: u64 = 8192u64
+const LL_FS_TRUNCATE: u64 = 16384u64
+const LL_FS_IOCTL_DEV: u64 = 32768u64
+const LL_NET_BIND_TCP: u64 = 1u64
+const LL_NET_CONNECT_TCP: u64 = 2u64
+const LL_SCOPE_ALL: u64 = 3u64
+
+pub fn sandbox_prepare_landlock(program: str, brand_dir: str) -> i32 needs { LoginSys, std.mem.Arena } {
+    let _ = mkdir_all(SYSTEM_PAGE_DIR, 493u32)
+    let _ = mkdir_all(USER_PAGES_DIR, 493u32)
+    let abi = LoginSys.rl_landlock_abi()
+    if abi <= 0i32 {
+        log_msg("logind", "Landlock is unavailable on this kernel")
+        return -1i32
+    }
+    let fs_mask = LL_FS_ABI1
+    let net_mask = 0u64
+    let scoped = 0u64
+    let struct_size = 8u64
+    if abi >= 2i32 { fs_mask = fs_mask | LL_FS_REFER }
+    if abi >= 3i32 { fs_mask = fs_mask | LL_FS_TRUNCATE }
+    if abi >= 4i32 { net_mask = LL_NET_BIND_TCP | LL_NET_CONNECT_TCP; struct_size = 16u64 }
+    if abi >= 5i32 { fs_mask = fs_mask | LL_FS_IOCTL_DEV }
+    if abi >= 6i32 { scoped = LL_SCOPE_ALL; struct_size = 24u64 }
+    let rfd = LoginSys.rl_landlock_create(fs_mask, net_mask, scoped, struct_size)
+    if rfd < 0i32 { return -1i32 }
+
+    let read_paths: Vec<str> = [
+        brand_dir.clone(),
+        path_join(path_join(brand_dir, ".."), "fonts"),
+        SYSTEM_PAGE_DIR,
+        USER_PAGES_DIR,
+        "/usr/share/X11/xkb",
+        "/usr/share/X11/locale",
+        "/etc/xkb",
+        "/etc/localtime",
+        "/usr/share/zoneinfo",
+        "/sys",
+        "/run/udev/data",
+        "/etc/udev/udev.conf",
+        "/usr/share/libinput",
+        "/etc/libinput",
+        "/usr/share/libwacom",
+        "/etc/libwacom",
+        "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/lib64",
+        "/etc/ld.so.cache", "/etc/ld.so.preload", "/etc/ld-musl-x86_64.path",
+        "/etc/fonts", "/usr/share/fonts", "/var/cache/fontconfig",
+    ]
+    for i in 0..read_paths.len() {
+        let p = read_paths[i]
+        if path_exists(p) {
+            let acc = if is_dir(p) { LL_FS_READ_FILE | LL_FS_READ_DIR } else { LL_FS_READ_FILE }
+            let _ = LoginSys.rl_landlock_add_path(rfd, cstr_of(p), acc)
+        }
+    }
+    if path_exists("/dev/input") {
+        let _ = LoginSys.rl_landlock_add_path(rfd, cstr_of("/dev/input"), LL_FS_READ_DIR)
+    }
+    let _ = LoginSys.rl_landlock_add_path(rfd, cstr_of(program), LL_FS_READ_FILE | LL_FS_EXECUTE)
+    let interp_buf = std.Vec.filled(512u64, 0u8)
+    let in_len = LoginSys.rl_elf_interp(cstr_of(program), mut interp_buf, 512u64)
+    if in_len > 0i32 {
+        let ip = std.text.from_utf8_slice(interp_buf.view_of()[0..in_len.to_u64()]) catch { _ => "" }
+        if !ip.is_empty() && path_exists(ip) {
+            let _ = LoginSys.rl_landlock_add_path(rfd, cstr_of(ip), LL_FS_READ_FILE | LL_FS_EXECUTE)
+        }
+    }
+    rfd
+}
+
+pub fn sandbox_apply_in_child(landlock_fd: i32, uid: u32, gid: u32, locked: bool) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    let _ = LoginSys.rl_close_range_cloexec(4u32)
+    if locked {
+        if path_exists("/proc/self/ns/net") {
+            if LoginSys.rl_unshare_newnet() < 0i32 {
+                return .Err("unshare(CLONE_NEWNET) failed")
+            }
+        }
+        let _ = LoginSys.rl_set_rlimits_greeter(GREETER_NOFILE, GREETER_NPROC)
+        let _ = LoginSys.rl_drop_caps_bounding_ambient()
+    }
+    let _ = LoginSys.rl_clear_groups()
+    if LoginSys.rl_setresgid(gid, gid, gid) < 0i32 { return .Err("setresgid failed") }
+    if LoginSys.rl_setresuid(uid, uid, uid) < 0i32 { return .Err("setresuid failed") }
+    if locked {
+        let _ = LoginSys.rl_clear_caps_self()
+        if LoginSys.rl_prctl_no_new_privs() < 0i32 { return .Err("PR_SET_NO_NEW_PRIVS failed") }
+        if landlock_fd >= 0i32 {
+            if LoginSys.rl_landlock_restrict(landlock_fd) < 0i32 {
+                return .Err("landlock_restrict_self failed")
+            }
+        }
+    }
+    .Ok(())
+}

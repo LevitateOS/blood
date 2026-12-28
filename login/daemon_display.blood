@@ -1,0 +1,124 @@
+/// Display device discovery & DRM master management
+/// (ported from tools/reclogin/src/bin/reclogind/display.rs).
+namespace login
+
+pub struct Display {
+    pub fd: i32,
+    pub path: str,
+}
+
+fn is_firmware_driver(name: str) -> bool {
+    match name {
+        "simpledrm" | "efidrm" | "vesadrm" | "ofdrm" => true,
+        _ => false,
+    }
+}
+
+fn has_graphics_card() -> bool needs { LoginSys, std.mem.Arena } {
+    let devs = list_dir_names("/sys/bus/pci/devices")
+    for i in 0..devs.len() {
+        let cp = "/sys/bus/pci/devices/${devs[i]}/class"
+        if read_file_text(cp) is .Ok(txt) {
+            if txt.trim().starts_with("0x03") { return true }
+        }
+    }
+    false
+}
+
+pub fn display_driver_name(fd: i32) -> str needs { LoginSys, std.mem.Arena } {
+    let buf = std.Vec.filled(64u64, 0u8)
+    let n = LoginSys.rl_drm_driver_name(fd, mut buf, 64u64)
+    if n <= 0i32 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch { _ => "" }
+}
+
+pub fn display_has_connected(d: Display, force: bool) -> bool needs { LoginSys, std.mem.Arena } {
+    LoginSys.rl_drm_has_connected(d.fd, if force { 1i32 } else { 0i32 }) > 0i32
+}
+
+pub fn display_set_master(d: Display) -> bool needs { LoginSys, std.mem.Arena } {
+    LoginSys.rl_drm_set_master(d.fd) == 0i32
+}
+
+pub fn display_drop_master(d: Display) needs { LoginSys, std.mem.Arena } {
+    let _ = LoginSys.rl_drm_drop_master(d.fd)
+}
+
+pub fn display_close(d: Display) needs { LoginSys, std.mem.Arena } {
+    if d.fd >= 0i32 { let _ = LoginSys.rl_close(d.fd) }
+}
+
+pub fn display_find() -> Result<Display, str> needs { LoginSys, std.mem.Arena } {
+    let names = vec_sort_str(list_dir_names("/dev/dri"))
+    let cards: Vec<str> = []
+    for i in 0..names.len() {
+        if names[i].starts_with("card") {
+            cards.push("/dev/dri/${names[i]}")
+        }
+    }
+    if cards.is_empty() { return .Err("NO_DEVICE") }
+    let fallback: Option<Display> = .None
+    for i in 0..cards.len() {
+        let p = cards[i]
+        let fd = LoginSys.rl_open(cstr_of(p), O_RDWR | O_CLOEXEC, 0u32)
+        if fd < 0i32 { continue }
+        let d = Display { fd, path: p.clone() }
+        if display_has_connected(d, false) {
+            if fallback is .Some(fb) { display_close(fb) }
+            return .Ok(d)
+        }
+        if fallback.is_none() {
+            fallback = .Some(d)
+        } else {
+            display_close(d)
+        }
+    }
+    match fallback {
+        .Some(fb) => .Ok(fb),
+        .None => .Err("UNUSABLE"),
+    }
+}
+
+pub fn display_open_waiting() -> Result<Display, str> needs { LoginSys, std.mem.Arena } {
+    let start_ms = LoginSys.rl_now_mono_ms()
+    let deadline_ms = start_ms + 30000u64
+    let warned = false
+    loop {
+        if LoginSys.rl_stop_signal_pending() != 0i32 {
+            return .Err("stopped while waiting for display")
+        }
+        let elapsed = LoginSys.rl_now_mono_ms() - start_ms
+        let driver_wait = elapsed < 5000u64
+        match display_find() {
+            .Ok(d) => {
+                if driver_wait && is_firmware_driver(display_driver_name(d.fd)) && has_graphics_card() {
+                    if !warned {
+                        warned = true
+                        log_msg("logind", "only firmware framebuffer yet; waiting up to 5s for graphics driver")
+                    }
+                    display_close(d)
+                    LoginSys.rl_sleep_ms(50u32)
+                    continue
+                }
+                return .Ok(Display { fd: d.fd, path: d.path.clone() })
+            },
+            .Err("UNUSABLE") if driver_wait => {
+                LoginSys.rl_sleep_ms(50u32)
+            },
+            .Err(_) => {
+                if LoginSys.rl_now_mono_ms() >= deadline_ms {
+                    return .Err("no usable /dev/dri/card* device appeared within 30 seconds")
+                }
+                LoginSys.rl_sleep_ms(100u32)
+            },
+        }
+    }
+}
+
+pub fn display_reopen(old: Display) -> Result<Display, str> needs { LoginSys, std.mem.Arena } {
+    let path = old.path.clone()
+    display_close(old)
+    let fd = LoginSys.rl_open(cstr_of(path), O_RDWR | O_CLOEXEC, 0u32)
+    if fd < 0i32 { return display_find() }
+    .Ok(Display { fd, path })
+}

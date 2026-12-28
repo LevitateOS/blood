@@ -1,0 +1,634 @@
+/// `login-greeter`: unprivileged KMS/DRM + libinput/xkbcommon login screen
+/// with shipped default + custom system + per-user Agent Pages, F1 rescue toggle,
+/// sandbox check + seccomp `no_new_sockets`, and `--render-png`
+/// (ported from tools/reclogin/src/bin/reclogin-greeter/).
+namespace login
+
+const GREETER_WHO: str = "login-greeter"
+
+const GREETER_USAGE: str = "usage: login-greeter [--no-sandbox]
+       login-greeter --render-png FILE --brand-dir DIR [--size WxH] [--state FILE.json]
+                     [--at 'YYYY-MM-DD HH:MM'] [--typed N] [--second-screen]
+                     [--background NAME] [--page-dir DIR]"
+
+fn greeter_sandbox_check(locked: bool) -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    if LoginSys.rl_getuid() == 0u32 || LoginSys.rl_geteuid() == 0u32 {
+        return .Err("the greeter must not run as root")
+    }
+    if !locked { return .Ok(()) }
+    if LoginSys.rl_prctl_dumpable(0i32) != 0i32 {
+        return .Err("marking the greeter not dumpable: ${errno_str(LoginSys.rl_errno())}")
+    }
+    if LoginSys.rl_prctl_get_no_new_privs() != 1i32 {
+        return .Err("started without its lock-down: logind starts it, or pass --no-sandbox")
+    }
+    if LoginSys.rl_seccomp_no_new_sockets() != 0i32 {
+        return .Err("refusing new sockets (seccomp): ${errno_str(LoginSys.rl_errno())}")
+    }
+    .Ok(())
+}
+
+struct PageStore {
+    brand_dir: str,
+    user_pages_dir: Option<str>,
+    system_page: Option<LoadedPage>,
+    default_page: Option<LoadedPage>,
+    user_cache: Vec<(str, Option<LoadedPage>)>,
+    fallback_only: bool,
+}
+
+fn page_store_load(brand_dir: str, page_dir: Option<str>, user_pages_dir: Option<str>) -> PageStore needs { LoginSys, std.mem.Arena } {
+    let sys_p: Option<LoadedPage> = match page_dir {
+        .Some(pd) => match page_load_and_validate_dir(pd, brand_dir) {
+            .Ok(p) => p,
+            .Err(e) => { log_msg(GREETER_WHO, e); .None },
+        },
+        .None => .None,
+    }
+    let def_dir = default_page_dir(brand_dir)
+    let def_p: Option<LoadedPage> = match page_load_and_validate_dir(def_dir, brand_dir) {
+        .Ok(p) => p,
+        .Err(e) => { log_msg(GREETER_WHO, e); .None },
+    }
+    PageStore {
+        brand_dir: brand_dir.clone(),
+        user_pages_dir: user_pages_dir.clone(),
+        system_page: sys_p,
+        default_page: def_p,
+        user_cache: [],
+        fallback_only: false,
+    }
+}
+
+fn page_store_active(mut ps: PageStore, form: Form) -> Option<LoadedPage> needs { LoginSys, std.mem.Arena } {
+    if ps.fallback_only { return .None }
+    if form.row is .Some(.User(u)) {
+        if ps.user_pages_dir is .Some(ud) {
+            let found = false
+            for i in 0..ps.user_cache.len() {
+                if ps.user_cache[i].0 == u {
+                    found = true
+                    if ps.user_cache[i].1 is .Some(p) { return .Some(p.clone()) }
+                    break
+                }
+            }
+            if !found {
+                let pdir = path_join(ud, u)
+                let loaded: Option<LoadedPage> = match page_load_and_validate_dir(pdir, ps.brand_dir) {
+                    .Ok(p) => p,
+                    .Err(e) => { log_msg(GREETER_WHO, e); .None },
+                }
+                ps.user_cache.push((u.clone(), loaded.clone()))
+                if loaded is .Some(p) { return .Some(p) }
+            }
+        }
+    }
+    if ps.system_page is .Some(p) { return .Some(p.clone()) }
+    ps.default_page.clone()
+}
+
+fn run_render_png(args: [str]) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
+    let png_path: Option<str> = .None
+    let brand_dir: Option<str> = .None
+    let size: (u32, u32) = (1920u32, 1080u32)
+    let state_path: Option<str> = .None
+    let at_str: Option<str> = .None
+    let typed = 12u64
+    let second = false
+    let bg_name: Option<str> = .None
+    let page_dir: Option<str> = .None
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { out_println(GREETER_USAGE); return .Ok(0u8) }
+        if a == "-V" || a == "--version" { out_println("login-greeter $VERSION"); return .Ok(0u8) }
+        if a == "--second-screen" { second = true; i += 1u64; continue }
+        i += 1u64
+        if i >= args.len() { return .Err("$a needs a value") }
+        let v = args[i]
+        match a {
+            "--render-png" => png_path = .Some(v.clone()),
+            "--brand-dir" => brand_dir = .Some(v.clone()),
+            "--size" => size = parse_size_wxh(v)?,
+            "--state" => state_path = .Some(v.clone()),
+            "--at" => at_str = .Some(v.clone()),
+            "--background" => bg_name = .Some(v.clone()),
+            "--page-dir" => page_dir = .Some(v.clone()),
+            "--typed" => {
+                let n = std.num.parse_u64(v) catch { _ => return .Err("--typed needs a number") }
+                typed = if n > 64u64 { 64u64 } else { n }
+            },
+            other => return .Err("unknown argument '$other'\n$GREETER_USAGE"),
+        }
+        i += 1u64
+    }
+    let out_png = png_path ?? return .Err("--render-png is missing\n$GREETER_USAGE")
+    let bdir = brand_dir ?? return .Err("--render-png needs --brand-dir")
+    let brand = brand_load(bdir)?
+    brand_register_fonts(brand)
+    let now_epoch = match at_str { .Some(s) => parse_local_datetime(s)?, .None => LoginSys.rl_now_secs() }
+    let (state, form) = match state_path {
+        .Some(sp) => load_state_file(sp)?,
+        .None => {
+            let (s, f, _) = preset_build(.Login, brand.name, now_epoch)
+            let pb = std.bytes.Bytes.with_capacity(typed)
+            for _ in 0..typed { pb.push_byte(120u8) }
+            f.password = pb.to_str() catch { _ => "" }
+            (s, f)
+        },
+    }
+    let active_page: Option<LoadedPage> = match page_dir {
+        .Some(pd) => page_load_and_validate_dir(pd, bdir)?,
+        .None => match page_load_and_validate_dir(default_page_dir(bdir), bdir) { .Ok(p) => p, .Err(_) => .None },
+    }
+    let gfx: [u64; 1] = [0u64]
+    if LoginSys.rl_gfx_create(size.0.to_i32(), size.1.to_i32(), mut gfx) < 0i32 {
+        return .Err("failed to create Cairo graphics surface")
+    }
+    let osk = osk_plain_us()
+    let clock = clock_at(now_epoch, state.clock_24h)
+    if second {
+        match active_page {
+            .Some(pg) => page_draw_second(pg, gfx[0], brand, state, size.0.to_f64(), size.1.to_f64()),
+            .None => draw_second_screen_fallback(gfx[0], brand, size.0.to_f64(), size.1.to_f64()),
+        }
+    } else {
+        match active_page {
+            .Some(pg) => { let _ = page_draw(pg, gfx[0], brand, state, form, clock, size.0.to_f64(), size.1.to_f64(), osk) },
+            .None => { let _ = draw_builtin_screen(gfx[0], brand, state, form, clock, size.0.to_f64(), size.1.to_f64(), bg_name, osk) },
+        }
+    }
+    let rc = LoginSys.rl_gfx_write_png_file(gfx[0], cstr_of(out_png))
+    LoginSys.rl_gfx_destroy(gfx[0])
+    if rc < 0i32 { return .Err("failed to write PNG to $out_png") }
+    .Ok(0u8)
+}
+
+fn draw_all_screens(
+    mut scr: KmsScreen,
+    mut ps: PageStore,
+    brand: Brand,
+    state: State,
+    form: Form,
+    osk: OskTable,
+    bg_name: Option<str>,
+) -> Vec<HitArea> needs { LoginSys, std.mem.Arena } {
+    let hits: Vec<HitArea> = []
+    if scr.asleep || scr.outputs.is_empty() { return hits }
+    let active = page_store_active(mut ps, form)
+    let fp = match active { .Some(pg) => pg.fingerprint.clone(), .None => "" }
+    let clock = clock_at(LoginSys.rl_now_secs(), state.clock_24h)
+    for i in 0..scr.outputs.len() {
+        let out = scr.outputs[i]
+        if out.handle == 0u64 { continue }
+        let is_prim = i == scr.primary
+        if !is_prim && out.shown && out.drawn_fp == fp { continue }
+        let gfx: [u64; 1] = [0u64]
+        if LoginSys.rl_gfx_create(out.width.to_i32(), out.height.to_i32(), mut gfx) < 0i32 { continue }
+        if is_prim {
+            hits = match active {
+                .Some(pg) => page_draw(pg, gfx[0], brand, state, form, clock, out.width.to_f64(), out.height.to_f64(), osk),
+                .None => draw_builtin_screen(gfx[0], brand, state, form, clock, out.width.to_f64(), out.height.to_f64(), bg_name, osk),
+            }
+        } else {
+            match active {
+                .Some(pg) => page_draw_second(pg, gfx[0], brand, state, out.width.to_f64(), out.height.to_f64()),
+                .None => draw_second_screen_fallback(gfx[0], brand, out.width.to_f64(), out.height.to_f64()),
+            }
+        }
+        let modeset = if out.shown { 0i32 } else { 1i32 }
+        if LoginSys.rl_gfx_present_kms(gfx[0], scr.fd, out.handle, modeset) == 0i32 {
+            scr.outputs[i].shown = true
+            scr.outputs[i].drawn_fp = fp.clone()
+        }
+        LoginSys.rl_gfx_destroy(gfx[0])
+    }
+    hits
+}
+
+fn send_begin(ch: Channel, form: Form, state: State) needs { LoginSys, std.mem.Arena } {
+    if form.busy { return }
+    if form_current_session(form, state) is .Some(s) {
+        let _ = channel_send_raw(ch, to_daemon_encode(.ChooseSession(s.id.clone())), [])
+    }
+    let scr = form_screen(form, state)
+    match scr {
+        .Return => {
+            if form.row is .Some(.User(u)) {
+                let _ = channel_send_raw(ch, to_daemon_encode(.ReturnTo(u.clone())), [])
+            }
+        },
+        .Guest => {
+            if form_guest_running(state) {
+                let _ = channel_send_raw(ch, to_daemon_encode(.ReturnTo("guest")), [])
+            } else {
+                let _ = channel_send_raw(ch, to_daemon_encode(.Begin(.Guest)), [])
+            }
+        },
+        .Other | .NoUsers => {
+            if !form.user_name.trim().is_empty() {
+                let _ = channel_send_raw(ch, to_daemon_encode(.Begin(.TypedUser(form.user_name.trim()))), [])
+            }
+        },
+        .Login => {
+            if form.row is .Some(.User(u)) {
+                let _ = channel_send_raw(ch, to_daemon_encode(.Begin(.User(u.clone()))), [])
+            }
+        },
+    }
+}
+
+fn handle_submit(ch: Channel, mut form: Form, state: State) needs { LoginSys, std.mem.Arena } {
+    if form.talk.asking is .Some((pid, _)) {
+        let _ = channel_send_raw(ch, to_daemon_encode(.Answer(pid)), [])
+        let _ = channel_send_secret(ch, form.password)
+        let answered_len = form.password.len()
+        form_clear_password(mut form)
+        for i in 0..form.talk.fields.len() {
+            if form.talk.fields[i].answer.is_none() {
+                form.talk.fields[i].answer = .Some(.Hidden(answered_len))
+                break
+            }
+        }
+        form.talk.asking = .None
+        form.busy = true
+        return
+    }
+    if form_screen(form, state) == .Login || form_screen(form, state) == .Other || form_screen(form, state) == .NoUsers {
+        form.notice = .None
+        form.busy = true
+        send_begin(ch, form, state)
+    } else {
+        form.busy = true
+        send_begin(ch, form, state)
+    }
+}
+
+fn cycle_layout(ch: Channel, state: State, mut inp: InputCtx) needs { LoginSys, std.mem.Arena } {
+    if state.layouts.len() < 2u64 { return }
+    let idx = 0u64
+    for i in 0..state.layouts.len() {
+        if state.layouts[i].name == state.current_layout { idx = i; break }
+    }
+    let next = state.layouts[(idx + 1u64) % state.layouts.len()]
+    input_set_layout(mut inp, next)
+    let _ = channel_send_raw(ch, to_daemon_encode(.SetLayout(next.name.clone())), [])
+}
+
+fn handle_to_greeter(
+    msg: ToGreeter,
+    ch: Channel,
+    mut form: Form,
+    mut state: State,
+    mut ps: PageStore,
+    mut paused: bool,
+    mut should_quit: bool,
+    mut scr_opt: Option<KmsScreen>,
+) -> bool needs { LoginSys, std.mem.Arena } {
+    match msg {
+        .StateMsg(ns) => {
+            state = ns.clone()
+            if form.row.is_none() { form = form_new(state) }
+            true
+        },
+        .Prompt(id, kind, text) => {
+            if !form.password.is_empty() && !form.talk.asked && kind == .Secret {
+                let _ = channel_send_raw(ch, to_daemon_encode(.Answer(id)), [])
+                let _ = channel_send_secret(ch, form.password)
+                form_clear_password(mut form)
+                form.busy = true
+                return false
+            }
+            form.busy = false
+            form.talk.asked = true
+            form.talk.asking = .Some((id, kind))
+            form.talk.fields.push(Field { label: text.clone(), answer: .None })
+            form.focus = .Password
+            true
+        },
+        .Message(kind, text) => {
+            if kind == .Success { form.talk.changing = true }
+            if form_talking(form) {
+                form.talk.messages.push((kind, text.clone()))
+            } else {
+                form.notice = .Some((kind, text.clone()))
+            }
+            true
+        },
+        .PowerRefused(text) => {
+            form.question = .None
+            form.notice = .Some((.Error, text.clone()))
+            true
+        },
+        .PowerQuestion(act, ppl) => {
+            form.question = .Some(act)
+            form.question_people = ppl.clone()
+            form.focus = .Cancel
+            true
+        },
+        .AuthResult(ok, text) => {
+            form.busy = false
+            form.talk = Talk { changing: false, asked: false, messages: [], fields: [], asking: .None }
+            form_clear_password(mut form)
+            if !ok && !text.is_empty() {
+                form.notice = .Some((.Error, text.clone()))
+            }
+            true
+        },
+        .Pause => {
+            paused = true
+            if scr_opt is .Some(s) {
+                let sc = s.clone()
+                kms_mark_hidden(mut sc)
+                scr_opt = .Some(sc)
+            }
+            false
+        },
+        .Resume => {
+            paused = false
+            if scr_opt is .Some(s) {
+                let sc = s.clone()
+                kms_set_power(mut sc, true)
+                scr_opt = .Some(sc)
+            }
+            true
+        },
+        .Ping(seq) => {
+            let _ = channel_send_raw(ch, to_daemon_encode(.Pong(seq)), [])
+            false
+        },
+        .Quit => { should_quit = true; false },
+        _ => false,
+    }
+}
+
+fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
+    greeter_sandbox_check(locked)?
+    let ch = Channel { fd: GREETER_SOCKET_FD }
+    let brand_dir = DEFAULT_BRAND_DIR
+    let page_dir: Option<str> = .None
+    let user_pages_dir: Option<str> = .None
+    let drm_fd = -1i32
+    let state = state_default()
+    let got_state = false
+
+    // Wait for Hello, Display, and initial State
+    while !got_state || drm_fd < 0i32 {
+        let .Some(pkt) = channel_recv_raw(ch)? else { return .Ok(0u8) }
+        let msg = to_greeter_decode(pkt.text)?
+        match msg {
+            .Hello(ver, bd, pd, upd) => {
+                if ver != PROTOCOL_VERSION {
+                    for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+                    return .Err("protocol version mismatch: got $ver, need $PROTOCOL_VERSION")
+                }
+                brand_dir = bd
+                page_dir = pd
+                user_pages_dir = upd
+            },
+            .Display(_) => {
+                if pkt.fds.len() == 1u64 { drm_fd = pkt.fds[0] }
+            },
+            .StateMsg(st) => {
+                state = st
+                got_state = true
+                for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+            },
+            .Quit => {
+                for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+                return .Ok(0u8)
+            },
+            _ => {
+                for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+            },
+        }
+    }
+
+    let brand = brand_load(brand_dir)?
+    brand_register_fonts(brand)
+    let bg_name: Option<str> = if !brand.backgrounds.is_empty() {
+        let idx = random_u64() % brand.backgrounds.len()
+        .Some(brand.backgrounds[idx].clone())
+    } else { .None }
+    let ps = page_store_load(brand_dir, page_dir, user_pages_dir)
+    let form = form_new(state)
+    let scr = match kms_open(drm_fd) {
+        .Ok(s) => s.clone(),
+        .Err("NO_SCREEN") => return .Ok(GREETER_EXIT_NO_SCREEN),
+        .Err("NO_MODE") => return .Ok(GREETER_EXIT_NO_MODE),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let init_layout: Option<Layout> = if !state.layouts.is_empty() { .Some(state.layouts[0].clone()) } else { .None }
+    let inp = input_open(ch.fd, init_layout)?
+    let hits = draw_all_screens(mut scr, mut ps, brand, state, form, inp.osk_table, bg_name)
+    let _ = channel_send_raw(ch, to_daemon_encode(.Ready), [])
+
+    let paused = false
+    let should_quit = false
+    let last_input_ms = LoginSys.rl_now_mono_ms()
+    let last_scan_ms = last_input_ms
+    let last_min = LoginSys.rl_now_secs() / 60i64
+
+    while !should_quit {
+        // Drain any messages queued while libinput requested OpenDevice
+        let qbuf = std.Vec.filled(MESSAGE_MAX, 0u8)
+        loop {
+            let qlen = LoginSys.rl_input_pop_pending(mut qbuf, MESSAGE_MAX)
+            if qlen <= 0i32 { break }
+            let qs = std.text.from_utf8_slice(qbuf.view_of()[0..qlen.to_u64()]) catch { _ => continue }
+            if to_greeter_decode(qs) is .Ok(m) {
+                let so: Option<KmsScreen> = .Some(scr.clone())
+                let dirty_q = handle_to_greeter(m, ch, mut form, mut state, mut ps, mut paused, mut should_quit, mut so)
+                if so is .Some(s) { scr = s.clone() }
+                if dirty_q && !paused {
+                    hits = draw_all_screens(mut scr, mut ps, brand, state, form, inp.osk_table, bg_name)
+                }
+            }
+        }
+        if should_quit { break }
+
+        let infd = input_fd(inp)
+        let fds: [i32; 3] = [ch.fd, infd, scr.fd]
+        let evs: [i16; 3] = [POLLIN, POLLIN, POLLIN]
+        let rev: [i16; 3] = [0i16, 0i16, 0i16]
+        let _ = LoginSys.rl_poll(fds, evs, mut rev, 3u64, 500i32)
+        let dirty = false
+        let now_ms = LoginSys.rl_now_mono_ms()
+
+        if (rev[2] & POLLIN) != 0i16 {
+            let _ = LoginSys.rl_drm_drain_events(scr.fd)
+        }
+        if (rev[0] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
+            match channel_recv_raw(ch) {
+                .Ok(.Some(pkt)) => {
+                    for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+                    if to_greeter_decode(pkt.text) is .Ok(m) {
+                        let so: Option<KmsScreen> = .Some(scr.clone())
+                        if handle_to_greeter(m, ch, mut form, mut state, mut ps, mut paused, mut should_quit, mut so) {
+                            dirty = true
+                        }
+                        if so is .Some(s) { scr = s.clone() }
+                    }
+                },
+                .Ok(.None) | .Err(_) => break,
+            }
+        }
+        if (rev[1] & POLLIN) != 0i16 && !paused {
+            let prim_w = if scr.primary < scr.outputs.len() { scr.outputs[scr.primary].width } else { 1280u32 }
+            let prim_h = if scr.primary < scr.outputs.len() { scr.outputs[scr.primary].height } else { 800u32 }
+            let ies = input_poll_events(mut inp, prim_w, prim_h)
+            if !ies.is_empty() {
+                last_input_ms = now_ms
+                if scr.asleep { kms_set_power(mut scr, true); dirty = true }
+            }
+            for i in 0..ies.len() {
+                match ies[i] {
+                    .CapsLockEv(c) => { form.caps_lock = c; dirty = true },
+                    .LidEv(cl) => { scr.lid_closed = cl; let _ = kms_rescan(mut scr, false); dirty = true },
+                    .PointerMove(px, py) => {
+                        form.pointer_x = px; form.pointer_y = py; form.pointer_visible = true
+                        if scr.primary < scr.outputs.len() {
+                            let _ = LoginSys.rl_gfx_draw_cursor(scr.fd, scr.outputs[scr.primary].handle, px.to_i32(), py.to_i32())
+                        }
+                    },
+                    .PointerPress(px, py) | .TouchDown(px, py) => {
+                        for hi in 0..hits.len() {
+                            let rev_i = hits.len() - 1u64 - hi
+                            let ha = hits[rev_i]
+                            if !rect_contains(ha.rect, px, py) { continue }
+                            match ha.target {
+                                .UserRow(u) => { form_select(mut form, .User(u.clone()), state); form_entered(mut form, state); dirty = true },
+                                .GuestRow => { form_select(mut form, .Guest, state); form_entered(mut form, state); dirty = true },
+                                .OtherRow => { form_select(mut form, .Other, state); form_entered(mut form, state); dirty = true },
+                                .PasswordField => { form.focus = .Password; dirty = true },
+                                .UserNameField => { form.focus = .UserName; dirty = true },
+                                .ToggleShowPassword => { form.show_password = !form.show_password; dirty = true },
+                                .Submit => { handle_submit(ch, mut form, state); dirty = true },
+                                .Cancel => {
+                                    form.question = .None
+                                    if form_talking(form) {
+                                        let _ = channel_send_raw(ch, to_daemon_encode(.Cancel), [])
+                                        form.talk = Talk { changing: false, asked: false, messages: [], fields: [], asking: .None }
+                                    }
+                                    dirty = true
+                                },
+                                .ConfirmPower(act) => {
+                                    form.question = .None
+                                    let _ = channel_send_raw(ch, to_daemon_encode(.PowerReq(act, true)), [])
+                                    dirty = true
+                                },
+                                .SessionButton => { form.menu_open = !form.menu_open; dirty = true },
+                                .SessionChoice(sid) => {
+                                    form.session_id = .Some(sid.clone())
+                                    form.menu_open = false
+                                    let _ = channel_send_raw(ch, to_daemon_encode(.ChooseSession(sid.clone())), [])
+                                    dirty = true
+                                },
+                                .LayoutButton | .OskLayout => { cycle_layout(ch, state, mut inp); dirty = true },
+                                .OskButton => { form.keyboard.open = !form.keyboard.open; dirty = true },
+                                .OskHide => { osk_close(mut form); dirty = true },
+                                .OskShift => {
+                                    form.keyboard.shift = match form.keyboard.shift { .Off => .Once, .Once => .Lock, .Lock => .Off }
+                                    dirty = true
+                                },
+                                .OskSymbols => { form.keyboard.symbols = !form.keyboard.symbols; dirty = true },
+                                .OskBackspace => { form_backspace(mut form); dirty = true },
+                                .OskEnter => { handle_submit(ch, mut form, state); dirty = true },
+                                .OskChar(ch_s) => {
+                                    form_push_char(mut form, ch_s)
+                                    if form.keyboard.shift == .Once { form.keyboard.shift = .Off }
+                                    dirty = true
+                                },
+                                .PowerButton(act) => {
+                                    let _ = channel_send_raw(ch, to_daemon_encode(.PowerReq(act, false)), [])
+                                    dirty = true
+                                },
+                                .EndGuestButton => {
+                                    let _ = channel_send_raw(ch, to_daemon_encode(.EndGuest), [])
+                                    dirty = true
+                                },
+                            }
+                            break
+                        }
+                    },
+                    .KeyEv(k) => match k {
+                        .F1 => { ps.fallback_only = !ps.fallback_only; dirty = true },
+                        .CtrlAltF(vt) => { let _ = channel_send_raw(ch, to_daemon_encode(.SwitchConsole(vt)), []) },
+                        .Escape => {
+                            if form.question.is_some() { form.question = .None; dirty = true }
+                            else if form.menu_open { form.menu_open = false; dirty = true }
+                            else if form_talking(form) {
+                                let _ = channel_send_raw(ch, to_daemon_encode(.Cancel), [])
+                                form.talk = Talk { changing: false, asked: false, messages: [], fields: [], asking: .None }
+                                dirty = true
+                            }
+                        },
+                        .Enter => { handle_submit(ch, mut form, state); dirty = true },
+                        .Backspace => { form_backspace(mut form); dirty = true },
+                        .Char(txt) => { form_push_char(mut form, txt); dirty = true },
+                        .Tab => {
+                            form.focus = match form.focus { .UserName => .Password, .Password => .LogIn, _ => .Password }
+                            dirty = true
+                        },
+                        .BackTab => {
+                            form.focus = match form.focus { .Password => .UserName, _ => .Password }
+                            dirty = true
+                        },
+                        .Up | .Down => {
+                            let rows = form_rows(state)
+                            if !rows.is_empty() {
+                                let cur = 0u64
+                                for r in 0..rows.len() {
+                                    if form.row is .Some(cr) { if row_eq(cr, rows[r]) { cur = r; break } }
+                                }
+                                let is_down = match k { .Down => true, _ => false }
+                                let next_i = if is_down { (cur + 1u64) % rows.len() } else { (cur + rows.len() - 1u64) % rows.len() }
+                                form_select(mut form, rows[next_i], state)
+                                dirty = true
+                            }
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                }
+            }
+        }
+        // Periodic hotplug rescan + idle DPMS + minute clock tick
+        if now_ms - last_scan_ms >= 3000u64 && !paused {
+            last_scan_ms = now_ms
+            if kms_rescan(mut scr, false) is .Ok(chgd) { if chgd { dirty = true } }
+            input_scan_devices(mut inp)
+        }
+        let idle_secs = state.idle_seconds ?? 600u64
+        if idle_secs > 0u64 && !scr.asleep && !paused && now_ms - last_input_ms >= idle_secs * 1000u64 {
+            kms_set_power(mut scr, false)
+        }
+        let cur_min = LoginSys.rl_now_secs() / 60i64
+        if cur_min != last_min && !paused { last_min = cur_min; dirty = true }
+
+        if dirty && !paused && !scr.asleep {
+            hits = draw_all_screens(mut scr, mut ps, brand, state, form, inp.osk_table, bg_name)
+        }
+    }
+    input_destroy(mut inp)
+    kms_close(mut scr)
+    .Ok(0u8)
+}
+
+pub fn run_greeter_main() -> u8 needs { LoginSys, std.sys.Env, std.mem.Arena } {
+    let args = std.os.args()
+    let res = if args.is_empty() {
+        run_greeter_daemon(true)
+    } else if args.len() == 1u64 && args[0] == "--no-sandbox" {
+        run_greeter_daemon(false)
+    } else {
+        run_render_png(args.view_of())
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(e) => {
+            log_msg(GREETER_WHO, e)
+            1u8
+        },
+    }
+}

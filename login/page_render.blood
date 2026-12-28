@@ -1,0 +1,1233 @@
+/// Agent Page Standard 0.1 layout engine (Flexbox/Grid/Block/Absolute),
+/// drawn-page H16 verifier, and Cairo/PangoCairo/librsvg renderer
+/// (ported from tools/reclogin/src/page/render.rs).
+namespace login
+
+pub struct LoadedPage {
+    pub doc: HtmlDoc,
+    pub sheet: Stylesheet,
+    pub brand_dir: str,
+    pub assets_dir: Option<str>,
+    pub has_session_slot: bool,
+    pub has_layout_slot: bool,
+    pub has_osk_slot: bool,
+    pub fingerprint: str,
+}
+
+pub struct ValidatedPage {
+    pub report: CheckReport,
+    pub doc: Option<HtmlDoc>,
+    pub sheet: Option<Stylesheet>,
+    pub canonical_html: Option<str>,
+}
+
+pub fn page_check(html_src: str, css_src: str, disclosure: Option<Disclosure>) -> ValidatedPage needs { LoginSys, std.mem.Arena } {
+    let html_errors = problem_bag_new()
+    let css_errors = problem_bag_new()
+    let warnings = problem_bag_new()
+    let errors: Vec<(str, str)> = []
+
+    let doc = html_parse_and_validate(html_src, disclosure, mut html_errors, mut warnings)
+    let sheet = css_parse_and_validate(css_src, mut css_errors, mut warnings)
+
+    if doc is .Some(d) && sheet is .Some(s) {
+        css_check_static_rules(d, s, mut css_errors, mut warnings)
+        verify_drawn(d, s, mut css_errors)
+    }
+
+    let report = check_report_from_bags(html_errors, css_errors, warnings, errors)
+    let ok = check_report_is_ok(report)
+    let canonical_html: Option<str> = if ok {
+        match doc { .Some(d) => .Some(serialize_canonical(d)), .None => .None }
+    } else {
+        .None
+    }
+    ValidatedPage {
+        report,
+        doc: if ok { doc } else { .None },
+        sheet: if ok { sheet } else { .None },
+        canonical_html,
+    }
+}
+
+pub fn page_load_and_validate_dir(dir: str, brand_dir: str) -> Result<Option<LoadedPage>, str> needs { LoginSys, std.mem.Arena } {
+    let .Some(files) = load_live(dir)? else { return .Ok(.None) }
+    let disc: Option<Disclosure> = match files.meta { .Some(m) => m.disclosure, .None => .None }
+    let checked = page_check(files.html, files.css, disc)
+    if !check_report_is_ok(checked.report) {
+        let first = if !checked.report.html_errors.is_empty() {
+            "${checked.report.html_errors[0].code}: ${checked.report.html_errors[0].message}"
+        } else if !checked.report.css_errors.is_empty() {
+            "${checked.report.css_errors[0].code}: ${checked.report.css_errors[0].message}"
+        } else {
+            "invalid page"
+        }
+        return .Err("Agent Page in $dir failed validation: $first")
+    }
+    let .Some(doc) = checked.doc else { return .Err("Agent Page in $dir failed validation") }
+    let .Some(sheet) = checked.sheet else { return .Err("Agent Page in $dir failed validation") }
+    let sha = content_sha256(files.html, files.css)
+    .Ok(.Some(LoadedPage {
+        has_session_slot: doc_has_slot(doc, "session"),
+        has_layout_slot: doc_has_slot(doc, "layout"),
+        has_osk_slot: doc_has_slot(doc, "osk"),
+        doc,
+        sheet,
+        brand_dir: brand_dir.clone(),
+        assets_dir: files.assets_dir,
+        fingerprint: sha,
+    }))
+}
+
+// -------------------- State attributes & palette hook overlay --------------------
+
+pub fn build_state_attrs(state: State, form: Form, second_screen: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let screen_name = if second_screen {
+        "second"
+    } else if form.question.is_some() {
+        "shutdown"
+    } else if form_talking(form) {
+        "conversation"
+    } else if osk_visible(form, state) {
+        "keyboard"
+    } else {
+        match form_screen(form, state) {
+            .Login => "login",
+            .Return => "return",
+            .Guest => "guest",
+            .Other => "other",
+            .NoUsers => "no-users",
+        }
+    }
+    out.push(("data-screen", screen_name))
+    if !second_screen {
+        if form.row is .Some(.User(u)) { out.push(("data-user", u.clone())) }
+    }
+    let has_err = match form.notice { .Some((.Error, _)) => true, _ => false }
+    if !has_err {
+        for i in 0..form.talk.messages.len() {
+            if form.talk.messages[i].0 == .Error { has_err = true; break }
+        }
+    }
+    if has_err { out.push(("data-error", "true")) }
+    if form.busy { out.push(("data-busy", "true")) }
+    if form.caps_lock { out.push(("data-caps-lock", "true")) }
+    if form.menu_open { out.push(("data-menu-open", "true")) }
+    if form_guest_running(state) { out.push(("data-guest-running", "true")) }
+    if form.question is .Some(act) { out.push(("data-power-action", power_action_str(act))) }
+    out
+}
+
+fn apply_palette_hooks(base: Palette, st: ComputedStyle) -> (Palette, f64) needs { LoginSys, std.mem.Arena } {
+    let p = base
+    if style_get_var(st, "--reclogin-surface") is .Some(v) { if parse_color(v) is .Some(c) { p.surface = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-surface-sunken") is .Some(v) { if parse_color(v) is .Some(c) { p.surface_sunken = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-surface-raised") is .Some(v) { if parse_color(v) is .Some(c) { p.surface_raised = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-text") is .Some(v) { if parse_color(v) is .Some(c) { p.text = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-text-secondary") is .Some(v) { if parse_color(v) is .Some(c) { p.text_secondary = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-text-muted") is .Some(v) { if parse_color(v) is .Some(c) { p.text_muted = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-rule") is .Some(v) { if parse_color(v) is .Some(c) { p.rule = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-accent") is .Some(v) { if parse_color(v) is .Some(c) { p.accent = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-accent-ink") is .Some(v) { if parse_color(v) is .Some(c) { p.accent_ink = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-action") is .Some(v) { if parse_color(v) is .Some(c) { p.action = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-on-action") is .Some(v) { if parse_color(v) is .Some(c) { p.on_action = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-bad") is .Some(v) { if parse_color(v) is .Some(c) { p.bad = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-warn") is .Some(v) { if parse_color(v) is .Some(c) { p.warn = rgba_to_rgb(c) } }
+    if style_get_var(st, "--reclogin-ok") is .Some(v) { if parse_color(v) is .Some(c) { p.ok = rgba_to_rgb(c) } }
+    let rad = 0.0
+    if style_get_var(st, "--reclogin-radius") is .Some(v) {
+        if parse_length_px(v, 16.0, 1280.0, 800.0) is .Some(r) {
+            rad = if r < 0.0 { 0.0 } else if r > 24.0 { 24.0 } else { r }
+        }
+    }
+    (p, rad)
+}
+
+fn sheet_has_second_screen_rule(sheet: Stylesheet) -> bool {
+    for i in 0..sheet.rules.len() {
+        let r = sheet.rules[i]
+        for j in 0..r.selectors.len() {
+            let s = r.selectors[j]
+            for k in 0..s.parts.len() {
+                let comp = s.parts[k].comp
+                for a in 0..comp.attrs.len() {
+                    if comp.attrs[a].name == "data-screen" && comp.attrs[a].value is .Some("second") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// -------------------- Box model & layout tree --------------------
+
+struct Edges {
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+}
+
+fn edges_zero() -> Edges { Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 } }
+
+fn parse_dim(raw: str, basis: f64, fs: f64, vw: f64, vh: f64) -> Option<f64> {
+    let s = to_ascii_lower(raw.trim())
+    if s == "auto" { return .None }
+    if strip_suffix(s, "%") is .Some(p) {
+        let v = std.num.parse_f64(p.trim()) catch { _ => return .None }
+        return .Some(basis * v / 100.0)
+    }
+    parse_length_px(s, fs, vw, vh)
+}
+
+fn parse_edges(st: ComputedStyle, prefix: str, basis_w: f64, fs: f64, vw: f64, vh: f64) -> Edges {
+    let e = edges_zero()
+    if style_get_resolved(st, prefix) is .Some(sh) {
+        let toks = split_ws(sh)
+        if toks.len() == 1u64 {
+            let v = parse_dim(toks[0], basis_w, fs, vw, vh) ?? 0.0
+            e = Edges { top: v, right: v, bottom: v, left: v }
+        } else if toks.len() == 2u64 {
+            let vy = parse_dim(toks[0], basis_w, fs, vw, vh) ?? 0.0
+            let vx = parse_dim(toks[1], basis_w, fs, vw, vh) ?? 0.0
+            e = Edges { top: vy, right: vx, bottom: vy, left: vx }
+        } else if toks.len() == 3u64 {
+            let vt = parse_dim(toks[0], basis_w, fs, vw, vh) ?? 0.0
+            let vx = parse_dim(toks[1], basis_w, fs, vw, vh) ?? 0.0
+            let vb = parse_dim(toks[2], basis_w, fs, vw, vh) ?? 0.0
+            e = Edges { top: vt, right: vx, bottom: vb, left: vx }
+        } else if toks.len() >= 4u64 {
+            e = Edges {
+                top: parse_dim(toks[0], basis_w, fs, vw, vh) ?? 0.0,
+                right: parse_dim(toks[1], basis_w, fs, vw, vh) ?? 0.0,
+                bottom: parse_dim(toks[2], basis_w, fs, vw, vh) ?? 0.0,
+                left: parse_dim(toks[3], basis_w, fs, vw, vh) ?? 0.0,
+            }
+        }
+    }
+    if style_get_resolved(st, "$prefix-top") is .Some(v) { if parse_dim(v, basis_w, fs, vw, vh) is .Some(x) { e.top = x } }
+    if style_get_resolved(st, "$prefix-right") is .Some(v) { if parse_dim(v, basis_w, fs, vw, vh) is .Some(x) { e.right = x } }
+    if style_get_resolved(st, "$prefix-bottom") is .Some(v) { if parse_dim(v, basis_w, fs, vw, vh) is .Some(x) { e.bottom = x } }
+    if style_get_resolved(st, "$prefix-left") is .Some(v) { if parse_dim(v, basis_w, fs, vw, vh) is .Some(x) { e.left = x } }
+    e
+}
+
+fn parse_border_side_width(val: str) -> f64 {
+    let toks = split_ws(val)
+    for i in 0..toks.len() {
+        let t = to_ascii_lower(toks[i])
+        if t == "none" || t == "0" { return 0.0 }
+        if parse_length_px(t, 16.0, 1280.0, 800.0) is .Some(w) { return w }
+    }
+    0.0
+}
+
+fn parse_border_side_color(val: str) -> Option<Rgba> needs { LoginSys, std.mem.Arena } {
+    let toks = split_ws(val)
+    for i in 0..toks.len() {
+        if parse_color(toks[i]) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+fn parse_gap(st: ComputedStyle, fs: f64, vw: f64, vh: f64) -> (f64, f64) {
+    let rg = 0.0
+    let cg = 0.0
+    if style_get_resolved(st, "gap") is .Some(g) {
+        let toks = split_ws(g)
+        if toks.len() == 1u64 {
+            let v = parse_length_px(toks[0], fs, vw, vh) ?? 0.0
+            rg = v; cg = v
+        } else if toks.len() >= 2u64 {
+            rg = parse_length_px(toks[0], fs, vw, vh) ?? 0.0
+            cg = parse_length_px(toks[1], fs, vw, vh) ?? 0.0
+        }
+    }
+    if style_get_resolved(st, "row-gap") is .Some(v) { if parse_length_px(v, fs, vw, vh) is .Some(x) { rg = x } }
+    if style_get_resolved(st, "column-gap") is .Some(v) { if parse_length_px(v, fs, vw, vh) is .Some(x) { cg = x } }
+    (rg, cg)
+}
+
+fn parse_grid_tracks(spec: str, avail: f64, gap: f64, fs: f64, vw: f64, vh: f64) -> Vec<f64> {
+    let raw_toks: Vec<str> = []
+    let parts = split_ws(spec)
+    let i = 0u64
+    while i < parts.len() {
+        let tok = to_ascii_lower(parts[i])
+        if tok.starts_with("repeat(") {
+            let merged = tok.clone()
+            while !merged.ends_with(")") && i + 1u64 < parts.len() {
+                i += 1u64
+                merged.push(" ")
+                merged.push(parts[i])
+            }
+            if merged.ends_with(")") {
+                let inner = merged[7u64..(merged.len() - 1u64)].clone()
+                if split_once_char(inner, 44u8) is .Some((cnt_s, track_s)) {
+                    let cnt = std.num.parse_u64(cnt_s.trim()) catch { _ => 1u64 }
+                    if cnt > 12u64 { cnt = 12u64 }
+                    for _ in 0..cnt { raw_toks.push(track_s.trim()) }
+                }
+            }
+        } else {
+            raw_toks.push(tok)
+        }
+        i += 1u64
+    }
+    if raw_toks.is_empty() { return [avail] }
+    let fixed_sum = 0.0
+    let fr_sum = 0.0
+    let is_fr: Vec<bool> = []
+    let vals: Vec<f64> = []
+    for k in 0..raw_toks.len() {
+        let t = raw_toks[k]
+        if strip_suffix(t, "fr") is .Some(fs_s) {
+            let fv = std.num.parse_f64(fs_s.trim()) catch { _ => 1.0 }
+            if fv < 0.0 { fv = 0.0 }
+            is_fr.push(true)
+            vals.push(fv)
+            fr_sum += fv
+        } else if t == "auto" {
+            is_fr.push(true)
+            vals.push(1.0)
+            fr_sum += 1.0
+        } else {
+            let dv = parse_dim(t, avail, fs, vw, vh) ?? 0.0
+            is_fr.push(false)
+            vals.push(dv)
+            fixed_sum += dv
+        }
+    }
+    let total_gap = if raw_toks.len() > 1u64 { gap * (raw_toks.len() - 1u64).to_f64() } else { 0.0 }
+    let rem = avail - fixed_sum - total_gap
+    if rem < 0.0 { rem = 0.0 }
+    let out: Vec<f64> = []
+    for k in 0..raw_toks.len() {
+        if is_fr[k] {
+            let w = if fr_sum > 0.0 { rem * (vals[k] / fr_sum) } else { 0.0 }
+            out.push(w)
+        } else {
+            out.push(vals[k])
+        }
+    }
+    out
+}
+
+fn slot_default_size(name: str, state: Option<State>) -> (f64, f64) {
+    match name {
+        "brand" => (260.0, 44.0),
+        "clock" => (320.0, 76.0),
+        "users" => {
+            let rows = match state { .Some(s) => s.users.len() + (if s.guest_offered { 1u64 } else { 0u64 }) + 1u64, .None => 5u64 }
+            let h = rows.to_f64() * 62.0
+            if h < 120.0 { h = 120.0 }
+            (340.0, h)
+        },
+        "auth" => (460.0, 320.0),
+        "session" => (220.0, 40.0),
+        "layout" => (150.0, 36.0),
+        "osk" => (140.0, 36.0),
+        "power" => (340.0, 38.0),
+        _ => (120.0, 36.0),
+    }
+}
+
+struct LayoutBox {
+    el: HtmlEl,
+    style: ComputedStyle,
+    rect: Rect,
+    z_index: i32,
+    dom_order: u64,
+    dom_end: u64,
+    opacity: f64,
+    hidden: bool,
+    anc_hidden: bool,
+    text: str,
+    children: Vec<LayoutBox>,
+}
+
+fn collect_direct_text(el: HtmlEl) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..el.children.len() {
+        if el.children[i] is .Text(tx) {
+            b.push_str(tx)
+        }
+    }
+    (b.to_str() catch { _ => "" }).trim()
+}
+
+fn get_flex_grow(st: ComputedStyle) -> f64 {
+    if style_get_resolved(st, "flex-grow") is .Some(v) {
+        return std.num.parse_f64(v.trim()) catch { _ => 0.0 }
+    }
+    if style_get_resolved(st, "flex") is .Some(f) {
+        let toks = split_ws(f)
+        if !toks.is_empty() {
+            if toks[0] == "none" { return 0.0 }
+            if toks[0] == "auto" { return 1.0 }
+            return std.num.parse_f64(toks[0]) catch { _ => 0.0 }
+        }
+    }
+    0.0
+}
+
+fn measure_el_height(
+    el: HtmlEl,
+    chain: [HtmlEl],
+    sheet: Stylesheet,
+    parent_st: Option<ComputedStyle>,
+    avail_w: f64,
+    avail_h: f64,
+    vw: f64,
+    vh: f64,
+    state_attrs: [(str, str)],
+    state: Option<State>,
+    gfx: u64,
+) -> f64 needs { LoginSys, std.mem.Arena } {
+    let st = resolve_style(chain, sheet, vw, vh, state_attrs, parent_st)
+    if st.display is .Some("none") { return 0.0 }
+    let fs = st.font_size ?? 16.0
+    if style_get_resolved(st, "height") is .Some(hv) {
+        if parse_dim(hv, avail_h, fs, vw, vh) is .Some(h) { return h }
+    }
+    let min_h = match style_get_resolved(st, "min-height") { .Some(v) => parse_dim(v, avail_h, fs, vw, vh) ?? 0.0, .None => 0.0 }
+    let pad = parse_edges(st, "padding", avail_w, fs, vw, vh)
+    let inner_w = avail_w - pad.left - pad.right
+    if inner_w < 0.0 { inner_w = 0.0 }
+    if el.tag == "ap-slot" {
+        let sname = el_attr(el, "name") ?? ""
+        let (_, dh) = slot_default_size(sname, state)
+        let h = dh + pad.top + pad.bottom
+        return if h > min_h { h } else { min_h }
+    }
+    if el.tag == "svg" || el.tag == "img" {
+        let ah = match el_attr(el, "height") { .Some(v) => std.num.parse_f64(v.trim()) catch { _ => 48.0 }, .None => 48.0 }
+        let h = ah + pad.top + pad.bottom
+        return if h > min_h { h } else { min_h }
+    }
+    let direct_txt = collect_direct_text(el)
+    let disp = st.display ?? "block"
+    let (rg, cg) = parse_gap(st, fs, vw, vh)
+    let child_els: Vec<HtmlEl> = []
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(c) { child_els.push(c.clone()) }
+    }
+    let content_h = 0.0
+    if !direct_txt.is_empty() {
+        if gfx != 0u64 {
+            let (_, th) = gfx_measure(gfx, style_get_resolved(st, "font-family") ?? "sans", fs, 400i32, false, 0.0, inner_w, direct_txt)
+            content_h += th
+        } else {
+            content_h += fs * 1.4
+        }
+    }
+    if !child_els.is_empty() {
+        if disp == "grid" {
+            let cols_spec = style_get_resolved(st, "grid-template-columns") ?? "1fr"
+            let tracks = parse_grid_tracks(cols_spec, inner_w, cg, fs, vw, vh)
+            let ncols = if tracks.is_empty() { 1u64 } else { tracks.len() }
+            let row_h: f64 = 0.0
+            let total_h: f64 = 0.0
+            for i in 0..child_els.len() {
+                let col_i: u64 = i % ncols
+                let cw = tracks[col_i]
+                let cchain = chain.to_vec()
+                cchain.push(child_els[i].clone())
+                let ch = measure_el_height(child_els[i], cchain.view_of(), sheet, .Some(st.clone()), cw, avail_h, vw, vh, state_attrs, state, gfx)
+                if ch > row_h { row_h = ch }
+                let is_last = i + 1u64 == child_els.len()
+                if col_i + 1u64 == ncols || is_last {
+                    if total_h > 0.0 { total_h += rg }
+                    total_h += row_h
+                    row_h = 0.0
+                }
+            }
+            content_h += total_h
+        } else if disp == "flex" && (style_get_resolved(st, "flex-direction") ?? "row") != "column" {
+            let max_ch = 0.0
+            for i in 0..child_els.len() {
+                let cchain = chain.to_vec()
+                cchain.push(child_els[i].clone())
+                let ch = measure_el_height(child_els[i], cchain.view_of(), sheet, .Some(st.clone()), inner_w, avail_h, vw, vh, state_attrs, state, gfx)
+                if ch > max_ch { max_ch = ch }
+            }
+            content_h += max_ch
+        } else {
+            for i in 0..child_els.len() {
+                let cchain = chain.to_vec()
+                cchain.push(child_els[i].clone())
+                let ch = measure_el_height(child_els[i], cchain.view_of(), sheet, .Some(st.clone()), inner_w, avail_h, vw, vh, state_attrs, state, gfx)
+                if i > 0u64 { content_h += rg }
+                content_h += ch
+            }
+        }
+    }
+    let h = content_h + pad.top + pad.bottom
+    if h > min_h { h } else { min_h }
+}
+
+fn measure_el_width(
+    el: HtmlEl,
+    chain: [HtmlEl],
+    sheet: Stylesheet,
+    parent_st: Option<ComputedStyle>,
+    avail_w: f64,
+    avail_h: f64,
+    vw: f64,
+    vh: f64,
+    state_attrs: [(str, str)],
+    state: Option<State>,
+    gfx: u64,
+) -> f64 needs { LoginSys, std.mem.Arena } {
+    let st = resolve_style(chain, sheet, vw, vh, state_attrs, parent_st)
+    if st.display is .Some("none") { return 0.0 }
+    let fs = st.font_size ?? 16.0
+    if style_get_resolved(st, "width") is .Some(wv) {
+        if parse_dim(wv, avail_w, fs, vw, vh) is .Some(w) { return w }
+    }
+    let pad = parse_edges(st, "padding", avail_w, fs, vw, vh)
+        if el.tag == "ap-slot" {
+            let sname = el_attr(el, "name") ?? ""
+            let (dw, _) = slot_default_size(sname, state)
+            return dw + pad.left + pad.right
+        }
+    if el.tag == "svg" || el.tag == "img" {
+        let aw = match el_attr(el, "width") { .Some(v) => std.num.parse_f64(v.trim()) catch { _ => 48.0 }, .None => 48.0 }
+        return aw + pad.left + pad.right
+    }
+    let disp = st.display ?? "block"
+    let (_, cg) = parse_gap(st, fs, vw, vh)
+    let child_els: Vec<HtmlEl> = []
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(c) { child_els.push(c.clone()) }
+    }
+    if disp == "flex" && (style_get_resolved(st, "flex-direction") ?? "row") != "column" && !child_els.is_empty() {
+        let sum = pad.left + pad.right
+        for i in 0..child_els.len() {
+            let cchain = chain.to_vec()
+            cchain.push(child_els[i].clone())
+            if i > 0u64 { sum += cg }
+            sum += measure_el_width(child_els[i], cchain.view_of(), sheet, .Some(st.clone()), avail_w, avail_h, vw, vh, state_attrs, state, gfx)
+        }
+        return if sum < avail_w { sum } else { avail_w }
+    }
+    let txt = collect_direct_text(el)
+    if !txt.is_empty() {
+        let tw = if gfx != 0u64 {
+            let (mw, _) = gfx_measure(gfx, style_get_resolved(st, "font-family") ?? "sans", fs, 400i32, false, 0.0, 0.0, txt)
+            mw + fs * 0.6
+        } else {
+            txt.len().to_f64() * fs * 0.65
+        }
+        let w = tw + pad.left + pad.right
+        return if w < avail_w { w } else { avail_w }
+    }
+    if disp == "block" && !child_els.is_empty() {
+        let max_cw = 0.0
+        for i in 0..child_els.len() {
+            let cchain = chain.to_vec()
+            cchain.push(child_els[i].clone())
+            let cw = measure_el_width(child_els[i], cchain.view_of(), sheet, .Some(st.clone()), avail_w, avail_h, vw, vh, state_attrs, state, gfx)
+            if cw > max_cw { max_cw = cw }
+        }
+        let w = max_cw + pad.left + pad.right
+        return if w < avail_w { w } else { avail_w }
+    }
+    avail_w
+}
+
+fn layout_node(
+    el: HtmlEl,
+    ancestors: [HtmlEl],
+    sheet: Stylesheet,
+    parent_st: Option<ComputedStyle>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    vw: f64,
+    vh: f64,
+    state_attrs: [(str, str)],
+    state: Option<State>,
+    gfx: u64,
+    anc_hidden: bool,
+    mut dom_order: u64,
+) -> LayoutBox needs { LoginSys, std.mem.Arena } {
+    let chain = ancestors.to_vec()
+    chain.push(el.clone())
+    let st = resolve_style(chain.view_of(), sheet, vw, vh, state_attrs, parent_st)
+    let my_order = dom_order
+    dom_order += 1u64
+    let is_none = st.display is .Some("none")
+    let is_vis_hid = st.visibility is .Some("hidden")
+    let hidden = anc_hidden || is_none || is_vis_hid
+    let op = st.opacity ?? 1.0
+    let z = match style_get_resolved(st, "z-index") {
+        .Some(zv) => (std.num.parse_i64(zv.trim()) catch { _ => 0i64 }).to_i32(),
+        .None => 0i32,
+    }
+    let fs = st.font_size ?? 16.0
+    let pad = parse_edges(st, "padding", w, fs, vw, vh)
+    let ix = x + pad.left
+    let iy = y + pad.top
+    let iw = w - pad.left - pad.right
+    let ih = h - pad.top - pad.bottom
+    if iw < 0.0 { iw = 0.0 }
+    if ih < 0.0 { ih = 0.0 }
+
+    let children_out: Vec<LayoutBox> = []
+    if !is_none && el.tag != "ap-slot" && el.tag != "svg" && el.tag != "img" {
+        let child_els: Vec<HtmlEl> = []
+        for i in 0..el.children.len() {
+            if el.children[i] is .El(c) { child_els.push(c.clone()) }
+        }
+        let disp = st.display ?? "block"
+        let flex_dir = to_ascii_lower(style_get_resolved(st, "flex-direction") ?? "row")
+        let justify = to_ascii_lower(style_get_resolved(st, "justify-content") ?? "flex-start")
+        let align = to_ascii_lower(style_get_resolved(st, "align-items") ?? "stretch")
+        let (rg, cg) = parse_gap(st, fs, vw, vh)
+
+        // Separate in-flow and absolute children.
+        let flow: Vec<HtmlEl> = []
+        let abs_els: Vec<HtmlEl> = []
+        for i in 0..child_els.len() {
+            let cc = chain.clone()
+            cc.push(child_els[i].clone())
+            let cst = resolve_style(cc.view_of(), sheet, vw, vh, state_attrs, .Some(st.clone()))
+            if cst.display is .Some("none") { continue }
+            if style_get_resolved(cst, "position") is .Some("absolute") {
+                abs_els.push(child_els[i].clone())
+            } else {
+                flow.push(child_els[i].clone())
+            }
+        }
+
+        if disp == "grid" {
+            let cols_spec = style_get_resolved(st, "grid-template-columns") ?? "1fr"
+            let tracks = parse_grid_tracks(cols_spec, iw, cg, fs, vw, vh)
+            let ncols = if tracks.is_empty() { 1u64 } else { tracks.len() }
+            let row_y = iy
+            let row_start = 0u64
+            while row_start < flow.len() {
+                let row_end = row_start + ncols
+                if row_end > flow.len() { row_end = flow.len() }
+                let row_h = 0.0
+                for k in row_start..row_end {
+                    let ci = k - row_start
+                    let cc = chain.clone()
+                    cc.push(flow[k].clone())
+                    let ch = measure_el_height(flow[k], cc.view_of(), sheet, .Some(st.clone()), tracks[ci], ih, vw, vh, state_attrs, state, gfx)
+                    if ch > row_h { row_h = ch }
+                }
+                let cx = ix
+                for k in row_start..row_end {
+                    let ci = k - row_start
+                    let cw = tracks[ci]
+                    let cc = chain.clone()
+                    cc.push(flow[k].clone())
+                    let cst = resolve_style(cc.view_of(), sheet, vw, vh, state_attrs, .Some(st.clone()))
+                    let nat_h = measure_el_height(flow[k], cc.view_of(), sheet, .Some(st.clone()), cw, ih, vw, vh, state_attrs, state, gfx)
+                    let ch = if align == "start" || align == "flex-start" || align == "center" || align == "end" || align == "flex-end" { nat_h } else { row_h }
+                    let cy = row_y
+                    if align == "center" { cy = row_y + (row_h - ch) * 0.5 }
+                    else if align == "end" || align == "flex-end" { cy = row_y + (row_h - ch) }
+                    let lb = layout_node(flow[k].clone(), chain.view_of(), sheet, .Some(st.clone()), cx, cy, cw, ch, vw, vh, state_attrs, state, gfx, hidden, mut dom_order)
+                    children_out.push(lb)
+                    cx += cw + cg
+                }
+                row_y += row_h + rg
+                row_start = row_end
+            }
+        } else if disp == "flex" && flex_dir == "column" {
+            let hs: Vec<f64> = []
+            let grows: Vec<f64> = []
+            let total_h = 0.0
+            let total_grow = 0.0
+            for i in 0..flow.len() {
+                let cc = chain.clone()
+                cc.push(flow[i].clone())
+                let cst = resolve_style(cc.view_of(), sheet, vw, vh, state_attrs, .Some(st.clone()))
+                let ch = measure_el_height(flow[i], cc.view_of(), sheet, .Some(st.clone()), iw, ih, vw, vh, state_attrs, state, gfx)
+                let g = get_flex_grow(cst)
+                hs.push(ch)
+                grows.push(g)
+                total_h += ch
+                total_grow += g
+            }
+            let total_gap = if flow.len() > 1u64 { rg * (flow.len() - 1u64).to_f64() } else { 0.0 }
+            let free = ih - total_h - total_gap
+            if free > 0.0 && total_grow > 0.0 {
+                for i in 0..flow.len() {
+                    hs[i] += free * (grows[i] / total_grow)
+                }
+                free = 0.0
+            }
+            let cy = iy
+            let extra_gap = rg
+            if free > 0.0 {
+                if justify == "center" { cy = iy + free * 0.5 }
+                else if justify == "flex-end" || justify == "end" { cy = iy + free }
+                else if justify == "space-between" && flow.len() > 1u64 { extra_gap = rg + free / (flow.len() - 1u64).to_f64() }
+                else if justify == "space-around" && !flow.is_empty() {
+                    let s = free / flow.len().to_f64()
+                    cy = iy + s * 0.5
+                    extra_gap = rg + s
+                }
+            }
+            for i in 0..flow.len() {
+                let cc = chain.clone()
+                cc.push(flow[i].clone())
+                let cst = resolve_style(cc.view_of(), sheet, vw, vh, state_attrs, .Some(st.clone()))
+                let cw = match style_get_resolved(cst, "width") {
+                    .Some(wv) => parse_dim(wv, iw, cst.font_size ?? fs, vw, vh) ?? iw,
+                    .None => if align == "center" || align == "flex-start" || align == "start" || align == "flex-end" || align == "end" {
+                        measure_el_width(flow[i], cc.view_of(), sheet, .Some(st.clone()), iw, ih, vw, vh, state_attrs, state, gfx)
+                    } else { iw },
+                }
+                if style_get_resolved(cst, "max-width") is .Some(mwv) {
+                    if parse_dim(mwv, iw, cst.font_size ?? fs, vw, vh) is .Some(mw) {
+                        if cw > mw { cw = mw }
+                    }
+                }
+                let cx = ix
+                if align == "center" { cx = ix + (iw - cw) * 0.5 }
+                else if align == "flex-end" || align == "end" { cx = ix + (iw - cw) }
+                else if style_get_resolved(cst, "margin") is .Some(mv) {
+                    let ml = mv.trim()
+                    if ml.contains("auto") && cw < iw { cx = ix + (iw - cw) * 0.5 }
+                }
+                let lb = layout_node(flow[i].clone(), chain.view_of(), sheet, .Some(st.clone()), cx, cy, cw, hs[i], vw, vh, state_attrs, state, gfx, hidden, mut dom_order)
+                children_out.push(lb)
+                cy += hs[i] + extra_gap
+            }
+        } else if disp == "flex" {
+            // Flex row
+            let ws: Vec<f64> = []
+            let hs: Vec<f64> = []
+            let grows: Vec<f64> = []
+            let total_w = 0.0
+            let total_grow = 0.0
+            for i in 0..flow.len() {
+                let cc = chain.clone()
+                cc.push(flow[i].clone())
+                let cst = resolve_style(cc.view_of(), sheet, vw, vh, state_attrs, .Some(st.clone()))
+                let cw = measure_el_width(flow[i], cc.view_of(), sheet, .Some(st.clone()), iw, ih, vw, vh, state_attrs, state, gfx)
+                let ch = measure_el_height(flow[i], cc.view_of(), sheet, .Some(st.clone()), cw, ih, vw, vh, state_attrs, state, gfx)
+                let g = get_flex_grow(cst)
+                ws.push(cw)
+                hs.push(ch)
+                grows.push(g)
+                total_w += cw
+                total_grow += g
+            }
+            let total_gap = if flow.len() > 1u64 { cg * (flow.len() - 1u64).to_f64() } else { 0.0 }
+            let free = iw - total_w - total_gap
+            if free > 0.0 && total_grow > 0.0 {
+                for i in 0..flow.len() { ws[i] += free * (grows[i] / total_grow) }
+                free = 0.0
+            } else if free < 0.0 && total_w > 0.0 {
+                let avail_items = iw - total_gap
+                if avail_items < 0.0 { avail_items = 0.0 }
+                let scale = avail_items / total_w
+                for i in 0..flow.len() { ws[i] = ws[i] * scale }
+                free = 0.0
+            }
+            let cx = ix
+            let extra_gap = cg
+            if free > 0.0 {
+                if justify == "center" { cx = ix + free * 0.5 }
+                else if justify == "flex-end" || justify == "end" { cx = ix + free }
+                else if justify == "space-between" && flow.len() > 1u64 { extra_gap = cg + free / (flow.len() - 1u64).to_f64() }
+                else if justify == "space-around" && !flow.is_empty() {
+                    let s = free / flow.len().to_f64()
+                    cx = ix + s * 0.5
+                    extra_gap = cg + s
+                }
+            }
+            for i in 0..flow.len() {
+                let ch = if align == "stretch" && ih > hs[i] && hs[i] == 0.0 { ih } else { hs[i] }
+                let cy = iy
+                if align == "center" { cy = iy + (ih - ch) * 0.5 }
+                else if align == "flex-end" || align == "end" { cy = iy + (ih - ch) }
+                let lb = layout_node(flow[i].clone(), chain.view_of(), sheet, .Some(st.clone()), cx, cy, ws[i], ch, vw, vh, state_attrs, state, gfx, hidden, mut dom_order)
+                children_out.push(lb)
+                cx += ws[i] + extra_gap
+            }
+        } else {
+            // Block flow
+            let cy = iy
+            for i in 0..flow.len() {
+                let cc = chain.clone()
+                cc.push(flow[i].clone())
+                let cst = resolve_style(cc.view_of(), sheet, vw, vh, state_attrs, .Some(st.clone()))
+                let mar = parse_edges(cst, "margin", iw, cst.font_size ?? fs, vw, vh)
+                let cw = iw - mar.left - mar.right
+                if style_get_resolved(cst, "width") is .Some(wv) {
+                    if parse_dim(wv, iw, cst.font_size ?? fs, vw, vh) is .Some(ww) { cw = ww }
+                }
+                let ch = measure_el_height(flow[i], cc.view_of(), sheet, .Some(st.clone()), cw, ih, vw, vh, state_attrs, state, gfx)
+                let lb = layout_node(flow[i].clone(), chain.view_of(), sheet, .Some(st.clone()), ix + mar.left, cy + mar.top, cw, ch, vw, vh, state_attrs, state, gfx, hidden, mut dom_order)
+                children_out.push(lb)
+                cy += mar.top + ch + mar.bottom
+            }
+        }
+
+        // Absolute positioned children relative to this box
+        for i in 0..abs_els.len() {
+            let cc = chain.clone()
+            cc.push(abs_els[i].clone())
+            let cst = resolve_style(cc.view_of(), sheet, vw, vh, state_attrs, .Some(st.clone()))
+            let cfs = cst.font_size ?? fs
+            let cw = match style_get_resolved(cst, "width") { .Some(v) => parse_dim(v, w, cfs, vw, vh) ?? 100.0, .None => measure_el_width(abs_els[i], cc.view_of(), sheet, .Some(st.clone()), w, h, vw, vh, state_attrs, state, gfx) }
+            let ch = match style_get_resolved(cst, "height") { .Some(v) => parse_dim(v, h, cfs, vw, vh) ?? 100.0, .None => measure_el_height(abs_els[i], cc.view_of(), sheet, .Some(st.clone()), cw, h, vw, vh, state_attrs, state, gfx) }
+            let ax = x
+            let ay = y
+            if style_get_resolved(cst, "left") is .Some(v) { if parse_dim(v, w, cfs, vw, vh) is .Some(lx) { ax = x + lx } }
+            else if style_get_resolved(cst, "right") is .Some(v) { if parse_dim(v, w, cfs, vw, vh) is .Some(rx) { ax = x + w - rx - cw } }
+            if style_get_resolved(cst, "top") is .Some(v) { if parse_dim(v, h, cfs, vw, vh) is .Some(ty) { ay = y + ty } }
+            else if style_get_resolved(cst, "bottom") is .Some(v) { if parse_dim(v, h, cfs, vw, vh) is .Some(by) { ay = y + h - by - ch } }
+            let lb = layout_node(abs_els[i].clone(), chain.view_of(), sheet, .Some(st.clone()), ax, ay, cw, ch, vw, vh, state_attrs, state, gfx, hidden, mut dom_order)
+            children_out.push(lb)
+        }
+    }
+
+    LayoutBox {
+        el: el.clone(),
+        style: st,
+        rect: Rect { x, y, w, h },
+        z_index: z,
+        dom_order: my_order,
+        dom_end: dom_order,
+        opacity: op,
+        hidden,
+        anc_hidden,
+        text: collect_direct_text(el),
+        children: children_out,
+    }
+}
+
+fn build_layout(doc: HtmlDoc, sheet: Stylesheet, vw: f64, vh: f64, state_attrs: [(str, str)], state: Option<State>, gfx: u64) -> Vec<LayoutBox> needs { LoginSys, std.mem.Arena } {
+    let out: Vec<LayoutBox> = []
+    let dom_order = 0u64
+    for i in 0..doc.roots.len() {
+        if doc.roots[i] is .El(el) {
+            let lb = layout_node(el, [], sheet, .None, 0.0, 0.0, vw, vh, vw, vh, state_attrs, state, gfx, false, mut dom_order)
+            out.push(lb)
+        }
+    }
+    out
+}
+
+// -------------------- H16 Drawn-page verifier --------------------
+
+fn flatten_boxes(boxes: [LayoutBox], mut out: Vec<LayoutBox>) {
+    for i in 0..boxes.len() {
+        out.push(boxes[i].clone())
+        flatten_boxes(boxes[i].children.view_of(), mut out)
+    }
+}
+
+fn overlap_area(a: Rect, b: Rect) -> f64 {
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let x1 = if a.x + a.w < b.x + b.w { a.x + a.w } else { b.x + b.w }
+    let y1 = if a.y + a.h < b.y + b.h { a.y + a.h } else { b.y + b.h }
+    if x1 <= x0 || y1 <= y0 { 0.0 } else { (x1 - x0) * (y1 - y0) }
+}
+
+fn is_rect_ancestor(parent: Rect, child: Rect) -> bool {
+    parent.x <= child.x + 1.0 && parent.y <= child.y + 1.0
+        && parent.x + parent.w + 1.0 >= child.x + child.w
+        && parent.y + parent.h + 1.0 >= child.y + child.h
+}
+
+pub fn verify_drawn(doc: HtmlDoc, sheet: Stylesheet, mut errors: ProblemBag) needs { LoginSys, std.mem.Arena } {
+    let vps: [(f64, f64); 3] = [(1920.0, 1080.0), (1280.0, 800.0), (1024.0, 768.0)]
+    let presets = verify_presets()
+    let seen_codes: Vec<str> = []
+    for vi in 0..3u64 {
+        let (vw, vh) = vps[vi]
+        for pi in 0..presets.len() {
+            let (st, fm, sec) = preset_build(presets[pi], "LevitateOS", 1766926800i64)
+            let attrs = build_state_attrs(st, fm, sec)
+            let boxes = build_layout(doc, sheet, vw, vh, attrs.view_of(), .Some(st), 0u64)
+            let flat: Vec<LayoutBox> = []
+            flatten_boxes(boxes.view_of(), mut flat)
+            for i in 0..flat.len() {
+                let b = flat[i]
+                if b.el.tag != "ap-slot" { continue }
+                let sname = el_attr(b.el, "name") ?? continue
+                let .Some(sdef) = find_slot(sname) else { continue }
+                let dedup = "$sname@${vw.to_u64()}x${vh.to_u64()}"
+                if b.hidden {
+                    let k = "hid:$dedup"
+                    if !str_vec_has(seen_codes.view_of(), k) {
+                        seen_codes.push(k)
+                        problem_bag_push(mut errors, problem_new("slot-hidden", "Protected slot `<ap-slot name=\"$sname\">` is hidden at ${vw.to_u64()}×${vh.to_u64()}.", b.el.line, b.el.column))
+                    }
+                    continue
+                }
+                if b.opacity < 0.85 {
+                    let k = "opa:$dedup"
+                    if !str_vec_has(seen_codes.view_of(), k) {
+                        seen_codes.push(k)
+                        problem_bag_push(mut errors, problem_new("slot-faded", "Protected slot `<ap-slot name=\"$sname\">` has opacity ${b.opacity} (< 0.85).", b.el.line, b.el.column))
+                    }
+                }
+                if b.rect.x < -1.0 || b.rect.y < -1.0 || b.rect.x + b.rect.w > vw + 1.0 || b.rect.y + b.rect.h > vh + 1.0 {
+                    let k = "off:$dedup"
+                    if !str_vec_has(seen_codes.view_of(), k) {
+                        seen_codes.push(k)
+                        problem_bag_push(mut errors, problem_new("slot-offscreen", "Protected slot `<ap-slot name=\"$sname\">` extends outside the ${vw.to_u64()}×${vh.to_u64()} viewport.", b.el.line, b.el.column))
+                    }
+                }
+                if b.rect.w + 1.0 < sdef.min_w || b.rect.h + 1.0 < sdef.min_h {
+                    let k = "sm:$dedup"
+                    if !str_vec_has(seen_codes.view_of(), k) {
+                        seen_codes.push(k)
+                        problem_bag_push(mut errors, problem_new("slot-too-small", "Protected slot `<ap-slot name=\"$sname\">` is ${b.rect.w.to_u64()}×${b.rect.h.to_u64()}px at ${vw.to_u64()}×${vh.to_u64()} (minimum ${sdef.min_w.to_u64()}×${sdef.min_h.to_u64()}px).", b.el.line, b.el.column))
+                    }
+                }
+                // Check occlusion by later/higher-z opaque elements that are not ancestors
+                let slot_area = b.rect.w * b.rect.h
+                if slot_area > 0.0 {
+                    for j in 0..flat.len() {
+                        if i == j { continue }
+                        let o = flat[j]
+                        if o.hidden || o.el.tag == "ap-slot" { continue }
+                        let above = o.z_index > b.z_index || (o.z_index == b.z_index && o.dom_order > b.dom_order)
+                        if !above { continue }
+                        if o.style.background_color is .Some(bg) {
+                            if bg.a < 180u8 { continue }
+                        } else {
+                            continue
+                        }
+                        if o.dom_order < b.dom_order && b.dom_order < o.dom_end { continue }
+                        if overlap_area(b.rect, o.rect) > slot_area * 0.15 {
+                            let k = "occ:$dedup"
+                            if !str_vec_has(seen_codes.view_of(), k) {
+                                seen_codes.push(k)
+                                problem_bag_push(mut errors, problem_new("slot-occluded", "Protected slot `<ap-slot name=\"$sname\">` is covered by `<${o.el.tag}>` at ${vw.to_u64()}×${vh.to_u64()}.", b.el.line, b.el.column))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn str_vec_has(xs: [str], k: str) -> bool {
+    for i in 0..xs.len() { if xs[i] == k { return true } }
+    false
+}
+
+// -------------------- Cairo / PangoCairo / librsvg painting --------------------
+
+fn resolve_local_image_path(page: LoadedPage, raw_url: str) -> Option<str> {
+    let .Ok((prefix, file)) = is_safe_local_asset_url(raw_url) else { return .None }
+    if prefix == "brand" {
+        return .Some(path_join(path_join(page.brand_dir, "backgrounds"), file))
+    }
+    match page.assets_dir {
+        .Some(ad) => .Some(path_join(ad, file)),
+        .None => .None,
+    }
+}
+
+fn draw_box_bg(gfx: u64, page: LoadedPage, st: ComputedStyle, r: Rect, rad: f64) needs { LoginSys, std.mem.Arena } {
+    if st.background_color is .Some(bg) {
+        if bg.a > 0u8 {
+            LoginSys.rl_gfx_fill_rect(gfx, r.x, r.y, r.w, r.h, rad, bg.r.to_f64() / 255.0, bg.g.to_f64() / 255.0, bg.b.to_f64() / 255.0, bg.a.to_f64() / 255.0)
+        }
+    }
+    let bg_img: Option<str> = match style_get_resolved(st, "background-image") {
+        .Some(v) => .Some(v),
+        .None => style_get_resolved(st, "background"),
+    }
+    if bg_img is .Some(val) {
+        let lower = to_ascii_lower(val)
+        if lower.contains("linear-gradient(") {
+            draw_simple_linear_gradient(gfx, val, r, rad)
+        }
+        if lower.contains("url(") {
+            let idx = lower.find("url(") catch { _ => return }
+            let after = idx + 4u64
+            let close = val.find_from(")", after) catch { _ => return }
+            let raw = unquote_str(val[after..close].clone())
+            if resolve_local_image_path(page, raw) is .Some(img_path) {
+                if is_file(img_path) {
+                    let cover = match style_get_resolved(st, "background-size") {
+                        .Some(sz) => to_ascii_lower(sz).contains("contain") == false,
+                        .None => true,
+                    }
+                    let cv = if cover { 1i32 } else { 0i32 }
+                    if to_ascii_lower(img_path).ends_with(".svg") {
+                        let _ = LoginSys.rl_gfx_draw_svg_file(gfx, cstr_of(img_path), r.x, r.y, r.w, r.h, cv, 1.0)
+                    } else {
+                        let _ = LoginSys.rl_gfx_draw_png_file(gfx, cstr_of(img_path), r.x, r.y, r.w, r.h, cv, 1.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_simple_linear_gradient(gfx: u64, val: str, r: Rect, rad: f64) needs { LoginSys, std.mem.Arena } {
+    let lower = to_ascii_lower(val)
+    let idx = lower.find("linear-gradient(") catch { _ => return }
+    let after = idx + 16u64
+    let close = val.find_from(")", after) catch { _ => return }
+    let inner = val[after..close].clone()
+    let parts = split_top_level_char(inner, 44u8)
+    if parts.len() < 2u64 { return }
+    let start_i = 0u64
+    let x0 = r.x
+    let y0 = r.y
+    let x1 = r.x
+    let y1 = r.y + r.h
+    let p0 = to_ascii_lower(parts[0].trim())
+    if p0.starts_with("to ") || p0.ends_with("deg") {
+        if p0.contains("right") { x1 = r.x + r.w; y1 = r.y }
+        else if p0.contains("left") { x0 = r.x + r.w; x1 = r.x; y1 = r.y }
+        else if p0.contains("top") { y0 = r.y + r.h; y1 = r.y }
+        start_i = 1u64
+    }
+    let stops: Vec<f64> = []
+    let count = parts.len() - start_i
+    if count < 2u64 { return }
+    for i in 0..count {
+        let tok = split_ws(parts[start_i + i].trim())
+        if tok.is_empty() { continue }
+        let .Some(col) = parse_color(tok[0]) else { continue }
+        let off = i.to_f64() / (count - 1u64).to_f64()
+        stops.push(off)
+        stops.push(col.r.to_f64() / 255.0)
+        stops.push(col.g.to_f64() / 255.0)
+        stops.push(col.b.to_f64() / 255.0)
+        stops.push(col.a.to_f64() / 255.0)
+    }
+    let ns = (stops.len() / 5u64).to_i32()
+    if ns >= 2i32 {
+        LoginSys.rl_gfx_fill_linear_grad(gfx, r.x, r.y, r.w, r.h, rad, x0, y0, x1, y1, stops.view_of(), ns)
+    }
+}
+
+fn draw_box_borders(gfx: u64, st: ComputedStyle, r: Rect, rad: f64) needs { LoginSys, std.mem.Arena } {
+    if style_get_resolved(st, "border") is .Some(bv) {
+        let lw = parse_border_side_width(bv)
+        if lw > 0.0 {
+            if parse_border_side_color(bv) is .Some(col) {
+                LoginSys.rl_gfx_stroke_rect(gfx, r.x, r.y, r.w, r.h, rad, lw, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, col.a.to_f64() / 255.0)
+            }
+        }
+    }
+    if style_get_resolved(st, "border-top") is .Some(bv) {
+        let lw = parse_border_side_width(bv)
+        if lw > 0.0 {
+            if parse_border_side_color(bv) is .Some(col) {
+                LoginSys.rl_gfx_fill_rect(gfx, r.x, r.y, r.w, lw, 0.0, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, col.a.to_f64() / 255.0)
+            }
+        }
+    }
+    if style_get_resolved(st, "border-bottom") is .Some(bv) {
+        let lw = parse_border_side_width(bv)
+        if lw > 0.0 {
+            if parse_border_side_color(bv) is .Some(col) {
+                LoginSys.rl_gfx_fill_rect(gfx, r.x, r.y + r.h - lw, r.w, lw, 0.0, col.r.to_f64() / 255.0, col.g.to_f64() / 255.0, col.b.to_f64() / 255.0, col.a.to_f64() / 255.0)
+            }
+        }
+    }
+}
+
+fn paint_layout_box(
+    gfx: u64,
+    page: LoadedPage,
+    b: LayoutBox,
+    brand: Brand,
+    state: State,
+    form: Form,
+    clock: Clock,
+    second_screen: bool,
+    mut session_anchor: Option<Rect>,
+    mut hits: Vec<HitArea>,
+) needs { LoginSys, std.mem.Arena } {
+    if b.hidden { return }
+    let r = b.rect
+    let rad = match style_get_resolved(b.style, "border-radius") {
+        .Some(v) => parse_length_px(v, b.style.font_size ?? 16.0, 1280.0, 800.0) ?? 0.0,
+        .None => 0.0,
+    }
+    draw_box_bg(gfx, page, b.style, r, rad)
+    draw_box_borders(gfx, b.style, r, rad)
+
+    if b.el.tag == "ap-slot" && !second_screen {
+        let sname = el_attr(b.el, "name") ?? ""
+        let (pal, slot_rad) = apply_palette_hooks(brand.palette, b.style)
+        match sname {
+            "brand" => draw_slot_brand(gfx, brand, r, pal),
+            "clock" => draw_slot_clock(gfx, brand, state, clock, r, pal),
+            "users" => draw_slot_users(gfx, brand, state, form, r, pal, slot_rad, mut hits),
+            "auth" => draw_slot_auth(gfx, brand, state, form, clock, r, pal, slot_rad, !page.has_session_slot, mut hits),
+            "session" => {
+                session_anchor = .Some(Rect { x: r.x, y: r.y, w: r.w, h: r.h })
+                draw_slot_session(gfx, brand, state, form, r, pal, slot_rad, mut hits)
+            },
+            "layout" => draw_slot_layout(gfx, brand, state, r, pal, slot_rad, mut hits),
+            "osk" => draw_slot_osk(gfx, brand, form, r, pal, slot_rad, mut hits),
+            "power" => draw_slot_power(gfx, brand, state, r, pal, slot_rad, mut hits),
+            _ => {},
+        }
+        return
+    }
+    if b.el.tag == "svg" {
+        if b.el.svg_markup is .Some(svg) {
+            let bs = std.bytes.of_str(svg)
+            let _ = LoginSys.rl_gfx_draw_svg_mem(gfx, bs.view_of(), bs.len(), r.x, r.y, r.w, r.h, b.opacity)
+        }
+        return
+    }
+    if b.el.tag == "img" {
+        if el_attr(b.el, "src") is .Some(src) {
+            if resolve_local_image_path(page, src) is .Some(p) {
+                if is_file(p) {
+                    let cover = match style_get_resolved(b.style, "object-fit") { .Some("contain") => 0i32, _ => 1i32 }
+                    if to_ascii_lower(p).ends_with(".svg") {
+                        let _ = LoginSys.rl_gfx_draw_svg_file(gfx, cstr_of(p), r.x, r.y, r.w, r.h, cover, b.opacity)
+                    } else {
+                        let _ = LoginSys.rl_gfx_draw_png_file(gfx, cstr_of(p), r.x, r.y, r.w, r.h, cover, b.opacity)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if !b.text.is_empty() {
+        let fg = match b.style.color { .Some(c) => rgba_to_rgb(c), .None => brand.palette.text }
+        let fam_raw = to_ascii_lower(style_get_resolved(b.style, "font-family") ?? "sans")
+        let fam = if fam_raw.contains("display") { brand.fonts.serif_display }
+            else if fam_raw.contains("serif") { brand.fonts.serif }
+            else if fam_raw.contains("mono") { "monospace" }
+            else { brand.fonts.sans }
+        let fs = b.style.font_size ?? 16.0
+        let wt = match style_get_resolved(b.style, "font-weight") {
+            .Some("bold") | .Some("700") => 700i32,
+            .Some("600") => 600i32,
+            .Some("500") => 500i32,
+            _ => 400i32,
+        }
+        let italic = style_get_resolved(b.style, "font-style") is .Some("italic")
+        let align = match style_get_resolved(b.style, "text-align") {
+            .Some("center") => 1i32,
+            .Some("right") => 2i32,
+            _ => 0i32,
+        }
+        let pad = parse_edges(b.style, "padding", r.w, fs, 1280.0, 800.0)
+        let tx = r.x + pad.left
+        let ty = r.y + pad.top
+        let tw = r.w - pad.left - pad.right
+        if tw < 0.0 { tw = 0.0 }
+        gfx_text(gfx, fam, fs, wt, italic, 0.0, fg, b.opacity, tx, ty, tw, align, b.text)
+    }
+    for i in 0..b.children.len() {
+        paint_layout_box(gfx, page, b.children[i], brand, state, form, clock, second_screen, mut session_anchor, mut hits)
+    }
+}
+
+pub fn page_draw(
+    page: LoadedPage,
+    gfx: u64,
+    brand: Brand,
+    state: State,
+    form: Form,
+    clock: Clock,
+    w: f64,
+    h: f64,
+    osk: OskTable,
+) -> Vec<HitArea> needs { LoginSys, std.mem.Arena } {
+    gfx_fill_rgb(gfx, 0.0, 0.0, w, h, 0.0, brand.palette.surface_sunken, 1.0)
+    let attrs = build_state_attrs(state, form, false)
+    let boxes = build_layout(page.doc, page.sheet, w, h, attrs.view_of(), .Some(state.clone()), gfx)
+    let root_pal = brand.palette
+    let root_rad = 0.0
+    if !boxes.is_empty() {
+        let (p, rr) = apply_palette_hooks(brand.palette, boxes[0].style)
+        root_pal = p
+        root_rad = rr
+    }
+    let hits: Vec<HitArea> = []
+    let session_anchor: Option<Rect> = .None
+    for i in 0..boxes.len() {
+        paint_layout_box(gfx, page, boxes[i], brand, state, form, clock, false, mut session_anchor, mut hits)
+    }
+    // Host safety bar fallback for omitted optional layout/osk slots
+    if !page.has_osk_slot {
+        draw_slot_osk(gfx, brand, form, Rect { x: 24.0, y: h - 56.0, w: 140.0, h: 36.0 }, root_pal, root_rad, mut hits)
+    }
+    if !page.has_layout_slot && state.layouts.len() > 1u64 {
+        draw_slot_layout(gfx, brand, state, Rect { x: 176.0, y: h - 56.0, w: 150.0, h: 36.0 }, root_pal, root_rad, mut hits)
+    }
+    draw_host_overlays(gfx, brand, state, form, root_pal, root_rad, w, h, session_anchor, osk, mut hits)
+    hits
+}
+
+pub fn page_draw_second(
+    page: LoadedPage,
+    gfx: u64,
+    brand: Brand,
+    state: State,
+    w: f64,
+    h: f64,
+) needs { LoginSys, std.mem.Arena } {
+    gfx_fill_rgb(gfx, 0.0, 0.0, w, h, 0.0, brand.palette.surface_sunken, 1.0)
+    let form = form_new(state)
+    let clock = clock_at(LoginSys.rl_now_secs(), state.clock_24h)
+    let attrs = build_state_attrs(state, form, true)
+    let boxes = build_layout(page.doc, page.sheet, w, h, attrs.view_of(), .Some(state.clone()), gfx)
+    let hits: Vec<HitArea> = []
+    let sa: Option<Rect> = .None
+    for i in 0..boxes.len() {
+        paint_layout_box(gfx, page, boxes[i], brand, state, form, clock, true, mut sa, mut hits)
+    }
+    if !sheet_has_second_screen_rule(page.sheet) {
+        gfx_fill_rgb(gfx, 0.0, 0.0, w, h, 0.0, brand.palette.surface_sunken, 0.62)
+    }
+    draw_second_screen_content(gfx, brand, w, h)
+}
+
+pub fn render_page_png_bytes(
+    page: LoadedPage,
+    brand: Brand,
+    state: State,
+    form: Form,
+    second_screen: bool,
+    now_epoch: i64,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, str> needs { LoginSys, std.mem.Arena } {
+    brand_register_fonts(brand)
+    let gfx: [u64; 1] = [0u64]
+    if LoginSys.rl_gfx_create(w.to_i32(), h.to_i32(), mut gfx) < 0i32 {
+        return .Err("failed to create Cairo graphics surface (libcairo.so.2 required)")
+    }
+    let osk = osk_plain_us()
+    if second_screen {
+        page_draw_second(page, gfx[0], brand, state, w.to_f64(), h.to_f64())
+    } else {
+        let clock = clock_at(now_epoch, state.clock_24h)
+        let _ = page_draw(page, gfx[0], brand, state, form, clock, w.to_f64(), h.to_f64(), osk)
+    }
+    let handle: [u64; 1] = [0u64]
+    let len: [u64; 1] = [0u64]
+    let rc = LoginSys.rl_gfx_encode_png_dyn(gfx[0], mut handle, mut len)
+    LoginSys.rl_gfx_destroy(gfx[0])
+    if rc < 0i32 || len[0] == 0u64 {
+        return .Err("encoding preview PNG failed")
+    }
+    let out = std.Vec.filled(len[0], 0u8)
+    LoginSys.rl_buf_copy_free(handle[0], mut out, len[0])
+    .Ok(move out)
+}

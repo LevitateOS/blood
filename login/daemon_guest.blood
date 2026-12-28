@@ -1,0 +1,195 @@
+/// Guest account lifecycle: uid/gid 60600 verification, polkit rule order check,
+/// `guest.lock` flock, tmpfs home mount/populate, `--guest-cleanup` child,
+/// uid sweep, and leftover cleanup
+/// (ported from tools/reclogin/src/bin/reclogind/guest.rs).
+namespace login
+
+pub const GUEST_NAME: str = "guest"
+pub const GUEST_UID: u32 = 60600u32
+pub const GUEST_GID: u32 = 60600u32
+pub const GUEST_HOME: str = "/run/reclogin/guest"
+pub const GUEST_LOCK_PATH: str = "/run/reclogin/guest.lock"
+pub const GUEST_FAILED_MARK: str = "/run/reclogin/guest-cleanup-failed"
+pub const GUEST_SETID_DIRTY_MARK: str = "/var/lib/reclogin/guest-setid-dirty"
+pub const GUEST_CLEANUP_SWITCH: str = "--guest-cleanup"
+pub const GUEST_PAM_SERVICE: str = "reclogin-guest"
+
+pub const GUEST_OFF: str = "The guest session is switched off."
+pub const GUEST_UNAVAILABLE: str = "The guest session is not available."
+pub const GUEST_STILL_CLEARING: str = "The guest session is still being cleared. Try again in a moment."
+
+@derive(Copy, Eq)
+pub enum GuestSetting {
+    Unknown,
+    Off,
+    Unavailable,
+    On,
+}
+
+pub fn guest_account_ok() -> bool needs { LoginSys, std.mem.Arena } {
+    match getpwnam(GUEST_NAME) {
+        .Some(pw) => pw.uid == GUEST_UID && pw.gid == GUEST_GID && pw.home == GUEST_HOME,
+        .None => false,
+    }
+}
+
+/// Verify polkit rule ordering: guest rule (`00-reclogin-guest.rules`) must sort before all other rules.
+pub fn guest_polkit_rules_first() -> bool needs { LoginSys, std.mem.Arena } {
+    let dirs: [str; 2] = ["/etc/polkit-1/rules.d", "/usr/share/polkit-1/rules.d"]
+    let saw_guest = false
+    for di in 0..2u64 {
+        let d = dirs[di]
+        if !is_dir(d) { continue }
+        let names = vec_sort_str(list_dir_names(d))
+        for i in 0..names.len() {
+            let nm = names[i]
+            if !nm.ends_with(".rules") { continue }
+            if nm == "00-reclogin-guest.rules" {
+                saw_guest = true
+                break
+            }
+            // Another rule sorts before the guest rule in this directory.
+            if di == 0u64 || str_cmp(nm, "00-reclogin-guest.rules") < 0i32 {
+                return false
+            }
+        }
+        if saw_guest { break }
+    }
+    saw_guest
+}
+
+pub fn guest_at_start(cfg: Config) -> GuestSetting needs { LoginSys, std.mem.Arena } {
+    if !cfg.guest { return .Off }
+    if !guest_account_ok() {
+        log_msg("logind (guest)", "guest account missing or does not match uid/gid 60600 + $GUEST_HOME")
+        return .Unavailable
+    }
+    if cfg.guest_rules_check && !guest_polkit_rules_first() {
+        log_msg("logind (guest)", "polkit rule 00-reclogin-guest.rules is not first; refusing guest")
+        return .Unavailable
+    }
+    .On
+}
+
+pub fn guest_offered(setting: GuestSetting) -> bool needs { LoginSys, std.mem.Arena } {
+    if setting != .On { return false }
+    if path_exists(GUEST_FAILED_MARK) { return false }
+    true
+}
+
+pub fn guest_lock_acquire(blocking: bool) -> i32 needs { LoginSys, std.mem.Arena } {
+    let _ = mkdir_all("/run/reclogin", 493u32)
+    let fd = LoginSys.rl_open(cstr_of(GUEST_LOCK_PATH), O_RDWR | O_CREAT | O_CLOEXEC, 384u32)
+    if fd < 0i32 { return -1i32 }
+    let rc = if blocking { LoginSys.rl_flock_ex(fd) } else { LoginSys.rl_flock_ex_nb(fd) }
+    if rc < 0i32 {
+        let _ = LoginSys.rl_close(fd)
+        return -1i32
+    }
+    fd
+}
+
+pub fn guest_write_holder(lock_fd: i32, kind: str) needs { LoginSys, std.mem.Arena } {
+    let pid = LoginSys.rl_getpid()
+    let raw = "$kind $pid                                "
+    let bs = std.bytes.of_str(raw[0u64..32u64].clone())
+    let _ = LoginSys.rl_ftruncate(lock_fd, 0i64)
+    let _ = LoginSys.rl_write_all(lock_fd, bs.view_of(), 32u64)
+}
+
+pub fn guest_mount_home() -> Result<(), str> needs { LoginSys, std.mem.Arena } {
+    let _ = mkdir_all(GUEST_HOME, 448u32)
+    let total = LoginSys.rl_mem_total_bytes()
+    let sz = total / 4u64
+    let cap = 4294967296u64
+    if sz == 0u64 { sz = 536870912u64 }
+    if sz > cap { sz = cap }
+    let opts = "size=$sz,mode=0700,uid=$GUEST_UID,gid=$GUEST_GID"
+    if LoginSys.rl_mount_tmpfs(cstr_of(GUEST_HOME), cstr_of(opts)) < 0i32 {
+        return .Err("mounting guest tmpfs: ${errno_str(LoginSys.rl_errno())}")
+    }
+    let _ = LoginSys.rl_copy_tree_chown(cstr_of("/etc/skel"), cstr_of(GUEST_HOME), GUEST_UID, GUEST_GID)
+    let _ = LoginSys.rl_copy_tree_chown(cstr_of("/usr/share/reclogin/guest-home"), cstr_of(GUEST_HOME), GUEST_UID, GUEST_GID)
+    let _ = mkdir_all("/var/lib/reclogin", 493u32)
+    let mark = std.bytes.of_str("dirty\n")
+    let _ = write_file_mode(GUEST_SETID_DIRTY_MARK, mark.view_of(), 420u32)
+    .Ok(())
+}
+
+pub fn guest_cleanup_locked(ask_login_service: bool) -> bool needs { LoginSys, std.mem.Arena } {
+    if ask_login_service {
+        let _ = LoginSys.rl_login1_terminate_user(GUEST_UID)
+    }
+    // Remove crontabs first so nothing respawns
+    let crons: [str; 2] = ["/var/spool/cron/guest", "/var/spool/cron/crontabs/guest"]
+    for i in 0..2u64 { let _ = LoginSys.rl_unlink(cstr_of(crons[i])) }
+    // Kill all processes owned by uid 60600 (SIGTERM, wait, SIGKILL)
+    let start_ms = LoginSys.rl_now_mono_ms()
+    let alive = LoginSys.rl_kill_uid_procs(GUEST_UID, SIGTERM)
+    while alive > 0i32 && LoginSys.rl_now_mono_ms() - start_ms < 5000u64 {
+        LoginSys.rl_sleep_ms(100u32)
+        alive = LoginSys.rl_kill_uid_procs(GUEST_UID, SIGKILL)
+    }
+    if alive > 0i32 { alive = LoginSys.rl_kill_uid_procs(GUEST_UID, SIGKILL) }
+    // Unmount guest paths deepest-first
+    let mps: [str; 3] = [GUEST_HOME, "/run/media/guest", "/run/user/60600"]
+    let umount_errs = 0i32
+    for i in 0..3u64 {
+        umount_errs += LoginSys.rl_umount_under(cstr_of(mps[i]))
+    }
+    // Remove leftover files and directories
+    let leftovers: [str; 7] = [
+        GUEST_HOME, "/run/media/guest", "/run/user/60600",
+        "/var/lib/systemd/linger/guest", "/var/lib/elogind/linger/guest",
+        "/var/lib/AccountsService/users/guest", "/var/lib/AccountsService/icons/guest",
+    ]
+    for i in 0..7u64 {
+        if path_exists(leftovers[i]) { let _ = LoginSys.rl_remove_tree(cstr_of(leftovers[i])) }
+    }
+    // Clean shared dirs owned by uid 60600
+    let shared: [str; 4] = ["/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"]
+    let left_cnt = 0i32
+    for i in 0..4u64 {
+        let _ = LoginSys.rl_clean_uid_under(cstr_of(shared[i]), GUEST_UID, 1i32)
+        left_cnt += LoginSys.rl_clean_uid_under(cstr_of(shared[i]), GUEST_UID, 0i32)
+    }
+    // Clean spools owned by uid 60600
+    let spools: [str; 3] = ["/var/spool/at", "/var/spool/cron/atjobs", "/var/spool/cron/atspool"]
+    for i in 0..3u64 {
+        let _ = LoginSys.rl_clean_uid_under(cstr_of(spools[i]), GUEST_UID, 1i32)
+    }
+    let clean = alive == 0i32 && umount_errs == 0i32 && left_cnt == 0i32
+    if clean {
+        let _ = LoginSys.rl_unlink(cstr_of(GUEST_FAILED_MARK))
+        let _ = LoginSys.rl_unlink(cstr_of(GUEST_SETID_DIRTY_MARK))
+    } else {
+        let _ = mkdir_all("/run/reclogin", 493u32)
+        let msg = std.bytes.of_str("cleanup incomplete\n")
+        let _ = write_file_mode(GUEST_FAILED_MARK, msg.view_of(), 420u32)
+    }
+    clean
+}
+
+pub fn guest_cleanup_child_main() -> u8 needs { LoginSys, std.mem.Arena } {
+    let lock_fd = guest_lock_acquire(false)
+    if lock_fd < 0i32 { return 0u8 }
+    guest_write_holder(lock_fd, "cleanup")
+    let ok = guest_cleanup_locked(true)
+    let _ = LoginSys.rl_close(lock_fd)
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn guest_spawn_cleanup_child() -> i32 needs { LoginSys, std.mem.Arena } {
+    let exe = match self_exe_path() { .Ok(p) => p, .Err(_) => return -1i32 }
+    let pid = LoginSys.rl_fork()
+    if pid < 0i32 { return -1i32 }
+    if pid == 0i32 {
+        let _ = LoginSys.rl_signal_unblock_all()
+        let _ = LoginSys.rl_chdir(cstr_of("/"))
+        let args_p = pack_nul_strings([exe.clone(), GUEST_CLEANUP_SWITCH])
+        let env_p = pack_nul_strings(["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
+        let _ = LoginSys.rl_execve_packed(cstr_of(exe), args_p.view_of(), args_p.len(), 2u64, env_p.view_of(), env_p.len(), 1u64)
+        LoginSys.rl_exit_raw(127i32)
+    }
+    pid
+}

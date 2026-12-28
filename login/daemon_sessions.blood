@@ -1,0 +1,158 @@
+/// System user discovery, `.desktop` session discovery, keyboard layouts,
+/// and last-user/last-session persistence
+/// (ported from tools/reclogin/src/bin/reclogind/{users,sessions,keyboard,last}.rs).
+namespace login
+
+const LAST_STATE_PATH: str = "/var/lib/reclogin/last.json"
+
+pub struct SessionSpec {
+    pub id: str,
+    pub name: str,
+    pub kind: SessionKind,
+    pub exec_cmd: str,
+    pub desktop_names: str,
+}
+
+pub fn discover_users() -> Vec<User> needs { LoginSys, std.mem.Arena } {
+    let h: [u64; 1] = [0u64]
+    let l: [u64; 1] = [0u64]
+    if LoginSys.rl_list_passwd_dyn(mut h, mut l) < 0i32 || l[0] == 0u64 { return [] }
+    let buf = std.Vec.filled(l[0], 0u8)
+    LoginSys.rl_buf_copy_free(h[0], mut buf, l[0])
+    let s = std.text.from_utf8(buf) catch { _ => return [] }
+    let out: Vec<User> = []
+    let lines = s.lines()
+    for i in 0..lines.len() {
+        let fs = lines[i].split(":")
+        if fs.len() < 7u64 { continue }
+        let name = fs[0]
+        if name == "nobody" || name == "guest" || name.starts_with("reclogin") { continue }
+        let uid = std.num.parse_u64(fs[2]) catch { _ => continue }
+        if uid < 1000u64 || uid >= 60000u64 { continue }
+        let shell = fs[6]
+        if shell.ends_with("nologin") || shell.ends_with("/false") { continue }
+        let gecos = match split_once_char(fs[4], 44u8) { .Some((g, _)) => g.trim(), .None => fs[4].trim() }
+        let real = if gecos.is_empty() { name.clone() } else { gecos }
+        out.push(User { name: name.clone(), real_name: real, logged_in: false })
+    }
+    out
+}
+
+fn read_desktop_sessions(dir: str, kind: SessionKind, mut out: Vec<SessionSpec>) needs { LoginSys, std.mem.Arena } {
+    if !is_dir(dir) { return }
+    let names = vec_sort_str(list_dir_names(dir))
+    for i in 0..names.len() {
+        let nm = names[i]
+        let .Some(id) = strip_suffix(nm, ".desktop") else { continue }
+        let txt = match read_file_text(path_join(dir, nm)) { .Ok(t) => t, .Err(_) => continue }
+        let name = id.clone()
+        let exec_cmd = ""
+        let dnames = ""
+        let hidden = false
+        let in_entry = false
+        let lines = txt.lines()
+        for j in 0..lines.len() {
+            let ln = lines[j].trim()
+            if ln.starts_with("[") {
+                in_entry = ln == "[Desktop Entry]"
+                continue
+            }
+            if !in_entry { continue }
+            if split_once_char(ln, 61u8) is .Some((k, v)) {
+                let kk = k.trim()
+                let vv = v.trim()
+                if kk == "Name" { name = vv.clone() }
+                else if kk == "Exec" { exec_cmd = vv.clone() }
+                else if kk == "DesktopNames" { dnames = vv.clone() }
+                else if kk == "Hidden" || kk == "NoDisplay" {
+                    if vv == "true" { hidden = true }
+                }
+            }
+        }
+        if !hidden && !exec_cmd.is_empty() {
+            out.push(SessionSpec { id, name, kind, exec_cmd, desktop_names: dnames })
+        }
+    }
+}
+
+pub fn discover_sessions() -> Vec<SessionSpec> needs { LoginSys, std.mem.Arena } {
+    let out: Vec<SessionSpec> = []
+    read_desktop_sessions("/usr/share/wayland-sessions", .Wayland, mut out)
+    read_desktop_sessions("/usr/share/xsessions", .X11, mut out)
+    out
+}
+
+pub fn discover_layouts() -> Vec<Layout> needs { LoginSys, std.mem.Arena } {
+    let xkb_layout = "us"
+    let xkb_variant = ""
+    let xkb_model = ""
+    let xkb_options = ""
+    if read_file_text("/etc/vconsole.conf") is .Ok(vc) {
+        let ls = vc.lines()
+        for i in 0..ls.len() {
+            if split_once_char(ls[i].trim(), 61u8) is .Some((k, v)) {
+                let clean = unquote_str(v.trim())
+                if k.trim() == "XKBLAYOUT" && !clean.is_empty() { xkb_layout = clean }
+                else if k.trim() == "XKBVARIANT" { xkb_variant = clean }
+                else if k.trim() == "XKBMODEL" { xkb_model = clean }
+                else if k.trim() == "XKBOPTIONS" { xkb_options = clean }
+            }
+        }
+    }
+    let lparts = xkb_layout.split(",")
+    let vparts = xkb_variant.split(",")
+    let out: Vec<Layout> = []
+    for i in 0..lparts.len() {
+        let lay = lparts[i].trim()
+        if lay.is_empty() { continue }
+        let var = if i < vparts.len() { vparts[i].trim() } else { "" }
+        let name = if var.is_empty() { lay.clone() } else { "$lay($var)" }
+        let label = match lay {
+            "us" => "English (US)",
+            "de" => "Deutsch",
+            "fr" => "Français",
+            "gb" => "English (UK)",
+            "es" => "Español",
+            _ => name.clone(),
+        }
+        out.push(Layout { name, label, xkb_layout: lay, xkb_variant: var, xkb_model: xkb_model.clone(), xkb_options: xkb_options.clone() })
+    }
+    if out.is_empty() {
+        out.push(Layout { name: "us", label: "English (US)", xkb_layout: "us", xkb_variant: "", xkb_model: "", xkb_options: "" })
+    }
+    out
+}
+
+pub struct LastChoice {
+    pub last_user: Option<str>,
+    pub last_session_for: Map<str, str>,
+}
+
+pub fn last_load() -> LastChoice needs { LoginSys, std.mem.Arena } {
+    let lc = LastChoice { last_user: .None, last_session_for: Map.new() }
+    let txt = match read_file_text(LAST_STATE_PATH) { .Ok(t) => t, .Err(_) => return lc }
+    let v = match jparse(txt) { .Ok(x) => x, .Err(_) => return lc }
+    lc.last_user = jget_str(v, "last_user")
+    if jget_obj(v, "last_session_for") is .Some(fs) {
+        for i in 0..fs.len() {
+            if fs[i].1 is .Str(s) { lc.last_session_for.insert(fs[i].0.clone(), s.clone()) }
+        }
+    }
+    lc
+}
+
+pub fn last_save(user: str, session_id: str) needs { LoginSys, std.mem.Arena } {
+    let lc = last_load()
+    lc.last_user = .Some(user.clone())
+    lc.last_session_for.insert(user.clone(), session_id.clone())
+    let lsf: Vec<(str, JVal)> = []
+    let ks = lc.last_session_for.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if lc.last_session_for.lookup(k) is .Some(val) { lsf.push((k.clone(), jstr(val))) }
+    }
+    let obj = jobj([("last_user", jstr(user)), ("last_session_for", jobj(lsf))])
+    let _ = mkdir_all("/var/lib/reclogin", 493u32)
+    let bs = std.bytes.of_str(jencode_pretty(obj))
+    let _ = write_file_atomic(LAST_STATE_PATH, bs.view_of(), 420u32)
+}

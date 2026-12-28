@@ -1,6 +1,6 @@
 # BloodLoss Tools (`LevitateOS/blood`)
 
-Ports of 15 standalone tool packages (21 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
+Ports of 17 standalone tool packages (26 binaries) from [LevitateOS](https://github.com/LevitateOS/LevitateOS) written in **Blood `v0.0.25`**, with full CLI, protocol, cryptographic, and exit-code parity verification plus a Rust vs Blood performance comparison.
 
 > **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These ports are for evaluation and benchmarking and do not replace the Rust tools shipped in LevitateOS, EmberOS, or AcornOS releases.
 
@@ -28,6 +28,7 @@ Ports of 15 standalone tool packages (21 binaries) from [LevitateOS](https://git
 | `install-split/` | `install-split` | Live-ISO split-pane terminal host (`--look`, `--smoke`, PTY multiplexing, VT100/ANSI emulator, combining/ZWJ clusters with `ATTR_HAS_TAIL`, bracketed paste + CSI u host-key handling, OSC 52 passthrough, truecolor dimming, frame diffing, `POLLOUT` write queue, `SIGWINCH`), thin C shim `sys_shim.c` |
 | `update/` | `update` | Signed release checker/downloader/updater (8 subcommands, Ed25519 + revocation union, auto-resume on cut downloads, `memfd` curl headers, 3-way parallel `fetch-parts`, `dlopen("libzstd.so.1")` streaming tar+zstd, host initramfs tailoring, `RENAME_EXCHANGE`, `efivarfs` check) — **uses pre-alpha unaudited `std.crypto` for Ed25519/SHA-256** |
 | `recipe/` | `recipe`, `recipe-ginux-guard` | Package manager port (`0.5.1`): full `recipe-ginux-guard` parity, Rhai static declaration parser & `NAME.pins` reader, `hash`/`list`/`info`/`validate`/`inspect`/`diff`/`explain`/`state`/`installed`/`history`/`storage`/`updates`/`snapshot`, host-mode download/SHA-256/extract/store/remove/cleanup, `runtime status|remove|stage|fetch` (full Rhai eval, `--__recipe-worker`, RPM/DEB, and `--system` journal deferred; see `recipe/README.md`) — **uses pre-alpha unaudited `std.crypto`/`std.hash`** |
+| `login/` | `logind`, `login-greeter`, `login-page` | Display manager & Agent Pages port (`0.5.0`, from `tools/reclogin` `b352643`): VT7/KMS/libinput/xkbcommon/PAM/login1 D-Bus/guest cleanup via `dlopen` shims in `sys_shim.c`, Landlock/netns/caps/seccomp walls, Agent Page Standard `0.1` validator, atomic edits, H16 drawn-page verifier, 13-state preview PNG renderer, versioned storage, and standalone stdio MCP (live VT7/PAM/D-Bus/guest paths unverified; **uses pre-alpha unaudited `std.crypto.sha256`**) |
 
 ## Build
 
@@ -59,6 +60,9 @@ blood build install_split.main --release -o .artifacts/blood/install-split
 blood build update.main --release -o .artifacts/blood/update
 blood build recipe.main --release -o .artifacts/blood/recipe
 blood build recipe_guard.main --release -o .artifacts/blood/recipe-ginux-guard
+blood build logind.main --release -o .artifacts/blood/logind
+blood build login_greeter.main --release -o .artifacts/blood/login-greeter
+blood build login_page.main --release -o .artifacts/blood/login-page
 ```
 
 ## Parity & Benchmarks

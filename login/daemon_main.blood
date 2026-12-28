@@ -1,0 +1,733 @@
+/// `logind`: root display manager, VT7 supervisor, greeter launcher/watchdog,
+/// PAM session worker (`--session-worker`), login-service helper coordinator,
+/// guest cleanup coordinator, and signalfd event loop
+/// (ported from tools/reclogin/src/bin/reclogind/{main,supervise,login,worker,session,autologin}.rs).
+namespace login
+
+const DAEMON_WHO: str = "logind"
+const WORKER_SWITCH: str = "--session-worker"
+const PAM_SERVICE_LOGIN: str = "reclogin"
+const PAM_SERVICE_AUTO: str = "reclogin-autologin"
+
+const PAM_SUCCESS: i32 = 0i32
+const PAM_NEW_AUTHTOK_REQD: i32 = 12i32
+const PAM_ESTABLISH_CRED: i32 = 2i32
+const PAM_DELETE_CRED: i32 = 4i32
+const PAM_CHANGE_EXPIRED_AUTHTOK: i32 = 32i32
+const PAM_TTY_ITEM: i32 = 3i32
+
+const DAEMON_USAGE: str = "usage: logind [--console N] [--greeter PATH] [--greeter-user NAME]
+              [--config FILE] [--brand-dir DIR] [--no-sandbox]
+       logind --reset-console N
+
+Runs the login screen on console N (default 7). Must run as root.
+  --greeter PATH       the greeter program (default: login-greeter next to logind)
+  --greeter-user NAME  the account the greeter runs as (default: reclogin)
+  --config FILE        settings (default: /etc/reclogin.conf)
+  --brand-dir DIR      brand data for the greeter (default: /usr/share/reclogin)
+  --no-sandbox         development: start the greeter without its lock-down
+  --reset-console N    restore console N from graphics mode back to text mode
+
+Exit status: 0 stopped on request, 1 an error, 2 bad arguments, 3 gave up
+after the greeter failed three times within three minutes."
+
+struct DaemonOpts {
+    console: u32,
+    greeter: str,
+    greeter_user: str,
+    config: str,
+    brand_dir: str,
+    sandbox: bool,
+}
+
+fn parse_daemon_opts(args: [str]) -> Result<Option<DaemonOpts>, str> needs { LoginSys, std.mem.Arena } {
+    let exe = match self_exe_path() { .Ok(p) => p, .Err(_) => "/usr/bin/logind" }
+    let dir = path_parent(exe)
+    let opts = DaemonOpts {
+        console: 7u32,
+        greeter: path_join(dir, "login-greeter"),
+        greeter_user: "reclogin",
+        config: DEFAULT_CONFIG_PATH,
+        brand_dir: DEFAULT_BRAND_DIR,
+        sandbox: true,
+    }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { out_println(DAEMON_USAGE); return .Ok(.None) }
+        if a == "-V" || a == "--version" { out_println("logind $VERSION"); return .Ok(.None) }
+        if a == "--no-sandbox" { opts.sandbox = false; i += 1u64; continue }
+        i += 1u64
+        if i >= args.len() { return .Err("$a needs a value") }
+        let v = args[i]
+        match a {
+            "--console" => opts.console = (std.num.parse_u64(v) catch { _ => return .Err("--console needs a number") }).to_u32(),
+            "--greeter" => opts.greeter = v.clone(),
+            "--greeter-user" => opts.greeter_user = v.clone(),
+            "--config" => opts.config = v.clone(),
+            "--brand-dir" => opts.brand_dir = v.clone(),
+            other => return .Err("unknown argument '$other'\n$DAEMON_USAGE"),
+        }
+        i += 1u64
+    }
+    .Ok(.Some(opts))
+}
+
+// -------------------- Session worker (`logind --session-worker`) --------------------
+
+fn run_session_worker() -> u8 needs { LoginSys, std.mem.Arena } {
+    let ch = Channel { fd: 3i32 }
+    let .Ok(.Some(pkt)) = channel_recv_raw(ch) else { return 1u8 }
+    let req = match jparse(pkt.text.trim()) { .Ok(v) => v, .Err(_) => return 1u8 }
+    let rtype = jget_str(req, "type") ?? ""
+    let is_guest = rtype == "start_guest"
+    let is_auto = rtype == "start_auto"
+    let user = if is_guest { GUEST_NAME } else { jget_str(req, "user") ?? return 1u8 }
+    let sess_id = jget_str(req, "session_id") ?? ""
+    let sess_kind = session_kind_parse(jget_str(req, "session_kind") ?? "wayland") ?? .Wayland
+    let vt_num = (jget_i64(req, "console") ?? 8i64).to_u32()
+    let rules_check = jget_bool(req, "rules_check") ?? true
+
+    let lock_fd = -1i32
+    if is_guest {
+        lock_fd = guest_lock_acquire(false)
+        if lock_fd < 0i32 {
+            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(GUEST_STILL_CLEARING))]))}\n", [])
+            return 1u8
+        }
+        guest_write_holder(lock_fd, "session")
+        if !guest_cleanup_locked(false) {
+            let _ = LoginSys.rl_close(lock_fd)
+            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(GUEST_UNAVAILABLE))]))}\n", [])
+            return 1u8
+        }
+        if rules_check && !guest_polkit_rules_first() {
+            let _ = LoginSys.rl_close(lock_fd)
+            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(GUEST_UNAVAILABLE))]))}\n", [])
+            return 1u8
+        }
+        if guest_mount_home() is .Err(e) {
+            log_msg(DAEMON_WHO, e)
+            let _ = guest_cleanup_locked(false)
+            let _ = LoginSys.rl_close(lock_fd)
+            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(GUEST_UNAVAILABLE))]))}\n", [])
+            return 1u8
+        }
+    }
+
+    let service = if is_guest { GUEST_PAM_SERVICE } else if is_auto { PAM_SERVICE_AUTO } else { PAM_SERVICE_LOGIN }
+    let pam_h: [u64; 1] = [0u64]
+    let conv_fd = if is_guest || is_auto { -1i32 } else { ch.fd }
+    if LoginSys.rl_pam_start_fd(cstr_of(service), cstr_of(user), conv_fd, mut pam_h) != PAM_SUCCESS || pam_h[0] == 0u64 {
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr("Authentication failed."))]))}\n", [])
+        if is_guest { let _ = guest_cleanup_locked(false); let _ = LoginSys.rl_close(lock_fd) }
+        return 1u8
+    }
+    let h = pam_h[0]
+    let _ = LoginSys.rl_pam_set_item_str(h, PAM_TTY_ITEM, cstr_of("/dev/tty$vt_num"))
+    if !is_guest && !is_auto {
+        let arc = LoginSys.rl_pam_authenticate(h)
+        if arc != PAM_SUCCESS {
+            let _ = LoginSys.rl_pam_end(h, arc)
+            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr("Authentication failed."))]))}\n", [])
+            return 1u8
+        }
+    }
+    let acrc = LoginSys.rl_pam_acct_mgmt(h)
+    if acrc == PAM_NEW_AUTHTOK_REQD {
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("message")), ("kind", jstr("success")), ("text", jstr("Current password accepted."))]))}\n", [])
+        let chrc = LoginSys.rl_pam_chauthtok(h, PAM_CHANGE_EXPIRED_AUTHTOK)
+        if chrc != PAM_SUCCESS {
+            let _ = LoginSys.rl_pam_end(h, chrc)
+            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr("The password was not changed."))]))}\n", [])
+            return 1u8
+        }
+    } else if acrc != PAM_SUCCESS {
+        let _ = LoginSys.rl_pam_end(h, acrc)
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr("Authentication failed."))]))}\n", [])
+        return 1u8
+    }
+    let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_SESSION_TYPE=${session_kind_str(sess_kind)}"))
+    let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_VTNR=$vt_num"))
+    let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_SEAT=seat0"))
+    let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_SESSION_CLASS=user"))
+    let _ = LoginSys.rl_pam_setcred(h, PAM_ESTABLISH_CRED)
+    let orc = LoginSys.rl_pam_open_session(h)
+    if orc != PAM_SUCCESS {
+        let _ = LoginSys.rl_pam_setcred(h, PAM_DELETE_CRED)
+        let _ = LoginSys.rl_pam_end(h, orc)
+        if is_guest { let _ = guest_cleanup_locked(false); let _ = LoginSys.rl_close(lock_fd) }
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr("The session could not be started."))]))}\n", [])
+        return 1u8
+    }
+
+    // Resolve chosen desktop session Exec
+    let specs = discover_sessions()
+    let exec_cmd = ""
+    let dnames = ""
+    for i in 0..specs.len() {
+        if specs[i].id == sess_id {
+            exec_cmd = specs[i].exec_cmd.clone()
+            dnames = specs[i].desktop_names.clone()
+            break
+        }
+    }
+    let .Some(pw) = getpwnam(user) else {
+        let _ = LoginSys.rl_pam_close_session(h)
+        let _ = LoginSys.rl_pam_end(h, 1i32)
+        if is_guest { let _ = guest_cleanup_locked(false); let _ = LoginSys.rl_close(lock_fd) }
+        return 1u8
+    }
+    let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("ready_to_start"))]))}\n", [])
+    let _ = LoginSys.rl_prctl_pdeathsig(0i32)
+
+    // Launch desktop session in its own process group as the user
+    let dpid = LoginSys.rl_fork()
+    if dpid == 0i32 {
+        let _ = LoginSys.rl_signal_unblock_all()
+        let _ = LoginSys.rl_setsid()
+        let vt_p = "/dev/tty$vt_num"
+        let vt_fd = LoginSys.rl_open(cstr_of(vt_p), O_RDWR | O_CLOEXEC, 0u32)
+        if vt_fd >= 0i32 {
+            let _ = LoginSys.rl_set_ctty(vt_fd)
+            let _ = LoginSys.rl_dup2(vt_fd, 0i32)
+            let _ = LoginSys.rl_dup2(vt_fd, 1i32)
+            let _ = LoginSys.rl_dup2(vt_fd, 2i32)
+            if vt_fd > 2i32 { let _ = LoginSys.rl_close(vt_fd) }
+        }
+        let _ = LoginSys.rl_chown(cstr_of(vt_p), pw.uid, pw.gid)
+        let _ = LoginSys.rl_initgroups_user(cstr_of(pw.name), pw.gid)
+        let _ = LoginSys.rl_setresgid(pw.gid, pw.gid, pw.gid)
+        let _ = LoginSys.rl_setresuid(pw.uid, pw.uid, pw.uid)
+        let _ = LoginSys.rl_chdir(cstr_of(pw.home))
+        let envs: Vec<str> = [
+            "USER=${pw.name}", "LOGNAME=${pw.name}", "HOME=${pw.home}", "SHELL=${pw.shell}",
+            "PATH=/usr/local/bin:/usr/bin:/bin",
+            "XDG_SESSION_TYPE=${session_kind_str(sess_kind)}",
+            "XDG_SESSION_DESKTOP=$sess_id",
+            "XDG_VTNR=$vt_num", "XDG_SEAT=seat0",
+        ]
+        if !dnames.is_empty() { envs.push("XDG_CURRENT_DESKTOP=$dnames") }
+        let eh: [u64; 1] = [0u64]
+        let el: [u64; 1] = [0u64]
+        if LoginSys.rl_pam_getenvlist_dyn(h, mut eh, mut el) == 0i32 && el[0] > 0u64 {
+            let ebuf = std.Vec.filled(el[0], 0u8)
+            LoginSys.rl_buf_copy_free(eh[0], mut ebuf, el[0])
+            let penv = unpack_nul_strings(ebuf.view_of())
+            for k in 0..penv.len() { envs.push(penv[k].clone()) }
+        }
+        let cmd_str = if sess_kind == .X11 { "startx -- :0 vt$vt_num -keeptty" } else { exec_cmd }
+        let argv_p = pack_nul_strings(["/bin/sh", "-c", cmd_str])
+        let env_p = pack_nul_strings(envs.view_of())
+        let _ = LoginSys.rl_execve_packed(cstr_of("/bin/sh"), argv_p.view_of(), argv_p.len(), 3u64, env_p.view_of(), env_p.len(), envs.len())
+        LoginSys.rl_exit_raw(127i32)
+    }
+    if dpid > 0i32 {
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("started")), ("pid", jint(dpid.to_i64()))]))}\n", [])
+        let st: [i32; 1] = [0i32]
+        let _ = LoginSys.rl_waitpid_block(dpid, mut st)
+    }
+    let _ = LoginSys.rl_pam_close_session(h)
+    let _ = LoginSys.rl_pam_setcred(h, PAM_DELETE_CRED)
+    let _ = LoginSys.rl_pam_end(h, PAM_SUCCESS)
+    if is_guest {
+        let _ = guest_cleanup_locked(false)
+        let _ = LoginSys.rl_close(lock_fd)
+    }
+    let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("ended"))]))}\n", [])
+    0u8
+}
+
+// -------------------- Daemon helpers --------------------
+
+fn spawn_greeter(opts: DaemonOpts, greeter_uid: u32, greeter_gid: u32) -> Result<(i32, Channel), str> needs { LoginSys, std.mem.Arena } {
+    let (p_ch, c_ch) = channel_pair()?
+    let ll_fd = if opts.sandbox { sandbox_prepare_landlock(opts.greeter, opts.brand_dir) } else { -1i32 }
+    let pid = LoginSys.rl_fork()
+    if pid < 0i32 {
+        channel_close(p_ch)
+        channel_close(c_ch)
+        if ll_fd >= 0i32 { let _ = LoginSys.rl_close(ll_fd) }
+        return .Err("fork greeter: ${errno_str(LoginSys.rl_errno())}")
+    }
+    if pid == 0i32 {
+        let _ = LoginSys.rl_signal_unblock_all()
+        channel_close(p_ch)
+        let null_fd = LoginSys.rl_open(cstr_of("/dev/null"), O_RDONLY, 0u32)
+        if null_fd >= 0i32 { let _ = LoginSys.rl_dup2(null_fd, 0i32); if null_fd > 2i32 { let _ = LoginSys.rl_close(null_fd) } }
+        if c_ch.fd != GREETER_SOCKET_FD {
+            let _ = LoginSys.rl_dup2(c_ch.fd, GREETER_SOCKET_FD)
+            let _ = LoginSys.rl_close(c_ch.fd)
+        }
+        let _ = LoginSys.rl_set_cloexec(GREETER_SOCKET_FD, 0i32)
+        if sandbox_apply_in_child(ll_fd, greeter_uid, greeter_gid, opts.sandbox) is .Err(_) {
+            LoginSys.rl_exit_raw(126i32)
+        }
+        let argv_p = if opts.sandbox {
+            pack_nul_strings([opts.greeter.clone()])
+        } else {
+            pack_nul_strings([opts.greeter.clone(), "--no-sandbox"])
+        }
+        let argc = if opts.sandbox { 1u64 } else { 2u64 }
+        let env_p = pack_nul_strings(["$GREETER_SOCKET_ENV=$GREETER_SOCKET_FD", "PATH=/usr/bin:/bin"])
+        let _ = LoginSys.rl_execve_packed(cstr_of(opts.greeter), argv_p.view_of(), argv_p.len(), argc, env_p.view_of(), env_p.len(), 2u64)
+        LoginSys.rl_exit_raw(127i32)
+    }
+    channel_close(c_ch)
+    if ll_fd >= 0i32 { let _ = LoginSys.rl_close(ll_fd) }
+    let _ = channel_set_nonblocking(p_ch)
+    .Ok((pid, p_ch))
+}
+
+fn spawn_login_helper() -> Result<(i32, Channel), str> needs { LoginSys, std.mem.Arena } {
+    let exe = self_exe_path()?
+    let (p_ch, c_ch) = channel_pair()?
+    let pid = LoginSys.rl_fork()
+    if pid < 0i32 {
+        channel_close(p_ch); channel_close(c_ch)
+        return .Err("fork login helper failed")
+    }
+    if pid == 0i32 {
+        let _ = LoginSys.rl_signal_unblock_all()
+        channel_close(p_ch)
+        if c_ch.fd != HELPER_SOCKET_FD { let _ = LoginSys.rl_dup2(c_ch.fd, HELPER_SOCKET_FD); let _ = LoginSys.rl_close(c_ch.fd) }
+        let _ = LoginSys.rl_set_cloexec(HELPER_SOCKET_FD, 0i32)
+        let argv_p = pack_nul_strings([exe.clone(), LOGIN_SERVICE_SWITCH])
+        let env_p = pack_nul_strings(["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
+        let _ = LoginSys.rl_execve_packed(cstr_of(exe), argv_p.view_of(), argv_p.len(), 2u64, env_p.view_of(), env_p.len(), 1u64)
+        LoginSys.rl_exit_raw(127i32)
+    }
+    channel_close(c_ch)
+    let _ = channel_set_nonblocking(p_ch)
+    .Ok((pid, p_ch))
+}
+
+fn build_state(cfg: Config, guest_set: GuestSetting, view: LoginView) -> State needs { LoginSys, std.mem.Arena } {
+    let lc = last_load()
+    let users = discover_users()
+    for i in 0..users.len() {
+        if login_view_newest_local(view, users[i].name).is_some() {
+            users[i].logged_in = true
+        }
+    }
+    let specs = discover_sessions()
+    let sessions: Vec<Session> = []
+    for i in 0..specs.len() {
+        sessions.push(Session { id: specs[i].id.clone(), name: specs[i].name.clone(), kind: specs[i].kind })
+    }
+    let layouts = discover_layouts()
+    let cur_lay = if !layouts.is_empty() { layouts[0].name.clone() } else { "us" }
+    let root_opt: Option<str> = match read_file_text("/run/recab-root") {
+        .Ok(r) => { let t = r.trim(); if t == "A" || t == "B" { .Some(t) } else { .None } },
+        .Err(_) => .None,
+    }
+    let people = login_view_people(view)
+    let others: Vec<str> = []
+    for i in 0..people.len() { others.push(people[i].user.clone()) }
+    let running: Vec<RunningSession> = []
+    for i in 0..view.sessions.len() {
+        let s = view.sessions[i]
+        if seat_is_local(s) {
+            running.push(RunningSession { user: s.user.clone(), name: s.desktop.clone(), console: s.console, since: s.since })
+        }
+    }
+    State {
+        hostname: hostname_str(),
+        root: root_opt,
+        users,
+        sessions,
+        last_session_for: lc.last_session_for,
+        last_user: lc.last_user,
+        layouts,
+        current_layout: cur_lay,
+        power: view.power,
+        guest_offered: guest_offered(guest_set),
+        others_logged_in: others,
+        running,
+        clock_24h: LoginSys.rl_clock_24h() != 0i32,
+        idle_seconds: cfg.idle_seconds,
+    }
+}
+
+fn spawn_session_worker() -> Result<(i32, Channel), str> needs { LoginSys, std.mem.Arena } {
+    let exe = self_exe_path()?
+    let (p_ch, c_ch) = channel_pair()?
+    let pid = LoginSys.rl_fork()
+    if pid < 0i32 { channel_close(p_ch); channel_close(c_ch); return .Err("fork worker failed") }
+    if pid == 0i32 {
+        let _ = LoginSys.rl_signal_unblock_all()
+        channel_close(p_ch)
+        if c_ch.fd != 3i32 { let _ = LoginSys.rl_dup2(c_ch.fd, 3i32); let _ = LoginSys.rl_close(c_ch.fd) }
+        let _ = LoginSys.rl_set_cloexec(3i32, 0i32)
+        let _ = LoginSys.rl_prctl_pdeathsig(SIGTERM)
+        let argv_p = pack_nul_strings([exe.clone(), WORKER_SWITCH])
+        let env_p = pack_nul_strings(["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
+        let _ = LoginSys.rl_execve_packed(cstr_of(exe), argv_p.view_of(), argv_p.len(), 2u64, env_p.view_of(), env_p.len(), 1u64)
+        LoginSys.rl_exit_raw(127i32)
+    }
+    channel_close(c_ch)
+    let _ = channel_set_nonblocking(p_ch)
+    .Ok((pid, p_ch))
+}
+
+fn send_greeter_init(gch: Channel, disp: Display, opts: DaemonOpts, st: State) needs { LoginSys, std.mem.Arena } {
+    let _ = channel_send_raw(gch, to_greeter_encode(.Hello(PROTOCOL_VERSION, opts.brand_dir.clone(), .Some(SYSTEM_PAGE_DIR), .Some(USER_PAGES_DIR))), [])
+    let _ = channel_send_raw(gch, to_greeter_encode(.Display(disp.path.clone())), [disp.fd])
+    let _ = channel_send_raw(gch, to_greeter_encode(.StateMsg(st.clone())), [])
+}
+
+fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
+    if LoginSys.rl_geteuid() != 0u32 {
+        return .Err("logind must run as root")
+    }
+    let loaded_cfg = config_load(opts.config)
+    for i in 0..loaded_cfg.problems.len() { log_msg(DAEMON_WHO, loaded_cfg.problems[i]) }
+    let cfg = loaded_cfg.config
+
+    let sigs: [i32; 6] = [SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGCHLD]
+    let _ = LoginSys.rl_signal_block(sigs, 6u64)
+    let sfd = LoginSys.rl_signalfd_create(sigs, 6u64)
+    if sfd < 0i32 { return .Err("signalfd failed: ${errno_str(LoginSys.rl_errno())}") }
+
+    let (guid, ggid) = match getpwnam(opts.greeter_user) {
+        .Some(pw) => (pw.uid, pw.gid),
+        .None => return .Err("greeter account '${opts.greeter_user}' not found"),
+    }
+    let guest_set = guest_at_start(cfg)
+    let cleaner_pid = guest_spawn_cleanup_child()
+    let disp = display_open_waiting()?
+    let console = console_open(opts.console)?
+    console_hold(mut console, true)?
+
+    let inputs = inputs_new()
+    let view = login_view_empty()
+    let helper_pid = -1i32
+    let helper_ch = Channel { fd: -1i32 }
+    if spawn_login_helper() is .Ok((hp, hc)) { helper_pid = hp; helper_ch = hc }
+
+    let greeter_pid = -1i32
+    let greeter_ch = Channel { fd: -1i32 }
+    let greeter_gen = 0u64
+    let fail_times_ms: Vec<u64> = []
+    let worker_pid = -1i32
+    let worker_ch = Channel { fd: -1i32 }
+    let worker_vt = 0u32
+    let worker_guest = false
+    let chosen_session = ""
+    let awaiting_secret = false
+    let ping_seq = 1u64
+    let last_ping_ms = LoginSys.rl_now_mono_ms()
+    let last_pong_ms = last_ping_ms
+    let stop = false
+    let exit_code = 0u8
+    let q_action: Option<PowerAction> = .None
+    let q_time_ms = 0u64
+    let q_people_n = 0u64
+
+    while !stop {
+        // Start greeter when none is running and no session worker owns the display
+        if greeter_pid < 0i32 && worker_pid < 0i32 && console_is_shown(console) {
+            if !display_set_master(disp) {
+                if display_reopen(disp) is .Ok(nd) { disp = nd; let _ = display_set_master(disp) }
+            }
+            let st = build_state(cfg, guest_set, view)
+            match spawn_greeter(opts, guid, ggid) {
+                .Ok((gp, gc)) => {
+                    greeter_pid = gp
+                    greeter_ch = gc
+                    greeter_gen += 1u64
+                    last_ping_ms = LoginSys.rl_now_mono_ms()
+                    last_pong_ms = last_ping_ms
+                    send_greeter_init(greeter_ch, disp, opts, st)
+                },
+                .Err(e) => { log_msg(DAEMON_WHO, e); LoginSys.rl_sleep_ms(1000u32) },
+            }
+        }
+
+        let pfds: Vec<i32> = [sfd]
+        let pevs: Vec<i16> = [POLLIN]
+        let prev: Vec<i16> = [0i16]
+        let g_idx = -1i32
+        let h_idx = -1i32
+        let w_idx = -1i32
+        if greeter_ch.fd >= 0i32 { g_idx = pfds.len().to_i32(); pfds.push(greeter_ch.fd); pevs.push(POLLIN); prev.push(0i16) }
+        if helper_ch.fd >= 0i32 { h_idx = pfds.len().to_i32(); pfds.push(helper_ch.fd); pevs.push(POLLIN); prev.push(0i16) }
+        if worker_ch.fd >= 0i32 { w_idx = pfds.len().to_i32(); pfds.push(worker_ch.fd); pevs.push(POLLIN); prev.push(0i16) }
+
+        let _ = LoginSys.rl_poll(pfds.view_of(), pevs.view_of(), mut prev, pfds.len(), 1000i32)
+        let now_ms = LoginSys.rl_now_mono_ms()
+
+        // Signals
+        if (prev[0] & POLLIN) != 0i16 {
+            loop {
+                let sig = LoginSys.rl_signalfd_read(sfd)
+                if sig <= 0i32 { break }
+                if sig == SIGTERM || sig == SIGINT || sig == SIGHUP {
+                    stop = true
+                } else if sig == SIGUSR1 {
+                    if greeter_ch.fd >= 0i32 { let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Pause), []) }
+                    inputs_revoke_all(mut inputs)
+                    display_drop_master(disp)
+                    console_allow_release(console)
+                } else if sig == SIGUSR2 {
+                    console_ack_acquire(console)
+                    if console_is_shown(console) {
+                        let _ = display_set_master(disp)
+                        if greeter_ch.fd >= 0i32 { let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Resume), []) }
+                    }
+                } else if sig == SIGCHLD {
+                    let st_buf: [i32; 1] = [0i32]
+                    if cleaner_pid > 0i32 && LoginSys.rl_waitpid_nohang(cleaner_pid, mut st_buf) > 0i32 {
+                        cleaner_pid = -1i32
+                        if greeter_ch.fd >= 0i32 {
+                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.StateMsg(build_state(cfg, guest_set, view))), [])
+                        }
+                    }
+                    if helper_pid > 0i32 && LoginSys.rl_waitpid_nohang(helper_pid, mut st_buf) > 0i32 {
+                        helper_pid = -1i32
+                        channel_close(helper_ch)
+                        helper_ch = Channel { fd: -1i32 }
+                    }
+                    if greeter_pid > 0i32 && LoginSys.rl_waitpid_nohang(greeter_pid, mut st_buf) > 0i32 {
+                        let ec = LoginSys.rl_wait_exit_code(st_buf[0])
+                        inputs_revoke_all(mut inputs)
+                        channel_close(greeter_ch)
+                        greeter_ch = Channel { fd: -1i32 }
+                        greeter_pid = -1i32
+                        if ec != 0i32 && ec != GREETER_EXIT_NO_SCREEN.to_i32() && worker_pid < 0i32 {
+                            fail_times_ms.push(now_ms)
+                            let recent = 0u64
+                            for fi in 0..fail_times_ms.len() {
+                                if now_ms - fail_times_ms[fi] <= 180000u64 { recent += 1u64 }
+                            }
+                            if recent >= 3u64 {
+                                log_msg(DAEMON_WHO, "greeter failed 3 times within 3 minutes; giving up")
+                                exit_code = 3u8
+                                stop = true
+                            }
+                        }
+                    }
+                    if worker_pid > 0i32 && LoginSys.rl_waitpid_nohang(worker_pid, mut st_buf) > 0i32 {
+                        let was_guest = worker_guest
+                        worker_pid = -1i32
+                        channel_close(worker_ch)
+                        worker_ch = Channel { fd: -1i32 }
+                        worker_guest = false
+                        if was_guest { cleaner_pid = guest_spawn_cleanup_child() }
+                        let _ = console_show(console, console.number)
+                    }
+                }
+            }
+        }
+
+        // Login-service helper messages
+        if h_idx >= 0i32 && (prev[h_idx.to_u64()] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
+            match channel_recv_raw(helper_ch) {
+                .Ok(.Some(pkt)) => {
+                    for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+                    if jparse(pkt.text.trim()) is .Ok(hv) {
+                        if jget_str(hv, "type") == .Some("report") {
+                            view = login_view_from_json(hv)
+                            if greeter_ch.fd >= 0i32 {
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.StateMsg(build_state(cfg, guest_set, view))), [])
+                            }
+                        } else if jget_str(hv, "type") == .Some("done") {
+                            let ok = jget_bool(hv, "ok") ?? false
+                            if !ok && greeter_ch.fd >= 0i32 {
+                                let txt = jget_str(hv, "text") ?? "The login service is not available."
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.PowerRefused(txt)), [])
+                            }
+                        }
+                    }
+                },
+                _ => { channel_close(helper_ch); helper_ch = Channel { fd: -1i32 } },
+            }
+        }
+
+        // Session worker messages
+        if w_idx >= 0i32 && (prev[w_idx.to_u64()] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
+            match channel_recv_raw(worker_ch) {
+                .Ok(.Some(pkt)) => {
+                    for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+                    if jparse(pkt.text.trim()) is .Ok(wv) {
+                        let wt = jget_str(wv, "type") ?? ""
+                        if wt == "prompt" || wt == "message" {
+                            if greeter_ch.fd >= 0i32 { let _ = channel_send_raw(greeter_ch, pkt.text, []) }
+                        } else if wt == "failed" {
+                            let ft = jget_str(wv, "text") ?? "Authentication failed."
+                            if greeter_ch.fd >= 0i32 { let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(false, ft)), []) }
+                        } else if wt == "ready_to_start" {
+                            if greeter_ch.fd >= 0i32 {
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(true, "")), [])
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Quit), [])
+                            }
+                            inputs_revoke_all(mut inputs)
+                            display_drop_master(disp)
+                            if worker_vt > 0u32 { let _ = console_show(console, worker_vt) }
+                        }
+                    }
+                },
+                _ => { channel_close(worker_ch); worker_ch = Channel { fd: -1i32 } },
+            }
+        }
+
+        // Greeter messages
+        if g_idx >= 0i32 && (prev[g_idx.to_u64()] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
+            if awaiting_secret {
+                if channel_recv_secret_bytes(greeter_ch) is .Ok(.Some(sb)) {
+                    let stext = std.text.from_utf8_slice(sb.view_of()) catch { _ => "" }
+                    if worker_ch.fd >= 0i32 { let _ = channel_send_secret(worker_ch, stext) }
+                    let sblen = sb.len()
+                    LoginSys.rl_zeroize(mut sb, sblen)
+                }
+                awaiting_secret = false
+            } else {
+                match channel_recv_raw(greeter_ch) {
+                    .Ok(.Some(pkt)) => {
+                        for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
+                        if to_daemon_decode(pkt.text) is .Ok(dm) {
+                            match dm {
+                                .OpenDevice(rid, path) => match inputs_open(mut inputs, greeter_gen, rid, path) {
+                                    .Ok(fd) => {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Device(rid)), [fd])
+                                        let _ = LoginSys.rl_close(fd)
+                                    },
+                                    .Err(reason) => {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.DeviceRefused(rid, reason)), [])
+                                    },
+                                },
+                                .CloseDevice(rid) => inputs_close(mut inputs, rid),
+                                .ChooseSession(sid) => chosen_session = sid,
+                                .SwitchConsole(vt) => console_switch_to(console, vt),
+                                .Pong(_) => last_pong_ms = now_ms,
+                                .Answer(_) => {
+                                    if worker_ch.fd >= 0i32 { let _ = channel_send_raw(worker_ch, pkt.text, []) }
+                                    awaiting_secret = true
+                                },
+                                .Cancel => {
+                                    if worker_pid > 0i32 { let _ = LoginSys.rl_kill(worker_pid, SIGTERM) }
+                                },
+                                .ReturnTo(user) => {
+                                    if helper_ch.fd >= 0i32 {
+                                        if login_view_newest_local(view, user) is .Some(ss) {
+                                            let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("activate")), ("request", jint(1i64)), ("id", jstr(ss.id))]))}\n", [])
+                                        }
+                                    }
+                                },
+                                .PowerReq(act, conf) => {
+                                    let people = login_view_people(view)
+                                    if act != .Sleep && !people.is_empty() {
+                                        let fresh = q_action == .Some(act) && now_ms - q_time_ms <= 60000u64 && people.len() == q_people_n
+                                        if !conf || !fresh {
+                                            q_action = .Some(act)
+                                            q_time_ms = now_ms
+                                            q_people_n = people.len()
+                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.PowerQuestion(act, people)), [])
+                                        } else if helper_ch.fd >= 0i32 {
+                                            let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("power")), ("request", jint(2i64)), ("action", jstr(power_action_str(act)))]))}\n", [])
+                                        }
+                                    } else if helper_ch.fd >= 0i32 {
+                                        let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("power")), ("request", jint(2i64)), ("action", jstr(power_action_str(act)))]))}\n", [])
+                                    }
+                                },
+                                .Begin(who) => {
+                                    if worker_pid > 0i32 {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(false, "Try again in a moment.")), [])
+                                    } else {
+                                        let specs = discover_sessions()
+                                        let chosen_spec: Option<SessionSpec> = .None
+                                        for i in 0..specs.len() {
+                                            if specs[i].id == chosen_session { chosen_spec = .Some(specs[i].clone()); break }
+                                        }
+                                        if chosen_spec.is_none() && !specs.is_empty() { chosen_spec = .Some(specs[0].clone()) }
+                                        let .Some(spec) = chosen_spec else {
+                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(false, "No desktop session is installed.")), [])
+                                            continue
+                                        }
+                                        let qvt = LoginSys.rl_vt_openqry(console.tty0_fd)
+                                        if qvt <= 0i32 {
+                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(false, "There is no free console for the session.")), [])
+                                            continue
+                                        }
+                                        worker_vt = qvt.to_u32()
+                                        if spawn_session_worker() is .Ok((wp, wc)) {
+                                            worker_pid = wp
+                                            worker_ch = wc
+                                            match who {
+                                                .Guest => {
+                                                    worker_guest = true
+                                                    let _ = channel_send_raw(worker_ch, "${jencode(jobj([("type", jstr("start_guest")), ("session_id", jstr(spec.id)), ("session_kind", jstr(session_kind_str(spec.kind))), ("console", jint(worker_vt.to_i64())), ("rules_check", jbool(cfg.guest_rules_check))]))}\n", [])
+                                                },
+                                                .User(u) | .TypedUser(u) => {
+                                                    worker_guest = false
+                                                    last_save(u, spec.id)
+                                                    let _ = channel_send_raw(worker_ch, "${jencode(jobj([("type", jstr("start")), ("user", jstr(u)), ("session_id", jstr(spec.id)), ("session_kind", jstr(session_kind_str(spec.kind))), ("console", jint(worker_vt.to_i64()))]))}\n", [])
+                                                },
+                                            }
+                                        }
+                                    }
+                                },
+                                .EndGuest => {
+                                    cleaner_pid = guest_spawn_cleanup_child()
+                                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(true, "")), [])
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {
+                        inputs_revoke_all(mut inputs)
+                        channel_close(greeter_ch)
+                        greeter_ch = Channel { fd: -1i32 }
+                    },
+                }
+            }
+        }
+
+        // Ping/pong watchdog
+        if greeter_pid > 0i32 && greeter_ch.fd >= 0i32 && now_ms - last_ping_ms >= 3000u64 {
+            last_ping_ms = now_ms
+            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Ping(ping_seq)), [])
+            ping_seq += 1u64
+            if now_ms - last_pong_ms >= 10000u64 {
+                log_msg(DAEMON_WHO, "greeter stopped answering pings; terminating")
+                let _ = LoginSys.rl_kill(greeter_pid, SIGKILL)
+            }
+        }
+    }
+
+    if greeter_pid > 0i32 { let _ = LoginSys.rl_kill(greeter_pid, SIGTERM) }
+    if helper_pid > 0i32 { let _ = LoginSys.rl_kill(helper_pid, SIGTERM) }
+    inputs_revoke_all(mut inputs)
+    display_close(disp)
+    console_close(mut console)
+    let _ = LoginSys.rl_close(sfd)
+    .Ok(exit_code)
+}
+
+pub fn run_logind_main() -> u8 needs { LoginSys, std.sys.Env, std.mem.Arena } {
+    let args = std.os.args()
+    if !args.is_empty() {
+        if args[0] == WORKER_SWITCH { return run_session_worker() }
+        if args[0] == LOGIN_SERVICE_SWITCH { return loginhelper_run() }
+        if args[0] == END_USER_SWITCH {
+            if args.len() < 2u64 { return 2u8 }
+            return loginhelper_end_user(args[1])
+        }
+        if args[0] == GUEST_CLEANUP_SWITCH { return guest_cleanup_child_main() }
+        if args[0] == "--reset-console" {
+            if args.len() < 2u64 { return 2u8 }
+            let n = (std.num.parse_u64(args[1]) catch { _ => return 2u8 }).to_u32()
+            return reset_console_number(n)
+        }
+    }
+    let opts = match parse_daemon_opts(args.view_of()) {
+        .Ok(.Some(o)) => o,
+        .Ok(.None) => return 0u8,
+        .Err(e) => { log_msg(DAEMON_WHO, e); return 2u8 },
+    }
+    match run_daemon(opts) {
+        .Ok(c) => c,
+        .Err(e) => { log_msg(DAEMON_WHO, e); 1u8 },
+    }
+}

@@ -1,0 +1,67 @@
+# `blood/login` (port of `tools/reclogin` 0.5.0)
+
+Port of `tools/reclogin` (`0.5.0`, commit `b352643`) to **Blood `v0.0.25`**, producing three native Linux x86_64 binaries from one package (`blood/login/package.blood`):
+
+| Blood Binary | Entry | Rust Counterpart | Role |
+|---|---|---|---|
+| `logind` | `logind.main` | `reclogind` | Root VT7 display manager, DRM/input FD handoff over `SOCK_SEQPACKET` + `SCM_RIGHTS`, greeter watchdog, Landlock/netns/rlimit/caps sandbox, PAM session worker (`--session-worker`), login1 D-Bus helper (`--login-service`, `--end-user`), guest tmpfs & cleanup (`--guest-cleanup`), `--reset-console` |
+| `login-greeter` | `login_greeter.main` | `reclogin-greeter` | Unprivileged KMS/DRM renderer, libinput/xkbcommon input + OSK, `F1` rescue toggle, shipped default + custom system + per-user Agent Pages, seccomp `no_new_sockets`, `--render-png` |
+| `login-page` | `login_page.main` | `reclogin-page` | Agent Page Standard `0.1` (`madebyagent.page/standard/0.1`) guide generator, strict HTML/CSS/SVG validator (`code`, `line`, `column`, `message`), atomic edits, drawn-page H16 verifier, 13-state preview PNG renderer, versioned storage (max 10), and standalone stdio MCP server (§6 7 tools) |
+
+> **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha and `std.crypto.sha256` (used for Agent Page content digests) is unaudited. These binaries are for evaluation and parity comparison and do not replace the Rust `tools/reclogin` binaries in OS releases yet.
+
+## Build
+
+Requires Blood `v0.0.25` (`clang` 16+ and glibc 2.27+ on Linux x86_64). No `-devel` headers are required: `sys_shim.c` loads system libraries at runtime via `dlopen()`.
+
+```sh
+cd blood/login
+blood check
+mkdir -p ../../.artifacts/blood
+blood build logind.main --release -o ../../.artifacts/blood/logind
+blood build login_greeter.main --release -o ../../.artifacts/blood/login-greeter
+blood build login_page.main --release -o ../../.artifacts/blood/login-page
+```
+
+## Runtime Libraries (`dlopen`)
+
+All C library dependencies are resolved lazily at runtime in `sys_shim.c`:
+
+- `libpam.so.0` — PAM authentication, account check, expired password change, credentials, session open/close, environment (`logind --session-worker`)
+- `libdbus-1.so.3` — `org.freedesktop.login1` (systemd-logind and elogind) session listing, power queries/actions, `ActivateSession`, `TerminateUser` (`logind --login-service`, `--end-user`)
+- `libdrm.so.2` — KMS connectors, EDID, CRTC, dumb buffers, page flip, DPMS, cursor (`login-greeter`, `logind`)
+- `libinput.so.10` — path-backend keyboard/pointer/touch/lid input with `OpenDevice`/`CloseDevice` over `SOCK_SEQPACKET` (`login-greeter`)
+- `libxkbcommon.so.0` — layout compilation, keysym/UTF-8 translation, modifiers, OSK 4-level key extraction (`login-greeter`)
+- `libcairo.so.2`, `libpango-1.0.so.0`, `libpangocairo-1.0.so.0`, `libfontconfig.so.1`, `librsvg-2.so.2`, `libgobject-2.0.so.0` — 2D surfaces, PNG decode/encode, brand font registration, text shaping/measurement, inline SVG & icon/brand mark rasterization (`login-greeter`, `login-page`)
+
+Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed).
+
+## Architecture
+
+- `package.blood` — package manifest (`name: "login"`, `entry: "logind.main"`, `version: "0.5.0"`, `c_sources: ["sys_shim.c"]`, `symbols: ["rl_*"]`).
+- `sys_shim.c` / `sys.blood` — thin Linux syscall/ABI + `dlopen` shim with zero business logic.
+- `json.blood`, `brand.blood`, `config.blood`, `protocol.blood`, `wire.blood` — shared protocol v2 types, `SOCK_SEQPACKET` + `SCM_RIGHTS` framing, zeroized raw secret packets, `/etc/reclogin.conf`, and `brand.json`.
+- `page_diag.blood`, `page_rules.blood`, `page_edits.blood`, `page_html.blood`, `page_css.blood`, `page_storage.blood`, `page_presets.blood`, `page_render.blood`, `page_main.blood` — Agent Page Standard `0.1` implementation (named `page_rules.blood` instead of `page_spec.blood` because Blood's build loader treats `*_spec.blood` as spec/test files).
+- `ui_form.blood`, `ui_osk.blood`, `ui_screens.blood` — form state machine, OSK table, clock, icons, built-in recovery screen, and cohesive host-protected overlays.
+- `greeter_kms.blood`, `greeter_input.blood`, `greeter_main.blood` — KMS/DRM display, libinput/xkbcommon input, `PageStore`, `F1` rescue toggle, seccomp `no_new_sockets`, and `--render-png`.
+- `daemon_console.blood`, `daemon_display.blood`, `daemon_inputs.blood`, `daemon_sandbox.blood`, `daemon_sessions.blood`, `daemon_guest.blood`, `daemon_logind.blood`, `daemon_main.blood` — root daemon, VT/KD switching, display discovery, `EVIOCREVOKE` input gate, Landlock/netns/caps/rlimit sandbox, user/session/layout discovery, guest cleanup, D-Bus login1 helper, and PAM worker.
+- `entry_logind.blood`, `entry_greeter.blood`, `entry_page.blood` — binary entry points.
+
+## Parity Status (Honest Summary)
+
+| Area | Status | Notes |
+|---|---|---|
+| `login-page` CLI (`guide`, `check`, `get`, `list`, `images`, `preview`, `publish`, `remove`, `mcp`) | Implemented | Verified locally against `tools/reclogin/assets/` and invalid HTML/CSS/H16 cases. |
+| Agent Page Standard 0.1 validator (HTML/CSS/SVG) | Implemented | Exact `code`, `line`, `column`, `message`, canonical HTML re-serialization, `ai-disclosure`, local `brand/`/`assets/` URL checks, static contrast/visibility checks. |
+| Atomic edits & versioned storage | Implemented | Max 50 edits all-or-nothing, symlink rejection, SHA-256 verification on publish, 0700/0600 private previews (24h TTL), version archive (max 10). |
+| Layout engine & `verify_drawn` | Implemented (simplified vs `taffy`) | Pure Blood Flexbox/Grid/Block/Absolute layout engine handles common login layouts, media queries, `calc()`/`min()`/`max()`/`clamp()`, `var()`, and checks `slot-hidden`, `slot-faded`, `slot-offscreen`, `slot-too-small`, `slot-occluded` across 1920×1080, 1280×800, 1024×768 × 5 states. Complex CSS Grid auto-placement, `flex-wrap`, `grid-row`/`grid-column` spans, `radial-gradient`, `box-shadow`, and `overflow: hidden` clipping are simpler than Rust's `taffy` + `tiny-skia`. |
+| Multi-state previews (13 presets + `--state` overlay) | Implemented | All 13 presets (`login`, `wrong-password`, `return`, `guest`, `guest-running`, `other`, `no-users`, `expired-password`, `shutdown`, `keyboard`, `session-menu`, `caps-lock`, `second-screen`) plus JSON `--state` with `"sample"` overlay. |
+| Standalone stdio MCP (`login-page mcp`) | Implemented | JSON-RPC 2.0 `initialize`, `tools/list` (7 Standard §6 tools), `tools/call` including base64 PNG image content. |
+| `login-greeter --render-png` | Implemented | Renders shipped default Agent Page, custom `--page-dir`, `--second-screen`, `--state`, `--at`, `--typed`, `--size`. |
+| `login-greeter` live KMS / libinput / xkbcommon / seccomp | Implemented (unverified on live VT7 hardware) | Compiles cleanly with `dlopen` shims; requires live VT7/DRM/evdev session under `logind` to test end-to-end. Does not implement `xkb_compose` dead-key tables, hardware cursor image upload (uses `drmModeMoveCursor` only), or `watch.rs` lost-screen exit timeout. |
+| `logind` VT7 / PAM / login1 D-Bus / guest cleanup / Landlock | Implemented (unverified as root on live VT7) | Compiles cleanly; implements `SOCK_SEQPACKET` + `SCM_RIGHTS`, zeroized raw secret packets, Landlock ABI 1–6 + netns + caps + rlimits, PAM conversation bridge over worker fd 3, D-Bus `org.freedesktop.login1` helper, `EVIOCREVOKE`, `guest.lock` + tmpfs + cleanup. Simplifications vs Rust: omits `nosetid` LD_PRELOAD helper, full per-disk set-id crawl (`SETID_CHECKED_MARK`), X11 direct `Xorg` spawner (uses `startx`), `pidfd` orphan desktop reaper, `autologin` startup trigger (`PAM_SERVICE_AUTO` worker path is implemented), and `last_resort` signal handler arming. |
+
+## Verification & Known Gaps
+
+- Live VT7 boot, real PAM login, real systemd-logind/elogind D-Bus switching, real guest mount/cleanup, and multi-monitor hotplug have **not** been tested (no VM/OS build run in this port).
+- All non-root CLI, validation, preview PNG rendering, storage/publish/versioning/remove, and MCP checks were run against `tools/reclogin/assets/`.
