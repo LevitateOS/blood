@@ -1389,3 +1389,72 @@ int32_t rm_stat_is_chr(uint64_t mode) { return S_ISCHR((mode_t)mode) ? 1 : 0; }
 int32_t rm_stat_is_sock(uint64_t mode) { return S_ISSOCK((mode_t)mode) ? 1 : 0; }
 int32_t rm_stat_is_fifo(uint64_t mode) { return S_ISFIFO((mode_t)mode) ? 1 : 0; }
 int32_t rm_stat_is_blk(uint64_t mode) { return S_ISBLK((mode_t)mode) ? 1 : 0; }
+
+uint64_t rm_now_unix_micros(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+/* -------------------- per-process grant check caches -------------------- */
+
+static int32_t g_cache_free_sudo = -1; /* -1 = unset, 0 = false, 1 = true */
+
+int32_t rm_cache_get_free_sudo(void) {
+    return g_cache_free_sudo;
+}
+
+void rm_cache_set_free_sudo(int32_t val) {
+    g_cache_free_sudo = val ? 1 : 0;
+}
+
+static int32_t g_cache_op_set = 0;
+static uint64_t g_cache_op_granted = 0;
+static uint8_t g_cache_op_level = 0;
+static char *g_cache_op_exe = NULL;
+static int32_t g_cache_op_has_msg = 0;
+static char *g_cache_op_msg = NULL;
+static uint64_t g_cache_op_msg_len = 0;
+
+/* Returns: 0 = miss, 1 = hit (None), 2 = hit (Some in out_handle/out_len). */
+int32_t rm_cache_get_other_program(
+    uint64_t granted, uint8_t level, const char *exe,
+    uint64_t *out_handle, uint64_t *out_len
+) {
+    *out_handle = 0;
+    *out_len = 0;
+    if (!g_cache_op_set) return 0;
+    if (g_cache_op_granted != granted || g_cache_op_level != level) return 0;
+    if (!g_cache_op_exe || !exe || strcmp(g_cache_op_exe, exe) != 0) return 0;
+    if (!g_cache_op_has_msg) return 1;
+    rm_buf_t b = { NULL, 0, 0 };
+    if (g_cache_op_msg && g_cache_op_msg_len > 0) {
+        if (rm_buf_append(&b, (const uint8_t *)g_cache_op_msg, (size_t)g_cache_op_msg_len) < 0) return 0;
+    }
+    *out_handle = rm_buf_pack_handle(&b, out_len);
+    return 2;
+}
+
+void rm_cache_set_other_program(
+    uint64_t granted, uint8_t level, const char *exe,
+    int32_t has_msg, const uint8_t *msg, uint64_t msg_len
+) {
+    free(g_cache_op_exe);
+    free(g_cache_op_msg);
+    g_cache_op_exe = exe ? strdup(exe) : NULL;
+    g_cache_op_msg = NULL;
+    g_cache_op_msg_len = 0;
+    g_cache_op_set = (g_cache_op_exe != NULL) ? 1 : 0;
+    g_cache_op_granted = granted;
+    g_cache_op_level = level;
+    g_cache_op_has_msg = has_msg ? 1 : 0;
+    if (has_msg && msg && msg_len > 0) {
+        g_cache_op_msg = (char *)malloc((size_t)msg_len);
+        if (g_cache_op_msg) {
+            memcpy(g_cache_op_msg, msg, (size_t)msg_len);
+            g_cache_op_msg_len = msg_len;
+        } else {
+            g_cache_op_set = 0;
+        }
+    }
+}

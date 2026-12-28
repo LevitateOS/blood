@@ -36,7 +36,7 @@ fn cgroup_children(group: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-fn cgroup_procs(group: str) -> Vec<i32> needs { std.sys.Fs } {
+pub fn cgroup_procs(group: str) -> Vec<i32> needs { std.sys.Fs } {
     let out: Vec<i32> = []
     let raw = std.sys.Fs.read_text("$group/cgroup.procs") catch { _ => "" }
     for line in raw.lines() {
@@ -59,9 +59,14 @@ fn remove_cgroup_empty(group: str) needs { std.sys.Fs } {
 fn remove_cgroup(group: str) needs { std.sys.Fs, AgentSys } {
     for _i in 0..100u64 {
         for sub in cgroup_children(group) { remove_cgroup_empty(sub) }
-        std.sys.Fs.remove(group) catch { _ => {
-            AgentSys.ra_sleep_ms(20u32)
-            continue
+        std.sys.Fs.remove(group) catch { e => {
+            match e.kind {
+                .Other { code } if code == EBUSY => {
+                    AgentSys.ra_sleep_ms(20u32)
+                    continue
+                },
+                _ => return,
+            }
         } }
         return
     }
@@ -274,16 +279,16 @@ pub fn unit_main(args: [str]) -> u8 needs { std.sys.Fs, AgentSys, std.mem.Arena 
     let st_buf = [0i32; 1]
     let ended = false
     let ending = !ready
-    let elapsed_ms = 0u64
-    let limit_ms = longest_s * 1000u64
+    let until_ms = if longest_s > 0u64 { AgentSys.ra_now_mono_ms() + longest_s * 1000u64 } else { 0u64 }
     while !ended && !ending {
-        let wait_ms = if longest_s > 0u64 { 1000u64 } else { 3600000u64 }
-        let sig = AgentSys.ra_sigtimedwait(sigs, 4u64, wait_ms)
-        if sig != SIGCHLD && sig > 0i32 {
-            ending = true
+        let wait_ms = if longest_s > 0u64 {
+            let now = AgentSys.ra_now_mono_ms()
+            if now >= until_ms { 0u64 } else { until_ms - now }
+        } else {
+            3600000u64
         }
-        elapsed_ms += wait_ms
-        if longest_s > 0u64 && elapsed_ms >= limit_ms {
+        let sig = AgentSys.ra_sigtimedwait(sigs, 4u64, wait_ms)
+        if sig != SIGCHLD && (sig > 0i32 || (longest_s > 0u64 && AgentSys.ra_now_mono_ms() >= until_ms)) {
             ending = true
         }
         if AgentSys.ra_waitpid_nohang(child, mut st_buf) == child {
@@ -291,26 +296,34 @@ pub fn unit_main(args: [str]) -> u8 needs { std.sys.Fs, AgentSys, std.mem.Arena 
         }
     }
 
-    // Signal group + child.
+    // Signal group + child (deduplicating child).
     let procs = cgroup_procs(group)
-    if !ended { procs.push(child) }
+    if !ended {
+        let has_child = false
+        for p in procs {
+            if p == child { has_child = true; break }
+        }
+        if !has_child { procs.push(child) }
+    }
     for sig in [SIGTERM, SIGHUP, SIGCONT] {
         for p in procs { let _ = AgentSys.ra_kill(p, sig) }
     }
-    let w = 0u64
-    while w < UNIT_ENDING_MS && !(ended && cgroup_empty(group)) {
+    let last_ms = AgentSys.ra_now_mono_ms() + UNIT_ENDING_MS
+    while AgentSys.ra_now_mono_ms() < last_ms && !(ended && cgroup_empty(group)) {
         let _ = AgentSys.ra_sigtimedwait(sigs, 4u64, 50u64)
         if !ended && AgentSys.ra_waitpid_nohang(child, mut st_buf) == child {
             ended = true
         }
-        w += 50u64
     }
     std.sys.write_text("$group/cgroup.kill", "1") catch { _ => () }
     if !ended {
         let _ = AgentSys.ra_kill(child, SIGKILL)
         let _ = AgentSys.ra_waitpid_block(child, mut st_buf)
     }
+    if !ready { return 1u8 }
     let exit_num = AgentSys.ra_wait_status_exit_code(st_buf[0])
-    let _ = write_file_mode(end_path, std.bytes.of_str("$exit_num").view_of(), 384u32)
-    if ready { 0u8 } else { 1u8 }
+    if !write_file_mode(end_path, std.bytes.of_str("$exit_num").view_of(), 384u32) {
+        return 1u8
+    }
+    0u8
 }

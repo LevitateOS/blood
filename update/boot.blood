@@ -623,12 +623,12 @@ fn boot_make_default(b: Boot, id: str) -> Result<(), UpdErr> needs { UpdSys, std
     let before = read_file_optional_text(conf)?
     let new_conf = loader_with_default(before.clone(), id)
     let ncb = std.bytes.of_str(new_conf)
-    write_atomic(conf, ncb.view_of(), 0o644u32)?
+    write_atomic(conf, ncb.view_of(), .None)?
     if set_loader_var(.Default, .Some(id.clone())) is .Err(e) {
         match before {
             .Some(old_t) => {
                 let ob = std.bytes.of_str(old_t)
-                let _ = write_atomic(conf, ob.view_of(), 0o644u32)
+                let _ = write_atomic(conf, ob.view_of(), .None)
             },
             .None => {
                 let _ = remove_file_if_exists(conf)
@@ -819,71 +819,85 @@ fn boot_files_size(dir: str) -> Result<u64, UpdErr> needs { UpdSys, std.mem.Aren
     .Ok(total)
 }
 
-/// Unpack `boot.tar.zst`, verify its SHA-256 against the manifest, and ensure it
-/// holds exactly the two top-level regular files `vmlinuz` and `initramfs.img`.
+/// Unpack `boot.tar.zst` via streaming libzstd (with Blood fallback) + single-pass TeeSha256,
+/// verify its SHA-256 against the manifest, and ensure it holds exactly the two top-level
+/// regular files `vmlinuz` and `initramfs.img`.
 fn unpack_boot_archive(folder: str, m: Manifest) -> Result<str, UpdErr> needs { UpdSys, std.mem.Arena } {
     let archive = path_join(folder, "boot.tar.zst")
     let want = ascii_lower(m.boot.sha256)
     let _ = remove_dir_all(BOOT_FILES_DIR)
     create_dir_all(BOOT_FILES_DIR)?
 
-    let raw = match read_file_bytes(archive) {
-        .Ok(b) => b,
-        .Err(e) => {
-            let _ = remove_dir_all(BOOT_FILES_DIR)
-            return .Err(err_io("opening $archive", e))
-        },
-    }
-    let got = sha256_hex_slice(raw.view_of())
-    if got != want {
+    let .Some(acs) = cstr_of(archive) else {
         let _ = remove_dir_all(BOOT_FILES_DIR)
-        return .Err(err_msg("$archive has SHA-256 $got, but release.json says $want"))
+        return .Err(err_msg("opening $archive: invalid path"))
     }
-    let tar_bytes = match zstd_decompress_verified(raw.view_of(), archive, MAX_BOOT_DECOMPRESSED) {
-        .Ok(b) => b,
+    let in_fd = UpdSys.ru_open_ro(acs)
+    if in_fd < 0i32 {
+        let _ = remove_dir_all(BOOT_FILES_DIR)
+        return .Err(err_io("opening $archive", -in_fd))
+    }
+    let dec = match tee_dec_open_zstd(in_fd, archive, true, .None, .Some(MAX_BOOT_DECOMPRESSED), -1i32, 0u64) {
+        .Ok(d) => d,
         .Err(e) => {
+            let _ = UpdSys.ru_close(in_fd)
             let _ = remove_dir_all(BOOT_FILES_DIR)
             return .Err(e)
         },
     }
-    let tv = tar_bytes.view_of()
-    let pos = 0u64
-    let n = tv.len()
+    let res = unpack_boot_stream_inner(mut dec, archive, want)
+    tee_dec_close(mut dec)
+    let _ = UpdSys.ru_close(in_fd)
+    if res is .Err(e) {
+        let _ = remove_dir_all(BOOT_FILES_DIR)
+        return .Err(e)
+    }
+    .Ok(BOOT_FILES_DIR.clone())
+}
+
+fn unpack_boot_stream_inner(mut dec: TeeDec, archive: str, want: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let hdr_buf = std.bytes.Bytes.with_capacity(512u64)
+    let meta_buf = std.bytes.Bytes.new()
     let found: Vec<str> = []
     let pax_path: Option<str> = .None
     let gnu_path: Option<str> = .None
-    while pos + 512u64 <= n {
-        let hdr = tv[pos..(pos + 512u64)]
+
+    loop {
+        if !tee_dec_read_exact(mut dec, mut hdr_buf, 512u64)? { break }
+        let hdr = hdr_buf.view_of()
         if tar_is_zero_block(hdr) { break }
         let .Some(size) = tar_parse_octal(hdr[124..136]) else {
-            let _ = remove_dir_all(BOOT_FILES_DIR)
             return .Err(err_msg("$archive has an invalid tar entry size"))
         }
         let typeflag = hdr[156]
-        let data_start = pos + 512u64
-        if size > n - data_start {
-            let _ = remove_dir_all(BOOT_FILES_DIR)
-            return .Err(err_msg("$archive ends inside a tar entry"))
-        }
         let rem = size % 512u64
         let pad = if rem == 0u64 { 0u64 } else { 512u64 - rem }
-        if pad > (n - data_start) - size {
-            let _ = remove_dir_all(BOOT_FILES_DIR)
-            return .Err(err_msg("$archive ends inside a tar entry"))
-        }
-        let data = tv[data_start..(data_start + size)]
-        pos = data_start + size + pad
 
         if typeflag == 120u8 { // 'x'
-            let parsed = tar_parse_pax_kv(data, pax_path.clone(), .None)
+            if size > 16777216u64 {
+                return .Err(err_msg("$archive has an oversized PAX header"))
+            }
+            if !tee_dec_read_exact(mut dec, mut meta_buf, size)? {
+                return .Err(err_msg("$archive ends inside a PAX header"))
+            }
+            tee_dec_skip(mut dec, pad)?
+            let parsed = tar_parse_pax_kv(meta_buf.view_of(), pax_path.clone(), .None)
             pax_path = parsed.0
             continue
         }
         if typeflag == 103u8 { // 'g'
+            tee_dec_skip(mut dec, size + pad)?
             continue
         }
-        if typeflag == 76u8 {
-            gnu_path = .Some(tar_cstr(data))
+        if typeflag == 76u8 { // 'L'
+            if size > 16777216u64 {
+                return .Err(err_msg("$archive has an oversized GNU long name"))
+            }
+            if !tee_dec_read_exact(mut dec, mut meta_buf, size)? {
+                return .Err(err_msg("$archive ends inside a GNU long name"))
+            }
+            tee_dec_skip(mut dec, pad)?
+            gnu_path = .Some(tar_cstr(meta_buf.view_of()))
             continue
         }
         let raw_path = match pax_path {
@@ -899,26 +913,459 @@ fn unpack_boot_archive(folder: str, m: Manifest) -> Result<str, UpdErr> needs { 
         let nm = trim_end_char(strip_dot_slashes(raw_path), 47u8)
         let is_dir = typeflag == 53u8
         let is_file = typeflag == 48u8 || typeflag == 0u8
-        if (nm.is_empty() || nm == ".") && is_dir { continue }
+        if (nm.is_empty() || nm == ".") && is_dir {
+            tee_dec_skip(mut dec, size + pad)?
+            continue
+        }
         if !is_file || (nm != KERNEL_FILE && nm != INITRD_FILE) || str_vec_contains(found.clone(), nm) {
-            let _ = remove_dir_all(BOOT_FILES_DIR)
             return .Err(err_msg("$archive holds '$raw_path'; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
         }
         let dest = path_join(BOOT_FILES_DIR, nm)
-        if write_file_simple(dest, data, 0o644u32) is .Err(we) {
-            let _ = remove_dir_all(BOOT_FILES_DIR)
-            return .Err(err_wrap(we, "unpacking $nm from $archive"))
+        let .Some(dcs) = cstr_of(dest) else {
+            return .Err(err_msg("invalid path '$dest'"))
         }
+        let out_fd = UpdSys.ru_open_write_trunc(dcs, 0o644u32)
+        if out_fd < 0i32 {
+            return .Err(err_wrap(err_io("creating $dest", -out_fd), "unpacking $nm from $archive"))
+        }
+        let cp_res = tee_dec_copy_to_fd(mut dec, out_fd, size)
+        let _ = UpdSys.ru_close(out_fd)
+        if cp_res is .Err(ce) {
+            return .Err(err_wrap(ce, "unpacking $nm from $archive"))
+        }
+        tee_dec_skip(mut dec, pad)?
         found.push(nm)
+    }
+
+    let (_, got) = tee_dec_drain_and_finish(mut dec)?
+    if got != want {
+        return .Err(err_msg("$archive has SHA-256 $got, but release.json says $want"))
     }
     let required: [str; 2] = [KERNEL_FILE, INITRD_FILE]
     for nm in required {
         if !str_vec_contains(found.clone(), nm) {
-            let _ = remove_dir_all(BOOT_FILES_DIR)
             return .Err(err_msg("$archive has no $nm; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
         }
     }
-    .Ok(BOOT_FILES_DIR.clone())
+    .Ok(())
+}
+
+// ---- Host-tailored initramfs (ported from tools/recinit/src/microcode.rs) ----
+
+fn host_cpu_vendor() -> Option<str> needs { UpdSys, std.mem.Arena } {
+    let text = match read_file_text("/proc/cpuinfo") {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    for line in text.lines() {
+        if strip_prefix(line, "vendor_id") is .Some(rest) {
+            if split_once(rest, 58u8) is .Some((_, val_raw)) {
+                let val = val_raw.trim()
+                if val == "AuthenticAMD" || val == "GenuineIntel" {
+                    return .Some(val.clone())
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+fn read_keymap_kv(root: str, file: str, key: str) -> Option<str> needs { UpdSys, std.mem.Arena } {
+    let text = match read_file_text(path_join(root, file)) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#") { continue }
+        if strip_prefix(line, key) is .Some(rest) {
+            let ri = 0u64
+            while ri < rest.len() && (rest.byte(ri) == 32u8 || rest.byte(ri) == 9u8) {
+                ri += 1u64
+            }
+            let trimmed = rest[ri..rest.len()]
+            if strip_prefix(trimmed, "=") is .Some(val_raw) {
+                let cleaned = trim_quotes(val_raw.trim())
+                if !cleaned.is_empty() {
+                    return .Some(cleaned)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn configured_keymap(root: str) -> str needs { UpdSys, std.mem.Arena } {
+    if read_keymap_kv(root, "etc/vconsole.conf", "KEYMAP") is .Some(km) {
+        return km
+    }
+    if read_keymap_kv(root, "etc/conf.d/loadkeys", "keymap") is .Some(km) {
+        return km
+    }
+    "us".clone()
+}
+
+fn fd_read_exact(fd: i32, mut out: std.bytes.Bytes, want: u64) -> Result<bool, UpdErr> needs { UpdSys } {
+    out.clear()
+    let buf: [u8; 65536] = [0u8; 65536]
+    let got = 0u64
+    while got < want {
+        let rem = want - got
+        let take = if rem < 65536u64 { rem } else { 65536u64 }
+        let n = UpdSys.ru_read_fd(fd, mut buf, take)
+        if n < 0i64 { return .Err(err_io("reading initramfs", (-n).to_i32())) }
+        if n == 0i64 { return .Ok(false) }
+        let nu = n.to_u64()
+        out.push_bytes(buf[0..nu])
+        got += nu
+    }
+    .Ok(true)
+}
+
+fn fd_skip(fd: i32, count: u64) -> Result<(), UpdErr> needs { UpdSys } {
+    let left = count
+    let buf: [u8; 65536] = [0u8; 65536]
+    while left > 0u64 {
+        let take = if left < 65536u64 { left } else { 65536u64 }
+        let n = UpdSys.ru_read_fd(fd, mut buf, take)
+        if n < 0i64 { return .Err(err_io("skipping initramfs bytes", (-n).to_i32())) }
+        if n == 0i64 { return .Err(err_msg("unexpected EOF in initramfs")) }
+        left -= n.to_u64()
+    }
+    .Ok(())
+}
+
+fn fd_copy_exact(in_fd: i32, out_fd: i32, count: u64) -> Result<(), UpdErr> needs { UpdSys } {
+    let left = count
+    let buf: [u8; 262144] = [0u8; 262144]
+    while left > 0u64 {
+        let take = if left < 262144u64 { left } else { 262144u64 }
+        let n = UpdSys.ru_read_fd(in_fd, mut buf, take)
+        if n < 0i64 { return .Err(err_io("reading initramfs", (-n).to_i32())) }
+        if n == 0i64 { return .Err(err_msg("unexpected EOF in initramfs")) }
+        let nu = n.to_u64()
+        let w = UpdSys.ru_write_fd(out_fd, buf[0..nu], nu)
+        if w < 0i64 { return .Err(err_io("writing tailored initramfs", (-w).to_i32())) }
+        left -= nu
+    }
+    .Ok(())
+}
+
+fn fd_copy_to_eof(in_fd: i32, out_fd: i32) -> Result<(), UpdErr> needs { UpdSys } {
+    let buf: [u8; 262144] = [0u8; 262144]
+    loop {
+        let n = UpdSys.ru_read_fd(in_fd, mut buf, 262144u64)
+        if n < 0i64 { return .Err(err_io("reading initramfs", (-n).to_i32())) }
+        if n == 0i64 { break }
+        let nu = n.to_u64()
+        let w = UpdSys.ru_write_fd(out_fd, buf[0..nu], nu)
+        if w < 0i64 { return .Err(err_io("writing tailored initramfs", (-w).to_i32())) }
+    }
+    .Ok(())
+}
+
+fn write_cpio_zeros_fd(out_fd: i32, count: u64) -> Result<(), UpdErr> needs { UpdSys } {
+    if count == 0u64 { return .Ok(()) }
+    let zeros: [u8; 3] = [0u8, 0u8, 0u8]
+    let w = UpdSys.ru_write_fd(out_fd, zeros[0..count], count)
+    if w < 0i64 { return .Err(err_io("writing cpio padding", (-w).to_i32())) }
+    .Ok(())
+}
+
+fn write_cpio_record_enc(
+    mut enc: ZstdFileEnc,
+    mut dec: TeeDec,
+    hdr: [u8],
+    name_bytes: [u8],
+    size: u64,
+) -> Result<(), UpdErr> needs { UpdSys } {
+    let zeros: [u8; 3] = [0u8, 0u8, 0u8]
+    zstd_enc_write(mut enc, hdr)?
+    zstd_enc_write(mut enc, name_bytes)?
+    let name_pad = (4u64 - ((110u64 + name_bytes.len()) % 4u64)) % 4u64
+    if name_pad > 0u64 {
+        zstd_enc_write(mut enc, zeros[0..name_pad])?
+    }
+    let left = size
+    let chunk_buf = std.bytes.Bytes.new()
+    while left > 0u64 {
+        let take = if left < 262144u64 { left } else { 262144u64 }
+        if !tee_dec_read_exact(mut dec, mut chunk_buf, take)? {
+            return .Err(err_msg("unexpected EOF in initramfs cpio entry"))
+        }
+        zstd_enc_write(mut enc, chunk_buf.view_of())?
+        left -= take
+    }
+    let data_pad = (4u64 - (size % 4u64)) % 4u64
+    if data_pad > 0u64 {
+        zstd_enc_write(mut enc, zeros[0..data_pad])?
+    }
+    .Ok(())
+}
+
+fn cpio_member_vendor(name: str) -> str {
+    "kernel/x86/microcode/$name.bin"
+}
+
+fn strip_single_dot_slash(s: str) -> str {
+    match strip_prefix(s, "./") {
+        .Some(rest) => rest,
+        .None => s.clone(),
+    }
+}
+
+/// Tailor an installed `initramfs.img` for this machine by streaming directly to disk:
+/// 1. Strip the non-matching CPU vendor's early microcode blob (when `/proc/cpuinfo`
+///    identifies `GenuineIntel` or `AuthenticAMD` and the prefix carries that vendor).
+/// 2. Filter `usr/share/recinit/kmaps/*.bmap` in the compressed cpio stream to keep
+///    only `us.bmap` and `<keymap>.bmap`.
+/// 3. Re-compress the trailing stream with ZSTD level 3 (`dlopen("libzstd.so.1")` with
+///    graceful fallback to Blood `std.compress.zstd.Encoder`).
+/// Returns `Ok(true)` if `dst` was written, or `Ok(false)` on unexpected layout.
+fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> Result<bool, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let .Some(scs) = cstr_of(src) else { return .Ok(false) }
+    let in_fd = UpdSys.ru_open_ro(scs)
+    if in_fd < 0i32 { return .Err(err_io("reading $src", -in_fd)) }
+
+    let .Some(dcs) = cstr_of(dst) else {
+        let _ = UpdSys.ru_close(in_fd)
+        return .Ok(false)
+    }
+    let out_fd = UpdSys.ru_open_write_trunc(dcs, 0o644u32)
+    if out_fd < 0i32 {
+        let _ = UpdSys.ru_close(in_fd)
+        return .Err(err_io("creating tailored initramfs $dst", -out_fd))
+    }
+
+    let res = tailor_initramfs_inner(in_fd, out_fd, src, dst, keymap)
+    let _ = UpdSys.ru_close(in_fd)
+    let _ = UpdSys.ru_close(out_fd)
+    if res is .Ok(true) {
+        return .Ok(true)
+    }
+    let _ = remove_file_if_exists(dst)
+    res
+}
+
+fn tailor_initramfs_inner(
+    in_fd: i32,
+    out_fd: i32,
+    src: str,
+    dst: str,
+    keymap: Option<str>,
+) -> Result<bool, UpdErr> needs { UpdSys, std.mem.Arena } {
+    let host_vendor = host_cpu_vendor()
+    let magic: [u8; 6] = [0u8; 6]
+    let mn = UpdSys.ru_read_fd(in_fd, mut magic, 6u64)
+    let has_prefix = mn == 6i64 && bytes_eq_str(magic[0..6], "070701")
+    let sr0 = UpdSys.ru_lseek_set(in_fd, 0u64)
+    if sr0 < 0i32 { return .Err(err_io("seeking $src", -sr0)) }
+
+    let hdr_buf = std.bytes.Bytes.with_capacity(110u64)
+    let name_buf = std.bytes.Bytes.new()
+    let prefix_len = 0u64
+
+    // 1. Optional uncompressed early-microcode newc cpio prefix.
+    if has_prefix {
+        let found_host = false
+        let parse_ok = true
+        let saw_trailer = false
+        let want_member_scan = match host_vendor.clone() {
+            .Some(v) => cpio_member_vendor(v),
+            .None => "".clone(),
+        }
+        loop {
+            if !(fd_read_exact(in_fd, mut hdr_buf, 110u64) is .Ok(true)) {
+                parse_ok = false
+                break
+            }
+            let hdr = hdr_buf.view_of()
+            if !bytes_eq_str(hdr[0..6], "070701") {
+                parse_ok = false
+                break
+            }
+            let .Some(size) = parse_hex_u64_slice(hdr[54..62]) else { parse_ok = false; break }
+            let .Some(namesize) = parse_hex_u64_slice(hdr[94..102]) else { parse_ok = false; break }
+            if namesize == 0u64 || namesize > 4096u64 { parse_ok = false; break }
+            let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+            let data_pad = (4u64 - (size % 4u64)) % 4u64
+            if !(fd_read_exact(in_fd, mut name_buf, namesize) is .Ok(true)) {
+                parse_ok = false
+                break
+            }
+            let nb = name_buf.view_of()
+            if nb[namesize - 1u64] != 0u8 { parse_ok = false; break }
+            let trimmed = strip_single_dot_slash(utf8_lossy(nb[0..(namesize - 1u64)]))
+            if fd_skip(in_fd, name_pad + size + data_pad) is .Err(_) {
+                parse_ok = false
+                break
+            }
+            prefix_len += 110u64 + namesize + name_pad + size + data_pad
+            if trimmed == "TRAILER!!!" {
+                saw_trailer = true
+                break
+            }
+            if !want_member_scan.is_empty() && trimmed == want_member_scan {
+                found_host = true
+            }
+        }
+        if !(parse_ok && saw_trailer) {
+            return .Ok(false)
+        }
+        let sr1 = UpdSys.ru_lseek_set(in_fd, 0u64)
+        if sr1 < 0i32 { return .Err(err_io("seeking $src", -sr1)) }
+        if host_vendor is .Some(vendor) && found_host {
+            let want_member = cpio_member_vendor(vendor)
+            let amd_member = cpio_member_vendor("AuthenticAMD")
+            let intel_member = cpio_member_vendor("GenuineIntel")
+            loop {
+                if !fd_read_exact(in_fd, mut hdr_buf, 110u64)? { return .Ok(false) }
+                let hdr = hdr_buf.view_of()
+                let .Some(size) = parse_hex_u64_slice(hdr[54..62]) else { return .Ok(false) }
+                let .Some(namesize) = parse_hex_u64_slice(hdr[94..102]) else { return .Ok(false) }
+                let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+                let data_pad = (4u64 - (size % 4u64)) % 4u64
+                if !fd_read_exact(in_fd, mut name_buf, namesize)? { return .Ok(false) }
+                fd_skip(in_fd, name_pad)?
+                let nb = name_buf.view_of()
+                let trimmed = strip_single_dot_slash(utf8_lossy(nb[0..(namesize - 1u64)]))
+                let is_other_vendor = (trimmed == amd_member || trimmed == intel_member) && trimmed != want_member
+                if is_other_vendor {
+                    fd_skip(in_fd, size + data_pad)?
+                } else {
+                    let wh = UpdSys.ru_write_fd(out_fd, hdr, 110u64)
+                    if wh < 0i64 { return .Err(err_io("writing $dst", (-wh).to_i32())) }
+                    let wn = UpdSys.ru_write_fd(out_fd, nb, namesize)
+                    if wn < 0i64 { return .Err(err_io("writing $dst", (-wn).to_i32())) }
+                    write_cpio_zeros_fd(out_fd, name_pad)?
+                    fd_copy_exact(in_fd, out_fd, size)?
+                    write_cpio_zeros_fd(out_fd, data_pad)?
+                    fd_skip(in_fd, data_pad)?
+                }
+                if trimmed == "TRAILER!!!" { break }
+            }
+        } else {
+            fd_copy_exact(in_fd, out_fd, prefix_len)?
+        }
+    }
+
+    // 2. Trailing gzip- or zstd-compressed initramfs cpio stream.
+    let head: [u8; 4] = [0u8; 4]
+    let hn = UpdSys.ru_read_fd(in_fd, mut head, 4u64)
+    if hn < 0i64 { return .Err(err_io("reading $src", (-hn).to_i32())) }
+    let hlen = hn.to_u64()
+    let sr2 = UpdSys.ru_lseek_set(in_fd, prefix_len)
+    if sr2 < 0i32 { return .Err(err_io("seeking $src", -sr2)) }
+
+    let is_gzip = hlen >= 2u64 && head[0] == 0x1Fu8 && head[1] == 0x8Bu8
+    let is_zstd = hlen >= 4u64 && head[0] == 0x28u8 && head[1] == 0xB5u8 && head[2] == 0x2Fu8 && head[3] == 0xFDu8
+    if is_gzip || is_zstd {
+        let dec = if is_zstd {
+            tee_dec_open_zstd(in_fd, src, false, .None, .Some(MAX_INITRD_DECOMPRESSED), -1i32, 0u64)?
+        } else {
+            tee_dec_open_gzip(in_fd, src, .Some(MAX_INITRD_DECOMPRESSED))
+        }
+        let first_ok = match tee_dec_read_exact(mut dec, mut hdr_buf, 110u64) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        let is_cpio = first_ok && bytes_eq_str(hdr_buf.view_of()[0..6], "070701")
+        if !is_cpio {
+            tee_dec_close(mut dec)
+            let sr3 = UpdSys.ru_lseek_set(in_fd, prefix_len)
+            if sr3 < 0i32 { return .Err(err_io("seeking $src", -sr3)) }
+            fd_copy_to_eof(in_fd, out_fd)?
+        } else {
+            let want_bmap: Option<str> = match keymap {
+                .Some(km) => .Some("$km.bmap"),
+                .None => .None,
+            }
+            let enc = zstd_enc_open(out_fd, dst, 3i32)
+            let have_pending = true
+            let ok = true
+            let saw_trailer = false
+            loop {
+                if !have_pending {
+                    let read_ok = match tee_dec_read_exact(mut dec, mut hdr_buf, 110u64) {
+                        .Ok(b) => b,
+                        .Err(_) => false,
+                    }
+                    if !read_ok {
+                        ok = false
+                        break
+                    }
+                }
+                have_pending = false
+                let hdr = hdr_buf.view_of()
+                if !bytes_eq_str(hdr[0..6], "070701") {
+                    ok = false
+                    break
+                }
+                let .Some(size) = parse_hex_u64_slice(hdr[54..62]) else { ok = false; break }
+                let .Some(namesize) = parse_hex_u64_slice(hdr[94..102]) else { ok = false; break }
+                if namesize == 0u64 || namesize > 4096u64 { ok = false; break }
+                let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+                let data_pad = (4u64 - (size % 4u64)) % 4u64
+                let nread_ok = match tee_dec_read_exact(mut dec, mut name_buf, namesize) {
+                    .Ok(b) => b,
+                    .Err(_) => false,
+                }
+                if !nread_ok { ok = false; break }
+                let nb = name_buf.view_of()
+                if nb[namesize - 1u64] != 0u8 { ok = false; break }
+                if tee_dec_skip(mut dec, name_pad) is .Err(_) { ok = false; break }
+                let trimmed = strip_single_dot_slash(utf8_lossy(nb[0..(namesize - 1u64)]))
+
+                let skip_bmap = false
+                if strip_prefix(trimmed, "usr/share/recinit/kmaps/") is .Some(f) {
+                    if f.ends_with(".bmap") {
+                        if want_bmap is .Some(wb) {
+                            if f != "us.bmap" && f != wb {
+                                skip_bmap = true
+                            }
+                        }
+                    }
+                }
+                if !skip_bmap {
+                    if write_cpio_record_enc(mut enc, mut dec, hdr, nb, size) is .Err(_) {
+                        ok = false
+                        break
+                    }
+                } else {
+                    if tee_dec_skip(mut dec, size) is .Err(_) {
+                        ok = false
+                        break
+                    }
+                }
+                if tee_dec_skip(mut dec, data_pad) is .Err(_) {
+                    ok = false
+                    break
+                }
+                if trimmed == "TRAILER!!!" {
+                    saw_trailer = true
+                    break
+                }
+            }
+            // Drain source stream completely so trailing frame checksum is verified.
+            let whole = ok && saw_trailer && (tee_dec_drain_and_finish(mut dec) is .Ok(_))
+            tee_dec_close(mut dec)
+            if whole {
+                let fin_res = zstd_enc_finish(mut enc)
+                zstd_enc_close(mut enc)
+                fin_res?
+            } else {
+                zstd_enc_close(mut enc)
+                return .Ok(false)
+            }
+        }
+    } else {
+        fd_copy_to_eof(in_fd, out_fd)?
+    }
+
+    let sr = UpdSys.ru_fsync(out_fd)
+    if sr < 0i32 { return .Err(err_io("syncing $dst", -sr)) }
+    .Ok(true)
 }
 
 pub fn boot_check_release(b: Boot, folder: str, m: Manifest, allow_without_unlock: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
@@ -976,10 +1423,38 @@ pub fn boot_install(b: Boot, folder: str, m: Manifest, allow_without_unlock: boo
             .Err(e)
         } else {
             let options = entry_options(b.booted.clone())
+            let keymap_opt: Option<str> = .None
+            for word in split_ws(options) {
+                if strip_prefix(word, "recinit.keymap=") is .Some(km) {
+                    keymap_opt = .Some(km)
+                }
+            }
+            let keymap = match keymap_opt {
+                .Some(km) => km,
+                .None => configured_keymap("/"),
+            }
             let cp_err: Option<UpdErr> = .None
             let pair: [str; 2] = [INITRD_FILE, KERNEL_FILE]
             for nm in pair {
-                if copy_durable(path_join(files_dir, nm), path_join(dir, nm)) is .Err(ce) {
+                let src = path_join(files_dir, nm)
+                let dst = path_join(dir, nm)
+                if nm == INITRD_FILE {
+                    let tailored = path_join(dir, ".$INITRD_FILE.tailored")
+                    match tailor_initramfs_for_host(src, tailored, .Some(keymap.clone())) {
+                        .Ok(true) => {
+                            if rename_durable(tailored, dst) is .Err(re) {
+                                let _ = remove_file_if_exists(tailored)
+                                cp_err = .Some(err_wrap(re, "installing tailored $dst"))
+                                break
+                            }
+                            continue
+                        },
+                        _ => {
+                            let _ = remove_file_if_exists(tailored)
+                        },
+                    }
+                }
+                if copy_durable(src, dst) is .Err(ce) {
                     cp_err = .Some(ce)
                     break
                 }
@@ -991,7 +1466,7 @@ pub fn boot_install(b: Boot, folder: str, m: Manifest, allow_without_unlock: boo
             } else {
                 let text = "title ${b.name} ${m.version}\nlinux /$dir_name/$KERNEL_FILE\ninitrd /$dir_name/$INITRD_FILE\noptions $options\n"
                 let tb = std.bytes.of_str(text)
-                if write_atomic(entry_path, tb.view_of(), 0o644u32) is .Err(we) {
+                if write_atomic(entry_path, tb.view_of(), .None) is .Err(we) {
                     .Err(we)
                 } else {
                     boot_make_default(b.clone(), entry_name)

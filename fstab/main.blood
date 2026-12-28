@@ -3,7 +3,7 @@
 /// parity to tools/recstrap/src/{bin/recfstab,fstab,output,error}.rs.
 namespace fstab
 
-const VERSION: str = "0.3.2"
+const VERSION: str = "0.3.3"
 const ERROR_SCHEMA_VERSION: u64 = 1u64
 const FSTAB_SCHEMA_VERSION: u64 = 1u64
 
@@ -22,7 +22,7 @@ extern service FsLibc {
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
-    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
     fn getpid() -> i32 = "getpid"
 }
 
@@ -137,6 +137,87 @@ fn Mount.is_storage(m: Mount) -> bool {
     m.source.starts_with("/dev/") || m.source.contains(":/") || m.source.starts_with("//")
 }
 
+fn push_fffd(mut out: std.bytes.Bytes) {
+    out.push_byte(239u8)
+    out.push_byte(191u8)
+    out.push_byte(189u8)
+}
+
+fn is_cont(b: u8) -> bool {
+    b >= 128u8 && b <= 191u8
+}
+
+/// Lossy UTF-8 decode matching Rust's `String::from_utf8_lossy` (RFC 3629 maximal subpart -> U+FFFD).
+fn utf8_lossy(data: [u8]) -> str {
+    let fast = std.text.from_utf8_slice(data) catch { _ => "" }
+    if !fast.is_empty() || data.len() == 0u64 {
+        return fast
+    }
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b0 = data[i]
+        if b0 < 128u8 {
+            out.push_byte(b0)
+            continue(i + 1u64)
+        } else if b0 >= 194u8 && b0 <= 223u8 {
+            if i + 1u64 < n && is_cont(data[i + 1u64]) {
+                out.push_byte(b0)
+                out.push_byte(data[i + 1u64])
+                continue(i + 2u64)
+            }
+            push_fffd(mut out)
+            continue(i + 1u64)
+        } else if b0 >= 224u8 && b0 <= 239u8 {
+            let b1_lo = if b0 == 224u8 { 160u8 } else { 128u8 }
+            let b1_hi = if b0 == 237u8 { 159u8 } else { 191u8 }
+            if i + 1u64 < n {
+                let b1 = data[i + 1u64]
+                if b1 >= b1_lo && b1 <= b1_hi {
+                    if i + 2u64 < n && is_cont(data[i + 2u64]) {
+                        out.push_byte(b0)
+                        out.push_byte(b1)
+                        out.push_byte(data[i + 2u64])
+                        continue(i + 3u64)
+                    }
+                    push_fffd(mut out)
+                    continue(i + 2u64)
+                }
+            }
+            push_fffd(mut out)
+            continue(i + 1u64)
+        } else if b0 >= 240u8 && b0 <= 244u8 {
+            let b1_lo = if b0 == 240u8 { 144u8 } else { 128u8 }
+            let b1_hi = if b0 == 244u8 { 143u8 } else { 191u8 }
+            if i + 1u64 < n {
+                let b1 = data[i + 1u64]
+                if b1 >= b1_lo && b1 <= b1_hi {
+                    if i + 2u64 < n && is_cont(data[i + 2u64]) {
+                        if i + 3u64 < n && is_cont(data[i + 3u64]) {
+                            out.push_byte(b0)
+                            out.push_byte(b1)
+                            out.push_byte(data[i + 2u64])
+                            out.push_byte(data[i + 3u64])
+                            continue(i + 4u64)
+                        }
+                        push_fffd(mut out)
+                        continue(i + 3u64)
+                    }
+                    push_fffd(mut out)
+                    continue(i + 2u64)
+                }
+            }
+            push_fffd(mut out)
+            continue(i + 1u64)
+        } else {
+            push_fffd(mut out)
+            continue(i + 1u64)
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
 fn unescape_octal(field: str) -> str {
     let n = field.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -156,7 +237,7 @@ fn unescape_octal(field: str) -> str {
         out.push_byte(b)
         continue(i + 1u64)
     }
-    out.to_str() catch { _ => field.clone() }
+    utf8_lossy(out.view_of())
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -189,7 +270,7 @@ fn unescape_raw(field: str) -> str {
         out.push_byte(b)
         continue(i + 1u64)
     }
-    out.to_str() catch { _ => field.clone() }
+    utf8_lossy(out.view_of())
 }
 
 fn escape_fstab(field: str) -> str {
@@ -235,9 +316,29 @@ fn str_list_contains(xs: Vec<str>, target: str) -> bool {
     false
 }
 
+fn parse_ascii_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let v = std.num.parse_u64(s) catch { _ => return .None }
+    .Some(v)
+}
+
+fn parse_ascii_u32(s: str) -> Option<u32> {
+    let .Some(v) = parse_ascii_u64(s) else { return .None }
+    if v > 4294967295u64 { return .None }
+    .Some(v.to_u32())
+}
+
 fn parse_mountinfo_line(line: str) -> Option<Mount> {
     let fields = line.split(" ")
     if fields.len() < 10u64 { return .None }
+    if parse_ascii_u64(fields[0]) is .None { return .None }
+    let .Some(dev_pair) = split_once(fields[2], 58u8) else { return .None } // ':'
+    if parse_ascii_u32(dev_pair.0) is .None { return .None }
+    if parse_ascii_u32(dev_pair.1) is .None { return .None }
     let sep = loop (i: u64 = 6u64) {
         if i >= fields.len() { break 0u64 }
         if fields[i] == "-" { break i }
@@ -573,10 +674,14 @@ fn resolve_target(arg: str) -> str needs { std.sys.Fs } fails { FstabErr } {
         fail FstabErr { code: 1u8, message: "target directory '<empty>' does not exist" }
     }
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(trimmed)) catch { e => {
-        if e.kind is .NotFound {
-            fail FstabErr { code: 1u8, message: "target directory '$trimmed' does not exist" }
+        match e.kind {
+            .NotFound | .Denied | .NotDir => {
+                fail FstabErr { code: 1u8, message: "target directory '$trimmed' does not exist" }
+            },
+            _ => {
+                fail FstabErr { code: 18u8, message: "cannot resolve '$trimmed': ${e.kind}" }
+            },
         }
-        fail FstabErr { code: 18u8, message: "cannot resolve '$trimmed': ${e.kind}" }
     } }
     if !(st.kind is .Dir) {
         fail FstabErr { code: 2u8, message: "'$trimmed' is not a directory" }
@@ -813,7 +918,7 @@ fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, FsLibc,
         let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
     } }
-    let _ = FsLibc.chmod(c_tmp, mode) catch { e => {
+    let _ = FsLibc.fchmod(fd, mode) catch { e => {
         let _ = FsLibc.close(fd) catch { _ => 0i32 }
         let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }

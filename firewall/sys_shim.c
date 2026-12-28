@@ -6,6 +6,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -71,6 +72,7 @@ static uint64_t now_ms(void) {
 }
 
 int32_t rf_umask(uint32_t mask) { return (int32_t)umask((mode_t)mask); }
+void rf_ignore_sigpipe(void) { signal(SIGPIPE, SIG_IGN); }
 uint32_t rf_geteuid(void) { return (uint32_t)geteuid(); }
 int32_t rf_at_secure(void) { return getauxval(AT_SECURE) != 0 ? 1 : 0; }
 int32_t rf_getpid(void) { return (int32_t)getpid(); }
@@ -224,7 +226,7 @@ int32_t rf_fcntl_setlk_open(const char *path) {
         int saved = errno;
         close(fd);
         errno = saved;
-        return -2;
+        return (saved == EACCES || saved == EAGAIN) ? -2 : -1;
     }
     return fd;
 }
@@ -583,7 +585,7 @@ static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
             timed_out = 1;
             if (!exited) {
                 kill(pid, SIGKILL);
-                waitpid(pid, &status, 0);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
                 exited = 1;
             }
             break;
@@ -643,7 +645,9 @@ static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
     if (in_w >= 0) close(in_w);
     if (out_r >= 0) close(out_r);
     if (err_r >= 0) close(err_r);
-    if (!exited) { waitpid(pid, &status, 0); }
+    if (!exited) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
     if (timed_out) return -2;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 128 + WTERMSIG(status);
@@ -813,11 +817,14 @@ int32_t rf_unshare_nft_expected_dyn(const char *nft_exe,
     }
     close(pin[0]); close(pout[1]); close(perr[1]); close(pun[1]);
     int unshare_err = 0;
-    ssize_t ug = read(pun[0], &unshare_err, sizeof(unshare_err));
+    ssize_t ug;
+    do {
+        ug = read(pun[0], &unshare_err, sizeof(unshare_err));
+    } while (ug < 0 && errno == EINTR);
     close(pun[0]);
     if (ug == (ssize_t)sizeof(unshare_err) && unshare_err != 0) {
         close(pin[1]); close(pout[0]); close(perr[0]);
-        waitpid(pid, NULL, 0);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         return -(1000 + unshare_err);
     }
     rf_buf_t out_b = { NULL, 0, 0 };
@@ -830,4 +837,245 @@ int32_t rf_unshare_nft_expected_dyn(const char *nft_exe,
     *err_len = (uint64_t)err_b.len;
     *err_handle = rf_buf_pack_handle(&err_b);
     return rc;
+}
+
+/* ---- Process-wide Paths cache ---- */
+
+static int g_follows_cached = -1;
+static int g_paths_cached = 0;
+static char *g_paths_vals[7];
+
+int32_t rf_follows_cached_get(void) {
+    return (int32_t)g_follows_cached;
+}
+
+void rf_follows_cached_set(int32_t v) {
+    g_follows_cached = v ? 1 : 0;
+}
+
+int32_t rf_paths_is_cached(void) {
+    return (int32_t)g_paths_cached;
+}
+
+int32_t rf_paths_cached_set(const uint8_t *packed, uint64_t packed_len) {
+    if (g_paths_cached) return 0;
+    char *dups[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    uint64_t off = 0;
+    for (int i = 0; i < 7; i++) {
+        uint64_t start = off;
+        while (off < packed_len && packed[off] != 0) off++;
+        size_t len = (size_t)(off - start);
+        dups[i] = (char *)malloc(len + 1);
+        if (!dups[i]) {
+            for (int j = 0; j < i; j++) free(dups[j]);
+            return -1;
+        }
+        if (len > 0) memcpy(dups[i], packed + start, len);
+        dups[i][len] = '\0';
+        if (off < packed_len) off++;
+    }
+    for (int i = 0; i < 7; i++) g_paths_vals[i] = dups[i];
+    g_paths_cached = 1;
+    return 0;
+}
+
+int32_t rf_paths_cached_get_dyn(int32_t idx, uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0;
+    *out_len = 0;
+    if (!g_paths_cached || idx < 0 || idx >= 7 || !g_paths_vals[idx]) return -1;
+    size_t len = strlen(g_paths_vals[idx]);
+    if (len == 0) return 0;
+    char *copy = (char *)malloc(len);
+    if (!copy) return -1;
+    memcpy(copy, g_paths_vals[idx], len);
+    *out_handle = (uint64_t)(uintptr_t)copy;
+    *out_len = (uint64_t)len;
+    return 1;
+}
+
+/* ---- Fast /proc socket-inode resolver using openat+readlinkat ---- */
+
+static int rf_cmp_u32(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int rf_find_u64_sorted(const uint64_t *xs, uint64_t n, uint64_t target, uint64_t *out_idx) {
+    uint64_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2ULL;
+        uint64_t v = xs[mid];
+        if (v == target) { *out_idx = mid; return 1; }
+        if (v < target) lo = mid + 1ULL;
+        else hi = mid;
+    }
+    return 0;
+}
+
+static int rf_parse_pid_name(const char *s, uint32_t *out_pid) {
+    if (!s || !s[0]) return 0;
+    uint64_t v = 0;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return 0;
+        v = v * 10ULL + (uint64_t)(c - '0');
+        if (v > UINT32_MAX) return 0;
+    }
+    if (v == 0) return 0;
+    *out_pid = (uint32_t)v;
+    return 1;
+}
+
+static int rf_parse_socket_inode(const char *link, ssize_t len, uint64_t *out_ino) {
+    if (len < 10) return 0;
+    if (memcmp(link, "socket:[", 8) != 0) return 0;
+    if (link[len - 1] != ']') return 0;
+    uint64_t v = 0;
+    for (ssize_t i = 8; i < len - 1; i++) {
+        unsigned char c = (unsigned char)link[i];
+        if (c < '0' || c > '9') return 0;
+        if (v > (UINT64_MAX - (uint64_t)(c - '0')) / 10ULL) return 0;
+        v = v * 10ULL + (uint64_t)(c - '0');
+    }
+    if (v == 0) return 0;
+    *out_ino = v;
+    return 1;
+}
+
+/*
+ * Resolves sorted unique socket inodes in `wanted_sorted[0..n_wanted]`.
+ * Excludes inode == 0, skips scan when no non-zero inode is requested,
+ * stops early once every non-zero inode resolves to a non-PID-1 process,
+ * and packs NUL-terminated comm strings into out_names_handle/out_names_len.
+ */
+int32_t rf_proc_socket_names(const uint64_t *wanted_sorted, uint64_t n_wanted,
+                             uint32_t *out_pids,
+                             uint64_t *out_names_handle, uint64_t *out_names_len) {
+    *out_names_handle = 0;
+    *out_names_len = 0;
+    if (n_wanted == 0) return 0;
+    memset(out_pids, 0, (size_t)n_wanted * sizeof(uint32_t));
+    uint64_t remaining = 0;
+    for (uint64_t i = 0; i < n_wanted; i++) {
+        if (wanted_sorted[i] != 0) remaining++;
+    }
+    if (remaining == 0) return 0;
+
+    char **names = (char **)calloc((size_t)n_wanted, sizeof(char *));
+    uint8_t *done = (uint8_t *)calloc((size_t)n_wanted, 1);
+    if (!names || !done) {
+        free(names); free(done);
+        return -1;
+    }
+
+    int proc_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (proc_fd < 0) {
+        free(names); free(done);
+        return 0;
+    }
+    DIR *proc_dir = fdopendir(proc_fd);
+    if (!proc_dir) {
+        close(proc_fd);
+        free(names); free(done);
+        return 0;
+    }
+    uint32_t *pids = NULL;
+    size_t pids_len = 0, pids_cap = 0;
+    struct dirent *ent;
+    while ((ent = readdir(proc_dir)) != NULL) {
+        uint32_t pid = 0;
+        if (!rf_parse_pid_name(ent->d_name, &pid)) continue;
+        if (pids_len == pids_cap) {
+            size_t ncap = pids_cap ? pids_cap * 2 : 256;
+            uint32_t *np = (uint32_t *)realloc(pids, ncap * sizeof(uint32_t));
+            if (!np) break;
+            pids = np;
+            pids_cap = ncap;
+        }
+        pids[pids_len++] = pid;
+    }
+    closedir(proc_dir);
+    if (pids_len > 1) qsort(pids, pids_len, sizeof(uint32_t), rf_cmp_u32);
+
+    int pdir_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pdir_fd >= 0) {
+        for (size_t pi = 0; pi < pids_len && remaining > 0; pi++) {
+            uint32_t pid = pids[pi];
+            char pid_str[16];
+            snprintf(pid_str, sizeof(pid_str), "%u", pid);
+            int pid_fd = openat(pdir_fd, pid_str, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (pid_fd < 0) continue;
+            int fds_fd = openat(pid_fd, "fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fds_fd < 0) {
+                close(pid_fd);
+                continue;
+            }
+            DIR *fds_dir = fdopendir(fds_fd);
+            if (!fds_dir) {
+                close(fds_fd);
+                close(pid_fd);
+                continue;
+            }
+            int comm_loaded = 0;
+            char comm_buf[256];
+            comm_buf[0] = '\0';
+            struct dirent *fe;
+            while (remaining > 0 && (fe = readdir(fds_dir)) != NULL) {
+                if (fe->d_name[0] == '.') continue;
+                char linkbuf[128];
+                ssize_t lsz = readlinkat(fds_fd, fe->d_name, linkbuf, sizeof(linkbuf) - 1);
+                if (lsz <= 0) continue;
+                uint64_t inode = 0;
+                if (!rf_parse_socket_inode(linkbuf, lsz, &inode)) continue;
+                uint64_t wi = 0;
+                if (!rf_find_u64_sorted(wanted_sorted, n_wanted, inode, &wi)) continue;
+                if (done[wi]) continue;
+                if (!comm_loaded) {
+                    comm_loaded = 1;
+                    int cfd = openat(pid_fd, "comm", O_RDONLY | O_CLOEXEC);
+                    if (cfd >= 0) {
+                        ssize_t cn = read(cfd, comm_buf, sizeof(comm_buf) - 1);
+                        close(cfd);
+                        if (cn > 0) {
+                            comm_buf[cn] = '\0';
+                            while (cn > 0 && (comm_buf[cn - 1] == '\n' || comm_buf[cn - 1] == '\r' ||
+                                              comm_buf[cn - 1] == ' ' || comm_buf[cn - 1] == '\t')) {
+                                comm_buf[--cn] = '\0';
+                            }
+                        }
+                    }
+                }
+                free(names[wi]);
+                names[wi] = strdup(comm_buf);
+                out_pids[wi] = pid;
+                if (pid != 1U) {
+                    done[wi] = 1;
+                    remaining--;
+                }
+            }
+            closedir(fds_dir);
+            close(pid_fd);
+        }
+        close(pdir_fd);
+    }
+    free(pids);
+
+    rf_buf_t out = { NULL, 0, 0 };
+    for (uint64_t i = 0; i < n_wanted; i++) {
+        const char *s = names[i] ? names[i] : "";
+        size_t slen = strlen(s);
+        if (rf_buf_append(&out, (const uint8_t *)s, slen + 1) != 0) {
+            free(out.data);
+            for (uint64_t j = 0; j < n_wanted; j++) free(names[j]);
+            free(names); free(done);
+            return -1;
+        }
+    }
+    for (uint64_t i = 0; i < n_wanted; i++) free(names[i]);
+    free(names);
+    free(done);
+    *out_names_len = (uint64_t)out.len;
+    *out_names_handle = rf_buf_pack_handle(&out);
+    return 0;
 }

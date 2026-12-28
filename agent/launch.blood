@@ -1,7 +1,7 @@
 /// Common start path for an AI (mark or look): record line, handover FIFO/pipe, PTY, systemd-run or unit.
 namespace agent
 
-const COUNTER_PATH: str = "/run/agent/number"
+const COUNTER_PATH: str = "/run/recagent/number"
 
 pub struct TerminalPair {
     pub master: i32,
@@ -9,7 +9,7 @@ pub struct TerminalPair {
 }
 
 pub fn launch_because_msg(what: str, err: str) -> str needs { AgentSys, std.mem.Arena } {
-    "$what ($err). `${log_of_unit("'agent*'")}` has more."
+    "$what ($err). `${log_of_unit("'recagent*'")}` has more."
 }
 
 pub fn may_have_mark(uid: u32, for_run: bool) -> Result<(), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
@@ -24,16 +24,12 @@ pub fn may_have_mark(uid: u32, for_run: bool) -> Result<(), str> needs { std.sys
     .Ok(())
 }
 
-fn beginning_chars(text: str, most: u64) -> str {
+pub fn beginning_chars(text: str, most: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64)
     let count = 0u64
     for c in text.chars() {
         if count >= most { break }
-        if c < 128u32 {
-            out.push_byte(c.to_u8())
-        } else {
-            out.push_byte(63u8)
-        }
+        let _ = out.push_scalar(c)
         count += 1u64
     }
     out.to_str() catch { _ => "" }
@@ -43,20 +39,32 @@ fn next_number() -> Result<u64, str> needs { AgentSys, std.mem.Arena } {
     let .Some(cs) = cstr_of(COUNTER_PATH) else { return .Err("invalid counter path") }
     let fd = AgentSys.ra_open(cs, O_RDWR | O_CREAT | O_CLOEXEC, 0o600u32)
     if fd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
-    let _ = AgentSys.ra_lock_fd(fd)
+    if AgentSys.ra_lock_fd(fd) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        return .Err(err)
+    }
     let raw = read_all_fd(fd, 64u64)
-    let text = (std.text.from_utf8(raw) catch { _ => "" }).trim().clone()
+    let text = (std.text.from_utf8(raw) catch { _ => {
+        let _ = AgentSys.ra_close(fd)
+        return .Err("bad counter")
+    } }).trim().clone()
     let last = if text.is_empty() { 0u64 } else {
         std.num.parse_u64(text) catch { _ => {
             let _ = AgentSys.ra_close(fd)
             return .Err("bad counter")
         } }
     }
+    if last == 18446744073709551615u64 {
+        let _ = AgentSys.ra_close(fd)
+        return .Err("counter overflow")
+    }
     let next = last + 1u64
     let out = std.bytes.of_str("$next")
-    if AgentSys.ra_ftruncate_zero_seek(fd) < 0i32 || !write_all_fd(fd, out.view_of()) {
+    if AgentSys.ra_pwrite_zero(fd, out.view_of(), out.len()) < 0i64 {
+        let err = errno_text(AgentSys.ra_errno())
         let _ = AgentSys.ra_close(fd)
-        return .Err("counter write failed")
+        return .Err(err)
     }
     let _ = AgentSys.ra_close(fd)
     .Ok(next)
@@ -70,13 +78,13 @@ fn same_file_contents(a: str, b: str) -> bool needs { std.sys.Fs } {
 
 fn shipped_changed() -> Vec<str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
     let out: Vec<str> = []
-    if !same_file_contents("/etc/pam.d/sudo", "/usr/share/agent/sudo") {
+    if !same_file_contents("/etc/pam.d/sudo", "/usr/share/recagent/sudo") {
         out.push("/etc/pam.d/sudo")
     }
-    if has_systemd() && !same_file_contents("/etc/pam.d/sudo-session", "/usr/share/agent/sudo-session") {
+    if has_systemd() && !same_file_contents("/etc/pam.d/sudo-session", "/usr/share/recagent/sudo-session") {
         out.push("/etc/pam.d/sudo-session")
     }
-    if !same_file_contents("/etc/sudoers.d/agent-mark", "/usr/share/agent/agent-mark") {
+    if !same_file_contents("/etc/sudoers.d/agent-mark", "/usr/share/recagent/agent-mark") {
         out.push("/etc/sudoers.d/agent-mark")
     }
     out
@@ -88,11 +96,22 @@ fn new_terminal(header: WireHeader, uid: u32) -> Result<TerminalPair, str> needs
     if AgentSys.ra_openpty(header.rows, header.columns, mut m, mut s) < 0i32 {
         return .Err(errno_text(AgentSys.ra_errno()))
     }
-    let tty_gid = group_id("tty") ?? -1i32.to_u32()
-    let gid_arg: i32 = if group_id("tty") is .Some(g) { g.to_i32() } else { -1i32 }
-    let _ = tty_gid
-    let _ = AgentSys.ra_fchown(s[0], uid.to_i32(), gid_arg)
-    let _ = AgentSys.ra_fchmod(s[0], 0o620u32)
+    let gid_arg: i32 = match group_id("tty") {
+        .Some(g) => g.to_i32(),
+        .None => -1i32,
+    }
+    if AgentSys.ra_fchown(s[0], uid.to_i32(), gid_arg) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(s[0])
+        let _ = AgentSys.ra_close(m[0])
+        return .Err(err)
+    }
+    if AgentSys.ra_fchmod(s[0], 0o620u32) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(s[0])
+        let _ = AgentSys.ra_close(m[0])
+        return .Err(err)
+    }
     .Ok(TerminalPair { master: m[0], slave: s[0] })
 }
 
@@ -104,12 +123,18 @@ fn filled_pipe(parts: Vec<Vec<u8>>) -> Result<i32, str> needs { AgentSys } {
     let total = 0u64
     for p in parts { total += p.len() }
     if total == 0u64 { total = 1u64 }
-    let _ = AgentSys.ra_set_pipe_sz(fds[1], total.to_i32())
+    if AgentSys.ra_set_pipe_sz(fds[1], total.to_i32()) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fds[0])
+        let _ = AgentSys.ra_close(fds[1])
+        return .Err(err)
+    }
     for p in parts {
         if !write_all_fd(fds[1], p.view_of()) {
+            let err = errno_text(AgentSys.ra_errno())
             let _ = AgentSys.ra_close(fds[0])
             let _ = AgentSys.ra_close(fds[1])
-            return .Err("pipe write failed")
+            return .Err(err)
         }
     }
     let _ = AgentSys.ra_close(fds[1])
@@ -122,14 +147,35 @@ fn handover_fill(pipe_path: str, message: [u8], group: u32) -> Result<i32, str> 
         return .Err(errno_text(AgentSys.ra_errno()))
     }
     let fd = AgentSys.ra_open(cs, O_RDWR | O_NONBLOCK | O_CLOEXEC, 0u32)
-    if fd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
-    let _ = AgentSys.ra_set_pipe_sz(fd, message.len().to_i32())
-    if !write_all_fd(fd, message) {
-        let _ = AgentSys.ra_close(fd)
-        return .Err("fifo write failed")
+    if fd < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_unlink(cs)
+        return .Err(err)
     }
-    let _ = AgentSys.ra_fchown(fd, -1i32, group.to_i32())
-    let _ = AgentSys.ra_fchmod(fd, 0o640u32)
+    if AgentSys.ra_set_pipe_sz(fd, message.len().to_i32()) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        let _ = AgentSys.ra_unlink(cs)
+        return .Err(err)
+    }
+    if !write_all_fd(fd, message) {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        let _ = AgentSys.ra_unlink(cs)
+        return .Err(err)
+    }
+    if AgentSys.ra_fchown(fd, -1i32, group.to_i32()) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        let _ = AgentSys.ra_unlink(cs)
+        return .Err(err)
+    }
+    if AgentSys.ra_fchmod(fd, 0o640u32) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        let _ = AgentSys.ra_unlink(cs)
+        return .Err(err)
+    }
     .Ok(fd)
 }
 
@@ -192,6 +238,7 @@ pub fn build_start_command(
     end_path: str,
     known_agent: str,
 ) -> Result<(str, Vec<str>, i32), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let sbin = start_bin()
     if has_systemd() {
         let args: Vec<str> = [
             "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no",
@@ -206,7 +253,7 @@ pub fn build_start_command(
         ]
         let ended_target = if may is .Fix { end_path.clone() } else { LOOK_ENDED.clone() }
         args.push("-p")
-        args.push("ExecStopPost=+$START --ended $ended_target")
+        args.push("ExecStopPost=+$sbin --ended $ended_target")
         if longest_secs is .Some(sec) {
             args.push("-p")
             args.push("RuntimeMaxSec=$sec")
@@ -218,7 +265,7 @@ pub fn build_start_command(
             args.push("-p")
             args.push("KeyringMode=shared")
             args.push("--")
-            args.push(START.clone())
+            args.push(sbin)
             args.push(unit.clone())
         } else {
             if create_new_empty(end_path) is .Err(e) {
@@ -237,7 +284,7 @@ pub fn build_start_command(
             }
             args.push("--slice=$LOOK_SLICE")
             args.push("--")
-            args.push(START.clone())
+            args.push(sbin)
             args.push("--look")
             args.push(known_agent.clone())
         }
@@ -255,14 +302,14 @@ pub fn build_start_command(
             return .Err(launch_because_msg("The launcher could not keep its log open", errno_text(AgentSys.ra_errno())))
         }
         let may_s = if may is .Fix { "fix" } else { "look" }
-        let args: Vec<str> = ["--unit", unit.clone(), "$uid", may_s, end_path.clone(), lim, "$log_fd", START.clone()]
+        let args: Vec<str> = ["--unit", unit.clone(), "$uid", may_s, end_path.clone(), lim, "$log_fd", sbin]
         if may is .Fix {
             args.push(unit.clone())
         } else {
             args.push("--look")
             args.push(known_agent.clone())
         }
-        .Ok((LAUNCHER, args, log_fd))
+        .Ok((launcher_bin(), args, log_fd))
     }
 }
 
@@ -403,7 +450,13 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
     if record_write_line(rec_line) is .Err(e) {
         if log_fd >= 0i32 { let _ = AgentSys.ra_close(log_fd) }
         let _ = AgentSys.ra_close(pipe_fd)
-        return .Err(launch_because_msg("The start could not be written to /var/lib/agent/marks, so nothing was started. An administrator can make room, or make the folder again with `${folders_again()}`", e))
+        if cstr_of(pipe_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+        if cstr_of(end_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+        return .Err(launch_because_msg("The start could not be written to /var/lib/recagent/marks, so nothing was started. An administrator can make room, or make the folder again with `${folders_again()}`", e))
+    }
+    std.sys.Stdio.eprintln("$unit: uid ${order.uid} starts ${json_quote_str(program)} with $arguments arguments: {${order.by_json_fields}}")
+    if !changed.is_empty() {
+        std.sys.Stdio.eprintln("$unit: not as this release ships them: ${std.text.join(changed, " ")}")
     }
     .Ok(LaunchPrepared {
         unit,
@@ -439,7 +492,9 @@ pub fn launch_finish(prep: LaunchPrepared, uid: u32, run_ok: bool) -> Result<u8,
         std.sys.Stdio.eprintln("${prep.unit}: its end could not be written to $RECORDS: $e")
     }
     std.sys.Stdio.eprintln("${prep.unit}: ended, status $st_json")
-    ledger_ended(uid)
+    if ledger_ended(uid) is .Err(e) {
+        std.sys.Stdio.eprintln("${prep.unit}: what its last sudo left behind could not be written down: $e")
+    }
     if !run_ok {
         return .Err(launch_because_msg("The program could not be started", "spawn failed"))
     }
@@ -454,7 +509,7 @@ pub fn launch_finish(prep: LaunchPrepared, uid: u32, run_ok: bool) -> Result<u8,
         .Some(v) if started => .Ok(v),
         _ if started => .Err("The program ran, but how it ended is not known. `${log_of_unit(prep.unit)}` has more."),
         _ => {
-            let who = if has_systemd() { "systemd" } else { "agent" }
+            let who = if has_systemd() { "systemd" } else { "recagent" }
             .Err("$who could not start the program. `${log_of_unit(prep.unit)}` says why.")
         },
     }

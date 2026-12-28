@@ -614,82 +614,310 @@ fn sys_template_of(unit: str) -> Option<str> {
     .Some("$nm@.$kind")
 }
 
-pub fn sys_compose_services(deadline_ms: u64, _port_used: Option<u16>) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
-    if detect_init() == .Openrc {
-        let cr = match sys_crashed(deadline_ms) { .Ok(c) => c, .Err(_) => std.Set.new() }
-        let failures = openrc_failures_read(cr)
-        let out: Vec<JVal> = []
-        for nm in openrc_names() {
-            let (act, sub) = openrc_state(nm, failures)
-            out.push(.Obj([
-                ("unit", jval_str(nm)),
-                ("description", jval_str(openrc_description(nm))),
-                ("active", jval_str(act)),
-                ("sub", jval_str(sub)),
-                ("enabled", jval_str(openrc_enabled(nm))),
-                ("carries_page", jval_bool(sys_carries_by_name("$nm.service"))),
-            ]))
+const SYS_NOT_ASKED: str = "not-asked"
+const SYS_MANY_NAMES: u64 = 2000u64
+
+struct UnitFiles {
+    names: std.Set<str>,
+    linked: std.Set<str>,
+}
+
+fn sys_is_service_file(name: str) -> bool {
+    if name.len() >= 256u64 || name.starts_with("@") { return false }
+    let .Some(stem) = strip_suffix(name, ".service") else { return false }
+    if stem.is_empty() { return false }
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        let ok = is_ascii_alnum(b) || b == 64u8 || b == 58u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 92u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn sys_names_in(folder: str) -> Option<Vec<(str, FileStat)>> needs { McpSys, std.sys.Fs } {
+    let names = match list_dir_names(folder) {
+        .Ok(ns) => ns,
+        .Err(_) => {
+            match lstat_path(folder) {
+                .Err(e) if e == ENOENT || e == ENOTDIR => return .Some([]),
+                .Ok(st) => {
+                    if !stat_is_dir(st) { return .Some([]) }
+                    return .None
+                },
+                _ => return .None,
+            }
+        },
+    }
+    let out: Vec<(str, FileStat)> = []
+    for nm in names {
+        let .Ok(st) = lstat_path(path_join(folder, nm)) else { return .None }
+        out.push((nm.clone(), st))
+    }
+    .Some(move out)
+}
+
+fn sys_unit_files_link(mut found: UnitFiles, folder: str, name: str) -> Option<()> needs { McpSys } {
+    let .Ok(behind) = read_link_path(path_join(folder, name)) else { return .None }
+    let target_name = path_file_name(behind)
+    if !target_name.is_empty() {
+        if sys_template_of(target_name) is .Some(tp) {
+            let _ = std.Set.insert(mut found.linked, tp)
         }
-        return .Ok(.Obj([("available", jval_bool(true)), ("services", .Arr(move out))]))
+        let _ = std.Set.insert(mut found.linked, target_name)
     }
-    let sc = ops_tool("systemctl")
-    let out_u = match ops_exec([sc.clone(), "list-units", "--type=service", "--all", "--output=json", "--no-pager"], deadline_ms) {
+    if sys_template_of(name) is .Some(tp) {
+        let _ = std.Set.insert(mut found.linked, tp)
+    }
+    let _ = std.Set.insert(mut found.linked, name.clone())
+    .Some(())
+}
+
+fn sys_unit_files_read(deadline_ms: u64, systemctl: str) -> Option<UnitFiles> needs { McpSys, std.sys.Fs } {
+    let .Ok(out) = ops_exec([systemctl.clone(), "show", "--property=UnitPath", "--no-pager"], deadline_ms) else {
+        return .None
+    }
+    if !exec_out_ok(out) { return .None }
+    let .Some(rest) = strip_prefix(out.stdout.trim(), "UnitPath=") else { return .None }
+    let folders = split_by(rest, 32u8)
+    for f in folders {
+        if !f.starts_with("/") || f.contains("\\") { return .None }
+    }
+    let found = UnitFiles { names: std.Set.new(), linked: std.Set.new() }
+    for folder in folders {
+        let .Some(entries) = sys_names_in(folder) else { return .None }
+        for e in entries {
+            let nm = e.0
+            let st = e.1
+            if stat_is_symlink(st) {
+                let .Some(_) = sys_unit_files_link(mut found, folder, nm) else { return .None }
+            } else if stat_is_dir(st) {
+                let sub = path_join(folder, nm)
+                let .Some(sub_entries) = sys_names_in(sub) else { return .None }
+                for se in sub_entries {
+                    if stat_is_symlink(se.1) {
+                        let .Some(_) = sys_unit_files_link(mut found, sub, se.0) else { return .None }
+                    }
+                }
+            }
+            if sys_is_service_file(nm) && (stat_is_file(st) || stat_is_symlink(st)) {
+                let _ = std.Set.insert(mut found.names, nm.clone())
+            }
+        }
+    }
+    .Some(move found)
+}
+
+fn sys_unit_files_of(files: UnitFiles, unit: str) -> Option<str> {
+    if std.Set.contains_str(files.names, unit) { return .Some(unit.clone()) }
+    if sys_template_of(unit) is .Some(tp) {
+        if std.Set.contains_str(files.names, tp) { return .Some(tp) }
+    }
+    .None
+}
+
+fn sys_loaded_units(deadline_ms: u64, systemctl: str) -> Result<Vec<JVal>, Failure> needs { McpSys } {
+    let out = match ops_exec([systemctl.clone(), "list-units", "--type=service", "--all", "--output=json", "--no-pager"], deadline_ms) {
         .Ok(o) if exec_out_ok(o) => o.stdout,
-        .Ok(o) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(sys_plain_err(ops_what_it_said(o), "systemctl")))])),
-        .Err((_, f)) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(sys_plain_err(f, "systemctl")))])),
+        .Ok(o) => return .Err(ops_what_it_said(o)),
+        .Err((_, f)) => return .Err(f),
     }
+    match jval_parse(out.trim()) {
+        .Some(.Arr(items)) => .Ok(items),
+        _ => .Ok([]),
+    }
+}
+
+fn sys_file_states(deadline_ms: u64, systemctl: str, names: Vec<str>) -> std.Map<str, str> needs { McpSys } {
+    let argv: Vec<str> = [systemctl.clone(), "list-unit-files", "--type=service", "--output=json", "--no-pager", "--"]
+    for n in names { argv.push(n.clone()) }
     let files: std.Map<str, str> = std.Map.new()
-    if ops_exec([sc.clone(), "list-unit-files", "--type=service", "--output=json", "--no-pager"], deadline_ms) is .Ok(fo) {
+    if ops_exec(argv, deadline_ms) is .Ok(fo) {
         if exec_out_ok(fo) {
-            if jval_parse(fo.stdout.trim()) is .Some(jv) {
-                if jval_as_arr(jv) is .Some(items) {
-                    for it in items {
-                        let u = jval_get_str(it, "unit_file") ?? (jval_get_str(it, "unit") ?? "")
-                        if !u.is_empty() {
-                            std.Map.insert(mut files, u, jval_get_str(it, "state") ?? "unknown")
+            if jval_parse(fo.stdout.trim()) is .Some(.Arr(items)) {
+                for it in items {
+                    let u = jval_get_str(it, "unit_file") ?? (jval_get_str(it, "unit") ?? "")
+                    if !u.is_empty() {
+                        std.Map.insert(mut files, u, jval_get_str(it, "state") ?? "unknown")
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+fn sys_restarts_of(deadline_ms: u64, systemctl: str) -> Vec<(str, u64)> needs { McpSys } {
+    let .Ok(out) = ops_exec([systemctl.clone(), "show", "--property=Id", "--property=NRestarts", "--no-pager", "--", "*.service"], deadline_ms) else {
+        return []
+    }
+    if !exec_out_ok(out) { return [] }
+    let found: Vec<(str, u64)> = []
+    for block in split_by_str(out.stdout, "\n\n") {
+        let id_opt: Option<str> = .None
+        let restarts = 0u64
+        for line in split_by(block, 10u8) {
+            if strip_prefix(line, "Id=") is .Some(v) {
+                id_opt = .Some(v)
+            } else if strip_prefix(line, "NRestarts=") is .Some(v) {
+                restarts = std.num.parse_u64(v.trim()) catch { _ => 0u64 }
+            }
+        }
+        if restarts > 0u64 {
+            if id_opt is .Some(id) {
+                if !id.is_empty() { found.push((id, restarts)) }
+            }
+        }
+    }
+    found
+}
+
+fn sys_descriptions_of(deadline_ms: u64, systemctl: str, units: Vec<str>) -> std.Map<str, str> needs { McpSys } {
+    let found: std.Map<str, str> = std.Map.new()
+    let i = 0u64
+    while i < units.len() {
+        let end = if i + 100u64 < units.len() { i + 100u64 } else { units.len() }
+        let argv: Vec<str> = [systemctl.clone(), "show", "--property=Id", "--property=Description", "--no-pager", "--"]
+        let k = i
+        while k < end {
+            argv.push(units[k].clone())
+            k += 1u64
+        }
+        i = end
+        let .Ok(out) = ops_exec(argv, deadline_ms) else { continue }
+        if !exec_out_ok(out) { continue }
+        let id_opt: Option<str> = .None
+        let desc_opt: Option<str> = .None
+        let lines = split_by(out.stdout, 10u8)
+        lines.push("")
+        for line in lines {
+            if line.is_empty() {
+                if id_opt is .Some(id) {
+                    if desc_opt is .Some(desc) {
+                        std.Map.insert(mut found, id, desc)
+                    }
+                }
+                id_opt = .None
+                desc_opt = .None
+                continue
+            }
+            if strip_prefix(line, "Id=") is .Some(nm) { id_opt = .Some(nm) }
+            else if strip_prefix(line, "Description=") is .Some(tx) { desc_opt = .Some(tx) }
+        }
+    }
+    found
+}
+
+fn sys_listener_group(deadline_ms: u64, port: u16) -> Option<str> needs { McpSys } {
+    let filter = "sport = :$port"
+    let .Ok(out) = ops_exec([ops_tool("ss"), "-H", "-l", "-t", "-n", "-p", filter], deadline_ms) else {
+        return .None
+    }
+    if !exec_out_ok(out) { return .None }
+    let .Some((_, after_pid)) = split_once_str(out.stdout, "pid=") else { return .None }
+    let dlen = 0u64
+    while dlen < after_pid.len() && is_ascii_digit(after_pid.byte(dlen)) { dlen += 1u64 }
+    if dlen == 0u64 { return .None }
+    let pid = after_pid[0..dlen].clone()
+    let .Some(groups) = read_file_text("/proc/$pid/cgroup", 16384u64) else { return .None }
+    for line in split_by(groups, 10u8) {
+        let last = match rsplit_once(line, 47u8) { .Some((_, tail)) => tail, .None => line.clone() }
+        if last.ends_with(".service") && !last.contains("@.") {
+            return .Some(last)
+        }
+    }
+    .None
+}
+
+fn sys_listener_unit(deadline_ms: u64, port: u16) -> Option<str> needs { McpSys } {
+    let suffix = ":$port"
+    let sc = ops_tool("systemctl")
+    if ops_exec([sc, "list-sockets", "--all", "--output=json", "--no-pager"], deadline_ms) is .Ok(out) {
+        if exec_out_ok(out) {
+            if jval_parse(out.stdout.trim()) is .Some(.Arr(sockets)) {
+                for sk in sockets {
+                    let listens = jval_get_str(sk, "listen") ?? ""
+                    if listens.ends_with(suffix) {
+                        if jval_get_str(sk, "activates") is .Some(unit) {
+                            return .Some(unit)
                         }
                     }
                 }
             }
         }
     }
-    let svcs: std.Map<str, JVal> = std.Map.new()
-    if jval_parse(out_u.trim()) is .Some(jv) {
-        if jval_as_arr(jv) is .Some(items) {
-            for it in items {
-                let u = jval_get_str(it, "unit") ?? ""
-                if u.is_empty() || u.contains("@.") { continue }
-                let load = jval_get_str(it, "load") ?? ""
-                if load == "not-found" && !std.Map.contains_str(files, u) { continue }
-                let en = match std.Map.get_cloned_str(files, u) {
-                    .Some(s) => s,
-                    .None => match sys_template_of(u) {
-                        .Some(tp) => std.Map.get_cloned_str(files, tp) ?? "unknown",
-                        .None => "unknown",
-                    },
-                }
-                std.Map.insert(mut svcs, u.clone(), .Obj([
-                    ("unit", jval_str(u)),
-                    ("description", jval_str(jval_get_str(it, "description") ?? "")),
-                    ("active", jval_str(jval_get_str(it, "active") ?? "")),
-                    ("sub", jval_str(jval_get_str(it, "sub") ?? "")),
-                    ("enabled", jval_str(en)),
-                    ("carries_page", jval_bool(sys_carries_by_name(u))),
-                ]))
-            }
+    sys_listener_group(deadline_ms, port)
+}
+
+fn sys_service_obj(unit: str, desc: str, active: str, sub: str, enabled: str, carries: bool, restarts: Option<u64>) -> JVal {
+    let fs: Vec<(str, JVal)> = [
+        ("unit", jval_str(unit)),
+        ("description", jval_str(desc)),
+        ("active", jval_str(active)),
+        ("sub", jval_str(sub)),
+        ("enabled", jval_str(enabled)),
+        ("carries_page", jval_bool(carries)),
+    ]
+    if restarts is .Some(r) { fs.push(("restarts", jval_u64(r))) }
+    .Obj(move fs)
+}
+
+pub fn sys_compose_services(deadline_ms: u64, port_used: Option<u16>) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
+    if detect_init() == .Openrc {
+        let cr = match sys_crashed(deadline_ms) { .Ok(c) => c, .Err(_) => std.Set.new() }
+        let failures = openrc_failures_read(cr)
+        let out: Vec<JVal> = []
+        for nm in openrc_names() {
+            let (act, sub) = openrc_state(nm, failures)
+            out.push(sys_service_obj(nm, openrc_description(nm), act, sub, openrc_enabled(nm), sys_carries_by_name("$nm.service"), .None))
         }
+        return .Ok(.Obj([("available", jval_bool(true)), ("services", .Arr(move out))]))
     }
+    let sc = ops_tool("systemctl")
+    let listed = match sys_loaded_units(deadline_ms, sc) {
+        .Ok(ls) => ls,
+        .Err(f) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(sys_plain_err(f, "systemctl")))])),
+    }
+    let files = sys_file_states(deadline_ms, sc, [])
+    let listener: Option<str> = match port_used {
+        .Some(p) => sys_listener_unit(deadline_ms, p),
+        .None => .None,
+    }
+    let restarts_map: std.Map<str, u64> = std.Map.new()
+    for rp in sys_restarts_of(deadline_ms, sc) {
+        std.Map.insert(mut restarts_map, rp.0.clone(), rp.1)
+    }
+    let svcs: std.Map<str, JVal> = std.Map.new()
+    for it in listed {
+        let u = jval_get_str(it, "unit") ?? ""
+        if u.is_empty() || u.contains("@.") { continue }
+        let load = jval_get_str(it, "load") ?? ""
+        if load == "not-found" && !std.Map.contains_str(files, u) { continue }
+        let en = match std.Map.get_cloned_str(files, u) {
+            .Some(s) => s,
+            .None => match sys_template_of(u) {
+                .Some(tp) => std.Map.get_cloned_str(files, tp) ?? "unknown",
+                .None => "unknown",
+            },
+        }
+        let carries = sys_carries_by_name(u) || listener == .Some(u.clone())
+        let rst = std.Map.get_cloned_str(restarts_map, u)
+        std.Map.insert(mut svcs, u.clone(), sys_service_obj(
+            u, jval_get_str(it, "description") ?? "", jval_get_str(it, "active") ?? "",
+            jval_get_str(it, "sub") ?? "", en, carries, rst,
+        ))
+    }
+    let missing_desc: Vec<str> = []
     for u in std.Map.keys(files) {
         if u.contains("@.") || std.Map.contains_str(svcs, u) { continue }
+        missing_desc.push(u.clone())
+    }
+    let descs = if missing_desc.is_empty() { std.Map.new() } else { sys_descriptions_of(deadline_ms, sc, missing_desc) }
+    for u in missing_desc {
         let en = std.Map.get_cloned_str(files, u) ?? "unknown"
-        std.Map.insert(mut svcs, u.clone(), .Obj([
-            ("unit", jval_str(u)),
-            ("description", jval_str("")),
-            ("active", jval_str("inactive")),
-            ("sub", jval_str("dead")),
-            ("enabled", jval_str(en)),
-            ("carries_page", jval_bool(sys_carries_by_name(u))),
-        ]))
+        let desc = std.Map.get_cloned_str(descs, u) ?? ""
+        let carries = sys_carries_by_name(u) || listener == .Some(u.clone())
+        let rst = std.Map.get_cloned_str(restarts_map, u)
+        std.Map.insert(mut svcs, u.clone(), sys_service_obj(u, desc, "inactive", "dead", en, carries, rst))
     }
     let keys = std.Map.keys(svcs)
     keys.sort()
@@ -700,11 +928,132 @@ pub fn sys_compose_services(deadline_ms: u64, _port_used: Option<u16>) -> Result
     .Ok(.Obj([("available", jval_bool(true)), ("services", .Arr(move arr))]))
 }
 
-pub fn sys_compose_service_states(deadline_ms: u64, _enabled: bool) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
-    sys_compose_services(deadline_ms, .None)
+pub fn sys_compose_service_states(deadline_ms: u64, enabled: bool) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
+    if detect_init() == .Openrc {
+        return sys_compose_services(deadline_ms, .None)
+    }
+    let sc = ops_tool("systemctl")
+    let listed = match sys_loaded_units(deadline_ms, sc) {
+        .Ok(ls) => ls,
+        .Err(f) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(sys_plain_err(f, "systemctl")))])),
+    }
+    let .Some(files) = sys_unit_files_read(deadline_ms, sc) else {
+        return sys_compose_services(deadline_ms, .None)
+    }
+    let units: std.Map<str, (str, str, str, str)> = std.Map.new()
+    for it in listed {
+        let u = jval_get_str(it, "unit") ?? ""
+        if u.is_empty() || u.contains("@.") { continue }
+        let file = sys_unit_files_of(files, u)
+        let load = jval_get_str(it, "load") ?? ""
+        if load == "not-found" && !std.Set.contains_str(files.names, u) { continue }
+        if load == "loaded" && file.is_none() {
+            return sys_compose_services(deadline_ms, .None)
+        }
+        std.Map.insert(mut units, u.clone(), (
+            jval_get_str(it, "description") ?? "",
+            jval_get_str(it, "active") ?? "",
+            jval_get_str(it, "sub") ?? "",
+            SYS_NOT_ASKED,
+        ))
+    }
+    for u in files.names.items_view() {
+        if u.contains("@.") || std.Map.contains_str(units, u) { continue }
+        std.Map.insert(mut units, u.clone(), ("", "inactive", "dead", SYS_NOT_ASKED))
+    }
+    if enabled {
+        let asked: std.Map<str, Option<str>> = std.Map.new()
+        let name_set: std.Set<str> = std.Set.new()
+        for u in std.Map.keys(units) {
+            let .Some(info) = std.Map.get_cloned_str(units, u) else { continue }
+            let f_opt = sys_unit_files_of(files, u)
+            let want = if info.1 == "inactive" {
+                match f_opt {
+                    .Some(fnm) => std.Set.contains_str(files.linked, fnm),
+                    .None => false,
+                }
+            } else {
+                info.2 != "exited"
+            }
+            if want {
+                std.Map.insert(mut asked, u.clone(), f_opt.clone())
+                if f_opt is .Some(fnm) { let _ = std.Set.insert(mut name_set, fnm) }
+            }
+        }
+        let names: Vec<str> = []
+        for nm in name_set.items_view() { names.push(nm.clone()) }
+        let states: std.Map<str, str> = if names.is_empty() {
+            std.Map.new()
+        } else if names.len() < SYS_MANY_NAMES {
+            sys_file_states(deadline_ms, sc, names)
+        } else {
+            sys_file_states(deadline_ms, sc, [])
+        }
+        for u in std.Map.keys(asked) {
+            let .Some(info) = std.Map.get_cloned_str(units, u) else { continue }
+            let st = match std.Map.get_cloned_str(asked, u) {
+                .Some(.Some(fnm)) => std.Map.get_cloned_str(states, fnm) ?? "unknown",
+                _ => "unknown",
+            }
+            std.Map.insert(mut units, u.clone(), (info.0.clone(), info.1.clone(), info.2.clone(), st))
+        }
+    }
+    let restarts_map: std.Map<str, u64> = std.Map.new()
+    for rp in sys_restarts_of(deadline_ms, sc) {
+        std.Map.insert(mut restarts_map, rp.0.clone(), rp.1)
+    }
+    let keys = std.Map.keys(units)
+    keys.sort()
+    let arr: Vec<JVal> = []
+    for k in keys {
+        if std.Map.get_cloned_str(units, k) is .Some(info) {
+            let rst = std.Map.get_cloned_str(restarts_map, k)
+            arr.push(sys_service_obj(k, info.0, info.1, info.2, info.3, sys_carries_by_name(k), rst))
+        }
+    }
+    .Ok(.Obj([("available", jval_bool(true)), ("services", .Arr(move arr))]))
 }
 
 // ------------------------------------------------------------ logs.read
+
+fn sys_first_entry(said: str) -> Option<(str, u64)> {
+    for line in split_by(said, 10u8) {
+        let .Some(ev) = jval_parse(line) else { continue }
+        let .Some(cur) = jval_get_str(ev, "__CURSOR") else { continue }
+        let .Some(ts_s) = jval_get_str(ev, "__REALTIME_TIMESTAMP") else { continue }
+        let micros = std.num.parse_u64(ts_s) catch { _ => continue }
+        return .Some((cur, micros))
+    }
+    .None
+}
+
+fn sys_last_entry(deadline_ms: u64) -> Option<(str, u64)> needs { McpSys } {
+    let .Ok(out) = ops_exec([ops_tool("journalctl"), "--output=json", "--no-pager", "--output-fields=PRIORITY", "-n", "1"], deadline_ms) else {
+        return .None
+    }
+    if !exec_out_ok(out) { return .None }
+    sys_first_entry(out.stdout)
+}
+
+fn sys_cursor_moment(deadline_ms: u64, cursor: str) -> Result<u64, Failure> needs { McpSys } {
+    let out = match ops_exec([ops_tool("journalctl"), "--output=json", "--no-pager", "--cursor=$cursor", "-n", "1"], deadline_ms) {
+        .Ok(o) if exec_out_ok(o) => o,
+        .Ok(o) => return .Err(ops_what_it_said(o)),
+        .Err((_, f)) => return .Err(f),
+    }
+    match sys_first_entry(out.stdout) {
+        .Some((_, micros)) => .Ok(micros),
+        .None => .Err(ops_failed("The journal has no entry at that cursor any more.")),
+    }
+}
+
+fn sys_format_micros(micros: u64) -> str {
+    let secs = micros / 1000000u64
+    let frac = micros % 1000000u64
+    let fs = "$frac"
+    while fs.len() < 6u64 { fs = "0$fs" }
+    "@$secs.$fs"
+}
 
 fn sys_literal_regex(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 8u64)
@@ -750,6 +1099,10 @@ pub fn sys_compose_logs(deadline_ms: u64, q: LogQuery) -> Result<JVal, Failure> 
             .Failed(f) => return .Err(f),
         }
     }
+    let moment_opt: Option<u64> = match q.before {
+        .Some(bf) if q.since != .Some("boot") => .Some(sys_cursor_moment(deadline_ms, bf)?),
+        _ => .None,
+    }
     let jc = ops_tool("journalctl")
     let argv: Vec<str> = [jc, "--output=json", "--no-pager", "--all"]
     if q.unit is .Some(u) { argv.push("--unit=$u") }
@@ -758,6 +1111,9 @@ pub fn sys_compose_logs(deadline_ms: u64, q: LogQuery) -> Result<JVal, Failure> 
     if q.since is .Some(s) {
         if s == "boot" { argv.push("--boot") }
         else if !with_cur { argv.push("--since=$s") }
+    }
+    if moment_opt is .Some(m) {
+        argv.push("--until=${sys_format_micros(m)}")
     }
     if q.text is .Some(tx) { argv.push("--grep=${sys_literal_regex(tx)}") }
     if q.after is .Some(af) {
@@ -771,6 +1127,7 @@ pub fn sys_compose_logs(deadline_ms: u64, q: LogQuery) -> Result<JVal, Failure> 
         }
         argv.push("--reverse"); argv.push("-n"); argv.push("$cnt")
     }
+    let end_opt: Option<(str, u64)> = if q.before.is_none() { sys_last_entry(deadline_ms) } else { .None }
     let out = match ops_exec(argv, deadline_ms) {
         .Ok(o) => o,
         .Err((true, f)) => return .Ok(.Obj([("available", jval_bool(false)), ("why", jval_str(f.text))])),
@@ -785,6 +1142,7 @@ pub fn sys_compose_logs(deadline_ms: u64, q: LogQuery) -> Result<JVal, Failure> 
     }
     let lines: Vec<JVal> = []
     let cursors: Vec<str> = []
+    let moments: Vec<u64> = []
     for raw_l in split_by(out.stdout, 10u8) {
         let .Some(ev) = jval_parse(raw_l) else { continue }
         let .Some(cur) = jval_get_str(ev, "__CURSOR") else { continue }
@@ -811,6 +1169,7 @@ pub fn sys_compose_logs(deadline_ms: u64, q: LogQuery) -> Result<JVal, Failure> 
         ]
         if unit is .Some(u) { fs.push(("unit", jval_str(u))) }
         cursors.push(cur)
+        moments.push(micros)
         lines.push(.Obj(move fs))
     }
     if q.before is .Some(bf) {
@@ -818,9 +1177,32 @@ pub fn sys_compose_logs(deadline_ms: u64, q: LogQuery) -> Result<JVal, Failure> 
         for i in 0..cursors.len() { if cursors[i] == bf { drop_to = i.to_i64(); break } }
         if drop_to >= 0i64 {
             let kept: Vec<JVal> = []
-            for i in (drop_to.to_u64() + 1u64)..lines.len() { kept.push(jval_clone(lines[i])) }
+            let kept_m: Vec<u64> = []
+            for i in (drop_to.to_u64() + 1u64)..lines.len() {
+                kept.push(jval_clone(lines[i]))
+                kept_m.push(moments[i])
+            }
             lines = move kept
+            moments = move kept_m
+        } else if moment_opt is .Some(lim) {
+            let kept: Vec<JVal> = []
+            let kept_m: Vec<u64> = []
+            for i in 0..lines.len() {
+                if moments[i] < lim {
+                    kept.push(jval_clone(lines[i]))
+                    kept_m.push(moments[i])
+                }
+            }
+            lines = move kept
+            moments = move kept_m
         }
+    }
+    let last_moment: Option<u64> = if moments.is_empty() {
+        .None
+    } else if q.after.is_some() {
+        .Some(moments[moments.len() - 1u64])
+    } else {
+        .Some(moments[0])
     }
     if q.after.is_none() {
         let take = if lines.len() > SYSLOG_PAGE { SYSLOG_PAGE } else { lines.len() }
@@ -829,12 +1211,29 @@ pub fn sys_compose_logs(deadline_ms: u64, q: LogQuery) -> Result<JVal, Failure> 
         while i > 0u64 { i -= 1u64; rev.push(jval_clone(lines[i])) }
         lines = move rev
     }
+    let read_to: Option<str> = match end_opt {
+        .Some((end_cur, end_mom)) => {
+            let more = q.after.is_some() && lines.len() == SYSLOG_PAGE
+            if !lines.is_empty() && last_moment is .Some(lm) {
+                if more || lm >= end_mom {
+                    jval_get_str(lines[lines.len() - 1u64], "cursor")
+                } else {
+                    .Some(end_cur)
+                }
+            } else {
+                .Some(end_cur)
+            }
+        },
+        .None => .None,
+    }
     let partial = ascii_lower(out.stderr).contains("not seeing messages from other users")
-    .Ok(.Obj([
+    let resp: Vec<(str, JVal)> = [
         ("available", jval_bool(true)),
         ("partial", jval_bool(partial)),
         ("lines", .Arr(move lines)),
-    ]))
+    ]
+    if read_to is .Some(rt) { resp.push(("read_to", jval_str(rt))) }
+    .Ok(.Obj(move resp))
 }
 
 // ------------------------------------------------------------ disks.read

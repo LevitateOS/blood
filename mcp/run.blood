@@ -10,8 +10,13 @@ const RUN_KEPT: u64 = 50u64
 const RUN_NOT_STARTED: i32 = 127i32
 const RUN_END_ROOM: u64 = 4096u64
 const RUN_LINES_PER_READ: u64 = 500u64
+const RUN_READ_THROUGH: u64 = 16384u64
 const RUN_FIRST_PAUSE_MS: u32 = 2u32
 const RUN_LONGEST_PAUSE_MS: u32 = 150u32
+const RUN_SHELL_PATIENCE_MS: u64 = 5000u64
+const RUN_DRAIN_MS: u64 = 2000u64
+const RUN_TEXT_LINE: u64 = 65536u64
+const RUN_EVENT_LINE: u64 = 4194304u64
 
 pub struct Whose {
     root: bool,
@@ -208,23 +213,33 @@ pub fn run_list() -> Vec<ListedRun> needs { McpSys, std.sys.Fs } {
     runs
 }
 
+pub fn run_locate_dir(id: str) -> Result<str, Failure> needs { McpSys } {
+    let (dir, _) = run_locate(id)?
+    .Ok(dir)
+}
+
+pub fn run_read_step(dir: str, mut offset: u64, from: u64) -> Result<RunLook, Failure> needs { McpSys } {
+    let .Some(lr) = run_look(dir) else {
+        return .Err(failure_new(.Gone, "That run is not here. It may have been removed."))
+    }
+    let lines = run_lines_from(path_join(dir, "output.jsonl"), mut offset, from)
+    let next = if lines.is_empty() {
+        if from > 1u64 { from } else { 1u64 }
+    } else {
+        output_line_num(lines[lines.len() - 1u64]) + 1u64
+    }
+    let more = lines.len() == RUN_LINES_PER_READ
+    .Ok(RunLook { run: lr, lines, next, more })
+}
+
 pub fn run_read_on(id: str, mut offset: u64, from: u64, wait_ms: u64) -> Result<RunLook, Failure> needs { McpSys } {
     let (dir, _) = run_locate(id)?
     let until = McpSys.rm_now_boottime_ms() + wait_ms
     let pause = RUN_FIRST_PAUSE_MS
     while true {
-        let .Some(lr) = run_look(dir) else {
-            return .Err(failure_new(.Gone, "That run is not here. It may have been removed."))
-        }
-        let lines = run_lines_from(path_join(dir, "output.jsonl"), mut offset, from)
-        if !lines.is_empty() || !lr.running || McpSys.rm_now_boottime_ms() >= until {
-            let next = if lines.is_empty() {
-                if from > 1u64 { from } else { 1u64 }
-            } else {
-                output_line_num(lines[lines.len() - 1u64]) + 1u64
-            }
-            let more = lines.len() == RUN_LINES_PER_READ
-            return .Ok(RunLook { run: lr, lines, next, more })
+        let look = run_read_step(dir, mut offset, from)?
+        if !look.lines.is_empty() || !look.run.running || McpSys.rm_now_boottime_ms() >= until {
+            return .Ok(look)
         }
         McpSys.rm_sleep_ms(pause)
         let np = (pause * 3u32) / 2u32
@@ -259,6 +274,59 @@ pub fn run_all_lines(id: str) -> Result<Vec<OutputLine>, Failure> needs { McpSys
     .Ok(out)
 }
 
+fn run_before_line(fd: i32, low_in: u64, from: u64) -> Option<u64> needs { McpSys } {
+    let low = low_in
+    let .Ok(st) = fstat_fd(fd) else { return .None }
+    let high = st.size
+    let buf = [0u8; 8192]
+    while high > low && (high - low) > RUN_READ_THROUGH {
+        let middle = low + (high - low) / 2u64
+        if McpSys.rm_lseek(fd, middle.to_i64(), SEEK_SET) < 0i64 { return .None }
+        let at = middle
+        let skipped = false
+        let line_buf = std.bytes.Bytes.with_capacity(256u64)
+        let found: Option<u64> = .None
+        let done_probe = false
+        while at < high && !done_probe {
+            let want = if high - at < 8192u64 { high - at } else { 8192u64 }
+            let n = McpSys.rm_read(fd, mut buf, want)
+            if n < 0i64 {
+                if McpSys.rm_errno() == EINTR { continue }
+                return .None
+            }
+            if n == 0i64 { break }
+            let nu = n.to_u64()
+            let i = 0u64
+            while i < nu && !done_probe {
+                let b = buf[i]
+                at += 1u64
+                if !skipped {
+                    if b == 10u8 { skipped = true }
+                    i += 1u64
+                    continue
+                }
+                if b == 10u8 {
+                    if jval_parse_bytes(line_buf.view_of()) is .Some(jv) {
+                        if output_line_from_json(jv) is .Some(ol) {
+                            found = .Some(output_line_num(ol))
+                            done_probe = true
+                        }
+                    }
+                    line_buf = std.bytes.Bytes.with_capacity(256u64)
+                } else if line_buf.len() < RUN_EVENT_LINE + 4096u64 {
+                    line_buf.push_byte(b)
+                }
+                i += 1u64
+            }
+        }
+        match found {
+            .Some(num) if num < from => { low = at },
+            _ => { high = middle },
+        }
+    }
+    .Some(low)
+}
+
 fn run_lines_from(path: str, mut offset: u64, from: u64) -> Vec<OutputLine> needs { McpSys } {
     let lines: Vec<OutputLine> = []
     let fd = provide { std.mem.Arena } {
@@ -269,6 +337,11 @@ fn run_lines_from(path: str, mut offset: u64, from: u64) -> Vec<OutputLine> need
     }
     if fd < 0i32 { return lines }
     defer { let _ = McpSys.rm_close(fd) }
+    if from > 1u64 {
+        if run_before_line(fd, offset, from) is .Some(pos) {
+            offset = pos
+        }
+    }
     let _ = McpSys.rm_lseek(fd, offset.to_i64(), SEEK_SET)
     let buf = [0u8; 8192]
     let carry = std.bytes.Bytes.with_capacity(256u64)
@@ -447,18 +520,216 @@ fn run_create_file(path: str, mode: u32) -> Result<i32, str> needs { McpSys } {
     .Ok(fd)
 }
 
-fn run_write_end(dir: str, is_root: bool, code: Option<i32>, signal: Option<i32>, answer: Option<JVal>) needs { McpSys } {
-    let mode: u32 = if is_root { 0o644u32 } else { 0o600u32 }
-    let end = RunEnd { code, signal, ended: run_unix_secs(), answer: answer.clone() }
+fn run_write_end_once(fd: i32, end: RunEnd) -> bool needs { McpSys } {
     let txt = jval_to_compact(run_end_to_json(end))
-    let bs = std.bytes.of_str(txt)
-    let _ = write_atomic_mode(path_join(dir, "end.json"), bs.view_of(), mode)
+    let raw = std.bytes.of_str(txt)
+    let there = match fstat_fd(fd) { .Ok(st) => st.size, .Err(_) => 0u64 }
+    let target = if raw.len() > there { raw.len() } else { there }
+    let buf = std.bytes.Bytes.with_capacity(target)
+    buf.push_bytes(raw.view_of())
+    while buf.len() < target { buf.push_byte(32u8) }
+    if McpSys.rm_lseek(fd, 0i64, SEEK_SET) < 0i64 { return false }
+    McpSys.rm_write_all(fd, buf.view_of(), buf.len()) == 0i32
 }
 
-fn run_append_output(out_fd: i32, line: OutputLine) needs { McpSys } {
-    let s = "${jval_to_compact(output_line_to_json(line))}\n"
-    let bs = std.bytes.of_str(s)
-    let _ = McpSys.rm_write_all(out_fd, bs.view_of(), bs.len())
+fn run_write_end(dir: str, is_root: bool, code: Option<i32>, signal: Option<i32>, answer: Option<JVal>) needs { McpSys } {
+    let mode: u32 = if is_root { 0o644u32 } else { 0o600u32 }
+    let tmp = path_join(dir, "end.json.new")
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(tmp) {
+            .Some(cs) => McpSys.rm_open(cs, O_WRONLY | O_CLOEXEC, mode),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 {
+        match run_create_file(tmp, mode) {
+            .Ok(nf) => { fd = nf },
+            .Err(_) => return,
+        }
+    }
+    let end = RunEnd { code, signal, ended: run_unix_secs(), answer: answer.clone() }
+    let ok = run_write_end_once(fd, end)
+    if !ok {
+        let fallback = RunEnd { code, signal, ended: run_unix_secs(), answer: .None }
+        ok = run_write_end_once(fd, fallback)
+    }
+    let _ = McpSys.rm_close(fd)
+    if ok {
+        let _ = rename_path(tmp, path_join(dir, "end.json"))
+    }
+}
+
+struct RunSink {
+    fd: i32,
+    n: u64,
+    bytes: u64,
+    stopped: Option<u64>,
+    broken: bool,
+}
+
+fn run_sink_put(mut s: RunSink, raw: [u8]) needs { McpSys } {
+    if s.fd < 0i32 { return }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    if s.broken { out.push_byte(10u8) }
+    out.push_bytes(raw)
+    out.push_byte(10u8)
+    let rc = McpSys.rm_write_all(s.fd, out.view_of(), out.len())
+    s.broken = rc != 0i32
+}
+
+fn run_sink_say(mut s: RunSink, text: str) needs { McpSys } {
+    let line = OutputLine.Text { n: s.n, at: run_unix_secs(), text: text.clone() }
+    let bs = std.bytes.of_str(jval_to_compact(output_line_to_json(line)))
+    run_sink_put(mut s, bs.view_of())
+    s.n += 1u64
+}
+
+fn run_sink_write(mut s: RunSink, line: OutputLine) -> bool needs { McpSys } {
+    let bs = std.bytes.of_str(jval_to_compact(output_line_to_json(line)))
+    let length = bs.len() + 1u64
+    let room = match s.stopped {
+        .Some(_) => RUN_OUTPUT_LIMIT + RUN_SPARE,
+        .None => RUN_OUTPUT_LIMIT,
+    }
+    if s.bytes + length > room {
+        if s.stopped.is_some() {
+            run_sink_say(mut s, "The command's other output stopped here too: there is no room left.")
+        } else {
+            s.stopped = .Some(s.n)
+            run_sink_say(mut s, "Output stopped here: this run reached 16 MiB.")
+        }
+        return false
+    }
+    s.bytes += length
+    run_sink_put(mut s, bs.view_of())
+    s.n += 1u64
+    true
+}
+
+fn run_sink_text(mut s: RunSink, text: str) -> bool needs { McpSys } {
+    run_sink_write(mut s, .Text { n: s.n, at: run_unix_secs(), text: text.clone() })
+}
+
+fn run_sink_close(mut s: RunSink) needs { McpSys } {
+    if s.stopped is .Some(at) {
+        if s.n > at + 1u64 {
+            run_sink_say(mut s, "Not all of the output was kept: part of it stopped at line $at.")
+        }
+    }
+}
+
+fn run_utf8_valid_prefix_len(view: [u8]) -> u64 {
+    let len = view.len()
+    if len == 0u64 { return 0u64 }
+    let back = 1u64
+    while back <= 3u64 && back <= len {
+        let b = view[len - back]
+        if (b & 0xC0u8) == 0x80u8 {
+            back += 1u64
+            continue
+        }
+        let need = if b >= 0xF0u8 { 4u64 } else if b >= 0xE0u8 { 3u64 } else if b >= 0xC0u8 { 2u64 } else { 1u64 }
+        if back < need { return len - back }
+        return len
+    }
+    len
+}
+
+fn run_trim_crlf_end(view: [u8]) -> u64 {
+    let e = view.len()
+    while e > 0u64 && (view[e - 1u64] == 10u8 || view[e - 1u64] == 13u8) { e -= 1u64 }
+    e
+}
+
+struct StreamState {
+    buf: std.bytes.Bytes,
+    begun: bool,
+    longest: u64,
+    parse_events: bool,
+    capped: bool,
+}
+
+fn run_stream_new(parse_events: bool) -> StreamState {
+    StreamState {
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        begun: false,
+        longest: if parse_events { RUN_EVENT_LINE } else { RUN_TEXT_LINE },
+        parse_events,
+        capped: false,
+    }
+}
+
+fn run_stream_emit_chunk(mut st: StreamState, mut sink: RunSink, ended: bool) needs { McpSys } {
+    let view = st.buf.view_of()
+    let len = view.len()
+    if len == 0u64 { return }
+    let unfinished = !ended && len == st.longest
+    let whole = if unfinished { run_utf8_valid_prefix_len(view) } else { len }
+    let text_end = run_trim_crlf_end(view[0..whole])
+    if text_end > 0u64 || !(st.begun || unfinished) {
+        let text = from_utf8_lossy_slice(view[0..text_end])
+        let kept = if st.parse_events {
+            match jval_parse(text) {
+                .Some(ev) if jval_is_obj(ev) => run_sink_write(mut sink, .Event { n: sink.n, at: run_unix_secs(), event: ev }),
+                _ => run_sink_text(mut sink, text),
+            }
+        } else {
+            run_sink_text(mut sink, text)
+        }
+        if !kept {
+            st.capped = true
+            st.buf = std.bytes.Bytes.with_capacity(0u64)
+            return
+        }
+        st.begun = true
+    }
+    st.begun = st.begun && !ended
+    let returned = unfinished && whole > 0u64 && view[whole - 1u64] == 13u8
+    let consume = if returned { whole - 1u64 } else { whole }
+    if consume >= len {
+        st.buf = std.bytes.Bytes.with_capacity(256u64)
+    } else {
+        let rem = std.bytes.Bytes.with_capacity(len - consume + 16u64)
+        rem.push_bytes(view[consume..len])
+        st.buf = move rem
+    }
+}
+
+fn run_stream_feed(mut st: StreamState, chunk: [u8], mut sink: RunSink) needs { McpSys } {
+    if st.capped { return }
+    let pos = 0u64
+    let clen = chunk.len()
+    while pos < clen && !st.capped {
+        let room = if st.longest > st.buf.len() { st.longest - st.buf.len() } else { 0u64 }
+        if room == 0u64 {
+            run_stream_emit_chunk(mut st, mut sink, false)
+            continue
+        }
+        let max_take = if clen - pos < room { clen - pos } else { room }
+        let nl = -1i64
+        let i = 0u64
+        while i < max_take {
+            if chunk[pos + i] == 10u8 { nl = i.to_i64(); break }
+            i += 1u64
+        }
+        if nl >= 0i64 {
+            let take = nl.to_u64() + 1u64
+            st.buf.push_bytes(chunk[pos..(pos + take)])
+            pos += take
+            run_stream_emit_chunk(mut st, mut sink, true)
+        } else {
+            st.buf.push_bytes(chunk[pos..(pos + max_take)])
+            pos += max_take
+            if st.buf.len() == st.longest {
+                run_stream_emit_chunk(mut st, mut sink, false)
+            }
+        }
+    }
+}
+
+fn run_stream_flush(mut st: StreamState, mut sink: RunSink) needs { McpSys } {
+    if st.capped || st.buf.len() == 0u64 { return }
+    run_stream_emit_chunk(mut st, mut sink, true)
 }
 
 pub fn run_detach(task: RunTask, b: Beginner) -> Result<str, str> needs { McpSys, std.sys.Fs } {
@@ -522,6 +793,12 @@ pub fn run_detach(task: RunTask, b: Beginner) -> Result<str, str> needs { McpSys
         return .Err("could not write run.json: $e")
     }
     let _ = sync_dir_path(dir)
+    // Preallocate end.json.new while there is disk room.
+    if run_create_file(path_join(dir, "end.json.new"), mode) is .Ok(efd) {
+        let spaces = std.Vec.filled(RUN_END_ROOM, 32u8)
+        let _ = McpSys.rm_write_all(efd, spaces.view_of(), RUN_END_ROOM)
+        let _ = McpSys.rm_close(efd)
+    }
 
     let pid = McpSys.rm_fork()
     if pid < 0i32 {
@@ -561,25 +838,6 @@ pub fn run_detach(task: RunTask, b: Beginner) -> Result<str, str> needs { McpSys
     .Ok(id)
 }
 
-fn run_emit_stream_line(out_fd: i32, mut seq: u64, mut bytes_written: u64, limit: u64, line: [u8], parse_events: bool) needs { McpSys } {
-    if bytes_written >= limit || out_fd < 0i32 { return }
-    let end = line.len()
-    if end > 0u64 && line[end - 1u64] == 13u8 { end -= 1u64 }
-    if end == 0u64 { return }
-    let clean_l = from_utf8_lossy_slice(line[0..end])
-    if clean_l.is_empty() { return }
-    if parse_events {
-        match jval_parse(clean_l) {
-            .Some(ev) if jval_is_obj(ev) => run_append_output(out_fd, .Event { n: seq, at: run_unix_secs(), event: ev }),
-            _ => run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() }),
-        }
-    } else {
-        run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: clean_l.clone() })
-    }
-    seq += 1u64
-    bytes_written += end + 32u64
-}
-
 fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) needs { McpSys } {
     let out_fd = provide { std.mem.Arena } {
         match cstr_of(path_join(dir, "output.jsonl")) {
@@ -588,6 +846,7 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) need
         }
     }
     defer { if out_fd >= 0i32 { let _ = McpSys.rm_close(out_fd) } }
+    let sink = RunSink { fd: out_fd, n: 1u64, bytes: 0u64, stopped: .None, broken: false }
     if task.command.is_empty() {
         run_write_end(dir, is_root, .Some(RUN_NOT_STARTED), .None, .None)
         return
@@ -643,15 +902,11 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) need
     let _ = McpSys.rm_close(out_p[1])
     let _ = McpSys.rm_close(err_p[1])
 
-    let seq = 1u64
-    let bytes_written = 0u64
     if child_pid < 0i32 {
         if in_p[1] >= 0i32 { let _ = McpSys.rm_close(in_p[1]) }
         let _ = McpSys.rm_close(out_p[0])
         let _ = McpSys.rm_close(err_p[0])
-        if out_fd >= 0i32 {
-            run_append_output(out_fd, .Text { n: seq, at: run_unix_secs(), text: "`${run_shown(task.command)}` could not start: ${errno_text(-child_pid)}" })
-        }
+        run_sink_say(mut sink, "`${run_shown(task.command)}` could not start: ${errno_text(-child_pid)}")
         run_write_end(dir, is_root, .Some(RUN_NOT_STARTED), .None, .None)
         return
     }
@@ -672,11 +927,50 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) need
     let capture_answer = !is_shell && !events_stdout
     let ans_buf = std.bytes.Bytes.with_capacity(256u64)
     let ans_overflow = false
-    let out_line = std.bytes.Bytes.with_capacity(256u64)
-    let err_line = std.bytes.Bytes.with_capacity(256u64)
+    let out_stream = run_stream_new(events_stdout)
+    let err_stream = run_stream_new(!events_stdout && !is_shell)
     let tmp = [0u8; 8192]
+    let asked = false
+    let stop_stage = 0i32 // 0=none, 1=sent SIGTERM, 2=sent SIGKILL
+    let kill_at_ms = 0u64
+    let drain_at_ms = 0u64
+    let given_up = false
+    let reaped = false
+    let st = [0i32; 1]
 
     while out_rfd >= 0i32 || err_rfd >= 0i32 {
+        let now = McpSys.rm_now_boottime_ms()
+        if asked && !reaped {
+            let wr = McpSys.rm_waitpid(child_pid, 1i32, mut st)
+            if wr == child_pid {
+                reaped = true
+                if is_shell && drain_at_ms == 0u64 {
+                    drain_at_ms = now + RUN_DRAIN_MS
+                }
+            }
+        }
+        if stop_stage == 1i32 && !reaped && now >= kill_at_ms {
+            let target = if is_shell { -child_pid } else { child_pid }
+            let _ = McpSys.rm_kill(target, SIGKILL)
+            stop_stage = 2i32
+            if is_shell && drain_at_ms == 0u64 {
+                drain_at_ms = now + RUN_DRAIN_MS
+            }
+        }
+        if is_shell && asked && drain_at_ms > 0u64 && now >= drain_at_ms {
+            given_up = true
+            break
+        }
+        let poll_ms = 500i32
+        if stop_stage == 1i32 && !reaped && kill_at_ms > now {
+            let rem = kill_at_ms - now
+            poll_ms = if rem < 100u64 { rem.to_i32() } else { 100i32 }
+        } else if is_shell && drain_at_ms > 0u64 && drain_at_ms > now {
+            let rem = drain_at_ms - now
+            poll_ms = if rem < 100u64 { rem.to_i32() } else { 100i32 }
+        } else if asked && !reaped {
+            poll_ms = 50i32
+        }
         let fds = [0i32; 3]
         let evs = [0i16; 3]
         let revs = [0i16; 3]
@@ -685,7 +979,7 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) need
         if out_rfd >= 0i32 { fds[nf] = out_rfd; evs[nf] = POLLIN; map[nf] = 0i32; nf += 1u64 }
         if err_rfd >= 0i32 { fds[nf] = err_rfd; evs[nf] = POLLIN; map[nf] = 1i32; nf += 1u64 }
         if listen_fd >= 0i32 { fds[nf] = listen_fd; evs[nf] = POLLIN; map[nf] = 2i32; nf += 1u64 }
-        let pr = McpSys.rm_poll(fds, evs, mut revs, nf, 500i32)
+        let pr = McpSys.rm_poll(fds, evs, mut revs, nf, poll_ms)
         if pr < 0i32 {
             let e = McpSys.rm_errno()
             if e == EINTR || e == EAGAIN { continue }
@@ -706,24 +1000,8 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) need
                             } else {
                                 ans_overflow = true
                             }
-                        }
-                        if !capture_answer {
-                            let start = 0u64
-                            for bi in 0..nu {
-                                if v[bi] == 10u8 {
-                                    if out_line.len() == 0u64 {
-                                        run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT, v[start..bi], events_stdout)
-                                    } else {
-                                        out_line.push_bytes(v[start..bi])
-                                        run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT, out_line.view_of(), events_stdout)
-                                        out_line = std.bytes.Bytes.with_capacity(256u64)
-                                    }
-                                    start = bi + 1u64
-                                }
-                            }
-                            if start < nu && bytes_written < RUN_OUTPUT_LIMIT && out_line.len() < RUN_OUTPUT_LIMIT {
-                                out_line.push_bytes(v[start..nu])
-                            }
+                        } else if !capture_answer {
+                            run_stream_feed(mut out_stream, v, mut sink)
                         }
                         continue
                     }
@@ -741,23 +1019,7 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) need
                     let n = McpSys.rm_read(err_rfd, mut tmp, 8192u64)
                     if n > 0i64 {
                         let nu = n.to_u64()
-                        let v = tmp[0..nu]
-                        let start = 0u64
-                        for bi in 0..nu {
-                            if v[bi] == 10u8 {
-                                if err_line.len() == 0u64 {
-                                    run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT + RUN_SPARE, v[start..bi], !events_stdout && !is_shell)
-                                } else {
-                                    err_line.push_bytes(v[start..bi])
-                                    run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT + RUN_SPARE, err_line.view_of(), !events_stdout && !is_shell)
-                                    err_line = std.bytes.Bytes.with_capacity(256u64)
-                                }
-                                start = bi + 1u64
-                            }
-                        }
-                        if start < nu && bytes_written < RUN_OUTPUT_LIMIT + RUN_SPARE && err_line.len() < RUN_OUTPUT_LIMIT + RUN_SPARE {
-                            err_line.push_bytes(v[start..nu])
-                        }
+                        run_stream_feed(mut err_stream, tmp[0..nu], mut sink)
                         continue
                     }
                     if n < 0i64 {
@@ -778,9 +1040,19 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) need
                     if cn > 0i64 {
                         let msg = from_utf8_lossy_slice(cbuf[0..cn.to_u64()])
                         if msg.starts_with("stop") {
+                            asked = true
                             if stop_fd >= 0i32 {
                                 let _ = McpSys.rm_close(stop_fd)
                                 stop_fd = -1i32
+                            }
+                            if is_shell {
+                                let _ = McpSys.rm_kill(-child_pid, SIGTERM)
+                                stop_stage = 1i32
+                                kill_at_ms = McpSys.rm_now_boottime_ms() + RUN_SHELL_PATIENCE_MS
+                            } else if !is_root {
+                                let _ = McpSys.rm_kill(child_pid, SIGTERM)
+                                stop_stage = 1i32
+                                kill_at_ms = McpSys.rm_now_boottime_ms() + RUN_SHELL_PATIENCE_MS
                             }
                             listen_fd = -1i32
                         }
@@ -794,28 +1066,38 @@ fn run_execute_child(task: RunTask, is_root: bool, dir: str, ctrl_lfd: i32) need
     if err_rfd >= 0i32 { let _ = McpSys.rm_close(err_rfd) }
 
     let ans: Option<JVal> = .None
-    if capture_answer && !ans_overflow && ans_buf.len() > 0u64 {
-        let out_txt = from_utf8_lossy_slice(ans_buf.view_of())
-        if jval_parse(out_txt.trim()) is .Some(jv) {
-            ans = .Some(move jv)
-        } else {
-            for line in split_by(out_txt, 10u8) {
-                let lbs = std.bytes.of_str(line)
-                run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT, lbs.view_of(), false)
+    if given_up {
+        run_sink_say(mut sink, "Stopped. A program that had detached itself still held the output, and may still run.")
+    } else {
+        if capture_answer && !ans_overflow && ans_buf.len() > 0u64 {
+            let out_txt = from_utf8_lossy_slice(ans_buf.view_of())
+            if jval_parse(out_txt.trim()) is .Some(jv) {
+                ans = .Some(move jv)
+            } else {
+                for line in split_by(out_txt, 10u8) {
+                    let clean_l = trim_end_char(line, 13u8)
+                    if !run_sink_text(mut sink, clean_l) { break }
+                }
             }
+        } else if !capture_answer {
+            run_stream_flush(mut out_stream, mut sink)
         }
-    } else if !capture_answer && out_line.len() > 0u64 {
-        run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT, out_line.view_of(), events_stdout)
+        run_stream_flush(mut err_stream, mut sink)
     }
-    if err_line.len() > 0u64 {
-        run_emit_stream_line(out_fd, mut seq, mut bytes_written, RUN_OUTPUT_LIMIT + RUN_SPARE, err_line.view_of(), !events_stdout && !is_shell)
-    }
+    run_sink_close(mut sink)
 
-    let st = [0i32; 1]
-    let _ = McpSys.rm_waitpid(child_pid, 0i32, mut st)
-    let code: Option<i32> = if McpSys.rm_wait_exited(st[0]) == 1i32 { .Some(McpSys.rm_wait_exit_code(st[0])) } else { .None }
+    if !reaped {
+        let _ = McpSys.rm_waitpid(child_pid, 0i32, mut st)
+    }
     let tsig = McpSys.rm_wait_term_sig(st[0])
     let sig: Option<i32> = if tsig > 0i32 { .Some(tsig) } else { .None }
+    let code: Option<i32> = if tsig > 0i32 && !asked {
+        .Some(128i32 + tsig)
+    } else if McpSys.rm_wait_exited(st[0]) == 1i32 {
+        .Some(McpSys.rm_wait_exit_code(st[0]))
+    } else {
+        .None
+    }
     run_write_end(dir, is_root, code, sig, ans)
 }
 

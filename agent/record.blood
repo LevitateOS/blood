@@ -1,10 +1,10 @@
-/// JSONL mark record (/var/lib/agent/marks) with 2 MiB rotation to marks.1.
+/// JSONL mark record (/var/lib/recagent/marks) with 2 MiB rotation to marks.1.
 namespace agent
 
-pub const RECORDS: str = "/var/lib/agent/marks"
-const OLDER: str = "/var/lib/agent/marks.1"
-const NEW_REC: str = "/var/lib/agent/marks.new"
-const REC_LOCK: str = "/run/agent/record.lock"
+pub const RECORDS: str = "/var/lib/recagent/marks"
+const OLDER: str = "/var/lib/recagent/marks.1"
+const NEW_REC: str = "/var/lib/recagent/marks.new"
+const REC_LOCK: str = "/run/recagent/record.lock"
 const FULL_BYTES: u64 = 2097152u64
 
 pub struct RecordStart {
@@ -29,8 +29,14 @@ pub fn record_boot() -> Option<str> needs { std.sys.Fs, AgentSys, std.mem.Arena 
     .Some("$b-$b1")
 }
 
-fn read_opt_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
-    std.sys.Fs.read(path) catch { _ => [] }
+fn read_opt_bytes_checked(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok([]) }
+            return .Err("$kind")
+        },
+    }
+    .Ok(move data)
 }
 
 fn parse_start_line(line: str) -> Option<RecordStart> {
@@ -63,11 +69,11 @@ fn parse_start_line(line: str) -> Option<RecordStart> {
     .Some(RecordStart { time, boot, uid: uid.to_u32(), n, unit, program, path, rule, changed: move changed })
 }
 
-fn record_lines() -> Vec<(RecordStart, str)> needs { std.sys.Fs } {
-    let newer_b = read_opt_bytes(RECORDS)
-    let older_b = read_opt_bytes(OLDER)
-    let newer = std.text.from_utf8(newer_b) catch { _ => "" }
-    let older = std.text.from_utf8(older_b) catch { _ => "" }
+fn record_lines() -> Result<Vec<(RecordStart, str)>, str> needs { std.sys.Fs } {
+    let newer_b = read_opt_bytes_checked(RECORDS)?
+    let older_b = read_opt_bytes_checked(OLDER)?
+    let newer = std.text.from_utf8_lossy(newer_b.view_of())
+    let older = std.text.from_utf8_lossy(older_b.view_of())
     let seen = Set.new<str>()
     let out: Vec<(RecordStart, str)> = []
     for text in [older, newer] {
@@ -81,57 +87,84 @@ fn record_lines() -> Vec<(RecordStart, str)> needs { std.sys.Fs } {
             }
         }
     }
-    out
+    .Ok(move out)
+}
+
+pub fn record_starts_checked() -> Result<Vec<RecordStart>, str> needs { std.sys.Fs } {
+    let pairs = record_lines()?
+    let out: Vec<RecordStart> = []
+    for pair in pairs {
+        out.push(pair.0.clone())
+    }
+    .Ok(move out)
 }
 
 pub fn record_starts() -> Vec<RecordStart> needs { std.sys.Fs } {
-    let out: Vec<RecordStart> = []
-    for pair in record_lines() {
-        out.push(pair.0.clone())
+    match record_starts_checked() {
+        .Ok(xs) => xs,
+        .Err(_) => [],
     }
-    out
 }
 
-fn open_record_file(path: str, flags: i32) -> i32 needs { AgentSys, std.mem.Arena } {
-    let .Some(cs) = cstr_of(path) else { return -1i32 }
+fn open_record_file(path: str, flags: i32) -> Result<i32, str> needs { AgentSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else { return .Err("invalid path: $path") }
     let fd = AgentSys.ra_open(cs, flags | O_CREAT | O_CLOEXEC, 384u32) // 0600
-    if fd < 0i32 { return -1i32 }
+    if fd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
     let gid = match group_id(ADMIN_GROUP) {
         .Some(g) => g.to_i32(),
         .None => -1i32,
     }
-    let _ = AgentSys.ra_fchown(fd, 0i32, gid)
-    let _ = AgentSys.ra_fchmod(fd, 416u32) // 0640
-    fd
+    if AgentSys.ra_fchown(fd, 0i32, gid) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        return .Err(err)
+    }
+    if AgentSys.ra_fchmod(fd, 416u32) < 0i32 { // 0640
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        return .Err(err)
+    }
+    .Ok(fd)
 }
 
-fn begin_anew() -> bool needs { std.sys.Fs, AgentSys, std.mem.Arena } {
-    let .Some(boot) = record_boot() else { return false }
-    let fd = open_record_file(NEW_REC, O_WRONLY | O_TRUNC)
-    if fd < 0i32 { return false }
-    for pair in record_lines() {
+fn begin_anew() -> Result<(), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let .Some(boot) = record_boot() else { return .Err("could not read boot id") }
+    let pairs = record_lines()?
+    let fd = open_record_file(NEW_REC, O_WRONLY | O_TRUNC)?
+    for pair in pairs {
         let st = pair.0
         let runs = st.boot == boot && (ai_owner(st.unit) is .Some(_)) && path_is_dir(control_group(st.unit))
         if runs {
             let b = std.bytes.of_str(pair.1)
-            let _ = write_all_fd(fd, b.view_of())
+            if !write_all_fd(fd, b.view_of()) {
+                let err = errno_text(AgentSys.ra_errno())
+                let _ = AgentSys.ra_close(fd)
+                return .Err(err)
+            }
         }
     }
-    let _ = AgentSys.ra_fsync(fd)
-    let _ = AgentSys.ra_close(fd)
-    std.sys.Fs.rename(RECORDS, OLDER) catch { _ => return false }
-    std.sys.Fs.rename(NEW_REC, RECORDS) catch { _ => return false }
-    sync_dir("/var/lib/agent")
-    true
+    if AgentSys.ra_fsync(fd) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        return .Err(err)
+    }
+    if AgentSys.ra_close(fd) < 0i32 {
+        return .Err(errno_text(AgentSys.ra_errno()))
+    }
+    std.sys.Fs.rename(RECORDS, OLDER) catch { e => return .Err("${e.kind}") }
+    std.sys.Fs.rename(NEW_REC, RECORDS) catch { e => return .Err("${e.kind}") }
+    sync_dir("/var/lib/recagent")
 }
 
-pub fn record_write_line(json_line: str) -> Result<(), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+pub fn record_write_line(json_line: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, AgentSys, std.mem.Arena } {
     let line = if json_line.ends_with("\n") { json_line.clone() } else { "$json_line\n" }
     let .Some(lcs) = cstr_of(REC_LOCK) else { return .Err("invalid lock path") }
     let lfd = AgentSys.ra_open(lcs, O_WRONLY | O_CREAT | O_CLOEXEC, 384u32)
     if lfd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
     defer { let _ = AgentSys.ra_close(lfd) }
-    let _ = AgentSys.ra_lock_fd(lfd)
+    if AgentSys.ra_lock_fd(lfd) < 0i32 {
+        return .Err(errno_text(AgentSys.ra_errno()))
+    }
     let cur_sz = match cstr_of(RECORDS) {
         .Some(cs) => {
             let s = AgentSys.ra_stat_size(cs)
@@ -140,21 +173,31 @@ pub fn record_write_line(json_line: str) -> Result<(), str> needs { std.sys.Fs, 
         .None => 0u64,
     }
     if cur_sz + line.len() > FULL_BYTES {
-        let _ = begin_anew()
-    }
-    if cur_sz > 0u64 {
-        let existing = read_opt_bytes(RECORDS)
-        if !existing.is_empty() && existing[existing.len() - 1u64] != 10u8 {
-            line = "\n$line"
+        if begin_anew() is .Err(e) {
+            std.sys.Stdio.eprintln("$RECORDS is full and could not be replaced: $e")
         }
     }
-    let fd = open_record_file(RECORDS, O_WRONLY | O_APPEND)
-    if fd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
+    let fd = open_record_file(RECORDS, O_RDWR | O_APPEND)?
+    let last = AgentSys.ra_pread_last_byte(fd)
+    if last < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        return .Err(err)
+    }
+    if last != 256i32 && last != 10i32 {
+        line = "\n$line"
+    }
     let lb = std.bytes.of_str(line)
     let ok = write_all_fd(fd, lb.view_of())
-    let _ = AgentSys.ra_fsync(fd)
-    let _ = AgentSys.ra_close(fd)
-    if !ok { return .Err("write failed") }
-    sync_dir("/var/lib/agent")
-    .Ok(())
+    let werr = if ok { "" } else { errno_text(AgentSys.ra_errno()) }
+    if ok && AgentSys.ra_fsync(fd) < 0i32 {
+        ok = false
+        werr = errno_text(AgentSys.ra_errno())
+    }
+    if AgentSys.ra_close(fd) < 0i32 && ok {
+        ok = false
+        werr = errno_text(AgentSys.ra_errno())
+    }
+    if !ok { return .Err(werr) }
+    sync_dir("/var/lib/recagent")
 }

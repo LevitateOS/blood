@@ -8,7 +8,7 @@
 /// Allowlist: guest-ping, guest-sync, guest-sync-delimited, guest-info, guest-shutdown.
 namespace guest
 
-const VERSION: str = "0.3.1"
+const VERSION: str = "0.3.2"
 const DEFAULT_PORT: str = "/dev/virtio-ports/org.qemu.guest_agent.0"
 
 const EINTR: i32 = 4i32
@@ -233,38 +233,84 @@ fn utf8_lossy(data: [u8]) -> str {
     out.to_str() catch { _ => "" }
 }
 
+fn push_hex_lower(mut out: std.bytes.Bytes, val: u32) {
+    if val == 0u32 {
+        out.push_byte(48u8)
+        return
+    }
+    let tmp = [0u8; 8]
+    let len = 0u64
+    let v = val
+    while v > 0u32 {
+        let d = (v & 15u32).to_u8()
+        tmp[len] = if d < 10u8 { 48u8 + d } else { 87u8 + d }
+        len += 1u64
+        v = v >> 4u32
+    }
+    loop (i: u64 = len) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        out.push_byte(tmp[idx])
+        continue(idx)
+    }
+}
+
+/// Formats a string like Rust `{s:?}` (quotes, backslashes, control chars escaped).
+fn debug_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(34u8) // '"'
+    for cp in s.chars() {
+        if cp == 0u32 {
+            out.push_str("\\0")
+        } else if cp == 9u32 {
+            out.push_str("\\t")
+        } else if cp == 10u32 {
+            out.push_str("\\n")
+        } else if cp == 13u32 {
+            out.push_str("\\r")
+        } else if cp == 34u32 {
+            out.push_str("\\\"")
+        } else if cp == 92u32 {
+            out.push_str("\\\\")
+        } else if cp < 32u32 || (cp >= 127u32 && cp <= 159u32) {
+            out.push_str("\\u{")
+            push_hex_lower(mut out, cp)
+            out.push_byte(125u8) // '}'
+        } else {
+            let _ = out.push_scalar(cp)
+        }
+    }
+    out.push_byte(34u8) // '"'
+    out.to_str() catch { _ => "\"\"" }
+}
+
 fn handle(line: str) -> Response {
     let src = std.bytes.of_str(line)
-    let c = std.json.Cursor.new(src.view_of())
-    let kind = c.kind() catch { b => {
+    let doc = std.json.Doc.parse_bytes(src.view_of()) catch { b => {
         let msg = b.format()
         return plain(json_err("InvalidParameter", "invalid JSON: $msg"))
     } }
-    if !(kind is .Object) {
+    let root = doc.root()
+    if !root.is_object() {
         return plain(json_err("InvalidParameter", "missing \"execute\""))
     }
-    if check_trailing_garbage(src.view_of()) is .Some(reason) {
-        return plain(json_err("InvalidParameter", "invalid JSON: $reason"))
-    }
-    let exec_opt = c.opt_str("execute") catch { b => {
-        let msg = b.format()
-        return plain(json_err("InvalidParameter", "invalid JSON: $msg"))
-    } }
-    let .Some(execute) = exec_opt else {
+    let .Some(exec_node) = root.get("execute") else {
         return plain(json_err("InvalidParameter", "missing \"execute\""))
     }
-    let args_opt = c.opt_field("arguments") catch { b => {
-        let msg = b.format()
-        return plain(json_err("InvalidParameter", "invalid JSON: $msg"))
-    } }
+    let .Some(execute) = exec_node.as_str() else {
+        return plain(json_err("InvalidParameter", "missing \"execute\""))
+    }
+    let args_opt = root.get("arguments")
     match execute {
         "guest-ping" => plain("{\"return\":{}}"),
         "guest-sync" | "guest-sync-delimited" => {
-            let .Some(args_c) = args_opt else {
+            let .Some(args_n) = args_opt else {
                 return plain(json_err("InvalidParameter", "guest-sync needs an integer \"id\""))
             }
-            let id_opt = args_c.opt_i64("id") catch { _ => .None }
-            let .Some(id) = id_opt else {
+            let .Some(id_n) = args_n.get("id") else {
+                return plain(json_err("InvalidParameter", "guest-sync needs an integer \"id\""))
+            }
+            let .Some(id) = id_n.as_i64() else {
                 return plain(json_err("InvalidParameter", "guest-sync needs an integer \"id\""))
             }
             Response {
@@ -276,27 +322,38 @@ fn handle(line: str) -> Response {
         "guest-info" => plain(format_guest_info()),
         "guest-shutdown" => {
             let mode = match args_opt {
-                .Some(args_c) => {
-                    let m_opt = args_c.opt_str("mode") catch { _ => .None }
-                    m_opt ?? "powerdown"
+                .Some(args_n) => match args_n.get("mode") {
+                    .Some(mn) => mn.as_str() ?? "powerdown",
+                    .None => "powerdown",
                 },
                 .None => "powerdown",
             }
             match mode {
                 "powerdown" | "halt" => Response { body: "", delimited: false, shutdown: true },
-                other => plain(json_err("InvalidParameter", "unknown shutdown mode \"$other\"")),
+                other => plain(json_err("InvalidParameter", "unknown shutdown mode ${debug_quote(other)}")),
             }
         },
-        other => plain(json_err("CommandNotFound", "unknown command \"$other\"")),
+        other => plain(json_err("CommandNotFound", "unknown command ${debug_quote(other)}")),
     }
 }
 
 fn poweroff() -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command("poweroff")
-    let out = std.sys.Process.run_status(cmd) catch { e => {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { e => {
         return .Some("cannot run poweroff: ${e.kind}")
     } }
-    match out.status {
+    let status = std.sys.IoChild.wait(move child) catch { e => {
+        return .Some("cannot run poweroff: ${e.kind}")
+    } }
+    match status {
         .Code { code: 0u8 } => .None,
         .Code { code } => .Some("poweroff ended with exit status: $code"),
         .Signal { number } => .Some("poweroff ended with signal: $number"),
@@ -304,15 +361,19 @@ fn poweroff() -> Option<str> needs { std.sys.Process } {
     }
 }
 
-fn send(p: Port, body: str) needs { std.os.Libc } fails { std.os.Errno } {
-    let bytes = std.bytes.of_str(body)
-    p.write_all_bytes(bytes.view_of())?
-    let nl: [u8; 1] = [10u8]
-    p.write_all_bytes(nl)?
+fn send(p: Port, mut out: std.bytes.Bytes, delimited: bool, body: str) needs { std.os.Libc } fails { std.os.Errno } {
+    out.clear()
+    if delimited {
+        out.push_byte(255u8)
+    }
+    out.push_str(body)
+    out.push_byte(10u8)
+    p.write_all_bytes(out.view_of())?
 }
 
 fn serve(p: Port, dry_run_shutdown: bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno } {
     let line_buf = std.bytes.Bytes.with_capacity(256u64)
+    let out = std.bytes.Bytes.with_capacity(256u64)
     let read_buf = [0u8; 4096]
     while true {
         let n = p.read_chunk(mut read_buf)?
@@ -340,15 +401,11 @@ fn serve(p: Port, dry_run_shutdown: bool) needs { std.os.Libc, std.sys.Process, 
                             let err_opt = poweroff()
                             if err_opt is .Some(msg) {
                                 std.sys.Stdio.eprintln("guest: $msg")
-                                send(p, json_err("GenericError", msg))?
+                                send(p, mut out, false, json_err("GenericError", msg))?
                             }
                         }
                     } else {
-                        if resp.delimited {
-                            let sent: [u8; 1] = [255u8]
-                            p.write_all_bytes(sent)?
-                        }
-                        send(p, resp.body)?
+                        send(p, mut out, resp.delimited, resp.body)?
                     }
                 }
             } else {

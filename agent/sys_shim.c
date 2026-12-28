@@ -301,6 +301,67 @@ uint64_t ra_now_secs(void) {
     return (uint64_t)ts.tv_sec;
 }
 
+uint64_t ra_now_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Returns 0..255 for the last byte of fd, 256 if empty, or -1 on error (errno set). */
+int32_t ra_pread_last_byte(int32_t fd) {
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -1;
+    if (st.st_size <= 0) return 256;
+    uint8_t b = 0;
+    for (;;) {
+        ssize_t n = pread(fd, &b, 1, (off_t)(st.st_size - 1));
+        if (n == 1) return (int32_t)b;
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) errno = EIO;
+        return -1;
+    }
+}
+
+int64_t ra_pwrite_zero(int32_t fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = pwrite(fd, buf + off, len - off, (off_t)off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) { errno = EIO; return -1; }
+        off += (size_t)n;
+    }
+    return (int64_t)off;
+}
+
+/* Cached once per process: 0 = Systemd, 1 = Openrc, 2 = Container. */
+int32_t ra_detect_system(void) {
+    static int32_t cached = -1;
+    if (cached >= 0) return cached;
+    struct stat st;
+    if ((stat("/run/systemd/system", &st) == 0 && S_ISDIR(st.st_mode)) ||
+        stat("/usr/lib/systemd/systemd", &st) == 0) {
+        cached = 0;
+    } else if ((stat("/run/openrc", &st) == 0 && S_ISDIR(st.st_mode)) ||
+               stat("/etc/init.d/recagent", &st) == 0) {
+        cached = 1;
+    } else {
+        cached = 2;
+    }
+    return cached;
+}
+
+int32_t ra_self_exe(uint8_t *buf, size_t cap) {
+    if (!buf || cap == 0) { errno = EINVAL; return -1; }
+    ssize_t n = readlink("/proc/self/exe", (char *)buf, cap - 1);
+    if (n < 0) return -1;
+    if ((size_t)n >= cap - 1) { errno = ENAMETOOLONG; return -1; }
+    buf[n] = '\0';
+    return (int32_t)n;
+}
+
 /* Dynamically pack current environ as NUL-separated bytes. */
 int32_t ra_environ_pack_dyn(uint64_t *out_handle, uint64_t *out_len) {
     *out_handle = 0;
@@ -357,12 +418,30 @@ int32_t ra_unix_listen(const char *path, uint32_t mode) {
     if (listen(fd, 128) < 0) {
         int e = errno; close(fd); errno = e; return -1;
     }
-    chmod(path, (mode_t)mode);
+    if (chmod(path, (mode_t)mode) < 0) {
+        int e = errno; close(fd); errno = e; return -1;
+    }
     return fd;
 }
 
 int32_t ra_unix_accept(int32_t lfd) {
     return accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+}
+
+int32_t ra_unix_dgram_unbound(int32_t nonblock) {
+    int type = SOCK_DGRAM | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+    return socket(AF_UNIX, type, 0);
+}
+
+int32_t ra_unix_sendto(int32_t fd, const char *path, const uint8_t *bytes, size_t len) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t plen = strlen(path);
+    if (plen >= sizeof(addr.sun_path)) { errno = ENAMETOOLONG; return -1; }
+    memcpy(addr.sun_path, path, plen + 1);
+    ssize_t n = sendto(fd, bytes, len, MSG_NOSIGNAL, (struct sockaddr *)&addr, sizeof(addr));
+    return n >= 0 ? 0 : -1;
 }
 
 int32_t ra_unix_dgram_syslog(void) {
@@ -476,28 +555,60 @@ int32_t ra_recvmsg_fds(int32_t fd, uint8_t *buf, size_t len, int32_t *out_fds, i
     memset(control, 0, sizeof(control));
     msg.msg_control = control;
     msg.msg_controllen = CMSG_SPACE(3 * sizeof(int));
-    ssize_t r = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    ssize_t r;
+    do {
+        r = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    } while (r < 0 && errno == EINTR);
     if (r < 0) return -1;
-    if (r == 0) return 0;
-    if (msg.msg_flags & MSG_CTRUNC) { errno = EBADMSG; return -1; }
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    if (cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-        size_t data_sz = cmsg->cmsg_len - CMSG_LEN(0);
-        int n = (int)(data_sz / sizeof(int));
-        if (n > 3) n = 3;
-        memcpy(out_fds, CMSG_DATA(cmsg), (size_t)n * sizeof(int));
-        *out_nfds = n;
+
+    int32_t collected[3] = { -1, -1, -1 };
+    int n_got = 0;
+    int overflow = 0;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS && cmsg->cmsg_len >= CMSG_LEN(0)) {
+            size_t data_sz = cmsg->cmsg_len - CMSG_LEN(0);
+            size_t count = data_sz / sizeof(int);
+            unsigned char *data = CMSG_DATA(cmsg);
+            for (size_t i = 0; i < count; i++) {
+                int rfd = -1;
+                memcpy(&rfd, data + i * sizeof(int), sizeof(int));
+                if (n_got < 3) {
+                    collected[n_got++] = rfd;
+                } else {
+                    if (rfd >= 0) close(rfd);
+                    overflow = 1;
+                }
+            }
+        }
+    }
+    if (r == 0) {
+        for (int i = 0; i < n_got; i++) { if (collected[i] >= 0) close(collected[i]); }
+        return 0;
+    }
+    if ((msg.msg_flags & MSG_CTRUNC) || overflow) {
+        for (int i = 0; i < n_got; i++) { if (collected[i] >= 0) close(collected[i]); }
+        errno = EBADMSG;
+        return -1;
     }
     size_t got = (size_t)r;
     while (got < len) {
         ssize_t n = recv(fd, buf + got, len - got, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            int e = errno;
+            for (int i = 0; i < n_got; i++) { if (collected[i] >= 0) close(collected[i]); }
+            errno = e;
             return -1;
         }
-        if (n == 0) { errno = EPIPE; return -1; }
+        if (n == 0) {
+            for (int i = 0; i < n_got; i++) { if (collected[i] >= 0) close(collected[i]); }
+            errno = EPIPE;
+            return -1;
+        }
         got += (size_t)n;
     }
+    for (int i = 0; i < n_got; i++) out_fds[i] = collected[i];
+    *out_nfds = n_got;
     return (int32_t)got;
 }
 
@@ -547,13 +658,18 @@ int32_t ra_openpty(uint16_t rows, uint16_t cols, int32_t *out_master, int32_t *o
     return 0;
 }
 
-int32_t ra_tty_take_raw(int32_t fd, uint8_t *saved_termios_64, int32_t preserve_oflag) {
+int32_t ra_tty_take_raw(int32_t fd, uint8_t *saved_termios_64, int32_t has_saved, int32_t preserve_oflag) {
+    _Static_assert(sizeof(struct termios) <= 64, "termios exceeds 64 bytes");
     int front = tcgetpgrp(fd);
     if (front >= 0 && front != getpgrp()) return 1; /* background */
     struct termios t;
     memset(&t, 0, sizeof(t));
-    if (tcgetattr(fd, &t) != 0) return -1;
-    memcpy(saved_termios_64, &t, sizeof(t));
+    if (!has_saved) {
+        if (tcgetattr(fd, &t) != 0) return -1;
+        memcpy(saved_termios_64, &t, sizeof(t));
+    } else {
+        memcpy(&t, saved_termios_64, sizeof(t));
+    }
     tcflag_t old_oflag = t.c_oflag;
     cfmakeraw(&t);
     if (preserve_oflag) t.c_oflag = old_oflag;
@@ -609,17 +725,22 @@ int32_t ra_signalfd_read_sig(int32_t sfd) {
 }
 
 int32_t ra_poll(const int32_t *fds, const int16_t *events, int16_t *revents, size_t n, int32_t timeout_ms) {
-    struct pollfd p[8];
-    if (n > 8) { errno = EINVAL; return -1; }
+    struct pollfd stack_p[64];
+    struct pollfd *p = (n <= 64) ? stack_p : malloc(n * sizeof(struct pollfd));
+    if (!p) { errno = ENOMEM; return -1; }
     for (size_t i = 0; i < n; i++) {
         p[i].fd = fds[i];
         p[i].events = events[i];
         p[i].revents = 0;
     }
     int rc = poll(p, (nfds_t)n, timeout_ms);
-    if (rc < 0) return -1;
-    for (size_t i = 0; i < n; i++) revents[i] = p[i].revents;
-    return rc;
+    int e = errno;
+    if (rc >= 0) {
+        for (size_t i = 0; i < n; i++) revents[i] = p[i].revents;
+    }
+    if (p != stack_p) free(p);
+    errno = e;
+    return rc < 0 ? -1 : rc;
 }
 
 int32_t ra_sigtimedwait(const int32_t *sigs, size_t n, uint64_t timeout_ms) {
@@ -714,8 +835,13 @@ static int32_t move_fd_away_if_low(int32_t fd, int32_t target) {
     return fd;
 }
 
+int32_t ra_mount_private_root(void);
+int32_t ra_mount_setattr_ro_root(void);
+int32_t ra_drop_capabilities(void);
+
 /* Spawn child with explicit std fds, optional inherited extra fd (kept open across exec),
- * optional unblocked signal mask, optional PDEATHSIG to parent, optional alarm & uid/gid drop. */
+ * optional unblocked signal mask, optional PDEATHSIG to parent, optional RO mount ns & cap drop,
+ * optional alarm & uid/gid drop. */
 int32_t ra_spawn_packed(
     const char *path,
     const uint8_t *args_buf, size_t args_len, size_t args_n,
@@ -729,7 +855,9 @@ int32_t ra_spawn_packed(
     const uint32_t *drop_groups, size_t drop_ngroups,
     int32_t no_new_privs,
     int32_t reset_sigmask,
-    const char *cwd
+    const char *cwd,
+    int32_t ro_mount_ns,
+    int32_t drop_caps
 ) {
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -766,6 +894,14 @@ int32_t ra_spawn_packed(
             sigemptyset(&empty);
             sigprocmask(SIG_SETMASK, &empty, NULL);
         }
+        if (ro_mount_ns) {
+            if (unshare(CLONE_NEWNS) < 0) _exit(125);
+            if (ra_mount_private_root() < 0) _exit(125);
+            if (ra_mount_setattr_ro_root() < 0) _exit(125);
+        }
+        if (drop_caps) {
+            if (ra_drop_capabilities() < 0) _exit(125);
+        }
         if (drop_uid >= 0) {
             if (drop_ngroups > 0 && drop_groups) {
                 gid_t *gs = malloc(drop_ngroups * sizeof(gid_t));
@@ -773,7 +909,7 @@ int32_t ra_spawn_packed(
                 for (size_t i = 0; i < drop_ngroups; i++) gs[i] = (gid_t)drop_groups[i];
                 if (setgroups(drop_ngroups, gs) < 0) _exit(125);
             } else {
-                setgroups(0, NULL);
+                if (setgroups(0, NULL) < 0) _exit(125);
             }
             if (setresgid((gid_t)drop_gid, (gid_t)drop_gid, (gid_t)drop_gid) < 0) _exit(125);
             if (setresuid((uid_t)drop_uid, (uid_t)drop_uid, (uid_t)drop_uid) < 0) _exit(125);
@@ -783,7 +919,7 @@ int32_t ra_spawn_packed(
         }
         if (alarm_secs > 0) alarm(alarm_secs);
         if (pdeath_sig > 0 && parent_pid > 0) {
-            prctl(PR_SET_PDEATHSIG, (unsigned long)pdeath_sig, 0, 0, 0);
+            if (prctl(PR_SET_PDEATHSIG, (unsigned long)pdeath_sig, 0, 0, 0) < 0) _exit(125);
             if ((int32_t)getppid() != parent_pid) _exit(125);
         }
         char **argv = unpack_cstr_array(args_buf, args_len, args_n);

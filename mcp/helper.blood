@@ -1,11 +1,12 @@
 /// Root helper (`mcp root-helper` and `mcp put-recipe`)
-/// (ported from tools/recmcp/src/helper.rs). Own lock/state files under `/run/mcp*`.
+/// (ported from tools/recmcp/src/helper.rs). Lock/state files match canonical `/run/recmcp*`.
 namespace mcp
 
-const HELPER_ONE_CHANGE: str = "/run/mcp.lock"
-const HELPER_SETTINGS_CHANGED: str = "/run/mcp.settings-changed"
+const HELPER_ONE_CHANGE: str = "/run/recmcp.lock"
+const HELPER_SETTINGS_CHANGED: str = "/run/recmcp.settings-changed"
 const HELPER_SPARE: str = "/run/recab/other"
 pub const HELPER_STORE: str = "/var/lib/recipe"
+pub const HELPER_RECEIPT: str = "usr/lib/recipe/system.json"
 const HELPER_ONE_STRETCH_SECS: u64 = 3600u64
 const HELPER_TALKING_SECS: u32 = 10u32
 const HELPER_ANSWERING_SECS: u32 = 90u32
@@ -126,14 +127,214 @@ pub fn helper_may(app: AppState, op: Op, args: JVal) -> Result<Level, Failure> n
     .Ok(needed)
 }
 
-pub fn helper_everyone_source(args: JVal) -> Result<(), str> needs { McpSys } {
+pub fn helper_roots_json(path: str) -> Result<Option<JVal>, str> needs { McpSys } {
+    let verified = root_alone(path)?
+    match ops_read_regular(verified) {
+        .Ok(bs) => match jval_parse_bytes(bs.view_of()) {
+            .Some(jv) => .Ok(.Some(jv)),
+            .None => .Err("$verified is not what this mcp knows"),
+        },
+        .Err(e) => {
+            if !path_exists(verified) { return .Ok(.None) }
+            .Err("$verified cannot be read ($e)")
+        },
+    }
+}
+
+fn helper_mount_of(path: str) -> Option<u64> needs { McpSys } {
+    let out = [0u64; 1]
+    let rc = provide { std.mem.Arena } {
+        match cstr_of(path) {
+            .Some(cs) => McpSys.rm_statx_mnt_id(cs, mut out),
+            .None => -1i32,
+        }
+    }
+    if rc == 0i32 { .Some(out[0]) } else { .None }
+}
+
+fn helper_u64_contains(xs: Vec<u64>, v: u64) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+fn helper_within(path: str, ours: Vec<u64>, mut most: u64) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let verified = root_alone(path)?
+    let anc = verified.clone()
+    let mnt_opt: Option<u64> = .None
+    while true {
+        if helper_mount_of(anc) is .Some(m) { mnt_opt = .Some(m); break }
+        let parent = path_parent(anc)
+        if parent == anc { break }
+        anc = parent
+    }
+    let .Some(there) = mnt_opt else { return .Err("nothing can be read") }
+    if !helper_u64_contains(ours, there) {
+        return .Err("$verified is on a disk that is not the system's")
+    }
+    if most == 0u64 {
+        return .Err("there is more at $verified than can be looked through")
+    }
+    most -= 1u64
+    let is_dir = match lstat_path(verified) {
+        .Ok(st) => stat_is_dir(st),
+        .Err(_) => return .Ok(()),
+    }
+    if !is_dir { return .Ok(()) }
+    let .Ok(names) = list_dir_names(verified) else {
+        return .Err("$verified cannot be read")
+    }
+    for nm in names {
+        helper_within(path_join(verified, nm), ours, mut most)?
+    }
+    .Ok(())
+}
+
+pub fn helper_only_roots(folder: str) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let ours: Vec<u64> = []
+    for p in ["/", "/usr", "/etc", HELPER_STORE, HELPER_SPARE] {
+        if helper_mount_of(p) is .Some(m) { ours.push(m) }
+    }
+    let most = 50000u64
+    helper_within(folder, ours, mut most)
+}
+
+fn helper_spare_root() -> Result<(), Failure> needs { McpSys } {
+    let sp = lstat_path(HELPER_SPARE)
+    let rn = lstat_path("/")
+    let ar = lstat_path("/run/recab")
+    match (sp, rn, ar) {
+        (.Ok(s), .Ok(r), .Ok(a)) => {
+            if stat_is_dir(s) && s.dev != r.dev && s.dev != a.dev {
+                return .Ok(())
+            }
+            .Err(failure_new(.Refused, "Nothing was changed: the spare root is not mounted at $HELPER_SPARE, so there is nowhere to install to. `recab.copy` makes it a copy of the running system again."))
+        },
+        _ => .Err(failure_new(.Refused, "Nothing was changed: the spare root is not mounted at $HELPER_SPARE, so there is nowhere to install to. `recab.copy` makes it a copy of the running system again.")),
+    }
+}
+
+enum HelperSource {
+    Off,
+    Remote,
+    Folder(str),
+}
+
+fn helper_source_quoted(val: str) -> Option<str> {
+    let t = val.trim()
+    let .Some(s1) = strip_prefix(t, "\"") else { return .None }
+    let .Some(inner) = strip_suffix(s1, "\"") else { return .None }
+    if inner.contains("\"") || inner.contains("\\") { return .None }
+    .Some(inner)
+}
+
+fn helper_source(file: str) -> Result<HelperSource, str> needs { McpSys } {
+    let bs = match ops_read_regular(file) {
+        .Ok(b) => b,
+        .Err(why) => return .Err("cannot be read ($why)"),
+    }
+    let text = from_utf8_lossy(bs)
+    let found = HelperSource.Remote
+    for raw_l in split_by(text, 10u8) {
+        let line = raw_l.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some((k, v)) = split_once(line, 61u8) else {
+            return .Err("is written in a way this mcp does not know")
+        }
+        let kt = k.trim()
+        let vt = v.trim()
+        if kt == "enabled" && vt == "false" { return .Ok(.Off) }
+        if kt == "enabled" && vt == "true" { continue }
+        if kt == "branch" {
+            if helper_source_quoted(vt).is_none() { return .Err("is written in a way this mcp does not know") }
+            continue
+        }
+        if kt == "files" {
+            let .Some(q) = helper_source_quoted(vt) else { return .Err("is written in a way this mcp does not know") }
+            if !q.starts_with("https://") {
+                return .Err("is fetched without https from this computer, where any account can answer")
+            }
+            continue
+        }
+        if kt == "path" {
+            let .Some(q) = helper_source_quoted(vt) else { return .Err("is written in a way this mcp does not know") }
+            found = .Folder(q)
+            continue
+        }
+        return .Err("is written in a way this mcp does not know")
+    }
+    .Ok(found)
+}
+
+fn helper_only_roots_recipes(roots: Roots, updated: Vec<str>) -> Result<(), Failure> needs { McpSys, std.sys.Fs } {
+    let sources: std.Map<str, str> = std.Map.new()
+    for folder in ["/usr/share/recipe/sources", "/var/lib/recipe/sources"] {
+        let verified = match root_alone(folder) {
+            .Ok(v) => v,
+            .Err(why) => return .Err(failure_new(.Refused, "Nothing was changed: $why, and it holds the system's recipe sources.")),
+        }
+        if list_dir_names(verified) is .Ok(names) {
+            for nm in names {
+                if nm.ends_with(".toml") {
+                    std.Map.insert(mut sources, nm.clone(), path_join(verified, nm))
+                }
+            }
+        }
+    }
+    let with = admin_name(detect_admin())
+    for k in std.Map.keys(sources) {
+        let .Some(path) = std.Map.get_cloned_str(sources, k) else { continue }
+        let name = path_file_stem(path)
+        let way = "The person can remove that source with `${as_admin("recipe source remove $name")}`, or do this themselves with $with."
+        let file = match root_alone(path) {
+            .Ok(f) => f,
+            .Err(why) => return .Err(failure_new(.Refused, "Nothing was changed: $why. $way")),
+        }
+        match helper_source(file) {
+            .Ok(.Off) | .Ok(.Remote) => {},
+            .Ok(.Folder(folder)) => {
+                if helper_only_roots(folder) is .Err(why) {
+                    return .Err(failure_new(.Refused, "Nothing was changed: the system's recipe source `$name` is a folder, and $why. $way"))
+                }
+            },
+            .Err(why) => return .Err(failure_new(.Refused, "Nothing was changed: the recipe source $path $why. $way")),
+        }
+    }
+    if helper_only_roots(path_join(HELPER_STORE, "recipes")) is .Err(why) {
+        return .Err(failure_new(.Refused, "Nothing was changed: $why, and the system's own recipes are there. The person can give that back to root, or do this themselves with $with."))
+    }
+    if updated.is_empty() { return .Ok(()) }
+    let again = "The person can install it again from a source of the system, or do this themselves with $with."
+    let root = if roots == .Two { HELPER_SPARE } else { "/" }
+    let receipt_opt = match helper_roots_json(path_join(root, HELPER_RECEIPT)) {
+        .Ok(r) => r,
+        .Err(why) => return .Err(failure_new(.Refused, "Nothing was changed: $why.")),
+    }
+    let .Some(receipt) = receipt_opt else { return .Ok(()) }
+    let pkgs = jval_get(receipt, "packages") ?? jval_empty_obj()
+    for raw_name in updated {
+        let name = match rsplit_once(raw_name, 58u8) { .Some((_, tail)) => tail, .None => raw_name.clone() }
+        if jval_get(pkgs, name) is .Some(pkg) {
+            if jval_get_str(pkg, "recipe") is .Some(rp) {
+                let parent = path_parent(rp)
+                if !parent.is_empty() {
+                    if helper_only_roots(parent) is .Err(why) {
+                        return .Err(failure_new(.Refused, "Nothing was changed: `$name` was installed from a folder where $why. $again"))
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn helper_everyone_source(args: JVal) -> Result<(), str> needs { McpSys, std.sys.Fs } {
     if jval_get_str(args, "address") is .Some(addr) {
         if !addr.starts_with("https://") {
             return .Err("a source for everyone is fetched over https only, and `${chars_take(addr, 64u64)}` is not: root would take recipes from whoever answers there. Name the address with `https://`, or the person can add it with `${as_admin("recipe source add")}`")
         }
     }
     if jval_get_str(args, "folder") is .Some(folder) {
-        let _ = root_alone(folder)?
+        helper_only_roots(folder)?
     }
     .Ok(())
 }
@@ -291,6 +492,11 @@ struct HelperRestart {
     held: Vec<i32>,
 }
 
+enum HelperAfter {
+    Restart(HelperRestart),
+    Wait { uid: u32, op_name: str, going: Going, lock_fd: i32 },
+}
+
 fn helper_takes_long(req: JVal) -> bool {
     match jval_get_str(req, "op") {
         .Some("recab.changes") | .Some("recab.copy-plan") | .Some("recab.boot-other") | .Some("firewall.change") => true,
@@ -298,7 +504,7 @@ fn helper_takes_long(req: JVal) -> bool {
     }
 }
 
-fn helper_answer(app: AppState, account: Option<u32>) -> (Result<JVal, Failure>, Option<HelperRestart>) needs { McpSys, std.sys.Fs } {
+fn helper_answer(app: AppState, account: Option<u32>) -> (Result<JVal, Failure>, Option<HelperAfter>) needs { McpSys, std.sys.Fs } {
     McpSys.rm_reset_sigalrm_and_alarm(HELPER_ANSWERING_SECS)
     let uid = match helper_who_asks(app.exe_path, account) { .Ok(u) => u, .Err(f) => return (.Err(f), .None) }
     let line = match helper_hear() { .Ok(l) => l, .Err(f) => return (.Err(f), .None) }
@@ -373,12 +579,45 @@ fn helper_answer(app: AppState, account: Option<u32>) -> (Result<JVal, Failure>,
             return (.Err(failure_new(.Refused, "Nothing was changed: $why.")), .None)
         }
     }
-    if op_name == "recipe.source-add" {
+    let roots = match grant_roots() {
+        .Ok(r) => r,
+        .Err(why) => {
+            if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+            return (.Err(failure_new(.Refused, "Nothing was changed: $why.")), .None)
+        },
+    }
+    if roots == .Two && (op_name == "recipe.install" || op_name == "recipe.update" || op_name == "recipe.remove" || op_name == "recipe.recover") {
+        if helper_spare_root() is .Err(f) {
+            if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+            return (.Err(f), .None)
+        }
+    }
+    if op_name == "recab.copy" && jval_get_bool(args, "fresh") == .Some(true) {
+        // Fresh copy runs no recipe.
+    } else if op_name == "recipe.source-remove" || op_name == "recipe.refresh" || op_name == "recipe.cleanup" || op_name == "recipe.cleanup-logs" {
+        // Always allowed so broken sources can be removed/cleaned.
+    } else if op_name == "recipe.source-add" {
         if helper_everyone_source(args) is .Err(why) {
             if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
             return (.Err(failure_new(.Refused, "Nothing was changed: $why.")), .None)
         }
-    } else if !(op_name == "recab.copy" || op_name == "recab.update" || op_name == "recipe.install" || op_name == "recipe.update" || op_name == "recipe.remove" || op_name == "recipe.recover" || op_name == "recipe.source-remove" || op_name == "recipe.refresh" || op_name == "recipe.cleanup" || op_name == "recipe.cleanup-logs" || op_name == "release.apply") {
+    } else if op_name == "recipe.update" {
+        let updated: Vec<str> = []
+        if jval_get(args, "names") is .Some(nv) {
+            if jval_as_arr(nv) is .Some(items) {
+                for it in items { if jval_as_str(it) is .Some(s) { updated.push(s) } }
+            }
+        }
+        if helper_only_roots_recipes(roots, updated) is .Err(f) {
+            if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+            return (.Err(f), .None)
+        }
+    } else if op_name == "recipe.install" || op_name == "recipe.remove" || op_name == "recab.copy" || op_name == "recab.update" || op_name == "recipe.recover" || op_name == "release.apply" {
+        if helper_only_roots_recipes(roots, []) is .Err(f) {
+            if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+            return (.Err(f), .None)
+        }
+    } else {
         if limits_check(op_name, args, uid) is .Err(f) {
             if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
             return (.Err(f), .None)
@@ -412,25 +651,46 @@ fn helper_answer(app: AppState, account: Option<u32>) -> (Result<JVal, Failure>,
                 note(uid, "system.restart scheduled, level ${level_str(g.level)}")
                 return (
                     .Ok(.Obj([("restarts_in_secs", jval_u64(LIMITS_BEFORE_RESTART_SECS))])),
-                    .Some(HelperRestart { read: r, op_name, args, uid, needed, held }),
+                    .Some(.Restart(HelperRestart { read: r, op_name, args, uid, needed, held })),
                 )
             }
-            defer { if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) } }
             let ch_settings = op_name == "firewall.change" || firewalld_changes(op_name)
                 || (op_name == "services.do" && (jval_get_str(args, "action") == .Some("enable") || jval_get_str(args, "action") == .Some("disable")))
             if ch_settings && grant_roots() == .Ok(.Two) {
                 match helper_save_settings(uid, ctx) {
                     .Ok(true) => {
                         if helper_grant_of(uid, needed, app.exe_path) is .Err(f) {
+                            if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
                             return (.Err(f), .None)
                         }
                     },
                     .Ok(false) => {},
-                    .Err(f) => return (.Err(f.clone()), .None),
+                    .Err(f) => {
+                        if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+                        return (.Err(f.clone()), .None)
+                    },
                 }
             }
             note(uid, "$op_name begins, level ${level_str(g.level)}, with ${helper_logged_args(args)}")
-            (ops_read_run(r), .None)
+            let (val, going_opt) = ops_read_run_and_keep(r)
+            match going_opt {
+                .None => {
+                    if lock_fd >= 0i32 { let _ = McpSys.rm_close(lock_fd) }
+                    (val, .None)
+                },
+                .Some(going) => {
+                    if lock_fd >= 0i32 {
+                        let _ = McpSys.rm_ftruncate(lock_fd, 0u64)
+                        let msg = std.bytes.of_str("$op_name for ${g.name}")
+                        let _ = McpSys.rm_write_all(lock_fd, msg.view_of(), msg.len())
+                    }
+                    let val2: Result<JVal, Failure> = match val {
+                        .Ok(v) => .Ok(v),
+                        .Err(f) => .Err(Failure { text: "${f.text} Until it has ended, no other change of the system can begin here.", ..f }),
+                    }
+                    (val2, .Some(.Wait { uid, op_name, going, lock_fd }))
+                },
+            }
         },
     }
 }
@@ -562,23 +822,35 @@ pub fn helper_main_cli(app: AppState, account: Option<u32>) -> u8 needs { McpSys
         .Ok(v) => print_out(helper_answer_line(.Some(v), .None)),
         .Err(f) => print_out(helper_answer_line(.None, .Some(f))),
     }
-    if after is .Some(rst) {
-        McpSys.rm_reset_sigalrm_and_alarm(HELPER_ANSWERING_SECS)
-        McpSys.rm_sleep_ms((LIMITS_BEFORE_RESTART_SECS * 1000u64).to_u32())
-        let grant_ok = helper_grant_of(rst.uid, rst.needed, app.exe_path)
-        if grant_ok is .Ok(_) {
-            match limits_restart() {
-                .Ok(()) => {
-                    if ops_read_run(rst.read) is .Err(f) {
-                        note(rst.uid, "${rst.op_name} failed: ${f.text}")
-                    }
-                },
-                .Err(f) => note(rst.uid, "${rst.op_name} refused: ${f.text}"),
+    match after {
+        .Some(.Restart(rst)) => {
+            McpSys.rm_reset_sigalrm_and_alarm(HELPER_ANSWERING_SECS)
+            McpSys.rm_sleep_ms((LIMITS_BEFORE_RESTART_SECS * 1000u64).to_u32())
+            let grant_ok = helper_grant_of(rst.uid, rst.needed, app.exe_path)
+            if grant_ok is .Ok(_) {
+                match limits_restart() {
+                    .Ok(()) => {
+                        if ops_read_run(rst.read) is .Err(f) {
+                            note(rst.uid, "${rst.op_name} failed: ${f.text}")
+                        }
+                    },
+                    .Err(f) => note(rst.uid, "${rst.op_name} refused: ${f.text}"),
+                }
+            } else if grant_ok is .Err(f) {
+                note(rst.uid, "${rst.op_name} refused: ${f.text}")
             }
-        } else if grant_ok is .Err(f) {
-            note(rst.uid, "${rst.op_name} refused: ${f.text}")
-        }
-        for h in rst.held { let _ = McpSys.rm_close(h) }
+            for h in rst.held { let _ = McpSys.rm_close(h) }
+        },
+        .Some(.Wait { uid, op_name, going, lock_fd }) => {
+            McpSys.rm_reset_sigalrm_and_alarm(0u32)
+            ops_going_wait(going)
+            note(uid, "$op_name ended")
+            if lock_fd >= 0i32 {
+                let _ = McpSys.rm_ftruncate(lock_fd, 0u64)
+                let _ = McpSys.rm_close(lock_fd)
+            }
+        },
+        .None => {},
     }
     0u8
 }

@@ -11,8 +11,11 @@ const MCP_VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
 const MCP_ABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
 const MCP_SERVER_KEY: str = "io.modelcontextprotocol/serverInfo"
 const MCP_PAGES_KEY: str = "io.modelcontextprotocol/ui"
-const MCP_PAGES: str = "ui://mcp/app"
+const MCP_PAGES: str = "ui://recmcp/app"
 const MCP_PAGES_TYPE: str = "text/html;profile=mcp-app"
+
+const MCP_MOST_READS: u64 = 8u64
+const MCP_MOST_CALLS: u64 = 64u64
 
 const MCP_LONGEST_LINE: u64 = 1048576u64
 const MCP_LONGEST_TEXT: u64 = 12288u64
@@ -132,6 +135,8 @@ pub struct McpHost {
     pub answers: Answers,
     pub speaks_tasks: bool,
     pub task_id: Option<str>,
+    pub req_id: JVal,
+    pub progress: Option<Progress>,
     pub in_fd: i32,
     pub out_fd: i32,
     pub pending_lines: Vec<Vec<u8>>,
@@ -140,6 +145,110 @@ pub struct McpHost {
     pub line_too_long: bool,
     pub line_eof: bool,
     pub closed: bool,
+}
+
+fn mcp_id_key(id: JVal) -> str {
+    match id {
+        .Str(s) => "s:$s",
+        .Num(n) => "n:$n",
+        _ => jval_to_compact(id),
+    }
+}
+
+pub fn mcp_host_emit_progress(mut h: McpHost, run_id: str) needs { McpSys } {
+    let .Some(p_view) = h.progress else { return }
+    let p = p_view.clone()
+    let msg_opt = progress_look(mut p, run_id)
+    h.progress = .Some(move p)
+    if msg_opt is .Some(params) {
+        if !mcp_send_fd(h.out_fd, jval_obj([
+            ("jsonrpc", jval_str("2.0")),
+            ("method", jval_str("notifications/progress")),
+            ("params", params),
+        ])) {
+            h.closed = true
+        }
+    }
+}
+
+pub fn mcp_host_poll_stdin(mut h: McpHost, app: AppState) needs { McpSys } {
+    if h.line_eof || h.closed { return }
+    let req_key = mcp_id_key(h.req_id)
+    while !h.line_eof && !h.closed {
+        let got = mcp_read_next_line_fd(h.in_fd, mut h.line_buf, mut h.line_looked, mut h.line_too_long, mut h.line_eof, 0i32)
+        match got {
+            .None => break,
+            .Some(.None) => continue,
+            .Some(.Some(line)) => {
+                let .Some(msg) = jval_parse_bytes(line.view_of()) else { continue }
+                if !jval_is_obj(msg) { continue }
+                let method_o = jval_get_str(msg, "method")
+                if method_o == .Some("notifications/cancelled") {
+                    if jval_get(msg, "params") is .Some(p) {
+                        if jval_get(p, "requestId") is .Some(rid) {
+                            if mcp_id_key(rid) == req_key {
+                                h.taken_back = true
+                            }
+                        }
+                    }
+                    continue
+                }
+                if method_o == .Some("tasks/cancel") {
+                    if jval_get(msg, "id") is .Some(cid) {
+                        let tid = match jval_get(msg, "params") {
+                            .Some(p) => jval_get_str(p, "taskId") ?? "",
+                            .None => "",
+                        }
+                        if !tid.is_empty() && tasks_cancel(app, tid) {
+                            if !mcp_send_fd(h.out_fd, jval_obj([("jsonrpc", jval_str("2.0")), ("id", cid), ("result", jval_empty_obj())])) {
+                                h.closed = true
+                            }
+                        } else {
+                            if !mcp_send_fd(h.out_fd, mcp_error(cid, BAD_PARAMETERS, "There is no task of that name here.")) {
+                                h.closed = true
+                            }
+                        }
+                        continue
+                    }
+                }
+                if method_o == .Some("tools/call") {
+                    if jval_get(msg, "params") is .Some(p) {
+                        if jval_get_str(p, "name") == .Some("stop_run") {
+                            if jval_get(msg, "id") is .Some(cid) {
+                                let rid_opt: Option<str> = match jval_get(p, "arguments") {
+                                    .Some(a) => jval_get_str(a, "run"),
+                                    .None => .None,
+                                }
+                                if rid_opt is .Some(rid) {
+                                    match run_stop(app, rid) {
+                                        .Ok(_) => {
+                                            let st_j = jval_obj([("run", jval_str(rid)), ("state", jval_str("stopping"))])
+                                            let rep = jval_obj([
+                                                ("content", .Arr([jval_obj([("type", jval_str("text")), ("text", jval_str("Run $rid was told to stop."))])])),
+                                                ("structuredContent", st_j),
+                                                ("isError", jval_bool(false)),
+                                            ])
+                                            if !mcp_send_fd(h.out_fd, jval_obj([("jsonrpc", jval_str("2.0")), ("id", cid), ("result", rep)])) {
+                                                h.closed = true
+                                            }
+                                            continue
+                                        },
+                                        .Err(_) => {},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                h.pending_lines.push(line)
+            },
+        }
+    }
+}
+
+pub fn mcp_host_tick(mut h: McpHost, app: AppState, run_id: str) needs { McpSys } {
+    mcp_host_emit_progress(mut h, run_id)
+    mcp_host_poll_stdin(mut h, app)
 }
 
 pub fn mcp_host_gives_task(mut h: McpHost, id: str) -> bool {
@@ -413,6 +522,7 @@ fn mcp_abilities_modern() -> JVal {
     let ab = mcp_abilities_here()
     let ext = jval_get(ab, "extensions") ?? jval_empty_obj()
     ext = jval_set(ext, TASKS_KEY, jval_empty_obj())
+    ext = jval_set(ext, EVENTS_KEY, jval_empty_obj())
     ext = jval_set(ext, SKILLS_KEY, jval_obj([("directoryRead", jval_bool(true))]))
     jval_set(ab, "extensions", ext)
 }
@@ -661,10 +771,13 @@ struct ServerState {
     options: McpOptions,
     host_asks: bool,
     answers: Answers,
-    pages: str,
+    pages: Option<str>,
     this_prefix: str,
     offered_tools: Vec<ToolSpec>,
     begun: TasksBegun,
+    active_ids: std.Set<str>,
+    active_reads: u64,
+    active_calls: u64,
     in_fd: i32,
     out_fd: i32,
     older: Option<Speaks>,
@@ -676,7 +789,7 @@ struct ServerState {
     closed: bool,
 }
 
-fn srv_page(st: ServerState, params: JVal, modern: bool) -> Result<JVal, McpWrong> needs { McpSys } {
+fn srv_page(mut st: ServerState, params: JVal, modern: bool) -> Result<JVal, McpWrong> needs { McpSys } {
     let uri_opt = jval_get_str(params, "uri")
     if uri_opt is .Some(u) {
         if skills_read(u) is .Some(file) {
@@ -691,12 +804,22 @@ fn srv_page(st: ServerState, params: JVal, modern: bool) -> Result<JVal, McpWron
             .None => .Err(wrong_new(code, msg)),
         }
     }
+    let html = match st.pages {
+        .Some(cached) => cached.clone(),
+        .None => match web_document(st.surface) {
+            .Ok(doc) => {
+                st.pages = .Some(doc.clone())
+                doc
+            },
+            .Err(why) => return .Err(wrong_new(INTERNAL_ERR, "The pages could not be made: $why")),
+        },
+    }
     .Ok(jval_obj([
         ("contents", .Arr([
             jval_obj([
                 ("uri", jval_str(MCP_PAGES)),
                 ("mimeType", jval_str(MCP_PAGES_TYPE)),
-                ("text", jval_str(st.pages)),
+                ("text", jval_str(html)),
                 ("_meta", jval_obj([
                     ("ui", jval_obj([
                         ("prefersBorder", jval_bool(true)),
@@ -772,7 +895,7 @@ fn srv_answer(
             }
             mcp_kept_cached(st.surface, st.app.system_name, modern, jval_obj([("resources", .Arr(move resources))]))
         },
-        "resources/read" => mcp_kept(st.surface, modern, srv_page(st, params, modern)?),
+        "resources/read" => mcp_kept(st.surface, modern, srv_page(mut st, params, modern)?),
         "resources/templates/list" => mcp_kept(st.surface, modern, jval_obj([("resourceTemplates", jval_empty_arr())])),
         "resources/directory/read" => {
             if !modern { return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$method` here.")) }
@@ -818,6 +941,13 @@ fn srv_answer(
             } else {
                 .None
             }
+            let always = tool.name == "stop_run"
+            if st.active_calls >= MCP_MOST_CALLS && !always {
+                return .Err(wrong_new(INTERNAL_ERR, "$MCP_MOST_CALLS calls are under way. This one was not started: wait for one of them."))
+            }
+            if tool.read_only && st.active_reads >= MCP_MOST_READS && !always {
+                return .Err(wrong_new(INTERNAL_ERR, "$MCP_MOST_READS reads are under way. Wait for one of them."))
+            }
             let host = McpHost {
                 called: tool.name.clone(),
                 arguments: jval_clone(arguments),
@@ -829,6 +959,8 @@ fn srv_answer(
                 answers: st.answers.clone(),
                 speaks_tasks: speaks.tasks,
                 task_id: .None,
+                req_id: jval_clone(id),
+                progress: progress_asked(jval_get(params, "_meta")),
                 in_fd: st.in_fd,
                 out_fd: st.out_fd,
                 pending_lines: st.pending_lines.clone(),
@@ -838,6 +970,8 @@ fn srv_answer(
                 line_eof: st.line_eof,
                 closed: st.closed,
             }
+            st.active_calls += 1u64
+            if tool.read_only { st.active_reads += 1u64 }
             let caller = Caller {
                 side: tool.side,
                 surface: st.surface.clone(),
@@ -853,6 +987,8 @@ fn srv_answer(
                 .Err(.Unseen(txt)) => mcp_replied(tool, Reply { text: txt, structured: jval_obj([(MCP_SAID_NO, jval_bool(true)), (MCP_NOT_SHOWN, jval_bool(true))]) }, true),
                 .Err(.Asking(qval)) => qval,
             }
+            if st.active_calls > 0u64 { st.active_calls -= 1u64 }
+            if tool.read_only && st.active_reads > 0u64 { st.active_reads -= 1u64 }
             st.answers = caller.host.answers
             st.pending_lines = caller.host.pending_lines
             st.line_buf = caller.host.line_buf
@@ -898,7 +1034,11 @@ fn srv_answer(
         },
         "events/stream" => {
             if !modern { return .Err(wrong_new(NO_SUCH_METHOD, "There is no method `$method` here.")) }
-            return .Err(wrong_new(NO_SUCH_METHOD, "Event streaming is not supported in this single-threaded build; use `events/list` or `mcp events`."))
+            let ev_name = jval_get_str(params, "name") ?? ""
+            if ev_name != EV_RELEASE && ev_name != EV_FELL_BACK && ev_name != EV_SERVICE && ev_name != EV_DISK {
+                return .Err(wrong_new(BAD_PARAMETERS, "There is no event `$ev_name` here. `events/list` names them."))
+            }
+            return .Err(wrong_new(NO_SUCH_METHOD, "Concurrent `events/stream` push subscriptions require threads not yet available in Blood v0.0.25; use `events/list` or `mcp events`."))
         },
         other => {
             let clean_m = clean(other, 64u64).replace("\n", " ")
@@ -978,9 +1118,19 @@ fn srv_hear(mut st: ServerState, line: [u8]) needs { McpSys, std.sys.Fs } {
         }
         return
     }
-    match srv_answer(mut st, jval_clone(id), method, params) {
-        .Ok(.Some(res)) => {
-            if !mcp_send_fd(st.out_fd, jval_obj([("jsonrpc", jval_str("2.0")), ("id", id), ("result", res)])) {
+    let id_key = mcp_id_key(id)
+    if std.Set.contains_str(st.active_ids, id_key) {
+        if !mcp_send_fd(st.out_fd, mcp_error(id, BAD_PARAMETERS, "A request with that id is already under way.")) {
+            st.closed = true
+        }
+        return
+    }
+    let _ = std.Set.insert(mut st.active_ids, id_key.clone())
+    let res = srv_answer(mut st, jval_clone(id), method, params)
+    let _ = std.Set.remove(mut st.active_ids, id_key)
+    match res {
+        .Ok(.Some(res_v)) => {
+            if !mcp_send_fd(st.out_fd, jval_obj([("jsonrpc", jval_str("2.0")), ("id", id), ("result", res_v)])) {
                 st.closed = true
             }
         },
@@ -1003,10 +1153,6 @@ pub fn mcp_serve_with(
         return .Err("${surface.program} does not serve an agent as root. Start it as an ordinary account.")
     }
     settle(surface.program, options.pass_env.clone(), options.dev)?
-    let pages = match web_document(surface) {
-        .Ok(p) => p,
-        .Err(why) => return .Err("The pages could not be made: $why"),
-    }
     let this_prefix = "`${admin_name(app.admin_kind)} ${app.typed_exe} "
     let offered_tools = tools_offered(app)
     let answers = answers_new()?
@@ -1021,10 +1167,13 @@ pub fn mcp_serve_with(
         options: options.clone(),
         host_asks,
         answers,
-        pages,
+        pages: .None,
         this_prefix,
         offered_tools,
         begun: tasks_begun_new(),
+        active_ids: std.Set.new(),
+        active_reads: 0u64,
+        active_calls: 0u64,
         in_fd,
         out_fd,
         older: .None,

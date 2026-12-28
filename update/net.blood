@@ -62,17 +62,13 @@ fn curl_proto_for(url: str) -> Result<str, UpdErr> {
     }
 }
 
-/// Create a unique temporary header file path and return `(fd, path)`.
-fn make_header_tmp() -> Result<(i32, str), UpdErr> needs { UpdSys, std.mem.Arena } {
-    let dir = env_path("TMPDIR", "/tmp")
-    let vec = std.bytes.of_str(path_join(dir, "recupdate-hdr-XXXXXX"))
-    let vlen = vec.len()
-    let fd = UpdSys.ru_open_mkstemp(mut vec, vlen)
+/// Create an in-memory header fd (memfd_create, falling back to an unlinked temp file).
+fn make_header_fd() -> Result<i32, UpdErr> needs { UpdSys } {
+    let fd = UpdSys.ru_memfd_hdr()
     if fd < 0i32 {
-        return .Err(err_io("creating temporary header file", -fd))
+        return .Err(err_io("creating temporary header buffer", -fd))
     }
-    let path = utf8_lossy(vec.view_of())
-    .Ok((fd, path))
+    .Ok(fd)
 }
 
 fn find_curl() -> Result<str, UpdErr> needs { UpdSys, std.mem.Arena } {
@@ -82,20 +78,18 @@ fn find_curl() -> Result<str, UpdErr> needs { UpdSys, std.mem.Arena } {
     }
 }
 
-/// Read the last HTTP status from `hdr_path`, if written (bounded to 1 MiB, lossy UTF-8).
-fn read_header_status(hdr_path: str) -> Option<u16> needs { UpdSys, std.mem.Arena } {
-    match read_file_bytes_bounded(hdr_path, MAX_HEADER_BYTES) {
-        .Ok(bs) => parse_last_http_status(utf8_lossy(bs.view_of())),
-        .Err(_) => .None,
-    }
+/// Read the last HTTP status from `hdr_fd` via pread from offset 0 (bounded to 1 MiB).
+fn read_header_status(hdr_fd: i32) -> Option<u16> needs { UpdSys } {
+    let slot = UpdSys.ru_pread_fd_dyn(hdr_fd, MAX_HEADER_BYTES)
+    if slot < 0i32 { return .None }
+    parse_last_http_status(read_dyn_buf_lossy(slot))
 }
 
 /// Download a small file into memory; refuse more than `limit` bytes.
 pub fn get_bounded(url: str, limit: u64) -> Result<Vec<u8>, UpdErr> needs { UpdSys, std.mem.Arena } {
     let proto = curl_proto_for(url)?
     let curl = find_curl()?
-    let (hfd, hdr_path) = make_header_tmp()?
-    let _ = UpdSys.ru_close(hfd)
+    let hfd = make_header_fd()?
 
     let args: Vec<str> = [
         "-q",
@@ -106,18 +100,18 @@ pub fn get_bounded(url: str, limit: u64) -> Result<Vec<u8>, UpdErr> needs { UpdS
         "--connect-timeout", "30",
         "--max-time", "60",
         "-A", "recupdate",
-        "-D", hdr_path.clone(),
+        "-D", "/proc/self/fd/3",
         "--",
         url.clone(),
     ]
     let .Some(ecs) = cstr_of(curl) else {
-        let _ = remove_file_if_exists(hdr_path)
+        let _ = UpdSys.ru_close(hfd)
         return .Err(err_net_transport(url, "invalid curl path"))
     }
     let (abuf, an) = pack_args(args)
-    let sslot = UpdSys.ru_spawn_stream(ecs, abuf.view_of(), abuf.len(), an, 1i32)
+    let sslot = UpdSys.ru_spawn_stream_hdr(ecs, abuf.view_of(), abuf.len(), an, 1i32, hfd)
     if sslot < 0i32 {
-        let _ = remove_file_if_exists(hdr_path)
+        let _ = UpdSys.ru_close(hfd)
         return .Err(err_net_transport(url, errno_text(-sslot)))
     }
 
@@ -144,9 +138,9 @@ pub fn get_bounded(url: str, limit: u64) -> Result<Vec<u8>, UpdErr> needs { UpdS
     let exit_code = 0i32
     if too_big {
         // Check whether an error status body was simply larger than `limit`.
-        let status_opt = read_header_status(hdr_path)
+        let status_opt = read_header_status(hfd)
         UpdSys.ru_stream_kill_and_close(sslot)
-        let _ = remove_file_if_exists(hdr_path)
+        let _ = UpdSys.ru_close(hfd)
         if status_opt is .Some(code) {
             if code < 200u16 || code >= 300u16 {
                 return .Err(err_net_status(url, code))
@@ -160,8 +154,8 @@ pub fn get_bounded(url: str, limit: u64) -> Result<Vec<u8>, UpdErr> needs { UpdS
         err_text = read_dyn_buf_lossy(eslot).trim().clone()
     }
     exit_code = UpdSys.ru_stream_wait(sslot)
-    let status_opt = read_header_status(hdr_path)
-    let _ = remove_file_if_exists(hdr_path)
+    let status_opt = read_header_status(hfd)
+    let _ = UpdSys.ru_close(hfd)
 
     if read_err is .Some(re) {
         return .Err(err_net_transport(url, "reading $url: ${errno_text(re)}"))
@@ -211,25 +205,28 @@ pub fn sha256_file(path: str) -> Result<str, UpdErr> needs { UpdSys, std.mem.Are
     .Ok(sha256_finish_hex(mut h))
 }
 
-/// Hash an open file's contents from offset 0 into `h`.
-fn hash_existing_prefix(path: str, mut h: std.crypto.Sha256) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+/// Hash an open file's contents from offset 0 into `h`, returning bytes hashed.
+fn hash_existing_prefix(path: str, mut h: std.crypto.Sha256) -> Result<u64, UpdErr> needs { UpdSys, std.mem.Arena } {
     let .Some(cs) = cstr_of(path) else { return .Err(err_msg("opening $path: invalid path")) }
     let fd = UpdSys.ru_open_ro(cs)
     if fd < 0i32 { return .Err(err_io("opening $path", -fd)) }
-    let buf: [u8; 65536] = [0u8; 65536]
+    let buf: [u8; 1048576] = [0u8; 1048576]
+    let total = 0u64
     let failed: Option<UpdErr> = .None
     loop {
-        let n = UpdSys.ru_read_fd(fd, mut buf, 65536u64)
+        let n = UpdSys.ru_read_fd(fd, mut buf, 1048576u64)
         if n < 0i64 {
             failed = .Some(err_io("reading $path", (-n).to_i32()))
             break
         }
         if n == 0i64 { break }
-        h.update(buf[0..n.to_u64()])
+        let nu = n.to_u64()
+        h.update(buf[0..nu])
+        total += nu
     }
     let _ = UpdSys.ru_close(fd)
     if failed is .Some(e) { return .Err(e) }
-    .Ok(())
+    .Ok(total)
 }
 
 /// Progress callback context passed to `download`.
@@ -238,58 +235,160 @@ pub struct DownloadProgress {
     total: u64,
     emit_stdout: bool,
     base_done: u64,
+    pipe_fd: i32,
 }
 
 pub fn progress_none() -> DownloadProgress {
-    DownloadProgress { json: false, total: 0u64, emit_stdout: false, base_done: 0u64 }
+    DownloadProgress { json: false, total: 0u64, emit_stdout: false, base_done: 0u64, pipe_fd: -1i32 }
 }
 
 pub fn progress_json(total: u64) -> DownloadProgress {
-    DownloadProgress { json: true, total, emit_stdout: true, base_done: 0u64 }
+    DownloadProgress { json: true, total, emit_stdout: true, base_done: 0u64, pipe_fd: -1i32 }
 }
 
 pub fn progress_json_offset(base_done: u64, total: u64) -> DownloadProgress {
-    DownloadProgress { json: true, total, emit_stdout: true, base_done }
+    DownloadProgress { json: true, total, emit_stdout: true, base_done, pipe_fd: -1i32 }
 }
 
-pub fn emit_progress(p: DownloadProgress, done: u64) needs { std.sys.Stdio } {
-    if p.json && p.emit_stdout {
+pub fn progress_pipe(pipe_fd: i32, total: u64) -> DownloadProgress {
+    DownloadProgress { json: true, total, emit_stdout: false, base_done: 0u64, pipe_fd }
+}
+
+pub fn emit_progress(p: DownloadProgress, done: u64) needs { UpdSys, std.sys.Stdio } {
+    if p.pipe_fd >= 0i32 && p.json {
+        let clamped = if p.total > 0u64 && done > p.total { p.total } else { done }
+        let lb = std.bytes.of_str("P\t$clamped\n")
+        let _ = UpdSys.ru_write_fd(p.pipe_fd, lb.view_of(), lb.len())
+    } else if p.json && p.emit_stdout {
         let clamped = if p.total > 0u64 && p.base_done + done > p.total { p.total } else { p.base_done + done }
         println_out("{\"done\":$clamped,\"event\":\"progress\",\"total\":${p.total}}")
     }
 }
 
-/// Download `url` to `part`, resuming with a Range request when `part` exists.
-/// The file ends at exactly `size` bytes. Returns the lowercase SHA-256 hex digest
-/// of the complete file (resume prefix hashed from disk, rest while arriving).
-pub fn download(url: str, part: str, size: u64, prog: DownloadProgress) -> Result<str, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
-    download_inner(url, part, size, prog, false)
+/// Why one try of a download did not finish.
+enum DownloadFail {
+    Ok(str),
+    /// The connection or server cut off: partial file is kept and another try resumes.
+    Cut(UpdErr),
+    /// Another try would not help (4xx other than 429, oversized body, local FS error).
+    Final(UpdErr),
+    /// HTTP 416 with a non-empty partial file: delete and retry immediately once.
+    Retry416,
 }
 
-fn download_inner(url: str, part: str, size: u64, prog: DownloadProgress, retried_416: bool) -> Result<str, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
-    let have = match sys_stat(part) {
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64 = 18446744073709551615u64
+    if a > max_u64 - b { max_u64 } else { a + b }
+}
+
+fn file_len_or_zero(path: str) -> u64 needs { UpdSys, std.mem.Arena } {
+    match sys_stat(path) {
         .Ok(st) => st.size,
         .Err(_) => 0u64,
     }
+}
+
+fn classify_http_status(url: str, code: u16) -> DownloadFail {
+    if code >= 500u16 || code == 429u16 {
+        .Cut(err_net_status(url, code))
+    } else {
+        .Final(err_net_status(url, code))
+    }
+}
+
+/// Download `url` to `part`, resuming with a Range request when `part` exists.
+/// The file ends at exactly `size` bytes. Returns the lowercase SHA-256 hex digest
+/// of the complete file (resume prefix hashed once across retries, rest while arriving).
+///
+/// A connection that is cut or stands still is tried again after 1, 2, 4 and 8 seconds.
+/// The counter resets whenever another twentieth of the file has arrived.
+pub fn download(url: str, part: str, size: u64, prog: DownloadProgress) -> Result<str, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let pauses: [u64; 4] = [1u64, 2u64, 4u64, 8u64]
+    let h = std.crypto.Sha256.new()
+    let hashed_len = 0u64
+    let counted_at = file_len_or_zero(part)
+    let tries = 0u64
+    let retried_416 = false
+    loop {
+        let (res, new_hashed_len) = download_attempt(url, part, size, prog, mut h, hashed_len, retried_416)
+        hashed_len = new_hashed_len
+        match res {
+            .Ok(sha256) => return .Ok(sha256),
+            .Final(error) => return .Err(error),
+            .Retry416 => {
+                retried_416 = true
+                h.reset()
+                hashed_len = 0u64
+                continue
+            },
+            .Cut(error) => {
+                let have_now = file_len_or_zero(part)
+                if have_now > sat_add_u64(counted_at, size / 20u64) {
+                    counted_at = have_now
+                    tries = 0u64
+                }
+                if tries >= 4u64 {
+                    return .Err(err_wrap(error, "the download did not finish; what has arrived is kept, and the next run goes on from there"))
+                }
+                let pause = pauses[tries]
+                tries += 1u64
+                eprintln_err("recupdate: ${error.msg}; going on in $pause s")
+                UpdSys.ru_sleep_ms((pause * 1000u64).to_u32())
+            },
+        }
+    }
+}
+
+fn download_attempt(
+    url: str,
+    part: str,
+    size: u64,
+    prog: DownloadProgress,
+    mut h: std.crypto.Sha256,
+    hashed_len_in: u64,
+    retried_416: bool,
+) -> (DownloadFail, u64) needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let hashed_len = hashed_len_in
+    let have = file_len_or_zero(part)
     if have > size {
-        remove_file_if_exists(part)?
+        if remove_file_if_exists(part) is .Err(e) {
+            return (.Final(e), hashed_len)
+        }
         have = 0u64
+        h.reset()
+        hashed_len = 0u64
     }
     if have == size {
         emit_progress(prog, size)
         if size == 0u64 {
             let empty: [u8; 0] = []
-            write_file_simple(part, empty[0..0], 0o644u32)?
-            let h = std.crypto.Sha256.new()
-            return .Ok(sha256_finish_hex(mut h))
+            if write_file_simple(part, empty[0..0], 0o644u32) is .Err(e) {
+                return (.Final(e), hashed_len)
+            }
+            h.reset()
+            return (.Ok(sha256_finish_hex(mut h)), 0u64)
         }
-        return sha256_file(part)
+        if hashed_len == size {
+            return (.Ok(sha256_finish_hex(mut h)), hashed_len)
+        }
+        match sha256_file(part) {
+            .Ok(dig) => return (.Ok(dig), size),
+            .Err(e) => return (.Final(e), hashed_len),
+        }
     }
 
-    let proto = curl_proto_for(url)?
-    let curl = find_curl()?
-    let (hfd, hdr_path) = make_header_tmp()?
-    let _ = UpdSys.ru_close(hfd)
+    let proto = match curl_proto_for(url) {
+        .Ok(p) => p,
+        .Err(e) => return (.Final(e), hashed_len),
+    }
+    let curl = match find_curl() {
+        .Ok(c) => c,
+        .Err(e) => return (.Final(e), hashed_len),
+    }
+    let hfd = match make_header_fd() {
+        .Ok(fd) => fd,
+        .Err(e) => return (.Final(e), hashed_len),
+    }
 
     let args: Vec<str> = [
         "-q",
@@ -301,7 +400,7 @@ fn download_inner(url: str, part: str, size: u64, prog: DownloadProgress, retrie
         "--speed-limit", "1",
         "--speed-time", "60",
         "-A", "recupdate",
-        "-D", hdr_path.clone(),
+        "-D", "/proc/self/fd/3",
     ]
     if have > 0u64 {
         args.push("-H")
@@ -311,27 +410,27 @@ fn download_inner(url: str, part: str, size: u64, prog: DownloadProgress, retrie
     args.push(url.clone())
 
     let .Some(ecs) = cstr_of(curl) else {
-        let _ = remove_file_if_exists(hdr_path)
-        return .Err(err_net_transport(url, "invalid curl path"))
+        let _ = UpdSys.ru_close(hfd)
+        return (.Final(err_net_transport(url, "invalid curl path")), hashed_len)
     }
     let (abuf, an) = pack_args(args)
-    let sslot = UpdSys.ru_spawn_stream(ecs, abuf.view_of(), abuf.len(), an, 1i32)
+    let sslot = UpdSys.ru_spawn_stream_hdr(ecs, abuf.view_of(), abuf.len(), an, 1i32, hfd)
     if sslot < 0i32 {
-        let _ = remove_file_if_exists(hdr_path)
-        return .Err(err_net_transport(url, errno_text(-sslot)))
+        let _ = UpdSys.ru_close(hfd)
+        return (.Cut(err_net_transport(url, errno_text(-sslot))), hashed_len)
     }
 
     let buf: [u8; 262144] = [0u8; 262144]
     // Read the first chunk (or EOF) before deciding how to open `part`, so that
-    // the header file already contains the final HTTP status after any redirects.
+    // the header memfd already contains the final HTTP status after any redirects.
     let first_n = UpdSys.ru_stream_read_stdout(sslot, mut buf, 262144u64)
     if first_n < 0i64 {
         let re = (-first_n).to_i32()
         UpdSys.ru_stream_kill_and_close(sslot)
-        let _ = remove_file_if_exists(hdr_path)
-        return .Err(err_net_transport(url, "reading $url: ${errno_text(re)}"))
+        let _ = UpdSys.ru_close(hfd)
+        return (.Cut(err_net_transport(url, "reading $url: ${errno_text(re)}")), hashed_len)
     }
-    let status_opt = read_header_status(hdr_path)
+    let status_opt = read_header_status(hfd)
     if first_n == 0i64 {
         // Stdout already hit EOF: wait for curl's exit code before interpreting
         // status_opt so redirects to unreachable hosts yield NetTransport.
@@ -341,42 +440,49 @@ fn download_inner(url: str, part: str, size: u64, prog: DownloadProgress, retrie
             err_text = read_dyn_buf_lossy(eslot).trim().clone()
         }
         let exit_code = UpdSys.ru_stream_wait(sslot)
-        let final_status = read_header_status(hdr_path)
-        let _ = remove_file_if_exists(hdr_path)
+        let final_status = read_header_status(hfd)
+        let _ = UpdSys.ru_close(hfd)
         if exit_code != 0i32 {
             let msg = if err_text.is_empty() { "curl exited with status $exit_code" } else { err_text }
-            return .Err(err_net_transport(url, msg))
+            return (.Cut(err_net_transport(url, msg)), hashed_len)
         }
         if final_status is .Some(code) {
             if code == 416u16 && have > 0u64 && !retried_416 {
-                remove_file_if_exists(part)?
-                return download_inner(url, part, size, prog, true)
+                if remove_file_if_exists(part) is .Err(e) {
+                    return (.Final(e), hashed_len)
+                }
+                return (.Retry416, 0u64)
             }
             if code < 200u16 || code >= 300u16 {
-                return .Err(err_net_status(url, code))
+                return (classify_http_status(url, code), hashed_len)
             }
         }
         emit_progress(prog, have)
         if have != size {
-            return .Err(err_msg("$url ended after $have of $size bytes; run fetch again to resume"))
+            return (.Cut(err_msg("$url ended after $have of $size bytes")), hashed_len)
         }
-        let h = std.crypto.Sha256.new()
-        if have > 0u64 {
-            hash_existing_prefix(part, mut h)?
+        if have > 0u64 && hashed_len != have {
+            h.reset()
+            match hash_existing_prefix(part, mut h) {
+                .Ok(nh) => { hashed_len = nh },
+                .Err(e) => return (.Final(e), 0u64),
+            }
         }
-        return .Ok(sha256_finish_hex(mut h))
+        return (.Ok(sha256_finish_hex(mut h)), hashed_len)
     }
     if status_opt is .Some(code) {
         if code == 416u16 && have > 0u64 && !retried_416 {
             UpdSys.ru_stream_kill_and_close(sslot)
-            let _ = remove_file_if_exists(hdr_path)
-            remove_file_if_exists(part)?
-            return download_inner(url, part, size, prog, true)
+            let _ = UpdSys.ru_close(hfd)
+            if remove_file_if_exists(part) is .Err(e) {
+                return (.Final(e), hashed_len)
+            }
+            return (.Retry416, 0u64)
         }
         if code < 200u16 || code >= 300u16 {
             UpdSys.ru_stream_kill_and_close(sslot)
-            let _ = remove_file_if_exists(hdr_path)
-            return .Err(err_net_status(url, code))
+            let _ = UpdSys.ru_close(hfd)
+            return (classify_http_status(url, code), hashed_len)
         }
     }
 
@@ -386,42 +492,50 @@ fn download_inner(url: str, part: str, size: u64, prog: DownloadProgress, retrie
     }
     let .Some(pcs) = cstr_of(part) else {
         UpdSys.ru_stream_kill_and_close(sslot)
-        let _ = remove_file_if_exists(hdr_path)
-        return .Err(err_msg("invalid path '$part'"))
+        let _ = UpdSys.ru_close(hfd)
+        return (.Final(err_msg("invalid path '$part'")), hashed_len)
     }
-    let h = std.crypto.Sha256.new()
     let fd = if resumed {
         let open_fd = UpdSys.ru_open_append_create(pcs, 0o644u32)
         if open_fd < 0i32 {
             UpdSys.ru_stream_kill_and_close(sslot)
-            let _ = remove_file_if_exists(hdr_path)
-            return .Err(err_io("opening $part", -open_fd))
+            let _ = UpdSys.ru_close(hfd)
+            return (.Final(err_io("opening $part", -open_fd)), hashed_len)
         }
-        if hash_existing_prefix(part, mut h) is .Err(he) {
-            let _ = UpdSys.ru_close(open_fd)
-            UpdSys.ru_stream_kill_and_close(sslot)
-            let _ = remove_file_if_exists(hdr_path)
-            return .Err(he)
+        if hashed_len != have {
+            h.reset()
+            hashed_len = 0u64
+            match hash_existing_prefix(part, mut h) {
+                .Ok(nh) => { hashed_len = nh },
+                .Err(he) => {
+                    let _ = UpdSys.ru_close(open_fd)
+                    UpdSys.ru_stream_kill_and_close(sslot)
+                    let _ = UpdSys.ru_close(hfd)
+                    return (.Final(he), 0u64)
+                },
+            }
         }
         open_fd
     } else {
         have = 0u64
+        h.reset()
+        hashed_len = 0u64
         let open_fd = UpdSys.ru_open_write_trunc(pcs, 0o644u32)
         if open_fd < 0i32 {
             UpdSys.ru_stream_kill_and_close(sslot)
-            let _ = remove_file_if_exists(hdr_path)
-            return .Err(err_io("creating $part", -open_fd))
+            let _ = UpdSys.ru_close(hfd)
+            return (.Final(err_io("creating $part", -open_fd)), 0u64)
         }
         open_fd
     }
 
     let done = have
     let last_ms = UpdSys.ru_mono_ms()
-    let failed: Option<UpdErr> = .None
+    let failed: Option<DownloadFail> = .None
     let cur_n = first_n
     loop {
         if cur_n < 0i64 {
-            failed = .Some(err_net_transport(url, "reading $url: ${errno_text((-cur_n).to_i32())}"))
+            failed = .Some(.Cut(err_net_transport(url, "reading $url: ${errno_text((-cur_n).to_i32())}")))
             break
         }
         if cur_n == 0i64 { break }
@@ -429,19 +543,20 @@ fn download_inner(url: str, part: str, size: u64, prog: DownloadProgress, retrie
         if done + nu > size {
             let _ = UpdSys.ru_close(fd)
             UpdSys.ru_stream_kill_and_close(sslot)
-            let _ = remove_file_if_exists(hdr_path)
+            let _ = UpdSys.ru_close(hfd)
             let _ = remove_file_if_exists(part)
-            return .Err(err_msg("$url sent more than the $size bytes the manifest names"))
+            return (.Final(err_msg("$url sent more than the $size bytes the manifest names")), 0u64)
         }
         let w = UpdSys.ru_write_fd(fd, buf[0..nu], nu)
         if w < 0i64 {
             let _ = UpdSys.ru_close(fd)
             UpdSys.ru_stream_kill_and_close(sslot)
-            let _ = remove_file_if_exists(hdr_path)
-            return .Err(err_io("writing $part", (-w).to_i32()))
+            let _ = UpdSys.ru_close(hfd)
+            return (.Final(err_io("writing $part", (-w).to_i32())), hashed_len)
         }
         h.update(buf[0..nu])
         done += nu
+        hashed_len = done
         let now_ms = UpdSys.ru_mono_ms()
         if now_ms >= last_ms + 250u64 {
             emit_progress(prog, done)
@@ -457,22 +572,22 @@ fn download_inner(url: str, part: str, size: u64, prog: DownloadProgress, retrie
         err_text = read_dyn_buf_lossy(eslot).trim().clone()
     }
     let exit_code = UpdSys.ru_stream_wait(sslot)
-    let final_status = read_header_status(hdr_path)
-    let _ = remove_file_if_exists(hdr_path)
+    let final_status = read_header_status(hfd)
+    let _ = UpdSys.ru_close(hfd)
 
     emit_progress(prog, done)
-    if failed is .Some(e) { return .Err(e) }
+    if failed is .Some(df) { return (df, hashed_len) }
     if exit_code != 0i32 {
         let msg = if err_text.is_empty() { "curl exited with status $exit_code" } else { err_text }
-        return .Err(err_net_transport(url, msg))
+        return (.Cut(err_net_transport(url, msg)), hashed_len)
     }
     if final_status is .Some(code) {
         if code < 200u16 || code >= 300u16 {
-            return .Err(err_net_status(url, code))
+            return (classify_http_status(url, code), hashed_len)
         }
     }
     if done != size {
-        return .Err(err_msg("$url ended after $done of $size bytes; run fetch again to resume"))
+        return (.Cut(err_msg("$url ended after $done of $size bytes")), hashed_len)
     }
-    .Ok(sha256_finish_hex(mut h))
+    (.Ok(sha256_finish_hex(mut h)), hashed_len)
 }

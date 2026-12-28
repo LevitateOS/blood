@@ -65,11 +65,18 @@ pub extern service AgentSys {
     fn ra_set_nofile(cur: u64, max: u64) -> i32 = "ra_set_nofile"
     fn ra_format_local_time(secs: u64, @ptr mut buf: [u8], cap: u64) -> i32 = "ra_format_local_time"
     fn ra_now_secs() -> u64 = "ra_now_secs"
+    fn ra_now_mono_ms() -> u64 = "ra_now_mono_ms"
+    fn ra_pread_last_byte(fd: i32) -> i32 = "ra_pread_last_byte"
+    fn ra_pwrite_zero(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "ra_pwrite_zero"
+    fn ra_detect_system() -> i32 = "ra_detect_system"
+    fn ra_self_exe(@ptr mut buf: [u8], cap: u64) -> i32 = "ra_self_exe"
     fn ra_environ_pack_dyn(@ptr mut out_handle: [u64], @ptr mut out_len: [u64]) -> i32 = "ra_environ_pack_dyn"
     fn ra_unix_connect(path: std.ffi.CStr) -> i32 = "ra_unix_connect"
     fn ra_unix_listen(path: std.ffi.CStr, mode: u32) -> i32 = "ra_unix_listen"
     fn ra_unix_accept(lfd: i32) -> i32 = "ra_unix_accept"
     fn ra_unix_dgram_syslog() -> i32 = "ra_unix_dgram_syslog"
+    fn ra_unix_dgram_unbound(nonblock: i32) -> i32 = "ra_unix_dgram_unbound"
+    fn ra_unix_sendto(fd: i32, path: std.ffi.CStr, @ptr bytes: [u8], len: u64) -> i32 = "ra_unix_sendto"
     fn ra_shutdown_rd(fd: i32) -> i32 = "ra_shutdown_rd"
     fn ra_shutdown_wr(fd: i32) -> i32 = "ra_shutdown_wr"
     fn ra_set_timeout_ms(fd: i32, which_send: i32, ms: u64) -> i32 = "ra_set_timeout_ms"
@@ -85,7 +92,7 @@ pub extern service AgentSys {
     fn ra_get_winsize(fd: i32, @ptr mut rows: [u16], @ptr mut cols: [u16]) -> i32 = "ra_get_winsize"
     fn ra_set_winsize(fd: i32, rows: u16, cols: u16) -> i32 = "ra_set_winsize"
     fn ra_openpty(rows: u16, cols: u16, @ptr mut out_master: [i32], @ptr mut out_slave: [i32]) -> i32 = "ra_openpty"
-    fn ra_tty_take_raw(fd: i32, @ptr mut saved: [u8], preserve_oflag: i32) -> i32 = "ra_tty_take_raw"
+    fn ra_tty_take_raw(fd: i32, @ptr mut saved: [u8], has_saved: i32, preserve_oflag: i32) -> i32 = "ra_tty_take_raw"
     fn ra_tty_restore(fd: i32, @ptr saved: [u8]) -> i32 = "ra_tty_restore"
     fn ra_close_range_from_3() -> i32 = "ra_close_range_from_3"
     fn ra_default_signals() = "ra_default_signals"
@@ -123,6 +130,8 @@ pub extern service AgentSys {
         no_new_privs: i32,
         reset_sigmask: i32,
         cwd: std.ffi.CStr,
+        ro_mount_ns: i32,
+        drop_caps: i32,
     ) -> i32 = "ra_spawn_packed"
     fn ra_unshare(flags: i32) -> i32 = "ra_unshare"
     fn ra_open_tree_clone(from: std.ffi.CStr) -> i32 = "ra_open_tree_clone"
@@ -145,10 +154,36 @@ pub extern service AgentSys {
     fn ra_broadcast_blocked() -> i32 = "ra_broadcast_blocked"
 }
 
-pub const VERSION: str = "0.6.0"
-pub const LAUNCHER: str = "/usr/libexec/agent/agent-launcher"
-pub const START: str = "/usr/libexec/agent/agent-start"
+pub const VERSION: str = "0.6.1"
+pub const LAUNCHER: str = "/usr/libexec/recagent/recagent-launcher"
+pub const START: str = "/usr/libexec/recagent/recagent-start"
 pub const NOT_STARTED: u8 = 125u8
+
+fn sibling_bin(primary: str, alt: str, fallback: str) -> str needs { AgentSys, std.mem.Arena } {
+    let buf = [0u8; 4096]
+    let n = AgentSys.ra_self_exe(mut buf, 4096u64)
+    if n > 0i32 {
+        let exe = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { _ => return fallback.clone() }
+        let dir = parent_dir(exe)
+        for name in [primary.clone(), alt.clone()] {
+            let cand = "$dir/$name"
+            if cstr_of(cand) is .Some(cs) {
+                if AgentSys.ra_stat_follow_is_file(cs) == 1i32 && AgentSys.ra_access_x(cs) == 0i32 {
+                    return move cand
+                }
+            }
+        }
+    }
+    fallback.clone()
+}
+
+pub fn launcher_bin() -> str needs { AgentSys, std.mem.Arena } {
+    sibling_bin("recagent-launcher", "agent-launcher", LAUNCHER)
+}
+
+pub fn start_bin() -> str needs { AgentSys, std.mem.Arena } {
+    sibling_bin("recagent-start", "agent-start", START)
+}
 
 pub const O_RDONLY: i32 = 0i32
 pub const O_WRONLY: i32 = 1i32
@@ -279,6 +314,40 @@ pub fn write_all_fd(fd: i32, data: [u8]) -> bool needs { AgentSys } {
     }
 }
 
+pub fn write_all_tty(fd: i32, data: [u8]) -> bool needs { AgentSys } {
+    let total = data.len()
+    loop (off: u64 = 0u64) {
+        if off >= total { break true }
+        let n = AgentSys.ra_write(fd, data[off..total], total - off)
+        if n < 0i64 {
+            let err = AgentSys.ra_errno()
+            if err == EINTR { continue(off) }
+            if err == EAGAIN {
+                let pf = [fd]
+                let pe = [POLLOUT]
+                let pr = [0i16; 1]
+                let prc = AgentSys.ra_poll(pf, pe, mut pr, 1u64, -1i32)
+                if prc < 0i32 && AgentSys.ra_errno() != EINTR { break false }
+                continue(off)
+            }
+            break false
+        }
+        if n == 0i64 { break false }
+        continue(off + n.to_u64())
+    }
+}
+
+pub fn str_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+pub fn is_control_scalar(c: u32) -> bool {
+    c < 32u32 || (c >= 127u32 && c <= 159u32)
+}
+
 pub fn pack_strings(xs: Vec<str>) -> (Vec<u8>, u64) {
     let b = std.bytes.Bytes.with_capacity(128u64)
     for x in xs {
@@ -406,17 +475,27 @@ pub fn plain(name: str) -> str {
             truncated = true
             break
         }
-        if c < 32u32 || c == 127u32 {
+        if is_control_scalar(c) {
             out.push_byte(63u8) // '?'
-        } else if c < 128u32 {
-            out.push_byte(c.to_u8())
         } else {
-            out.push_byte(63u8)
+            let _ = out.push_scalar(c)
         }
         count += 1u64
     }
     let s = out.to_str() catch { _ => "" }
     if truncated { "$s..." } else { s }
+}
+
+pub fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        if is_control_scalar(c) && c != 10u32 && c != 9u32 {
+            out.push_byte(63u8) // '?'
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.to_str() catch { _ => "" }
 }
 
 pub fn local_time(secs: u64) -> str needs { AgentSys } {
@@ -455,20 +534,28 @@ pub fn write_file_durable(path: str, content: [u8], mode: u32) -> bool needs { A
     let fd = AgentSys.ra_open(cs, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)
     if fd < 0i32 { return false }
     let ok = write_all_fd(fd, content)
-    if ok {
-        let _ = AgentSys.ra_fsync(fd)
+    if ok && AgentSys.ra_fsync(fd) < 0i32 {
+        ok = false
     }
-    let _ = AgentSys.ra_close(fd)
+    if AgentSys.ra_close(fd) < 0i32 {
+        ok = false
+    }
     ok
 }
 
-pub fn sync_dir(path: str) needs { AgentSys, std.mem.Arena } {
-    let .Some(cs) = cstr_of(path) else { return }
+pub fn sync_dir(path: str) -> Result<(), str> needs { AgentSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else { return .Err("invalid path: $path") }
     let fd = AgentSys.ra_open(cs, O_RDONLY | O_CLOEXEC, 0u32)
-    if fd >= 0i32 {
-        let _ = AgentSys.ra_fsync(fd)
-        let _ = AgentSys.ra_close(fd)
+    if fd < 0i32 {
+        return .Err(errno_text(AgentSys.ra_errno()))
     }
+    let rc = AgentSys.ra_fsync(fd)
+    let err = if rc < 0i32 { AgentSys.ra_errno() } else { 0i32 }
+    let _ = AgentSys.ra_close(fd)
+    if rc < 0i32 {
+        return .Err(errno_text(err))
+    }
+    .Ok(())
 }
 
 pub fn parent_dir(path: str) -> str {

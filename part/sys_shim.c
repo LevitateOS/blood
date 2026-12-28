@@ -183,8 +183,8 @@ int32_t rp_on_memory_fs(const char *path) {
     struct statfs sfs;
     if (statfs(path, &sfs) != 0) return 0;
     uint64_t magic = (uint64_t)sfs.f_type;
-    /* Linux RAMFS_MAGIC is 0x858458f6 (Rust libc typo aside, match kernel) */
-    return (magic == 0x01021994ULL || magic == 0x858458f6ULL || magic == 0x858443d1ULL) ? 1 : 0;
+    /* Linux RAMFS_MAGIC is 0x858458f6 */
+    return (magic == 0x01021994ULL || magic == 0x858458f6ULL) ? 1 : 0;
 }
 
 int64_t rp_seek_end(const char *path) {
@@ -657,7 +657,8 @@ int32_t rp_cmd_wait(int32_t handle) {
         if (p->err_r >= 0) { pfds[nfds].fd = p->err_r; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (nfds == 0) {
             if (!p->exited) {
-                pid_t r = waitpid(p->pid, &p->status, 0);
+                pid_t r;
+                do { r = waitpid(p->pid, &p->status, 0); } while (r < 0 && errno == EINTR);
                 if (r == p->pid || r < 0) p->exited = 1;
             }
             break;
@@ -694,7 +695,8 @@ int32_t rp_cmd_finish(int32_t handle) {
         if (p->err_r >= 0) { pfds[nfds].fd = p->err_r; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (nfds == 0) {
             if (!p->exited) {
-                pid_t r = waitpid(p->pid, &p->status, 0);
+                pid_t r;
+                do { r = waitpid(p->pid, &p->status, 0); } while (r < 0 && errno == EINTR);
                 if (r == p->pid || r < 0) p->exited = 1;
             }
             break;
@@ -733,7 +735,8 @@ int32_t rp_cmd_wait_collect(int32_t handle,
         if (p->err_r >= 0) { pfds[nfds].fd = p->err_r; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (nfds == 0) {
             if (!p->exited) {
-                pid_t r = waitpid(p->pid, &p->status, 0);
+                pid_t r;
+                do { r = waitpid(p->pid, &p->status, 0); } while (r < 0 && errno == EINTR);
                 if (r == p->pid || r < 0) p->exited = 1;
             }
             break;

@@ -66,7 +66,7 @@ pub fn hold_report() -> Option<HoldReport> needs { std.sys.Fs, std.sys.Env, Fire
     .Some(HoldReport { pid, loads, read: read_id, problem, line })
 }
 
-fn save_report(r: HoldReport) needs { std.sys.Fs, std.sys.Env, FirewallSys } {
+fn save_report(r: HoldReport) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, FirewallSys } {
     let read_j = match r.read {
         .Some(f) => "[${f.ino},${f.mtime},${f.mtime_nsec},${f.len}]",
         .None => "null".clone(),
@@ -76,8 +76,9 @@ fn save_report(r: HoldReport) needs { std.sys.Fs, std.sys.Env, FirewallSys } {
     let txt = "{\"pid\":${r.pid},\"loads\":${r.loads},\"read\":$read_j,\"problem\":$prob_j,\"line\":$line_j}"
     let rp = report_path()
     let tmp = path_with_extension(rp, "new")
-    std.sys.write_text(tmp, txt) catch { _ => return }
-    std.sys.Fs.rename(tmp, rp) catch { _ => () }
+    std.sys.write_text(tmp, txt) catch { e => return .Err("writing $tmp: ${e.kind}") }
+    std.sys.Fs.rename(tmp, rp) catch { e => return .Err("renaming $tmp to $rp: ${e.kind}") }
+    .Ok(())
 }
 
 pub fn hold_running() -> Option<i32> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
@@ -112,9 +113,15 @@ pub fn hold_main() -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys
     let p = get_paths()
     std.sys.Fs.make_dir_all(p.run_dir) catch { _ => return .Err("cannot create ${p.run_dir}") }
     std.sys.Fs.make_dir_all(p.state_dir) catch { _ => eprintln_err("${p.state_dir} cannot be created.") }
-    let .Some(lock_cs) = cstr_of(path_join(p.run_dir, "service.lock")) else { return .Err("invalid lock path") }
+    let lock_path = path_join(p.run_dir, "service.lock")
+    let .Some(lock_cs) = cstr_of(lock_path) else { return .Err("invalid lock path") }
     let lock_fd = FirewallSys.rf_fcntl_setlk_open(lock_cs)
-    if lock_fd < 0i32 { return .Err("firewall already runs") }
+    if lock_fd == -1i32 {
+        return .Err("cannot open $lock_path: ${errno_text(FirewallSys.rf_errno())}")
+    }
+    if lock_fd < 0i32 {
+        return .Err("recfirewall already runs")
+    }
     std.sys.Fs.remove(report_path()) catch { _ => () }
 
     if fwd_take_over() is .Err(e) {
@@ -151,9 +158,15 @@ pub fn hold_main() -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys
             .Err(e) => { let _ = FirewallSys.rf_close(lock_fd); return .Err(e) },
         }
     }
-    save_report(rep)
+    if save_report(rep) is .Err(e) {
+        if lk_opt is .Some(old_lk) { lock_drop(old_lk) }
+        let _ = FirewallSys.rf_close(lock_fd)
+        return .Err(e)
+    }
     if cstr_of("READY=1") is .Some(rcs) {
-        let _ = FirewallSys.rf_notify_systemd(rcs)
+        if FirewallSys.rf_notify_systemd(rcs) < 0i32 {
+            eprintln_err("systemd cannot be told that the rules are loaded: ${errno_text(FirewallSys.rf_errno())}.")
+        }
     }
     hold_keep(worked)
 
@@ -186,7 +199,11 @@ pub fn hold_main() -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys
                     },
                 }
             }
-            save_report(rep)
+            if save_report(rep) is .Err(e) {
+                if lk_opt is .Some(old_lk) { lock_drop(old_lk) }
+                let _ = FirewallSys.rf_close(lock_fd)
+                return .Err(e)
+            }
             hold_keep(nw)
             if lk_opt is .None {
                 let _ = FirewallSys.rf_close(lock_fd)
@@ -226,19 +243,19 @@ pub fn hold_one_at_a_time() -> Result<i32, RfError> needs { std.sys.Fs, std.sys.
 
 pub fn hold_start_command() -> str needs { std.sys.Fs } {
     if path_exists("/run/systemd/system") {
-        "sudo systemctl start firewall"
+        "sudo systemctl start recfirewall"
     } else {
-        "sudo rc-service firewall start"
+        "sudo rc-service recfirewall start"
     }
 }
 
 fn no_service_err(why: str) -> RfError needs { std.sys.Fs } {
     let log = if path_exists("/run/systemd/system") {
-        "sudo journalctl -b -u firewall"
+        "sudo journalctl -b -u recfirewall"
     } else {
-        "sudo rc-service firewall status"
+        "sudo grep 'recfirewall: ' /var/log/messages"
     }
-    err_new(.Service, why, [step_command("See why the service firewall does not run.", log)])
+    err_new(.Service, why, [step_command("See why the service recfirewall does not run.", log)])
 }
 
 fn other_program(service_pid: i32) -> bool needs { FirewallSys, std.mem.Arena } {
@@ -260,7 +277,7 @@ pub fn hold_ensure_running() -> Result<bool, RfError> needs { std.sys.Fs, std.sy
                     if rep.pid == pid { return .Ok(false) }
                 }
                 if hold_running() != .Some(pid) || waited0 >= HOLD_LIMIT_MS {
-                    return .Err(no_service_err("The service firewall does not answer."))
+                    return .Err(no_service_err("The service recfirewall does not answer."))
                 }
                 FirewallSys.rf_sleep_ms(20u32)
                 waited0 += 20u64
@@ -276,19 +293,19 @@ pub fn hold_ensure_running() -> Result<bool, RfError> needs { std.sys.Fs, std.sy
             let systemd = path_exists("/run/systemd/system")
             let name = if systemd { "systemctl" } else { "rc-service" }
             let .Some(prog) = find_program(name) else {
-                return .Err(no_service_err("The service firewall does not run, and $name is not there to start it."))
+                return .Err(no_service_err("The service recfirewall does not run, and $name is not there to start it."))
             }
             exe = prog
             if systemd {
-                args = [action.clone(), "firewall.service"]
+                args = [action.clone(), "recfirewall.service"]
             } else {
-                args = ["firewall", action.clone()]
+                args = ["recfirewall", action.clone()]
             }
         },
     }
     let ran = match run_cmd(exe, args, "", HOLD_LIMIT_MS) {
         .Ok(r) => r,
-        .Err(e) => return .Err(no_service_err("The service firewall does not start: $e.")),
+        .Err(e) => return .Err(no_service_err("The service recfirewall does not start: $e.")),
     }
     if ran.ok {
         let waited = 0u64
@@ -302,16 +319,16 @@ pub fn hold_ensure_running() -> Result<bool, RfError> needs { std.sys.Fs, std.sy
             waited += 20u64
         }
     }
-    .Err(no_service_err("The service firewall does not start. ${clean(replace_all(ran.err, "\n", " "))}"))
+    .Err(no_service_err("The service recfirewall does not start. ${clean(replace_all(ran.err, "\n", " "))}"))
 }
 
 pub fn hold_tell_to_load() -> Result<HoldReport, RfError> needs { std.sys.Fs, std.sys.Env, FirewallSys, std.mem.Arena } {
-    let gone = no_service_err("The service firewall stopped while it loaded the rules.")
+    let gone = no_service_err("The service recfirewall stopped while it loaded the rules.")
     let .Some(pid) = hold_running() else { return .Err(gone) }
     let before = match hold_report() { .Some(r) => r.loads, .None => 0u64 }
     let wanted = hold_file_id()
     if FirewallSys.rf_kill(pid, SIGHUP) != 0i32 {
-        return .Err(no_service_err("The service firewall cannot be told to load: ${errno_text(FirewallSys.rf_errno())}."))
+        return .Err(no_service_err("The service recfirewall cannot be told to load: ${errno_text(FirewallSys.rf_errno())}."))
     }
     let waited = 0u64
     loop {
@@ -329,7 +346,7 @@ pub fn hold_tell_to_load() -> Result<HoldReport, RfError> needs { std.sys.Fs, st
             return .Err(gone)
         }
         if waited >= HOLD_LIMIT_MS {
-            return .Err(no_service_err("The service firewall does not answer."))
+            return .Err(no_service_err("The service recfirewall does not answer."))
         }
         FirewallSys.rf_sleep_ms(5u32)
         waited += 5u64

@@ -44,6 +44,87 @@ fn format_exit(status: std.sys.Exit) -> str {
     }
 }
 
+fn push_fffd(mut out: std.bytes.Bytes) {
+    out.push_byte(239u8)
+    out.push_byte(191u8)
+    out.push_byte(189u8)
+}
+
+fn is_cont(b: u8) -> bool {
+    b >= 128u8 && b <= 191u8
+}
+
+/// Lossy UTF-8 decode matching Rust's `String::from_utf8_lossy` (RFC 3629 maximal subpart -> U+FFFD).
+fn utf8_lossy(data: [u8]) -> str {
+    let fast = std.text.from_utf8_slice(data) catch { _ => "" }
+    if !fast.is_empty() || data.len() == 0u64 {
+        return fast
+    }
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b0 = data[i]
+        if b0 < 128u8 {
+            out.push_byte(b0)
+            continue(i + 1u64)
+        } else if b0 >= 194u8 && b0 <= 223u8 {
+            if i + 1u64 < n && is_cont(data[i + 1u64]) {
+                out.push_byte(b0)
+                out.push_byte(data[i + 1u64])
+                continue(i + 2u64)
+            }
+            push_fffd(mut out)
+            continue(i + 1u64)
+        } else if b0 >= 224u8 && b0 <= 239u8 {
+            let b1_lo = if b0 == 224u8 { 160u8 } else { 128u8 }
+            let b1_hi = if b0 == 237u8 { 159u8 } else { 191u8 }
+            if i + 1u64 < n {
+                let b1 = data[i + 1u64]
+                if b1 >= b1_lo && b1 <= b1_hi {
+                    if i + 2u64 < n && is_cont(data[i + 2u64]) {
+                        out.push_byte(b0)
+                        out.push_byte(b1)
+                        out.push_byte(data[i + 2u64])
+                        continue(i + 3u64)
+                    }
+                    push_fffd(mut out)
+                    continue(i + 2u64)
+                }
+            }
+            push_fffd(mut out)
+            continue(i + 1u64)
+        } else if b0 >= 240u8 && b0 <= 244u8 {
+            let b1_lo = if b0 == 240u8 { 144u8 } else { 128u8 }
+            let b1_hi = if b0 == 244u8 { 143u8 } else { 191u8 }
+            if i + 1u64 < n {
+                let b1 = data[i + 1u64]
+                if b1 >= b1_lo && b1 <= b1_hi {
+                    if i + 2u64 < n && is_cont(data[i + 2u64]) {
+                        if i + 3u64 < n && is_cont(data[i + 3u64]) {
+                            out.push_byte(b0)
+                            out.push_byte(b1)
+                            out.push_byte(data[i + 2u64])
+                            out.push_byte(data[i + 3u64])
+                            continue(i + 4u64)
+                        }
+                        push_fffd(mut out)
+                        continue(i + 3u64)
+                    }
+                    push_fffd(mut out)
+                    continue(i + 2u64)
+                }
+            }
+            push_fffd(mut out)
+            continue(i + 1u64)
+        } else {
+            push_fffd(mut out)
+            continue(i + 1u64)
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
 pub fn spawn_uki(config: UkiConfig, scratch_dir: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { IsoErr } {
     if config.secure_boot is .Some(sign) {
         if !is_regular_file(sign.private_key) {
@@ -60,7 +141,7 @@ pub fn spawn_uki(config: UkiConfig, scratch_dir: str) -> std.sys.IoChild needs {
         fail IsoErr { msg: "Initrd not found: ${config.initrd}" }
     }
     if !is_regular_file(config.stub) {
-        fail IsoErr { msg: "the EFI stub ${config.stub} does not exist, so the UKI ${config.output} cannot be built." }
+        fail IsoErr { msg: "the EFI stub ${config.stub} does not exist, so the UKI ${config.output} cannot be built. The stub comes from the rootfs the image is built from: systemd-boot-unsigned on LevitateOS, systemd-efistub on AcornOS. Add that package to the variant's rootfs and rebuild it, or pass the path of a linuxx64.efi.stub that exists" }
     }
 
     let parent = parent_dir(config.output)
@@ -118,10 +199,11 @@ pub fn spawn_uki(config: UkiConfig, scratch_dir: str) -> std.sys.IoChild needs {
         }
     }
 
+    let stderr_file = "$scratch_dir/stderr"
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
-        stdout: .Capture,
-        stderr: .Capture,
+        stdout: .Null,
+        stderr: .File { path: stderr_file, append: false },
         own_group: false,
         reset_sigpipe: true,
         detached: false,
@@ -136,13 +218,15 @@ pub fn finish_uki(move child: std.sys.IoChild, scratch_dir: str) needs { std.sys
     defer {
         std.sys.Fs.remove_tree(scratch_dir) catch { _ => () }
     }
-    let out = std.sys.IoChild.close(move child) catch { e => {
+    let status = std.sys.IoChild.wait(move child) catch { e => {
         fail IsoErr { msg: "Failed waiting for 'ukify': ${e.kind}" }
     } }
-    match out.status {
+    match status {
         .Code { code: 0u8 } => (),
         st => {
-            fail IsoErr { msg: "ukify failed (${format_exit(st)}):\n${out.stderr}" }
+            let err_bytes = std.sys.Fs.read("$scratch_dir/stderr") catch { _ => [] }
+            let err_text = utf8_lossy(err_bytes.view_of())
+            fail IsoErr { msg: "ukify failed (${format_exit(st)}):\n$err_text" }
         },
     }
 }
@@ -188,7 +272,7 @@ pub fn sign_efi(input: str, output: str, key: SecureBootSign) needs { std.sys.Fs
             std.sys.arg(mut c2, input)
             let r2 = std.sys.Process.run_status(c2) catch { e2 => {
                 if e2.kind is .NotFound {
-                    fail IsoErr { msg: "cannot sign $input: neither signer is installed (missing: $SYSTEMD_SBSIGN, sbsign)" }
+                    fail IsoErr { msg: "cannot sign $input: neither signer is installed (missing: $SYSTEMD_SBSIGN, sbsign). systemd-sbsign comes with systemd 257 or newer; sbsign comes with sbsigntools (Fedora/RHEL) or sbsigntool (Debian/Ubuntu)" }
                 }
                 fail IsoErr { msg: "failed to run 'sbsign': ${e2.kind}" }
             } }
@@ -276,17 +360,15 @@ pub fn read_section(uki_path: str, name: str) -> Option<Vec<u8>> needs { std.sys
 
 pub fn read_cmdline(uki_path: str) -> str needs { std.sys.Fs } fails { IsoErr } {
     let .Some(raw) = read_section(uki_path, ".cmdline")? else { return "" }
-    let view = raw.view_of()
-    let end = loop (n: u64 = view.len()) {
+    let decoded = utf8_lossy(raw.view_of())
+    let end = loop (n: u64 = decoded.len()) {
         if n == 0u64 { break 0u64 }
-        let b = view[n - 1u64]
-        if b == 0u8 || b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+        let b = decoded.byte(n - 1u64)
+        if b == 0u8 {
             continue(n - 1u64)
         }
         break n
     }
-    if end == 0u64 { return "" }
-    let out = std.bytes.Bytes.with_capacity(end)
-    out.push_bytes(view[0..end])
-    out.to_str() catch { _ => "" }
+    let trimmed = decoded[0..end].trim_end()
+    trimmed.clone()
 }

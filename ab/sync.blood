@@ -4,7 +4,7 @@
 namespace ab
 
 const SYNC_RANGE: u64 = 1048576u64 // 1 MiB
-const SYNC_TEMP_NAME: str = ".ab-copy"
+const SYNC_TEMP_NAME: str = ".recab-copy"
 
 fn sync_entry(root: Root, path_s: str) -> Result<FsEntry, AbErr> needs { AbSys, std.mem.Arena } {
     if path_s.is_empty() { root_root_entry(root) } else { root_entry(root, path_s, false) }
@@ -316,8 +316,8 @@ fn sync_plan_capacity(s: Synchronization) -> Result<(), AbErr> needs { AbSys, st
         }
         let detach = false
         if std.Map.contains_str(actual, n.path_str) {
-            if root_metadata(s.destination.clone(), n.path_str)? is .Some(ex) {
-                if ex.is_file() && !sync_safe_aliases(s.clone(), n.clone(), ex)? {
+            if root_metadata(s.destination, n.path_str)? is .Some(ex) {
+                if ex.is_file() && !sync_safe_aliases(s, n, ex)? {
                     let hl_diff = match old_opt {
                         .Some(o) => match (o.hardlink, n.hardlink) {
                             (.Some(a), .Some(b)) => !bytes_eq(a.view_of(), b.view_of()),
@@ -438,21 +438,16 @@ pub fn sync_plan(p: PreparedSync, obs: Observed) -> Result<Synchronization, AbEr
             }
         }
     }
-    // Sort removals deepest first, then reverse lexicographical
-    let i = 1u64
-    while i < removals.len() {
-        let cur = removals[i].clone()
-        let cur_d = sync_depth(cur)
-        let j = i
-        while j > 0u64 {
-            let pd = sync_depth(removals[j - 1u64])
-            if pd > cur_d || (pd == cur_d && removals[j - 1u64] > cur) { break }
-            removals[j] = removals[j - 1u64].clone()
-            j -= 1u64
-        }
-        removals[j] = cur
-        i += 1u64
-    }
+    // Sort removals deepest first, then reverse lexicographical (O(N log N)).
+    removals.sort_by { a, b => {
+        let da = sync_depth(a)
+        let db = sync_depth(b)
+        if da > db { .Less }
+        else if da < db { .Greater }
+        else if a > b { .Less }
+        else if a < b { .Greater }
+        else { .Equal }
+    } }
     let ops: Vec<SyncOp> = []
     for r in removals { ops.push(.Remove(r.clone())) }
 
@@ -491,19 +486,14 @@ pub fn sync_plan(p: PreparedSync, obs: Observed) -> Result<Synchronization, AbEr
         }
         if !nested { kept_b.push(b.clone()) }
     }
-    // Sort boundaries shallowest first
-    let bi = 1u64
-    while bi < kept_b.len() {
-        let cur = kept_b[bi].clone()
-        let cd = sync_depth(cur)
-        let bj = bi
-        while bj > 0u64 && sync_depth(kept_b[bj - 1u64]) > cd {
-            kept_b[bj] = kept_b[bj - 1u64].clone()
-            bj -= 1u64
-        }
-        kept_b[bj] = cur
-        bi += 1u64
-    }
+    // Sort boundaries shallowest first (O(N log N)).
+    kept_b.sort_by { a, b => {
+        let da = sync_depth(a)
+        let db = sync_depth(b)
+        if da < db { .Less }
+        else if da > db { .Greater }
+        else { .Equal }
+    } }
     for b in kept_b {
         let src_dir = match root_metadata(source_root.clone(), b) { .Ok(.Some(m)) => m.is_dir(), _ => false }
         let par = path_parent(b)
@@ -599,19 +589,13 @@ pub fn sync_plan(p: PreparedSync, obs: Observed) -> Result<Synchronization, AbEr
             hl_pairs.push((utf8_lossy(hl.view_of()), n.path_str.clone()))
         }
     }
-    // Sort by leader so each leader's alias Vec is built and inserted once (avoids O(K^2) Vec clones).
+    // Sort by leader so each leader's alias Vec is built and inserted once (O(K log K)).
+    hl_pairs.sort_by { a, b => {
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else { .Equal }
+    } }
     let hp_n = hl_pairs.len()
-    let hi = 1u64
-    while hi < hp_n {
-        let cur = hl_pairs[hi].clone()
-        let hj = hi
-        while hj > 0u64 && hl_pairs[hj - 1u64].0 > cur.0 {
-            hl_pairs[hj] = hl_pairs[hj - 1u64].clone()
-            hj -= 1u64
-        }
-        hl_pairs[hj] = cur
-        hi += 1u64
-    }
     let alias_index: std.Map<str, Vec<str>> = std.Map.new()
     let ai = 0u64
     while ai < hp_n {
@@ -636,7 +620,7 @@ pub fn sync_plan(p: PreparedSync, obs: Observed) -> Result<Synchronization, AbEr
         alias_index,
         verified: std.Map.new(),
     }
-    match sync_plan_capacity(sync.clone()) {
+    match sync_plan_capacity(sync) {
         .Ok(()) => .Ok(sync),
         .Err(e) => { sync_close(sync); .Err(e) },
     }
@@ -655,9 +639,11 @@ fn sync_write_file(
     n: Node,
     old: Option<Node>,
     mut report: SyncReport,
+    mut wbuf: Vec<u8>,
+    mut pbuf: Vec<u8>,
 ) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let target = sync_entry(s.destination.clone(), n.path_str)?
-    let m = match entry_metadata(target.clone()) {
+    let target = sync_entry(s.destination, n.path_str)?
+    let m = match entry_metadata(target) {
         .Ok(x) => x,
         .Err(e) => { entry_close(target); return .Err(e) },
     }
@@ -666,16 +652,16 @@ fn sync_write_file(
         .None => true,
     }
     let hole_change = match old {
-        .Some(o) => sync_has_holes_to_punch(n.clone(), o),
+        .Some(o) => sync_has_holes_to_punch(n, o),
         .None => false,
     }
-    let meta_differs = match sync_metadata_matches(n.clone(), target.clone()) {
+    let meta_differs = match sync_metadata_matches(n, target) {
         .Ok(ok) => !ok,
         .Err(e) => { entry_close(target); return .Err(e) },
     }
     let detach = match m {
         .Some(ms) => {
-            if !sync_safe_aliases(s.clone(), n.clone(), ms)? {
+            if !sync_safe_aliases(s, n, ms)? {
                 let hl_diff = match old {
                     .Some(o) => match (o.hardlink, n.hardlink) {
                         (.Some(a), .Some(b)) => !bytes_eq(a.view_of(), b.view_of()),
@@ -758,10 +744,9 @@ fn sync_write_file(
         }
     }
     let is_slot = is_slot_file(n.path_str)
-    let wbuf = [0u8; 65536]
-    let pbuf = [0u8; 65536]
+    let buf_cap = wbuf.len()
     let res: Result<(), AbErr> = if is_slot {
-        match sync_materialized(s.source.clone(), n.path_str, s.slot, s.partuuid, s.other_uuid) {
+        match sync_materialized(s.source, n.path_str, s.slot, s.partuuid, s.other_uuid) {
             .Ok(bs) => {
                 if !bs.is_empty() {
                     let wr = AbSys.rab_pwrite(out_fd, bs.view_of(), bs.len(), 0u64)
@@ -778,18 +763,18 @@ fn sync_write_file(
             .Err(e) => .Err(e),
         }
     } else {
-        match sync_entry(s.source.clone(), n.path_str) {
+        match sync_entry(s.source, n.path_str) {
             .Ok(se) => {
-                let in_res = entry_open_ro(se.clone())
+                let in_res = entry_open_ro(se)
                 entry_close(se)
                 match in_res {
                     .Ok(in_fd) => {
                         let c_err: Option<AbErr> = .None
-                        for ext in node_ranges(n.clone()) {
+                        for ext in node_ranges(n) {
                             let off = ext.offset
                             let end = ext.offset + ext.length
                             while off < end {
-                                let len = min_u64(end - off, 65536u64)
+                                let len = min_u64(end - off, buf_cap)
                                 let got = 0u64
                                 while got < len {
                                     let r = AbSys.rab_pread(in_fd, mut wbuf, len - got, off + got)
@@ -797,28 +782,29 @@ fn sync_write_file(
                                         c_err = .Some(err_io("reading source '${n.path_str}'", if r < 0i64 { (-r).to_i32() } else { EIO }))
                                         break
                                     }
+                                    let ru = r.to_u64()
                                     if fresh {
-                                        let w = AbSys.rab_pwrite(out_fd, wbuf[0..r.to_u64()], r.to_u64(), off + got)
+                                        let w = AbSys.rab_pwrite(out_fd, wbuf.view_of()[0..ru], ru, off + got)
                                         if w < 0i64 {
                                             c_err = .Some(err_io("writing '${n.path_str}'", (-w).to_i32()))
                                             break
                                         }
-                                        report.payload_bytes_written += r.to_u64()
+                                        report.payload_bytes_written += ru
                                         report.range_writes += 1u64
                                     } else {
-                                        let pr = AbSys.rab_pread(out_fd, mut pbuf, r.to_u64(), off + got)
-                                        report.payload_bytes_compared += r.to_u64()
-                                        if pr != r || !bytes_eq(wbuf[0..r.to_u64()], pbuf[0..r.to_u64()]) {
-                                            let w = AbSys.rab_pwrite(out_fd, wbuf[0..r.to_u64()], r.to_u64(), off + got)
+                                        let pr = AbSys.rab_pread(out_fd, mut pbuf, ru, off + got)
+                                        report.payload_bytes_compared += ru
+                                        if pr != r || !bytes_eq(wbuf.view_of()[0..ru], pbuf.view_of()[0..ru]) {
+                                            let w = AbSys.rab_pwrite(out_fd, wbuf.view_of()[0..ru], ru, off + got)
                                             if w < 0i64 {
                                                 c_err = .Some(err_io("writing '${n.path_str}'", (-w).to_i32()))
                                                 break
                                             }
-                                            report.payload_bytes_written += r.to_u64()
+                                            report.payload_bytes_written += ru
                                             report.range_writes += 1u64
                                         }
                                     }
-                                    got += r.to_u64()
+                                    got += ru
                                 }
                                 if c_err is .Some(_) { break }
                                 off += len
@@ -868,10 +854,16 @@ fn sync_write_file(
     .Ok(())
 }
 
-fn sync_copy_fresh_file(mut s: Synchronization, n: Node, mut report: SyncReport) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+fn sync_copy_fresh_file(
+    mut s: Synchronization,
+    n: Node,
+    mut report: SyncReport,
+    mut buf: Vec<u8>,
+    zeros: Vec<u8>,
+) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
     stop_check()?
-    let wt = sync_entry(s.destination.clone(), n.path_str)?
-    let wtp = entry_path(wt.clone())
+    let wt = sync_entry(s.destination, n.path_str)?
+    let wtp = entry_path(wt)
     entry_close(wt)
     let .Some(c_wt) = cstr_of(wtp) else { return .Err(err_generic("invalid path")) }
     let out_fd = AbSys.rab_open_rw_nofollow(c_wt, 1i32, 0o600u32)
@@ -883,9 +875,11 @@ fn sync_copy_fresh_file(mut s: Synchronization, n: Node, mut report: SyncReport)
     let is_slot = is_slot_file(n.path_str)
     let hasher = std.crypto.Sha256.new()
     let hash_pos = 0u64
-    let zeros = [0u8; 4096]
+    let zview = zeros.view_of()
+    let zcap = zeros.len()
+    let buf_cap = buf.len()
     let res: Result<(), AbErr> = if is_slot {
-        match sync_materialized(s.source.clone(), n.path_str, s.slot, s.partuuid, s.other_uuid) {
+        match sync_materialized(s.source, n.path_str, s.slot, s.partuuid, s.other_uuid) {
             .Ok(bs) => {
                 if !bs.is_empty() {
                     let w = AbSys.rab_pwrite(out_fd, bs.view_of(), bs.len(), 0u64)
@@ -903,20 +897,19 @@ fn sync_copy_fresh_file(mut s: Synchronization, n: Node, mut report: SyncReport)
             .Err(e) => .Err(e),
         }
     } else {
-        match sync_entry(s.source.clone(), n.path_str) {
+        match sync_entry(s.source, n.path_str) {
             .Ok(se) => {
-                let in_res = entry_open_ro(se.clone())
+                let in_res = entry_open_ro(se)
                 entry_close(se)
                 match in_res {
                     .Ok(in_fd) => {
-                        let buf = [0u8; 65536]
                         let c_err: Option<AbErr> = .None
-                        for ext in node_ranges(n.clone()) {
+                        for ext in node_ranges(n) {
                             if ext.offset > hash_pos {
                                 let rem = ext.offset - hash_pos
                                 while rem > 0u64 {
-                                    let tk = min_u64(rem, 4096u64)
-                                    hasher.update(zeros[0..tk])
+                                    let tk = min_u64(rem, zcap)
+                                    hasher.update(zview[0..tk])
                                     rem -= tk
                                 }
                                 hash_pos = ext.offset
@@ -924,21 +917,22 @@ fn sync_copy_fresh_file(mut s: Synchronization, n: Node, mut report: SyncReport)
                             let off = ext.offset
                             let end = ext.offset + ext.length
                             while off < end {
-                                let len = min_u64(end - off, 65536u64)
+                                let len = min_u64(end - off, buf_cap)
                                 let r = AbSys.rab_pread(in_fd, mut buf, len, off)
                                 if r <= 0i64 {
                                     c_err = .Some(err_io("reading '${n.path_str}'", if r < 0i64 { (-r).to_i32() } else { EIO }))
                                     break
                                 }
-                                let w = AbSys.rab_pwrite(out_fd, buf[0..r.to_u64()], r.to_u64(), off)
+                                let ru = r.to_u64()
+                                let w = AbSys.rab_pwrite(out_fd, buf.view_of()[0..ru], ru, off)
                                 if w < 0i64 {
                                     c_err = .Some(err_io("writing '${n.path_str}'", (-w).to_i32()))
                                     break
                                 }
-                                hasher.update(buf[0..r.to_u64()])
-                                off += r.to_u64()
+                                hasher.update(buf.view_of()[0..ru])
+                                off += ru
                                 hash_pos = off
-                                report.payload_bytes_written += r.to_u64()
+                                report.payload_bytes_written += ru
                                 report.range_writes += 1u64
                             }
                             if c_err is .Some(_) { break }
@@ -946,8 +940,8 @@ fn sync_copy_fresh_file(mut s: Synchronization, n: Node, mut report: SyncReport)
                         if (c_err is .None) && n.size > hash_pos {
                             let rem = n.size - hash_pos
                             while rem > 0u64 {
-                                let tk = min_u64(rem, 4096u64)
-                                hasher.update(zeros[0..tk])
+                                let tk = min_u64(rem, zcap)
+                                hasher.update(zview[0..tk])
                                 rem -= tk
                             }
                         }
@@ -1033,6 +1027,142 @@ fn sync_refresh_hardlink_known(
     .Ok(())
 }
 
+fn sync_copy_fresh_batch(mut s: Synchronization, files: Vec<Node>, mut report: SyncReport) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let count = files.len()
+    if count == 0u64 { return .Ok(()) }
+    let paths_buf = std.bytes.Bytes.new()
+    let sizes: Vec<u64> = []
+    let modes: Vec<u32> = []
+    let uids: Vec<u32> = []
+    let gids: Vec<u32> = []
+    let mtimes: Vec<i64> = []
+    let mtime_nsecs: Vec<i64> = []
+    let expected_sha = std.bytes.Bytes.with_capacity(count * 32u64)
+    let has_expected: Vec<u8> = []
+    let ext_meta: Vec<u64> = []
+    let ext_pairs: Vec<u64> = []
+    let xattr_meta: Vec<u64> = []
+    let xattr_desc: Vec<u64> = []
+    let xattr_data = std.bytes.Bytes.new()
+
+    for n in files {
+        let pb = std.bytes.of_str(n.path_str)
+        paths_buf.push_bytes(pb.view_of())
+        paths_buf.push_byte(0u8)
+        sizes.push(n.size)
+        modes.push(n.mode)
+        uids.push(n.uid)
+        gids.push(n.gid)
+        mtimes.push(n.modified)
+        mtime_nsecs.push(n.modified_ns)
+        let exp_ok = false
+        if n.content is .Some(hex_s) {
+            if hex_decode(hex_s) is .Some(raw32) {
+                if raw32.len() == 32u64 {
+                    expected_sha.push_bytes(raw32.view_of())
+                    exp_ok = true
+                }
+            }
+        }
+        if exp_ok {
+            has_expected.push(1u8)
+        } else {
+            has_expected.push(0u8)
+            for _ in 0..32u64 { expected_sha.push_byte(0u8) }
+        }
+        match n.extents {
+            .Some(exs) => {
+                ext_meta.push(1u64)
+                ext_meta.push(ext_pairs.len() / 2u64)
+                ext_meta.push(exs.len())
+                for ex in exs {
+                    ext_pairs.push(ex.offset)
+                    ext_pairs.push(ex.length)
+                }
+            },
+            .None => {
+                ext_meta.push(0u64)
+                ext_meta.push(0u64)
+                ext_meta.push(0u64)
+            },
+        }
+        xattr_meta.push(xattr_desc.len() / 4u64)
+        xattr_meta.push(n.xattrs.len())
+        for xa in n.xattrs {
+            let n_off = xattr_data.len()
+            let n_len = xa.name.len()
+            xattr_data.push_bytes(xa.name.view_of())
+            let v_off = xattr_data.len()
+            let v_len = xa.value.len()
+            xattr_data.push_bytes(xa.value.view_of())
+            xattr_desc.push(n_off)
+            xattr_desc.push(n_len)
+            xattr_desc.push(v_off)
+            xattr_desc.push(v_len)
+        }
+    }
+
+    let paths_vec = std.bytes.Bytes.into_vec(move paths_buf)
+    let exp_vec = std.bytes.Bytes.into_vec(move expected_sha)
+    let xdata_vec = std.bytes.Bytes.into_vec(move xattr_data)
+    let out_stats = std.Vec.filled(count * 6u64, 0u64)
+    let out_digests = std.Vec.filled(count * 32u64, 0u8)
+    let out_counters4: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let out_err = [0u8; 512]
+    let rc = AbSys.rab_copy_fresh_parallel(
+        s.source.fd,
+        s.destination.fd,
+        paths_vec.view_of(), paths_vec.len(), count,
+        sizes.view_of(),
+        modes.view_of(),
+        uids.view_of(),
+        gids.view_of(),
+        mtimes.view_of(),
+        mtime_nsecs.view_of(),
+        exp_vec.view_of(),
+        has_expected.view_of(),
+        ext_meta.view_of(),
+        ext_pairs.view_of(),
+        xattr_meta.view_of(),
+        xattr_desc.view_of(),
+        xdata_vec.view_of(),
+        mut out_stats,
+        mut out_digests,
+        mut out_counters4,
+        mut out_err, 512u64,
+    )
+    if rc != 0i32 {
+        if rc == -ECANCELED { return .Err(stop_stopped_err()) }
+        let msg = tar_cstr(out_err[0..512])
+        if msg.is_empty() { msg = errno_text(-rc) }
+        if rc == -EBADMSG { return .Err(err_refuse(msg)) }
+        return .Err(err_io_plain(msg, -rc))
+    }
+    report.payload_bytes_written += out_counters4[0]
+    report.range_writes += out_counters4[1]
+    report.files_created += out_counters4[2]
+    report.metadata_updates += out_counters4[3]
+
+    let sv = out_stats.view_of()
+    let dv = out_digests.view_of()
+    let hev = has_expected.view_of()
+    for i in 0..count {
+        if hev[i] != 0u8 {
+            let dig = bytes_to_hex_lower(dv[(i * 32u64)..((i + 1u64) * 32u64)])
+            std.Map.insert(mut s.verified, files[i].path_str.clone(), KnownEntry {
+                ino: sv[i * 6u64 + 0u64],
+                size: sv[i * 6u64 + 1u64],
+                mtime: sv[i * 6u64 + 2u64].to_i64(),
+                mtime_ns: sv[i * 6u64 + 3u64].to_i64(),
+                ctime: sv[i * 6u64 + 4u64].to_i64(),
+                ctime_nsec: sv[i * 6u64 + 5u64].to_i64(),
+                content: dig,
+            })
+        }
+    }
+    .Ok(())
+}
+
 pub fn sync_apply(mut s: Synchronization) -> Result<SyncReport, AbErr> needs { AbSys, std.mem.Arena } {
     let wanted: std.Map<str, Node> = std.Map.new()
     for n in s.desired.entries { std.Map.insert(mut wanted, n.path_str.clone(), n.clone()) }
@@ -1044,23 +1174,27 @@ pub fn sync_apply(mut s: Synchronization) -> Result<SyncReport, AbErr> needs { A
     }
     let report = sync_report_default()
     if s.observed.entries.len() == 1u64 && !has_remove {
+        let fresh_files: Vec<Node> = []
+        let slot_files: Vec<Node> = []
+        let symlink_ops: Vec<str> = []
+        let link_ops: Vec<str> = []
         let linked: Vec<(str, str)> = []
         let dir_link_meta: Vec<str> = []
         for op in s.operations {
             stop_check()?
             match op {
                 .Directory(p) => {
-                    let e = sync_entry(s.destination.clone(), p)?
-                    let mopt = entry_metadata(e.clone())?
+                    let e = sync_entry(s.destination, p)?
+                    let mopt = entry_metadata(e)?
                     if mopt is .None {
-                        if cstr_of(entry_path(e.clone())) is .Some(cs) {
+                        if cstr_of(entry_path(e)) is .Some(cs) {
                             let rc = AbSys.rab_mkdir_mode(cs, 0o755u32)
                             if rc < 0i32 { entry_close(e); return .Err(err_io("mkdir '$p'", -rc)) }
                         }
                         report.files_created += 1u64
                         if !std.Map.contains_str(wanted, p) {
-                            if root_metadata(s.source.clone(), p)? is .Some(sm) {
-                                if cstr_of(entry_path(e.clone())) is .Some(cs) {
+                            if root_metadata(s.source, p)? is .Some(sm) {
+                                if cstr_of(entry_path(e)) is .Some(cs) {
                                     let _ = AbSys.rab_chmod(cs, sm.perm())
                                 }
                             }
@@ -1070,38 +1204,15 @@ pub fn sync_apply(mut s: Synchronization) -> Result<SyncReport, AbErr> needs { A
                 },
                 .File(p) => {
                     if std.Map.get_cloned_str(wanted, p) is .Some(n) {
-                        sync_copy_fresh_file(mut s, n, mut report)?
-                    }
-                },
-                .Symlink(p) => {
-                    if std.Map.get_cloned_str(wanted, p) is .Some(n) {
-                        let e = sync_entry(s.destination.clone(), p)?
-                        let tgt = match n.link { .Some(l) => utf8_lossy(l.view_of()), .None => { entry_close(e); return .Err(err_generic("symlink target missing".clone())) } }
-                        let sr = entry_symlink(e.clone(), tgt)
-                        entry_close(e)
-                        sr?
-                        report.links_created += 1u64
-                    }
-                },
-                .Link(p) => {
-                    if std.Map.get_cloned_str(wanted, p) is .Some(n) {
-                        if n.hardlink is .Some(hl) {
-                            let lp = utf8_lossy(hl.view_of())
-                            let te = sync_entry(s.destination.clone(), p)?
-                            let le = sync_entry(s.destination.clone(), lp)?
-                            match (cstr_of(entry_path(le.clone())), cstr_of(entry_path(te.clone()))) {
-                                (.Some(cl), .Some(ct)) => {
-                                    let rc = AbSys.rab_hard_link(cl, ct)
-                                    entry_close(le); entry_close(te)
-                                    if rc < 0i32 { return .Err(err_io("hard_link '$p'", -rc)) }
-                                },
-                                _ => { entry_close(le); entry_close(te); return .Err(err_generic("invalid path".clone())) },
-                            }
-                            report.links_created += 1u64
-                            linked.push((p.clone(), lp))
+                        if is_slot_file(n.path_str) {
+                            slot_files.push(n)
+                        } else {
+                            fresh_files.push(n)
                         }
                     }
                 },
+                .Symlink(p) => symlink_ops.push(p.clone()),
+                .Link(p) => link_ops.push(p.clone()),
                 .Metadata(p) => {
                     if std.Map.get_cloned_str(wanted, p) is .Some(n) {
                         if n.kind != "file" || (n.hardlink is .Some(_)) {
@@ -1112,11 +1223,52 @@ pub fn sync_apply(mut s: Synchronization) -> Result<SyncReport, AbErr> needs { A
                 .Remove(_) => (),
             }
         }
+        if !fresh_files.is_empty() {
+            sync_copy_fresh_batch(mut s, fresh_files, mut report)?
+        }
+        if !slot_files.is_empty() {
+            let sbuf = std.Vec.filled(SYNC_RANGE, 0u8)
+            let zeros = std.Vec.filled(65536u64, 0u8)
+            for n in slot_files {
+                sync_copy_fresh_file(mut s, n, mut report, mut sbuf, zeros)?
+            }
+        }
+        for p in symlink_ops {
+            stop_check()?
+            if std.Map.get_cloned_str(wanted, p) is .Some(n) {
+                let e = sync_entry(s.destination, p)?
+                let tgt = match n.link { .Some(l) => utf8_lossy(l.view_of()), .None => { entry_close(e); return .Err(err_generic("symlink target missing".clone())) } }
+                let sr = entry_symlink(e, tgt)
+                entry_close(e)
+                sr?
+                report.links_created += 1u64
+            }
+        }
+        for p in link_ops {
+            stop_check()?
+            if std.Map.get_cloned_str(wanted, p) is .Some(n) {
+                if n.hardlink is .Some(hl) {
+                    let lp = utf8_lossy(hl.view_of())
+                    let te = sync_entry(s.destination, p)?
+                    let le = sync_entry(s.destination, lp)?
+                    match (cstr_of(entry_path(le)), cstr_of(entry_path(te))) {
+                        (.Some(cl), .Some(ct)) => {
+                            let rc = AbSys.rab_hard_link(cl, ct)
+                            entry_close(le); entry_close(te)
+                            if rc < 0i32 { return .Err(err_io("hard_link '$p'", -rc)) }
+                        },
+                        _ => { entry_close(le); entry_close(te); return .Err(err_generic("invalid path".clone())) },
+                    }
+                    report.links_created += 1u64
+                    linked.push((p.clone(), lp))
+                }
+            }
+        }
         for p in dir_link_meta {
             stop_check()?
             if std.Map.get_cloned_str(wanted, p) is .Some(n) {
-                let e = sync_entry(s.destination.clone(), p)?
-                let mr = sync_metadata(n, e.clone(), mut report)
+                let e = sync_entry(s.destination, p)?
+                let mr = sync_metadata(n, e, mut report)
                 entry_close(e)
                 mr?
             }
@@ -1126,7 +1278,9 @@ pub fn sync_apply(mut s: Synchronization) -> Result<SyncReport, AbErr> needs { A
         return .Ok(report)
     }
 
-    // Incremental in-place apply
+    // Incremental in-place apply (hoisted 1 MiB transfer buffers)
+    let wbuf = std.Vec.filled(SYNC_RANGE, 0u8)
+    let pbuf = std.Vec.filled(SYNC_RANGE, 0u8)
     let touched: std.Set<str> = std.Set.new()
     for op in s.operations {
         match op {
@@ -1201,16 +1355,16 @@ pub fn sync_apply(mut s: Synchronization) -> Result<SyncReport, AbErr> needs { A
             .File(p) => {
                 if std.Map.get_cloned_str(wanted, p) is .Some(n) {
                     let old = std.Map.get_cloned_str(actual, p)
-                    sync_write_file(s.clone(), n, old, mut report)?
+                    sync_write_file(s, n, old, mut report, mut wbuf, mut pbuf)?
                 }
             },
             .Symlink(p) => {
                 if std.Map.get_cloned_str(wanted, p) is .Some(n) {
-                    let e = sync_entry(s.destination.clone(), p)?
-                    let detach = match entry_metadata(e.clone())? {
+                    let e = sync_entry(s.destination, p)?
+                    let detach = match entry_metadata(e)? {
                         .Some(m) => {
-                            if !sync_safe_aliases(s.clone(), n.clone(), m)? {
-                                let md = !sync_metadata_matches(n.clone(), e.clone())?
+                            if !sync_safe_aliases(s, n, m)? {
+                                let md = !sync_metadata_matches(n, e)?
                                 let hl_diff = match std.Map.get_cloned_str(actual, p) {
                                     .Some(o) => match (o.hardlink, n.hardlink) {
                                         (.Some(a), .Some(b)) => !bytes_eq(a.view_of(), b.view_of()),

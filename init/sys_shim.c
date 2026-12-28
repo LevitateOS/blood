@@ -5,6 +5,7 @@
  * and mode-preserving file write/copy.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -362,4 +363,805 @@ int32_t ri_stat_follow_is_file(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0) return 0;
     return S_ISREG(st.st_mode) ? 1 : 0;
+}
+
+/* ---------------------------------------------------------------- Dynamic codecs & streaming I/O */
+
+#define RI_STREAM_BUF_SIZE (256U * 1024U)
+#define RI_MAX_CODECS 8
+
+static int ri_write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+int32_t ri_open_ro(const char *path) {
+    return open(path, O_RDONLY | O_CLOEXEC);
+}
+
+int32_t ri_open_write_trunc(const char *path, uint32_t mode) {
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, (mode_t)(mode & 07777U));
+}
+
+int64_t ri_fd_read(int32_t fd, uint8_t *buf, uint64_t cap) {
+    ssize_t n;
+    do {
+        n = read(fd, buf, (size_t)cap);
+    } while (n < 0 && errno == EINTR);
+    return (int64_t)n;
+}
+
+/* Returns 1 if n bytes read, 0 if clean EOF at offset 0, -1 on error or short read. */
+int32_t ri_fd_read_exact(int32_t fd, uint8_t *buf, uint64_t n) {
+    size_t off = 0;
+    while (off < (size_t)n) {
+        ssize_t r = read(fd, buf + off, (size_t)n - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) {
+            if (off == 0) return 0;
+            return -1;
+        }
+        off += (size_t)r;
+    }
+    return 1;
+}
+
+int32_t ri_fd_write_all(int32_t fd, const uint8_t *buf, uint64_t len) {
+    return ri_write_all_fd(fd, buf, (size_t)len);
+}
+
+int32_t ri_fd_lseek_set(int32_t fd, uint64_t off) {
+    return lseek(fd, (off_t)off, SEEK_SET) < 0 ? -1 : 0;
+}
+
+int64_t ri_fd_lseek_cur(int32_t fd, int64_t delta) {
+    off_t pos = lseek(fd, (off_t)delta, SEEK_CUR);
+    return pos < 0 ? -1 : (int64_t)pos;
+}
+
+/* Copy exact n bytes, or until EOF when n == UINT64_MAX. */
+int32_t ri_fd_copy_bytes(int32_t src_fd, int32_t dst_fd, uint64_t n) {
+    uint8_t buf[65536];
+    uint64_t rem = n;
+    while (rem > 0) {
+        size_t want = sizeof(buf);
+        if (n != UINT64_MAX && rem < (uint64_t)want) want = (size_t)rem;
+        ssize_t r = read(src_fd, buf, want);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) {
+            return (n == UINT64_MAX) ? 0 : -1;
+        }
+        if (ri_write_all_fd(dst_fd, buf, (size_t)r) != 0) return -1;
+        if (n != UINT64_MAX) rem -= (uint64_t)r;
+    }
+    return 0;
+}
+
+int32_t ri_fd_fsync(int32_t fd) {
+    return fsync(fd) == 0 ? 0 : -1;
+}
+
+int32_t ri_fd_fchmod(int32_t fd, uint32_t mode) {
+    return fchmod(fd, (mode_t)(mode & 07777U)) == 0 ? 0 : -1;
+}
+
+int64_t ri_buf_copy_slice(uint64_t handle, uint64_t off, uint64_t total, uint8_t *dst, uint64_t cap) {
+    if (handle == 0 || off >= total || cap == 0) return 0;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)handle;
+    uint64_t rem = total - off;
+    uint64_t take = rem < cap ? rem : cap;
+    memcpy(dst, src + off, (size_t)take);
+    return (int64_t)take;
+}
+
+void ri_buf_free(uint64_t handle) {
+    if (handle == 0) return;
+    free((void *)(uintptr_t)handle);
+}
+
+/* ---- Inline ABI-stable libzstd.so.1 bindings via dlopen ---- */
+
+typedef struct {
+    const void *src;
+    size_t size;
+    size_t pos;
+} ri_zstd_in_t;
+
+typedef struct {
+    void *dst;
+    size_t size;
+    size_t pos;
+} ri_zstd_out_t;
+
+typedef struct {
+    int loaded;
+    int ok;
+    void *lib;
+    size_t (*is_error)(size_t);
+    void *(*create_cstream)(void);
+    size_t (*free_cstream)(void *);
+    size_t (*init_cstream)(void *, int);
+    size_t (*compress_stream)(void *, ri_zstd_out_t *, ri_zstd_in_t *);
+    size_t (*end_stream)(void *, ri_zstd_out_t *);
+    void *(*create_dstream)(void);
+    size_t (*free_dstream)(void *);
+    size_t (*init_dstream)(void *);
+    size_t (*decompress_stream)(void *, ri_zstd_out_t *, ri_zstd_in_t *);
+} ri_zstd_api_t;
+
+static ri_zstd_api_t g_zstd;
+
+static int ri_zstd_load(void) {
+    if (g_zstd.loaded) return g_zstd.ok;
+    g_zstd.loaded = 1;
+    void *lib = dlopen("libzstd.so.1", RTLD_LAZY);
+    if (!lib) return 0;
+    g_zstd.lib = lib;
+    g_zstd.is_error = (size_t (*)(size_t))dlsym(lib, "ZSTD_isError");
+    g_zstd.create_cstream = (void *(*)(void))dlsym(lib, "ZSTD_createCStream");
+    g_zstd.free_cstream = (size_t (*)(void *))dlsym(lib, "ZSTD_freeCStream");
+    g_zstd.init_cstream = (size_t (*)(void *, int))dlsym(lib, "ZSTD_initCStream");
+    g_zstd.compress_stream = (size_t (*)(void *, ri_zstd_out_t *, ri_zstd_in_t *))dlsym(lib, "ZSTD_compressStream");
+    g_zstd.end_stream = (size_t (*)(void *, ri_zstd_out_t *))dlsym(lib, "ZSTD_endStream");
+    g_zstd.create_dstream = (void *(*)(void))dlsym(lib, "ZSTD_createDStream");
+    g_zstd.free_dstream = (size_t (*)(void *))dlsym(lib, "ZSTD_freeDStream");
+    g_zstd.init_dstream = (size_t (*)(void *))dlsym(lib, "ZSTD_initDStream");
+    g_zstd.decompress_stream = (size_t (*)(void *, ri_zstd_out_t *, ri_zstd_in_t *))dlsym(lib, "ZSTD_decompressStream");
+    if (!g_zstd.is_error || !g_zstd.create_cstream || !g_zstd.free_cstream ||
+        !g_zstd.init_cstream || !g_zstd.compress_stream || !g_zstd.end_stream ||
+        !g_zstd.create_dstream || !g_zstd.free_dstream || !g_zstd.init_dstream ||
+        !g_zstd.decompress_stream) {
+        dlclose(lib);
+        memset(&g_zstd, 0, sizeof(g_zstd));
+        g_zstd.loaded = 1;
+        return 0;
+    }
+    g_zstd.ok = 1;
+    return 1;
+}
+
+/* ---- Inline ABI-stable libz.so.1 bindings via dlopen ---- */
+
+typedef struct ri_z_stream_s {
+    const unsigned char *next_in;
+    unsigned int avail_in;
+    unsigned long total_in;
+    unsigned char *next_out;
+    unsigned int avail_out;
+    unsigned long total_out;
+    const char *msg;
+    void *state;
+    void *(*zalloc)(void *, unsigned int, unsigned int);
+    void (*zfree)(void *, void *);
+    void *opaque;
+    int data_type;
+    unsigned long adler;
+    unsigned long reserved;
+} ri_z_stream_t;
+
+typedef struct {
+    int loaded;
+    int ok;
+    void *lib;
+    const char *(*zlib_version)(void);
+    int (*inflate_init2)(ri_z_stream_t *, int, const char *, int);
+    int (*inflate)(ri_z_stream_t *, int);
+    int (*inflate_reset)(ri_z_stream_t *);
+    int (*inflate_end)(ri_z_stream_t *);
+} ri_zlib_api_t;
+
+static ri_zlib_api_t g_zlib;
+
+static int ri_zlib_load(void) {
+    if (g_zlib.loaded) return g_zlib.ok;
+    g_zlib.loaded = 1;
+    void *lib = dlopen("libz.so.1", RTLD_LAZY);
+    if (!lib) return 0;
+    g_zlib.lib = lib;
+    g_zlib.zlib_version = (const char *(*)(void))dlsym(lib, "zlibVersion");
+    g_zlib.inflate_init2 = (int (*)(ri_z_stream_t *, int, const char *, int))dlsym(lib, "inflateInit2_");
+    g_zlib.inflate = (int (*)(ri_z_stream_t *, int))dlsym(lib, "inflate");
+    g_zlib.inflate_reset = (int (*)(ri_z_stream_t *))dlsym(lib, "inflateReset");
+    g_zlib.inflate_end = (int (*)(ri_z_stream_t *))dlsym(lib, "inflateEnd");
+    if (!g_zlib.zlib_version || !g_zlib.inflate_init2 || !g_zlib.inflate ||
+        !g_zlib.inflate_reset || !g_zlib.inflate_end) {
+        dlclose(lib);
+        memset(&g_zlib, 0, sizeof(g_zlib));
+        g_zlib.loaded = 1;
+        return 0;
+    }
+    g_zlib.ok = 1;
+    return 1;
+}
+
+/* ---- Streaming ZSTD encoder slots ---- */
+
+typedef struct {
+    int active;
+    int fd;
+    int owns_fd;
+    uint32_t mode;
+    void *cs;
+    uint8_t *out_buf;
+} ri_zstd_enc_t;
+
+static ri_zstd_enc_t g_zenc[RI_MAX_CODECS];
+
+static int ri_zstd_enc_alloc(int fd, int owns_fd, uint32_t mode, int level) {
+    int slot = -1;
+    for (int i = 0; i < RI_MAX_CODECS; i++) {
+        if (!g_zenc[i].active) { slot = i; break; }
+    }
+    if (slot < 0) { errno = EAGAIN; return -1; }
+    void *cs = g_zstd.create_cstream();
+    if (!cs) { errno = ENOMEM; return -1; }
+    size_t init_r = g_zstd.init_cstream(cs, level);
+    if (g_zstd.is_error(init_r)) {
+        g_zstd.free_cstream(cs);
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)malloc(RI_STREAM_BUF_SIZE);
+    if (!buf) {
+        g_zstd.free_cstream(cs);
+        errno = ENOMEM;
+        return -1;
+    }
+    g_zenc[slot].active = 1;
+    g_zenc[slot].fd = fd;
+    g_zenc[slot].owns_fd = owns_fd;
+    g_zenc[slot].mode = mode;
+    g_zenc[slot].cs = cs;
+    g_zenc[slot].out_buf = buf;
+    return slot;
+}
+
+/* Returns handle >= 0, -2 if libzstd.so.1 unavailable, -1 on error. Does NOT own fd. */
+int32_t ri_zstd_enc_open_fd(int32_t fd, int32_t level) {
+    if (!ri_zstd_load()) return -2;
+    return ri_zstd_enc_alloc(fd, 0, 0644U, level);
+}
+
+/* Returns handle >= 0 (with resolved path length in *out_len), -2 if libzstd.so.1 unavailable, -1 on error. */
+int32_t ri_zstd_enc_open_temp(uint8_t *tmpl, uint64_t cap, int32_t level, uint32_t mode,
+                              const uint8_t *prefix, uint64_t prefix_len, int32_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!ri_zstd_load()) return -2;
+    if (cap == 0) { errno = EINVAL; return -1; }
+    size_t tlen = strnlen((const char *)tmpl, (size_t)cap);
+    if (tlen >= (size_t)cap) { errno = EINVAL; return -1; }
+    int fd = mkostemp((char *)tmpl, O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (prefix_len > 0 && ri_write_all_fd(fd, prefix, (size_t)prefix_len) != 0) {
+        int saved = errno;
+        close(fd);
+        unlink((const char *)tmpl);
+        errno = saved;
+        return -1;
+    }
+    int slot = ri_zstd_enc_alloc(fd, 1, mode, level);
+    if (slot < 0) {
+        int saved = errno;
+        close(fd);
+        unlink((const char *)tmpl);
+        errno = saved;
+        return -1;
+    }
+    if (out_len) *out_len = (int32_t)strlen((const char *)tmpl);
+    return slot;
+}
+
+int32_t ri_zstd_enc_write(int32_t h, const uint8_t *data, uint64_t len) {
+    if (h < 0 || h >= RI_MAX_CODECS || !g_zenc[h].active) { errno = EINVAL; return -1; }
+    if (len == 0) return 0;
+    ri_zstd_enc_t *e = &g_zenc[h];
+    ri_zstd_in_t in = { data, (size_t)len, 0 };
+    while (in.pos < in.size) {
+        ri_zstd_out_t out = { e->out_buf, RI_STREAM_BUF_SIZE, 0 };
+        size_t r = g_zstd.compress_stream(e->cs, &out, &in);
+        if (g_zstd.is_error(r)) { errno = EIO; return -1; }
+        if (out.pos > 0 && ri_write_all_fd(e->fd, e->out_buf, out.pos) != 0) return -1;
+    }
+    return 0;
+}
+
+int32_t ri_zstd_enc_write_file(int32_t h, const char *src_path, uint64_t expect_len) {
+    if (h < 0 || h >= RI_MAX_CODECS || !g_zenc[h].active) { errno = EINVAL; return -1; }
+    int fd = open(src_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint8_t *buf = (uint8_t *)malloc(RI_STREAM_BUF_SIZE);
+    if (!buf) {
+        close(fd);
+        errno = ENOMEM;
+        return -1;
+    }
+    uint64_t total = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, RI_STREAM_BUF_SIZE);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            free(buf);
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        if (n == 0) break;
+        total += (uint64_t)n;
+        if (total > expect_len || ri_zstd_enc_write(h, buf, (uint64_t)n) != 0) {
+            int saved = errno ? errno : EIO;
+            free(buf);
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+    }
+    free(buf);
+    close(fd);
+    if (total != expect_len) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+int32_t ri_zstd_enc_finish(int32_t h, int32_t do_fsync) {
+    if (h < 0 || h >= RI_MAX_CODECS || !g_zenc[h].active) { errno = EINVAL; return -1; }
+    ri_zstd_enc_t *e = &g_zenc[h];
+    int rc = 0;
+    int saved = 0;
+    for (;;) {
+        ri_zstd_out_t out = { e->out_buf, RI_STREAM_BUF_SIZE, 0 };
+        size_t rem = g_zstd.end_stream(e->cs, &out);
+        if (g_zstd.is_error(rem)) { rc = -1; saved = EIO; break; }
+        if (out.pos > 0 && ri_write_all_fd(e->fd, e->out_buf, out.pos) != 0) {
+            rc = -1; saved = errno; break;
+        }
+        if (rem == 0) break;
+    }
+    if (e->owns_fd) {
+        if (rc == 0 && fchmod(e->fd, (mode_t)(e->mode & 07777U)) != 0) { rc = -1; saved = errno; }
+        if (rc == 0 && do_fsync && fsync(e->fd) != 0) { rc = -1; saved = errno; }
+        if (close(e->fd) != 0 && rc == 0) { rc = -1; saved = errno; }
+    } else if (rc == 0 && do_fsync && fsync(e->fd) != 0) {
+        rc = -1; saved = errno;
+    }
+    g_zstd.free_cstream(e->cs);
+    free(e->out_buf);
+    memset(e, 0, sizeof(*e));
+    if (rc != 0) errno = saved;
+    return rc;
+}
+
+void ri_zstd_enc_abort(int32_t h) {
+    if (h < 0 || h >= RI_MAX_CODECS || !g_zenc[h].active) return;
+    ri_zstd_enc_t *e = &g_zenc[h];
+    if (e->owns_fd && e->fd >= 0) close(e->fd);
+    g_zstd.free_cstream(e->cs);
+    free(e->out_buf);
+    memset(e, 0, sizeof(*e));
+}
+
+static int ri_dyn_append(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n, uint64_t max_out) {
+    if (n == 0) return 0;
+    if ((uint64_t)*len > max_out || (uint64_t)n > max_out - (uint64_t)*len) {
+        errno = EFBIG;
+        return -1;
+    }
+    size_t need = *len + n;
+    if (need > *cap) {
+        size_t ncap = (*cap == 0) ? RI_STREAM_BUF_SIZE : *cap;
+        while (ncap < need) {
+            if (ncap > (size_t)max_out / 2U) { ncap = (size_t)max_out; break; }
+            ncap *= 2U;
+        }
+        if (ncap < need) ncap = need;
+        uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+        if (!nb) { errno = ENOMEM; return -1; }
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len = need;
+    return 0;
+}
+
+int32_t ri_zstd_compress_bytes(const uint8_t *input, uint64_t in_len, int32_t level,
+                               uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0;
+    *out_len = 0;
+    if (!ri_zstd_load()) return -2;
+    void *cs = g_zstd.create_cstream();
+    if (!cs) { errno = ENOMEM; return -1; }
+    if (g_zstd.is_error(g_zstd.init_cstream(cs, level))) {
+        g_zstd.free_cstream(cs);
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t *chunk = (uint8_t *)malloc(RI_STREAM_BUF_SIZE);
+    if (!chunk) { g_zstd.free_cstream(cs); errno = ENOMEM; return -1; }
+    uint8_t *res = NULL;
+    size_t rlen = 0, rcap = 0;
+    ri_zstd_in_t in = { input, (size_t)in_len, 0 };
+    while (in.pos < in.size) {
+        ri_zstd_out_t out = { chunk, RI_STREAM_BUF_SIZE, 0 };
+        size_t r = g_zstd.compress_stream(cs, &out, &in);
+        if (g_zstd.is_error(r) || ri_dyn_append(&res, &rlen, &rcap, chunk, out.pos, UINT64_MAX) != 0) {
+            free(res); free(chunk); g_zstd.free_cstream(cs);
+            return -1;
+        }
+    }
+    for (;;) {
+        ri_zstd_out_t out = { chunk, RI_STREAM_BUF_SIZE, 0 };
+        size_t rem = g_zstd.end_stream(cs, &out);
+        if (g_zstd.is_error(rem) || ri_dyn_append(&res, &rlen, &rcap, chunk, out.pos, UINT64_MAX) != 0) {
+            free(res); free(chunk); g_zstd.free_cstream(cs);
+            return -1;
+        }
+        if (rem == 0) break;
+    }
+    free(chunk);
+    g_zstd.free_cstream(cs);
+    *out_handle = (uint64_t)(uintptr_t)res;
+    *out_len = (uint64_t)rlen;
+    return 0;
+}
+
+/* ---- Streaming ZSTD / GZIP decoder slots ---- */
+
+#define RI_DEC_ZSTD 1
+#define RI_DEC_GZIP 2
+
+typedef struct {
+    int active;
+    int kind;
+    int fd;
+    int eof;
+    int zstd_in_frame;
+    int gzip_need_reset;
+    uint8_t *in_buf;
+    size_t in_pos;
+    size_t in_len;
+    void *ds;
+    ri_z_stream_t zs;
+} ri_stream_dec_t;
+
+static ri_stream_dec_t g_sdec[RI_MAX_CODECS];
+
+static int ri_sdec_fill(ri_stream_dec_t *d) {
+    if (d->in_pos > 0) {
+        size_t rem = d->in_len - d->in_pos;
+        if (rem > 0) memmove(d->in_buf, d->in_buf + d->in_pos, rem);
+        d->in_pos = 0;
+        d->in_len = rem;
+    }
+    if (d->eof) return 0;
+    while (d->in_len < RI_STREAM_BUF_SIZE) {
+        ssize_t n = read(d->fd, d->in_buf + d->in_len, RI_STREAM_BUF_SIZE - d->in_len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            d->eof = 1;
+            break;
+        }
+        d->in_len += (size_t)n;
+        break;
+    }
+    return 0;
+}
+
+int32_t ri_stream_dec_open_zstd_fd(int32_t fd) {
+    if (!ri_zstd_load()) return -2;
+    int slot = -1;
+    for (int i = 0; i < RI_MAX_CODECS; i++) {
+        if (!g_sdec[i].active) { slot = i; break; }
+    }
+    if (slot < 0) { errno = EAGAIN; return -1; }
+    void *ds = g_zstd.create_dstream();
+    if (!ds) { errno = ENOMEM; return -1; }
+    if (g_zstd.is_error(g_zstd.init_dstream(ds))) {
+        g_zstd.free_dstream(ds);
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)malloc(RI_STREAM_BUF_SIZE);
+    if (!buf) { g_zstd.free_dstream(ds); errno = ENOMEM; return -1; }
+    memset(&g_sdec[slot], 0, sizeof(g_sdec[slot]));
+    g_sdec[slot].active = 1;
+    g_sdec[slot].kind = RI_DEC_ZSTD;
+    g_sdec[slot].fd = fd;
+    g_sdec[slot].in_buf = buf;
+    g_sdec[slot].ds = ds;
+    return slot;
+}
+
+int32_t ri_stream_dec_open_gzip_fd(int32_t fd) {
+    if (!ri_zlib_load()) return -2;
+    int slot = -1;
+    for (int i = 0; i < RI_MAX_CODECS; i++) {
+        if (!g_sdec[i].active) { slot = i; break; }
+    }
+    if (slot < 0) { errno = EAGAIN; return -1; }
+    uint8_t *buf = (uint8_t *)malloc(RI_STREAM_BUF_SIZE);
+    if (!buf) { errno = ENOMEM; return -1; }
+    ri_stream_dec_t *d = &g_sdec[slot];
+    memset(d, 0, sizeof(*d));
+    if (g_zlib.inflate_init2(&d->zs, 15 + 16, g_zlib.zlib_version(), (int)sizeof(ri_z_stream_t)) != 0) {
+        free(buf);
+        memset(d, 0, sizeof(*d));
+        errno = EINVAL;
+        return -1;
+    }
+    d->active = 1;
+    d->kind = RI_DEC_GZIP;
+    d->fd = fd;
+    d->in_buf = buf;
+    return slot;
+}
+
+/* Returns >0 bytes produced, 0 clean EOF, -1 error/truncated/trailing garbage. */
+int64_t ri_stream_dec_read(int32_t h, uint8_t *out, uint64_t cap) {
+    if (h < 0 || h >= RI_MAX_CODECS || !g_sdec[h].active) { errno = EINVAL; return -1; }
+    if (cap == 0) return 0;
+    ri_stream_dec_t *d = &g_sdec[h];
+    if (d->kind == RI_DEC_ZSTD) {
+        size_t total_out = 0;
+        while (total_out == 0) {
+            if (d->in_pos == d->in_len) {
+                if (ri_sdec_fill(d) != 0) return -1;
+                if (d->in_len == 0) {
+                    if (d->zstd_in_frame) { errno = EIO; return -1; }
+                    return 0;
+                }
+            }
+            ri_zstd_in_t in = { d->in_buf, d->in_len, d->in_pos };
+            ri_zstd_out_t ob = { out, (size_t)cap, 0 };
+            size_t ret = g_zstd.decompress_stream(d->ds, &ob, &in);
+            if (g_zstd.is_error(ret)) { errno = EIO; return -1; }
+            d->in_pos = in.pos;
+            d->zstd_in_frame = (ret != 0);
+            total_out = ob.pos;
+        }
+        return (int64_t)total_out;
+    }
+    /* RI_DEC_GZIP */
+    size_t total_out = 0;
+    while (total_out == 0) {
+        if (d->gzip_need_reset) {
+            while (d->in_len - d->in_pos < 2U && !d->eof) {
+                if (ri_sdec_fill(d) != 0) return -1;
+            }
+            size_t rem = d->in_len - d->in_pos;
+            if (rem == 0) return 0;
+            if (rem < 2U || d->in_buf[d->in_pos] != 0x1fU || d->in_buf[d->in_pos + 1U] != 0x8bU) {
+                errno = EBADMSG;
+                return -1;
+            }
+            if (g_zlib.inflate_reset(&d->zs) != 0) { errno = EIO; return -1; }
+            d->gzip_need_reset = 0;
+        }
+        if (d->in_pos == d->in_len) {
+            if (ri_sdec_fill(d) != 0) return -1;
+            if (d->in_len == 0) {
+                errno = EIO;
+                return -1;
+            }
+        }
+        size_t avail = d->in_len - d->in_pos;
+        unsigned int chunk_in = avail > 0x40000000U ? 0x40000000U : (unsigned int)avail;
+        unsigned int chunk_out = cap > 0x40000000U ? 0x40000000U : (unsigned int)cap;
+        d->zs.next_in = d->in_buf + d->in_pos;
+        d->zs.avail_in = chunk_in;
+        d->zs.next_out = out;
+        d->zs.avail_out = chunk_out;
+        int zr = g_zlib.inflate(&d->zs, 0);
+        size_t used_in = (size_t)(chunk_in - d->zs.avail_in);
+        size_t used_out = (size_t)(chunk_out - d->zs.avail_out);
+        d->in_pos += used_in;
+        total_out = used_out;
+        if (zr == 1 /* Z_STREAM_END */) {
+            d->gzip_need_reset = 1;
+            if (total_out == 0) continue;
+            return (int64_t)total_out;
+        }
+        if (zr != 0 && zr != -5 /* Z_BUF_ERROR */) {
+            errno = EIO;
+            return -1;
+        }
+        if (used_in == 0 && used_out == 0 && d->eof && d->in_pos == d->in_len) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return (int64_t)total_out;
+}
+
+void ri_stream_dec_close(int32_t h) {
+    if (h < 0 || h >= RI_MAX_CODECS || !g_sdec[h].active) return;
+    ri_stream_dec_t *d = &g_sdec[h];
+    if (d->kind == RI_DEC_ZSTD && d->ds) {
+        g_zstd.free_dstream(d->ds);
+    } else if (d->kind == RI_DEC_GZIP) {
+        g_zlib.inflate_end(&d->zs);
+    }
+    free(d->in_buf);
+    memset(d, 0, sizeof(*d));
+}
+
+int32_t ri_zstd_decompress_file(const char *src, const char *dst, uint64_t max_out, uint32_t mode) {
+    if (!ri_zstd_load()) return -2;
+    int sfd = open(src, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return -1;
+    int dh = ri_stream_dec_open_zstd_fd(sfd);
+    if (dh < 0) {
+        int saved = errno;
+        close(sfd);
+        errno = saved;
+        return dh;
+    }
+    int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, (mode_t)(mode & 07777U));
+    if (dfd < 0) {
+        int saved = errno;
+        ri_stream_dec_close(dh);
+        close(sfd);
+        errno = saved;
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)malloc(RI_STREAM_BUF_SIZE);
+    if (!buf) {
+        ri_stream_dec_close(dh);
+        close(sfd);
+        close(dfd);
+        unlink(dst);
+        errno = ENOMEM;
+        return -1;
+    }
+    uint64_t total = 0;
+    int rc = 0;
+    for (;;) {
+        int64_t n = ri_stream_dec_read(dh, buf, RI_STREAM_BUF_SIZE);
+        if (n < 0) { rc = -1; break; }
+        if (n == 0) break;
+        if ((uint64_t)n > max_out - total) { errno = EFBIG; rc = -1; break; }
+        total += (uint64_t)n;
+        if (ri_write_all_fd(dfd, buf, (size_t)n) != 0) { rc = -1; break; }
+    }
+    free(buf);
+    ri_stream_dec_close(dh);
+    close(sfd);
+    if (rc == 0 && fchmod(dfd, (mode_t)(mode & 07777U)) != 0) rc = -1;
+    if (close(dfd) != 0 && rc == 0) rc = -1;
+    if (rc != 0) unlink(dst);
+    return rc;
+}
+
+int32_t ri_zstd_decompress_bytes(const uint8_t *input, uint64_t in_len, uint64_t max_out,
+                                 uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0;
+    *out_len = 0;
+    if (!ri_zstd_load()) return -2;
+    void *ds = g_zstd.create_dstream();
+    if (!ds) { errno = ENOMEM; return -1; }
+    if (g_zstd.is_error(g_zstd.init_dstream(ds))) {
+        g_zstd.free_dstream(ds);
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t *chunk = (uint8_t *)malloc(RI_STREAM_BUF_SIZE);
+    if (!chunk) { g_zstd.free_dstream(ds); errno = ENOMEM; return -1; }
+    uint8_t *res = NULL;
+    size_t rlen = 0, rcap = 0;
+    ri_zstd_in_t in = { input, (size_t)in_len, 0 };
+    size_t last_ret = 0;
+    while (in.pos < in.size) {
+        ri_zstd_out_t out = { chunk, RI_STREAM_BUF_SIZE, 0 };
+        size_t ret = g_zstd.decompress_stream(ds, &out, &in);
+        if (g_zstd.is_error(ret) || ri_dyn_append(&res, &rlen, &rcap, chunk, out.pos, max_out) != 0) {
+            free(res); free(chunk); g_zstd.free_dstream(ds);
+            return -1;
+        }
+        last_ret = ret;
+    }
+    free(chunk);
+    g_zstd.free_dstream(ds);
+    if (last_ret != 0) {
+        free(res);
+        errno = EIO;
+        return -1;
+    }
+    *out_handle = (uint64_t)(uintptr_t)res;
+    *out_len = (uint64_t)rlen;
+    return 0;
+}
+
+int32_t ri_gzip_decompress_strict(const uint8_t *input, uint64_t in_len, uint64_t max_out,
+                                  uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0;
+    *out_len = 0;
+    if (!ri_zlib_load()) return -2;
+    ri_z_stream_t zs;
+    memset(&zs, 0, sizeof(zs));
+    if (g_zlib.inflate_init2(&zs, 15 + 16, g_zlib.zlib_version(), (int)sizeof(ri_z_stream_t)) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t *chunk = (uint8_t *)malloc(RI_STREAM_BUF_SIZE);
+    if (!chunk) {
+        g_zlib.inflate_end(&zs);
+        errno = ENOMEM;
+        return -1;
+    }
+    uint8_t *res = NULL;
+    size_t rlen = 0, rcap = 0;
+    size_t pos = 0;
+    int member_ended = 0;
+    for (;;) {
+        if (member_ended) {
+            if (pos == (size_t)in_len) break;
+            if ((size_t)in_len - pos < 2U || input[pos] != 0x1fU || input[pos + 1U] != 0x8bU) {
+                free(res); free(chunk); g_zlib.inflate_end(&zs);
+                errno = EBADMSG;
+                return -1;
+            }
+            if (g_zlib.inflate_reset(&zs) != 0) {
+                free(res); free(chunk); g_zlib.inflate_end(&zs);
+                errno = EIO;
+                return -1;
+            }
+            member_ended = 0;
+        }
+        size_t rem_in = (size_t)in_len - pos;
+        unsigned int chunk_in = rem_in > 0x40000000U ? 0x40000000U : (unsigned int)rem_in;
+        zs.next_in = input + pos;
+        zs.avail_in = chunk_in;
+        zs.next_out = chunk;
+        zs.avail_out = RI_STREAM_BUF_SIZE;
+        int zr = g_zlib.inflate(&zs, 0);
+        size_t used_in = (size_t)(chunk_in - zs.avail_in);
+        size_t used_out = RI_STREAM_BUF_SIZE - (size_t)zs.avail_out;
+        pos += used_in;
+        if (ri_dyn_append(&res, &rlen, &rcap, chunk, used_out, max_out) != 0) {
+            free(res); free(chunk); g_zlib.inflate_end(&zs);
+            return -1;
+        }
+        if (zr == 1 /* Z_STREAM_END */) {
+            member_ended = 1;
+            continue;
+        }
+        if (zr != 0 && zr != -5 /* Z_BUF_ERROR */) {
+            free(res); free(chunk); g_zlib.inflate_end(&zs);
+            errno = EIO;
+            return -1;
+        }
+        if (used_in == 0 && used_out == 0) {
+            free(res); free(chunk); g_zlib.inflate_end(&zs);
+            errno = EIO;
+            return -1;
+        }
+    }
+    free(chunk);
+    g_zlib.inflate_end(&zs);
+    *out_handle = (uint64_t)(uintptr_t)res;
+    *out_len = (uint64_t)rlen;
+    return 0;
 }

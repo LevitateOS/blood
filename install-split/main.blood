@@ -666,7 +666,7 @@ fn restore_terminal(saved_tty: [u8], has_raw: bool) needs { std.sys.Stdio, Split
             eprintln_err("install-split: leaving raw mode failed: ${errno_text(SplitSys.is_errno())}")
         }
     }
-    let leave = std.bytes.of_str("\x1b[?25h\x1b[?1049l")
+    let leave = std.bytes.of_str("\x1b[?1049l\x1b[?25h")
     if SplitSys.is_write_all(STDOUT_FD, leave.view_of(), leave.len()) < 0i32 {
         eprintln_err("install-split: leaving the alternate screen failed: ${errno_text(SplitSys.is_errno())}")
     }
@@ -691,6 +691,30 @@ fn read_terminal_size() -> Result<(u16, u16), str> needs { SplitSys } {
             .Err(_) => .Err("read terminal size: $e"),
         },
     }
+}
+
+fn bytes_eq_seq(buf: [u8], seq: str) -> bool {
+    if buf.len() != seq.len() { return false }
+    for i in 0..buf.len() {
+        if buf[i] != seq.byte(i) { return false }
+    }
+    true
+}
+
+fn bytes_is_prefix_of(buf: [u8], seq: str) -> bool {
+    if buf.len() > seq.len() { return false }
+    for i in 0..buf.len() {
+        if buf[i] != seq.byte(i) { return false }
+    }
+    true
+}
+
+fn is_esc_seq_prefix(buf: [u8]) -> bool {
+    bytes_is_prefix_of(buf, "\x1b[200~")
+        || bytes_is_prefix_of(buf, "\x1b[93;5u")
+        || bytes_is_prefix_of(buf, "\x1b[27;5;93~")
+        || bytes_is_prefix_of(buf, "\x1b[113;5u")
+        || bytes_is_prefix_of(buf, "\x1b[27;5;113~")
 }
 
 fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, std.mem.Arena } {
@@ -741,6 +765,9 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
     let quit = false
     let ui_err = ""
     let prev_esc = false
+    let in_paste = false
+    let paste_match: u64 = 0u64
+    let esc_buf = std.bytes.Bytes.with_capacity(16u64)
     let kbuf: [u8; 4096] = [0u8; 4096]
 
     while !quit {
@@ -839,14 +866,107 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
             }
         }
 
+        if pr == 0i32 && esc_buf.len() > 0u64 {
+            let ended = if focus == SIDE_LEFT {
+                pane_write(mut left, esc_buf.view_of())
+            } else {
+                pane_write(mut right, esc_buf.view_of())
+            }
+            if ended { dirty = true }
+            esc_buf.clear()
+            prev_esc = false
+        }
+
         if revs[0] != 0i16 {
             let n = SplitSys.is_read_eintr(STDIN_FD, mut kbuf, 4096u64)
             if n > 0i64 {
                 let len = n.to_u64()
                 let fwd = std.bytes.Bytes.with_capacity(len)
-                for i in 0..len {
+                let paste_end = "\x1b[201~"
+                let i: u64 = 0u64
+                while i < len {
                     let b = kbuf[i]
-                    if !prev_esc && b == KEY_QUIT {
+                    if in_paste {
+                        fwd.push_byte(b)
+                        if b == paste_end.byte(paste_match) {
+                            paste_match += 1u64
+                            if paste_match == paste_end.len() {
+                                in_paste = false
+                                paste_match = 0u64
+                            }
+                        } else if b == 0x1bu8 {
+                            paste_match = 1u64
+                        } else {
+                            paste_match = 0u64
+                        }
+                        prev_esc = false
+                        i += 1u64
+                        continue
+                    }
+                    if esc_buf.len() > 0u64 {
+                        esc_buf.push_byte(b)
+                        let ev = esc_buf.view_of()
+                        if bytes_eq_seq(ev, "\x1b[200~") {
+                            fwd.push_bytes(ev)
+                            esc_buf.clear()
+                            in_paste = true
+                            paste_match = 0u64
+                            prev_esc = false
+                            i += 1u64
+                            continue
+                        } else if bytes_eq_seq(ev, "\x1b[93;5u") || bytes_eq_seq(ev, "\x1b[27;5;93~") {
+                            esc_buf.clear()
+                            if fwd.len() > 0u64 {
+                                let _ = if focus == SIDE_LEFT {
+                                    pane_write(mut left, fwd.view_of())
+                                } else {
+                                    pane_write(mut right, fwd.view_of())
+                                }
+                                fwd.clear()
+                            }
+                            focus = if focus == SIDE_LEFT { SIDE_RIGHT } else { SIDE_LEFT }
+                            dirty = true
+                            prev_esc = false
+                            i += 1u64
+                            continue
+                        } else if bytes_eq_seq(ev, "\x1b[113;5u") || bytes_eq_seq(ev, "\x1b[27;5;113~") {
+                            esc_buf.clear()
+                            if fwd.len() > 0u64 {
+                                let ended = if focus == SIDE_LEFT {
+                                    pane_write(mut left, fwd.view_of())
+                                } else {
+                                    pane_write(mut right, fwd.view_of())
+                                }
+                                if ended { dirty = true }
+                                fwd.clear()
+                            }
+                            quit = true
+                            break
+                        } else if is_esc_seq_prefix(ev) {
+                            prev_esc = false
+                            i += 1u64
+                            continue
+                        } else {
+                            // Not a recognized host/paste sequence: flush buffered prefix
+                            // (all bytes except current `b`), then re-process `b` with
+                            // `prev_esc` reflecting whether the buffered prefix ended in ESC.
+                            let prev_len = esc_buf.len() - 1u64
+                            let flushed_ev = esc_buf.view_of()
+                            let last_was_esc = flushed_ev[prev_len - 1u64] == 0x1bu8
+                            fwd.push_bytes(flushed_ev[0..prev_len])
+                            esc_buf.clear()
+                            prev_esc = last_was_esc
+                            // Do not increment `i`: fall through to handle `b`.
+                        }
+                    }
+                    if b == 0x1bu8 {
+                        if prev_esc {
+                            fwd.push_byte(b)
+                        } else {
+                            esc_buf.push_byte(b)
+                        }
+                        prev_esc = false
+                    } else if !prev_esc && b == KEY_QUIT {
                         if fwd.len() > 0u64 {
                             let ended = if focus == SIDE_LEFT {
                                 pane_write(mut left, fwd.view_of())
@@ -870,7 +990,7 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
                         focus = if focus == SIDE_LEFT { SIDE_RIGHT } else { SIDE_LEFT }
                         dirty = true
                         prev_esc = false
-                    } else if !prev_esc && (b == 0x0du8 || b == 0x0au8)
+                    } else if !prev_esc && b == 0x0du8
                         && ((focus == SIDE_LEFT && !pane_is_alive(left))
                             || (focus == SIDE_RIGHT && !pane_is_alive(right)))
                     {
@@ -883,8 +1003,9 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
                         prev_esc = false
                     } else {
                         fwd.push_byte(b)
-                        prev_esc = b == 0x1bu8
+                        prev_esc = false
                     }
+                    i += 1u64
                 }
                 if !quit && fwd.len() > 0u64 {
                     let ended = if focus == SIDE_LEFT {

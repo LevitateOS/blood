@@ -12,11 +12,12 @@ pub fn settings_save_before(unit: str) needs { std.sys.Stdio, AgentSys, std.mem.
     if !two_roots || !path_exists(RECAB) {
         return
     }
-    let prog = if has_systemd() { "/usr/bin/systemd-run" } else { LAUNCHER }
+    let lbin = launcher_bin()
+    let prog = if has_systemd() { "/usr/bin/systemd-run" } else { lbin.clone() }
     let args: Vec<str> = if has_systemd() {
-        ["/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--unit=agent-settings-$unit", "--", LAUNCHER, "--save-settings"]
+        ["/usr/bin/systemd-run", "--quiet", "--collect", "--wait", "--unit=recagent-settings-$unit", "--", lbin, "--save-settings"]
     } else {
-        [LAUNCHER, "--save-settings"]
+        [lbin, "--save-settings"]
     }
     let .Some(prog_cs) = cstr_of(prog) else { return }
     let (ap, an) = pack_strings(args)
@@ -26,18 +27,17 @@ pub fn settings_save_before(unit: str) needs { std.sys.Stdio, AgentSys, std.mem.
     let null_fd = AgentSys.ra_open(null_cs, O_RDWR | O_CLOEXEC, 0u32)
     if null_fd < 0i32 { return }
     let empty_g = [0u32; 1]
-    let pid = AgentSys.ra_spawn_packed(prog_cs, ap.view_of(), ap.len(), an, ep.view_of(), ep.len(), en, null_fd, null_fd, 2i32, -1i32, 0i32, 0i32, 0u32, -1i32, -1i32, empty_g, 0u64, 0i32, 0i32, empty_cs)
+    let pid = AgentSys.ra_spawn_packed(prog_cs, ap.view_of(), ap.len(), an, ep.view_of(), ep.len(), en, null_fd, null_fd, 2i32, -1i32, 0i32, 0i32, 0u32, -1i32, -1i32, empty_g, 0u64, 0i32, 0i32, empty_cs, 0i32, 0i32)
     let _ = AgentSys.ra_close(null_fd)
     if pid < 0i32 {
         std.sys.Stdio.eprintln("$unit: the settings in /etc could not be saved first")
         return
     }
     let st = [0i32; 1]
-    let waited = 0u64
-    while waited < PATIENCE_MS {
+    let end_ms = AgentSys.ra_now_mono_ms() + PATIENCE_MS
+    while AgentSys.ra_now_mono_ms() < end_ms {
         if AgentSys.ra_waitpid_nohang(pid, mut st) != 0i32 { break }
         AgentSys.ra_sleep_ms(20u32)
-        waited += 20u64
     }
 }
 
@@ -51,20 +51,33 @@ pub fn settings_save() -> u8 needs { std.sys.Process, std.sys.Stdio, AgentSys, s
         .None => false,
     }
     if !recent {
-        if cstr_of(RECAB_LOCK) is .Some(lcs) {
-            let lfd = AgentSys.ra_open(lcs, O_RDONLY | O_CLOEXEC, 0u32)
-            if lfd >= 0i32 {
-                let locked = AgentSys.ra_flock_ex_nb(lfd)
-                let err = AgentSys.ra_errno()
-                let _ = AgentSys.ra_close(lfd)
-                if locked < 0i32 && (err == EAGAIN || err == 13i32) {
+        let .Some(lcs) = cstr_of(RECAB_LOCK) else {
+            std.sys.Stdio.eprintln("the settings in /etc were not saved: invalid lock path")
+            return 1u8
+        }
+        let lfd = AgentSys.ra_open(lcs, O_RDONLY | O_CLOEXEC, 0u32)
+        if lfd < 0i32 {
+            let err = AgentSys.ra_errno()
+            if err != ENOENT {
+                std.sys.Stdio.eprintln("the settings in /etc were not saved: ${errno_text(err)}")
+                return 1u8
+            }
+        } else {
+            let locked = AgentSys.ra_flock_ex_nb(lfd)
+            let err = AgentSys.ra_errno()
+            let _ = AgentSys.ra_close(lfd)
+            if locked < 0i32 {
+                if err == EAGAIN {
                     std.sys.Stdio.eprintln("the settings in /etc were not saved: recab or Recipe is writing just now")
-                    return 1u8
+                } else {
+                    std.sys.Stdio.eprintln("the settings in /etc were not saved: ${errno_text(err)}")
                 }
+                return 1u8
             }
         }
         let cmd = std.sys.command(RECAB)
         cmd.env = .Some([])
+        cmd.stderr = .Inherit
         std.sys.arg(mut cmd, "settings")
         std.sys.arg(mut cmd, "save")
         std.sys.arg(mut cmd, "--json")
@@ -76,10 +89,25 @@ pub fn settings_save() -> u8 needs { std.sys.Process, std.sys.Stdio, AgentSys, s
             std.sys.Stdio.eprintln("the settings in /etc were not saved: recab settings save failed")
             return 1u8
         }
-        let c = std.json.Cursor.new(std.bytes.of_str(out.stdout).view_of())
-        let name_opt = c.opt_str("name") catch { _ => .None }
-        if name_opt is .None {
-            return 0u8
+        let jb = std.bytes.of_str(out.stdout)
+        if !json_is_only_object(jb.view_of()) {
+            std.sys.Stdio.eprintln("the settings in /etc were not saved: invalid JSON from recab")
+            return 1u8
+        }
+        let c = std.json.Cursor.new(jb.view_of())
+        let name_field = c.opt_field("name") catch { _ => {
+            std.sys.Stdio.eprintln("the settings in /etc were not saved: invalid JSON from recab")
+            return 1u8
+        } }
+        match name_field {
+            .None => return 0u8,
+            .Some(nf) => {
+                let nk = nf.kind() catch { _ => {
+                    std.sys.Stdio.eprintln("the settings in /etc were not saved: invalid JSON from recab")
+                    return 1u8
+                } }
+                if nk is .Null { return 0u8 }
+            },
         }
     }
     let .Some(cs) = cstr_of(SETTINGS_CHANGED) else { return 1u8 }
@@ -88,7 +116,12 @@ pub fn settings_save() -> u8 needs { std.sys.Process, std.sys.Stdio, AgentSys, s
         std.sys.Stdio.eprintln("the settings in /etc were not saved: ${errno_text(AgentSys.ra_errno())}")
         return 1u8
     }
-    let _ = AgentSys.ra_set_mtime_now(fd)
+    if AgentSys.ra_set_mtime_now(fd) < 0i32 {
+        let err = errno_text(AgentSys.ra_errno())
+        let _ = AgentSys.ra_close(fd)
+        std.sys.Stdio.eprintln("the settings in /etc were not saved: $err")
+        return 1u8
+    }
     let _ = AgentSys.ra_close(fd)
     0u8
 }

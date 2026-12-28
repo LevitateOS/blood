@@ -98,7 +98,7 @@ pub fn ops_context_new(surface: Surface, app: AppState, dev: bool, by: By) -> Op
 
 pub fn ops_context_named(ctx: OpContext, name: str) -> Option<str> needs { McpSys } {
     if !ctx.dev { return .None }
-    let var_name = "${ascii_upper(ctx.program)}_$name"
+    let var_name = "RECMCP_$name"
     match env_var(var_name) {
         .Some(v) if !v.is_empty() => .Some(v),
         _ => .None,
@@ -612,6 +612,108 @@ pub fn ops_json_answer(argv: Vec<str>, stdout: str, schema: Schema) -> Result<JV
         return .Err(ops_with_cmd(ops_failed("`${ops_describe(argv)}` $prob"), argv))
     }
     .Ok(jv)
+}
+
+pub struct Going {
+    pid: i32,
+    err_fd: i32,
+    argv: Vec<str>,
+}
+
+pub fn ops_going_wait(g: Going) needs { McpSys } {
+    if g.err_fd >= 0i32 {
+        let _ = read_fd_all(g.err_fd, OPS_STDERR_CAP)
+        let _ = McpSys.rm_close(g.err_fd)
+    }
+    if g.pid > 0i32 {
+        let st = [0i32; 1]
+        let _ = McpSys.rm_waitpid(g.pid, 0i32, mut st)
+    }
+}
+
+fn ops_drain_nonblock(fd: i32, mut dst: std.bytes.Bytes, cap: u64) needs { McpSys } {
+    if fd < 0i32 { return }
+    let tmp = [0u8; 4096]
+    while true {
+        let n = McpSys.rm_read(fd, mut tmp, 4096u64)
+        if n > 0i64 {
+            let nu = n.to_u64()
+            if dst.len() < cap {
+                let keep = if dst.len() + nu <= cap { nu } else { cap - dst.len() }
+                dst.push_bytes(tmp[0..keep])
+            }
+            continue
+        }
+        break
+    }
+}
+
+pub fn ops_read_run_and_keep(r: ReadOp) -> (Result<JVal, Failure>, Option<Going>) needs { McpSys, std.sys.Fs } {
+    match r.work {
+        .Lasting(cmd) => {
+            if cmd.is_empty() {
+                return (.Err(ops_failed("there is no command to run")), .None)
+            }
+            let secs = if r.seconds == 0u64 { 1u64 } else { r.seconds }
+            let exe = cmd[0].clone()
+            let err_p = [-1i32; 2]
+            if McpSys.rm_pipe_cloexec(mut err_p) < 0i32 {
+                return (.Err(ops_with_cmd(ops_failed("`${ops_describe(cmd)}` could not start: pipe failed"), cmd)), .None)
+            }
+            let (args_buf, args_n) = pack_strings(cmd)
+            let (env_buf, env_n) = pack_strings(["LC_ALL=C"])
+            let pid = provide { std.mem.Arena } {
+                match cstr_of(exe) {
+                    .None => -ENOENT,
+                    .Some(cexe) => match cstr_of("/") {
+                        .None => -ENOENT,
+                        .Some(ccwd) => McpSys.rm_spawn_packed(
+                            cexe,
+                            args_buf.view_of(), args_buf.len(), args_n,
+                            env_buf.view_of(), env_buf.len(), env_n, 0i32,
+                            ccwd,
+                            -1i32, -1i32, err_p[1],
+                            1i32, 0i32, 0i32,
+                        ),
+                    },
+                }
+            }
+            let _ = McpSys.rm_close(err_p[1])
+            if pid < 0i32 {
+                let _ = McpSys.rm_close(err_p[0])
+                return (.Err(ops_with_cmd(ops_failed("`${ops_describe(cmd)}` could not be started: ${errno_text(-pid)}"), cmd)), .None)
+            }
+            let _ = McpSys.rm_set_nonblock(err_p[0], 1i32)
+            let err_buf = std.bytes.Bytes.with_capacity(256u64)
+            let until = McpSys.rm_now_boottime_ms() + secs * 1000u64
+            let st = [0i32; 1]
+            while true {
+                ops_drain_nonblock(err_p[0], mut err_buf, OPS_STDERR_CAP)
+                let wr = McpSys.rm_waitpid(pid, 1i32, mut st)
+                if wr == pid {
+                    ops_drain_nonblock(err_p[0], mut err_buf, OPS_STDERR_CAP)
+                    let _ = McpSys.rm_close(err_p[0])
+                    let tsig = McpSys.rm_wait_term_sig(st[0])
+                    let sig: Option<i32> = if tsig > 0i32 { .Some(tsig) } else { .None }
+                    let code: i32 = if sig.is_some() { -1i32 } else if McpSys.rm_wait_exited(st[0]) == 1i32 { McpSys.rm_wait_exit_code(st[0]) } else { -1i32 }
+                    let out = ExecOut { argv: cmd.clone(), code, signal: sig, stdout: "", stderr: from_utf8_lossy_slice(err_buf.view_of()) }
+                    if exec_out_ok(out) { return (.Ok(jval_empty_obj()), .None) }
+                    return (.Err(ops_what_it_said(out)), .None)
+                }
+                if wr < 0i32 {
+                    let _ = McpSys.rm_close(err_p[0])
+                    return (.Err(ops_with_cmd(ops_failed("`${ops_describe(cmd)}` could not be waited for."), cmd)), .None)
+                }
+                if McpSys.rm_now_boottime_ms() >= until {
+                    let f = ops_with_cmd(ops_failed("`${ops_describe(cmd)}` has not ended after $secs seconds. It was not cut off and goes on by itself. The list of services (`system` with `part` `services`) says how it stands."), cmd.clone())
+                    return (.Err(f), .Some(Going { pid, err_fd: err_p[0], argv: cmd.clone() }))
+                }
+                McpSys.rm_sleep_ms(50u32)
+            }
+            (.Err(ops_failed("unreachable")), .None)
+        },
+        _ => (ops_read_run(r), .None),
+    }
 }
 
 pub fn ops_read_run(r: ReadOp) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {

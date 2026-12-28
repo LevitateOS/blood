@@ -21,6 +21,8 @@ const O_RDWR: i32 = 2i32
 const O_CREAT: i32 = 64i32
 const O_EXCL: i32 = 128i32
 const O_TRUNC: i32 = 512i32
+const ENOENT: i32 = 2i32
+const EINVAL: i32 = 22i32
 const TCSANOW: i32 = 0i32
 const ECHO_FLAG: u32 = 8u32
 
@@ -56,6 +58,7 @@ extern service KeyLibc {
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
     fn getpid() -> i32 = "getpid"
 }
@@ -275,8 +278,13 @@ fn parent_dir(path: str) -> str {
     }
 }
 
+fn zero_vec_u8(mut buf: Vec<u8>) {
+    std.Vec.zeroize(mut buf)
+}
+
 fn read_tty_line(fd: i32) -> str needs { KeyLibc } fails { CmdErr } {
     let out = std.bytes.Bytes.with_capacity(64u64)
+    defer { out.zeroize() }
     let ch = [0u8; 1]
     while true {
         let n = KeyLibc.read(fd, mut ch) catch { e => {
@@ -370,11 +378,15 @@ fn new_passphrase(what: str) -> str needs { KeyLibc, std.sys.Stdio } fails { Cmd
     while true {
         let first = ask_secret("New passphrase for $what (at least $min_len characters): ")?
         if char_count(first) < min_len {
+            std.text.zeroize(mut first)
             print_err("The passphrase is shorter than $min_len characters; type a longer one.")
             continue
         }
         let second = ask_secret("The same passphrase again: ")?
-        if first != second {
+        let same = first == second
+        std.text.zeroize(mut second)
+        if !same {
+            std.text.zeroize(mut first)
             print_err("The two passphrases differ; type them again.")
             continue
         }
@@ -394,6 +406,7 @@ fn age_encrypt(plaintext: [u8], passphrase: str) -> Vec<u8> needs { KeyLibc } fa
         zero_16(mut file_key)
     }
     let pw = std.bytes.of_str(passphrase)
+    defer { pw.zeroize() }
     age_encrypt_with_rand(plaintext, pw.view_of(), SCRYPT_LOG_N, salt, file_key, payload_nonce) catch { AgeErr { msg } => {
         fail CmdErr { msg: "age encryption failed: $msg" }
     } }
@@ -407,9 +420,31 @@ fn age_decrypt(path: str, bytes: [u8]) -> Vec<u8> needs { KeyLibc } fails { CmdE
         fail CmdErr { msg: "$path is encrypted to a recipient, not with a passphrase; levitate-release-key opens only passphrase files" }
     }
     let passphrase = ask_secret("Passphrase for $path: ")?
+    defer { std.text.zeroize(mut passphrase) }
     let pw = std.bytes.of_str(passphrase)
+    defer { pw.zeroize() }
     age_decrypt_bytes(bytes, pw.view_of(), SCRYPT_MAX_LOG_N) catch { AgeErr { msg } => {
         fail CmdErr { msg: "cannot decrypt $path: $msg (a wrong passphrase gives this too)" }
+    } }
+}
+
+/// Flush a directory's entries. Filesystems that cannot fsync a directory
+/// (EINVAL) persist renames on their own schedule; that is all they offer.
+fn sync_dir(dir: str) needs { KeyLibc, std.mem.Arena } fails { CmdErr } {
+    let target = if dir.is_empty() { "." } else { dir }
+    let c_dir = std.ffi.CStr.from_str(target) catch { _ => fail CmdErr { msg: "invalid directory path: $target" } }
+    let dfd = KeyLibc.open(c_dir, O_RDONLY, 0u32) catch { e => {
+        if e.code == EINVAL {
+            return
+        }
+        fail CmdErr { msg: "syncing directory $target: ${e.message()}" }
+    } }
+    defer { let _ = KeyLibc.close(dfd) catch { _ => 0i32 } }
+    let _ = KeyLibc.fsync(dfd) catch { e => {
+        if e.code != EINVAL {
+            fail CmdErr { msg: "syncing directory $target: ${e.message()}" }
+        }
+        0i32
     } }
 }
 
@@ -424,11 +459,21 @@ fn write_new(out: str, bytes: [u8]) needs { KeyLibc, std.sys.Fs, std.mem.Arena }
     let fd = KeyLibc.open(c_out, O_WRONLY | O_CREAT | O_EXCL, 384u32) catch { e => {
         fail CmdErr { msg: "creating $out (it must not exist yet): ${e.message()}" }
     } }
-    defer { let _ = KeyLibc.close(fd) catch { _ => 0i32 } }
+    let closed = false
+    defer {
+        if !closed {
+            let _ = KeyLibc.close(fd) catch { _ => 0i32 }
+        }
+    }
     write_all_fd(fd, bytes)?
     let _ = KeyLibc.fsync(fd) catch { e => {
         fail CmdErr { msg: "fsync $out: ${e.message()}" }
     } }
+    closed = true
+    let _ = KeyLibc.close(fd) catch { e => {
+        fail CmdErr { msg: "closing $out: ${e.message()}" }
+    } }
+    sync_dir(parent)?
 }
 
 fn write_replace(path: str, bytes: [u8]) needs { KeyLibc, std.mem.Arena } fails { CmdErr } {
@@ -441,27 +486,41 @@ fn write_replace(path: str, bytes: [u8]) needs { KeyLibc, std.mem.Arena } fails 
     let tmp = if parent.is_empty() { ".$name.tmp-$pid" } else if parent == "/" { "/.$name.tmp-$pid" } else { "$parent/.$name.tmp-$pid" }
     let c_tmp = std.ffi.CStr.from_str(tmp) catch { _ => fail CmdErr { msg: "invalid temp path: $tmp" } }
     let c_dst = std.ffi.CStr.from_str(path) catch { _ => fail CmdErr { msg: "invalid path: $path" } }
-    let fd = KeyLibc.open(c_tmp, O_WRONLY | O_CREAT | O_TRUNC, 420u32) catch { e => {
-        fail CmdErr { msg: "writing $tmp: ${e.message()}" }
-    } }
-    let closed = false
-    defer {
-        if !closed {
-            let _ = KeyLibc.close(fd) catch { _ => 0i32 }
+    let _ = KeyLibc.unlink(c_tmp) catch { e => {
+        if e.code != ENOENT {
+            fail CmdErr { msg: "removing $tmp: ${e.message()}" }
         }
-    }
-    write_all_fd(fd, bytes)?
-    closed = true
-    let _ = KeyLibc.close(fd) catch { _ => 0i32 }
+        0i32
+    } }
+    let fd = KeyLibc.open(c_tmp, O_WRONLY | O_CREAT | O_EXCL, 420u32) catch { e => {
+        fail CmdErr { msg: "creating $tmp: ${e.message()}" }
+    } }
+    write_all_fd(fd, bytes) catch { CmdErr { msg } => {
+        let _ = KeyLibc.close(fd) catch { _ => 0i32 }
+        let _ = KeyLibc.unlink(c_tmp) catch { _ => 0i32 }
+        fail CmdErr { msg: "writing $tmp: $msg" }
+    } }
+    let _ = KeyLibc.fsync(fd) catch { e => {
+        let _ = KeyLibc.close(fd) catch { _ => 0i32 }
+        let _ = KeyLibc.unlink(c_tmp) catch { _ => 0i32 }
+        fail CmdErr { msg: "syncing $tmp: ${e.message()}" }
+    } }
+    let _ = KeyLibc.close(fd) catch { e => {
+        let _ = KeyLibc.unlink(c_tmp) catch { _ => 0i32 }
+        fail CmdErr { msg: "closing $tmp: ${e.message()}" }
+    } }
     let _ = KeyLibc.rename(c_tmp, c_dst) catch { e => {
+        let _ = KeyLibc.unlink(c_tmp) catch { _ => 0i32 }
         fail CmdErr { msg: "replacing $path: ${e.message()}" }
     } }
+    sync_dir(parent)?
 }
 
 fn decode_seed(text: str, what: str) -> [u8; 32] fails { CmdErr } {
     let raw = std.enc.base64_decode_vec(std.bytes.of_str(text.trim()).view_of(), .Standard) catch { _ => {
         fail CmdErr { msg: "$what is not base64" }
     } }
+    defer { zero_vec_u8(mut raw) }
     if raw.len() != 32u64 {
         fail CmdErr { msg: "$what is ${raw.len()} bytes, an Ed25519 seed has 32" }
     }
@@ -474,7 +533,7 @@ fn decode_seed(text: str, what: str) -> [u8; 32] fails { CmdErr } {
 
 fn has_whitespace(s: str) -> bool {
     for c in s.chars() {
-        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 { return true }
+        if std.text.is_whitespace(c) { return true }
     }
     false
 }
@@ -525,14 +584,18 @@ fn open_key(path: str, allow_plain: bool) -> Key needs { KeyLibc, std.sys.Fs, st
     let magic_b = std.bytes.of_str(AGE_MAGIC)
     if starts_with_bytes(bytes.view_of(), magic_b.view_of()) {
         let plain = age_decrypt(path, bytes.view_of())?
-        let text = std.text.from_utf8(plain) catch { _ => {
+        defer { zero_vec_u8(mut plain) }
+        let text = std.text.from_utf8_slice(plain.view_of()) catch { _ => {
             fail CmdErr { msg: "$path does not decrypt to text" }
         } }
+        defer { std.text.zeroize(mut text) }
         return parse_key_text(text, path)?
     }
+    defer { zero_vec_u8(mut bytes) }
     let text_res = std.text.from_utf8_slice(bytes.view_of()) catch { _ => {
         fail CmdErr { msg: "$path is neither an age file nor a plain seed (44 base64 characters)" }
     } }
+    defer { std.text.zeroize(mut text_res) }
     let trimmed = text_res.trim()
     if trimmed.len() == 44u64 && !has_whitespace(trimmed) {
         if !allow_plain {
@@ -549,7 +612,9 @@ fn open_key(path: str, allow_plain: bool) -> Key needs { KeyLibc, std.sys.Fs, st
 
 fn write_key(out: str, key: Key, passphrase: str) needs { KeyLibc, std.sys.Fs, std.mem.Arena } fails { CmdErr } {
     let pt = key.plaintext()
+    defer { std.text.zeroize(mut pt) }
     let pt_b = std.bytes.of_str(pt)
+    defer { pt_b.zeroize() }
     let encrypted = age_encrypt(pt_b.view_of(), passphrase)?
     write_new(out, encrypted.view_of())?
 }
@@ -588,9 +653,11 @@ fn cmd_keygen(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.A
         fail CmdErr { msg: "$out exists; keygen never overwrites a key file" }
     }
     let passphrase = new_passphrase(name)?
+    defer { std.text.zeroize(mut passphrase) }
     let seed = random_seed()?
     defer { zero_32(mut seed) }
     let key = Key { name, seed }
+    defer { zero_32(mut key.seed) }
     write_key(out, key, passphrase)?
     print_err("wrote $out (age passphrase encryption, mode 0600)")
     print_public(key)
@@ -610,6 +677,7 @@ fn cmd_paper(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio } fails { C
     let key = open_key(a.positional[0], a.flag("--allow-plain-key"))?
     defer { zero_32(mut key.seed) }
     let seed_s = key.seed_b64()
+    defer { std.text.zeroize(mut seed_s) }
     let role = role_of(key.name).as_str()
     let chk = check_value(seed_s)
     let pub_s = key.public_b64()
@@ -618,10 +686,10 @@ fn cmd_paper(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio } fails { C
 
 fn compact_no_ws(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let ch = s.byte(i)
-        if ch != 32u8 && ch != 9u8 && ch != 10u8 && ch != 13u8 {
-            b.push_byte(ch)
+    defer { b.zeroize() }
+    for c in s.chars() {
+        if !std.text.is_whitespace(c) {
+            let _ = b.push_scalar(c)
         }
     }
     b.to_str() catch { _ => "" }
@@ -656,13 +724,19 @@ fn cmd_restore(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.
     let key_seed = loop () {
         let typed = ask_secret("Seed from the paper sheet (44 characters, not shown): ")?
         let compact = compact_no_ws(typed)
+        std.text.zeroize(mut typed)
         let dec = decode_seed(compact, "the typed seed") catch { CmdErr { msg } => {
+            std.text.zeroize(mut compact)
             print_err("$msg; type it again.")
             continue()
         } }
         let check = to_ascii_lower(ask_line("Check value from the sheet (8 hex characters): ")?)
-        let other = check_value("$compact\n")
-        if check != check_value(compact) && check != other {
+        let with_nl = "$compact\n"
+        let ok = check == check_value(compact) || check == check_value(with_nl)
+        std.text.zeroize(mut with_nl)
+        std.text.zeroize(mut compact)
+        if !ok {
+            zero_32(mut dec)
             print_err("The check value does not match the typed seed; a character is wrong. Type both again.")
             continue()
         }
@@ -670,7 +744,9 @@ fn cmd_restore(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.
     }
     defer { zero_32(mut key_seed) }
     let key = Key { name, seed: key_seed }
+    defer { zero_32(mut key.seed) }
     let passphrase = new_passphrase(key.name)?
+    defer { std.text.zeroize(mut passphrase) }
     write_key(out, key, passphrase)?
     print_err("wrote $out; compare the public key below with distro/keys/release/${key.name}.pub")
     print_public(key)
@@ -693,13 +769,16 @@ fn cmd_encrypt(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.
     let text = std.sys.Fs.read_text(plain_path) catch { _ => {
         fail CmdErr { msg: "reading $plain_path failed" }
     } }
+    defer { std.text.zeroize(mut text) }
     if text.starts_with(AGE_MAGIC) {
         fail CmdErr { msg: "$plain_path is already an age file" }
     }
     let seed = decode_seed(text, plain_path)?
     defer { zero_32(mut seed) }
     let key = Key { name, seed }
+    defer { zero_32(mut key.seed) }
     let passphrase = new_passphrase(key.name)?
+    defer { std.text.zeroize(mut passphrase) }
     write_key(out, key, passphrase)?
     print_err("wrote $out. Check that the public key below equals distro/keys/release/${key.name}.pub, then remove the plain file: shred -u $plain_path")
     print_public(key)
@@ -739,6 +818,230 @@ fn cmd_sign(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.Are
     }
 }
 
+fn fe_p_limb(i: u64) -> u64 {
+    if i == 0u64 { 65517u64 } // 0xffed
+    else if i == 15u64 { 32767u64 } // 0x7fff
+    else { 65535u64 } // 0xffff
+}
+
+fn fe_zero() -> [u64; 16] {
+    [0u64; 16]
+}
+
+fn fe_one() -> [u64; 16] {
+    let r = [0u64; 16]
+    r[0] = 1u64
+    r
+}
+
+fn fe_from_u64(v: u64) -> [u64; 16] {
+    let r = [0u64; 16]
+    r[0] = v & 65535u64
+    r[1] = (v >> 16u64) & 65535u64
+    r[2] = (v >> 32u64) & 65535u64
+    r[3] = (v >> 48u64) & 65535u64
+    r
+}
+
+fn fe_reduce(a: [u64; 16]) -> [u64; 16] {
+    let r = [0u64; 16]
+    for i in 0..16u64 {
+        r[i] = a[i]
+    }
+    let carry: u64 = (r[15] >> 15u64) * 19u64
+    r[15] = r[15] & 32767u64
+    for i in 0..16u64 {
+        let sum = r[i] + carry
+        r[i] = sum & 65535u64
+        carry = sum >> 16u64
+    }
+    // Subtract p if r >= p (equivalent to checking r + 19 >= 2^255).
+    let t = [0u64; 16]
+    let c: u64 = 19u64
+    for i in 0..16u64 {
+        let sum = r[i] + c
+        t[i] = sum & 65535u64
+        c = sum >> 16u64
+    }
+    if c > 0u64 || t[15] >= 32768u64 {
+        t[15] = t[15] & 32767u64
+        t
+    } else {
+        r
+    }
+}
+
+fn fe_eq(a: [u64; 16], b: [u64; 16]) -> bool {
+    let ra = fe_reduce(a)
+    let rb = fe_reduce(b)
+    let diff: u64 = 0u64
+    for i in 0..16u64 {
+        diff = diff | (ra[i] ^ rb[i])
+    }
+    diff == 0u64
+}
+
+fn fe_is_zero(a: [u64; 16]) -> bool {
+    fe_eq(a, fe_zero())
+}
+
+fn fe_add(a: [u64; 16], b: [u64; 16]) -> [u64; 16] {
+    let r = [0u64; 16]
+    let carry: u64 = 0u64
+    for i in 0..16u64 {
+        let sum = a[i] + b[i] + carry
+        r[i] = sum & 65535u64
+        carry = sum >> 16u64
+    }
+    let fold: u64 = carry * 38u64
+    for i in 0..16u64 {
+        let sum = r[i] + fold
+        r[i] = sum & 65535u64
+        fold = sum >> 16u64
+    }
+    fe_reduce(r)
+}
+
+fn fe_sub(a: [u64; 16], b: [u64; 16]) -> [u64; 16] {
+    let r = [0u64; 16]
+    let carry: i64 = 0i64
+    for i in 0..16u64 {
+        let v = fe_p_limb(i).to_i64() + a[i].to_i64() - b[i].to_i64() + carry
+        if v < 0i64 {
+            r[i] = (v + 65536i64).to_u64()
+            carry = -1i64
+        } else {
+            r[i] = (v & 65535i64).to_u64()
+            carry = v / 65536i64
+        }
+    }
+    fe_reduce(r)
+}
+
+fn fe_neg(a: [u64; 16]) -> [u64; 16] {
+    fe_sub(fe_zero(), a)
+}
+
+fn fe_mul(a: [u64; 16], b: [u64; 16]) -> [u64; 16] {
+    let t = [0u64; 31]
+    for i in 0..16u64 {
+        for j in 0..16u64 {
+            t[i + j] = t[i + j] + a[i] * b[j]
+        }
+    }
+    for i in 0..15u64 {
+        t[i] = t[i] + t[i + 16u64] * 38u64
+    }
+    let out = [0u64; 16]
+    let carry: u64 = 0u64
+    for i in 0..16u64 {
+        let sum = t[i] + carry
+        out[i] = sum & 65535u64
+        carry = sum >> 16u64
+    }
+    let c2: u64 = carry * 38u64
+    for i in 0..16u64 {
+        let sum = out[i] + c2
+        out[i] = sum & 65535u64
+        c2 = sum >> 16u64
+    }
+    let top: u64 = c2 * 38u64 + (out[15] >> 15u64) * 19u64
+    out[15] = out[15] & 32767u64
+    for i in 0..16u64 {
+        let sum = out[i] + top
+        out[i] = sum & 65535u64
+        top = sum >> 16u64
+    }
+    fe_reduce(out)
+}
+
+fn fe_pow(base: [u64; 16], exp_limbs: [u64; 16]) -> [u64; 16] {
+    let res = fe_one()
+    loop (bit_plus_one: u64 = 256u64) {
+        if bit_plus_one == 0u64 { break }
+        let bit = bit_plus_one - 1u64
+        res = fe_mul(res, res)
+        let limb = exp_limbs[bit / 16u64]
+        let shift = bit % 16u64
+        if ((limb >> shift) & 1u64) != 0u64 {
+            res = fe_mul(res, base)
+        }
+        continue(bit)
+    }
+    res
+}
+
+/// Validates a 32-byte RFC 8032 compressed Ed25519 public key (canonical y < p,
+/// point on curve -x^2 + y^2 = 1 + d*x^2*y^2, and rejects non-canonical x=0 with sign=1).
+fn is_valid_ed25519_pubkey(pk: [u8; 32]) -> bool {
+    let sign_bit = (pk[31] >> 7u8) & 1u8
+    let y = [0u64; 16]
+    for i in 0..16u64 {
+        let lo = pk[i * 2u64].to_u64()
+        let hi = pk[i * 2u64 + 1u64].to_u64()
+        let limb = lo | (hi << 8u64)
+        y[i] = if i == 15u64 { limb & 32767u64 } else { limb }
+    }
+    // Reject non-canonical y >= p.
+    let ge_p = true
+    let decided = false
+    loop (ri: u64 = 16u64) {
+        if ri == 0u64 { break }
+        let i = ri - 1u64
+        let pl = fe_p_limb(i)
+        if y[i] > pl {
+            decided = true
+            break
+        } else if y[i] < pl {
+            ge_p = false
+            decided = true
+            break
+        }
+        continue(i)
+    }
+    if !decided || ge_p {
+        if ge_p { return false }
+    }
+
+    // d = -121665 / 121666 mod p
+    let p_minus_2 = [0u64; 16]
+    for i in 0..16u64 { p_minus_2[i] = fe_p_limb(i) }
+    p_minus_2[0] = 65515u64 // 0xffeb = 2^255 - 21
+    let d = fe_mul(fe_neg(fe_from_u64(121665u64)), fe_pow(fe_from_u64(121666u64), p_minus_2))
+
+    let y2 = fe_mul(y, y)
+    let u = fe_sub(y2, fe_one())
+    let v = fe_add(fe_mul(d, y2), fe_one())
+    let v3 = fe_mul(fe_mul(v, v), v)
+    let v7 = fe_mul(fe_mul(v3, v3), v)
+    let uv7 = fe_mul(u, v7)
+
+    // (p - 5) / 8 = 2^252 - 3
+    let exp_p58 = [65535u64; 16]
+    exp_p58[0] = 65533u64 // 0xfffd
+    exp_p58[15] = 4095u64 // 0x0fff
+    let x = fe_mul(fe_mul(u, v3), fe_pow(uv7, exp_p58))
+
+    let vx2 = fe_mul(v, fe_mul(x, x))
+    if fe_eq(vx2, u) {
+        // valid root
+    } else if fe_eq(vx2, fe_neg(u)) {
+        // (p - 1) / 4 = 2^253 - 5
+        let exp_p14 = [65535u64; 16]
+        exp_p14[0] = 65531u64 // 0xfffb
+        exp_p14[15] = 8191u64 // 0x1fff
+        let sqrt_m1 = fe_pow(fe_from_u64(2u64), exp_p14)
+        x = fe_mul(x, sqrt_m1)
+    } else {
+        return false
+    }
+
+    if fe_is_zero(x) && sign_bit == 1u8 {
+        return false
+    }
+    true
+}
+
 fn cmd_verify(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CmdErr } {
     let a = parse_args(args, [], [])?
     if a.positional.len() < 2u64 {
@@ -767,6 +1070,9 @@ fn cmd_verify(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CmdErr } 
         }
         let pk = [0u8; 32]
         for j in 0..32u64 { pk[j] = raw[j] }
+        if !is_valid_ed25519_pubkey(pk) {
+            fail CmdErr { msg: "$pf is not an Ed25519 public key" }
+        }
         pub_files.push(pf.clone())
         pub_keys.push(pk)
     }
@@ -799,12 +1105,15 @@ fn cmd_token_encrypt(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, st
         fail CmdErr { msg: "$out exists; token-encrypt never overwrites a file" }
     }
     let token = ask_secret("GitHub token for LevitateOS/releases (not shown): ")?
+    defer { std.text.zeroize(mut token) }
     let trimmed = token.trim()
     if trimmed.is_empty() || has_whitespace(trimmed) {
         fail CmdErr { msg: "the token is empty or contains spaces" }
     }
     let passphrase = new_passphrase("the publish token")?
+    defer { std.text.zeroize(mut passphrase) }
     let plain = std.bytes.of_str("$TOKEN_FORMAT\ntoken: $trimmed\n")
+    defer { plain.zeroize() }
     let encrypted = age_encrypt(plain.view_of(), passphrase)?
     write_new(out, encrypted.view_of())?
     print_err("wrote $out (age passphrase encryption, mode 0600)")
@@ -825,9 +1134,11 @@ fn cmd_token(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio } fails { C
         fail CmdErr { msg: "$path is not an age file" }
     }
     let plain = age_decrypt(path, bytes.view_of())?
-    let text = std.text.from_utf8(plain) catch { _ => {
+    defer { zero_vec_u8(mut plain) }
+    let text = std.text.from_utf8_slice(plain.view_of()) catch { _ => {
         fail CmdErr { msg: "$path does not decrypt to text" }
     } }
+    defer { std.text.zeroize(mut text) }
     let found: Option<str> = .None
     let lines = text.lines()
     for line in lines {
@@ -840,6 +1151,7 @@ fn cmd_token(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio } fails { C
         found = .Some(lines[0].trim().clone())
     }
     let .Some(tok) = found else { fail CmdErr { msg: "$path holds no token" } }
+    defer { std.text.zeroize(mut tok) }
     if tok.is_empty() {
         fail CmdErr { msg: "$path holds no token" }
     }

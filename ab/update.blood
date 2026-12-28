@@ -1,12 +1,13 @@
 /// ab update: install a release into the other root and pick it once.
-/// Unpacks boot.tar.zst using pure Blood std.compress.zstd + std.crypto.Sha256
-/// + inline POSIX/ustar tar reader (zero external tar/zstd subprocesses).
+/// Unpacks boot.tar.zst using single-pass SHA-256 + dlopen("libzstd.so.1")
+/// streaming decoder (falling back to Blood std.compress.zstd) + inline
+/// POSIX/ustar tar reader (zero external tar/zstd subprocesses).
 /// Ported from tools/recab/src/update.rs.
 namespace ab
 
 const UPDATE_STEPS: u32 = 5u32
 const RECUPDATE_CACHE: str = "/var/cache/recupdate"
-const BOOT_FILES_DIR: str = "/run/ab/boot-files"
+const BOOT_FILES_DIR: str = "/run/recab/boot-files"
 
 pub fn update_find_on_path(name: str) -> Result<str, str> needs { AbSys, std.mem.Arena } {
     let searched = get_env("PATH") ?? "".clone()
@@ -300,6 +301,94 @@ fn tar_all_zero(bs: [u8]) -> bool {
     true
 }
 
+fn tar_write_file(dest: str, data: [u8], on_tmpfs: bool) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    if !on_tmpfs {
+        return tr_write_durable_bytes(dest, data, .Some(0o644u32))
+    }
+    let .Some(c_dst) = cstr_of(dest) else { return .Err(err_generic("invalid path '$dest'")) }
+    let fd = AbSys.rab_open_write_create_new(c_dst, 0o644u32)
+    if fd < 0i32 { return .Err(err_io("creating '$dest'", -fd)) }
+    if !data.is_empty() {
+        let w = AbSys.rab_write_fd(fd, data, data.len())
+        if w < 0i64 {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_io("writing '$dest'", (-w).to_i32()))
+        }
+    }
+    let rc = AbSys.rab_close(fd)
+    if rc < 0i32 { return .Err(err_io("closing '$dest'", -rc)) }
+    .Ok(())
+}
+
+fn tar_stream_read_exact(zslot: i32, mut dst: Vec<u8>, len: u64) -> Result<bool, AbErr> needs { AbSys } {
+    let off = 0u64
+    let tmp = std.Vec.filled(min_u64(len, 65536u64), 0u8)
+    while off < len {
+        let ask = min_u64(len - off, tmp.len())
+        let n = AbSys.rab_zstd_dec_read(zslot, mut tmp, ask)
+        if n < 0i64 { return .Err(err_refuse("invalid zstd stream: ${errno_text((-n).to_i32())}")) }
+        if n == 0i64 {
+            if off == 0u64 { return .Ok(false) }
+            return .Err(err_refuse("truncated tar stream".clone()))
+        }
+        let got = n.to_u64()
+        let tv = tmp.view_of()
+        for i in 0..got { dst[off + i] = tv[i] }
+        off += got
+    }
+    .Ok(true)
+}
+
+fn tar_stream_copy_to_file(zslot: i32, dest: str, size: u64, on_tmpfs: bool, mut buf: Vec<u8>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    if !on_tmpfs {
+        let data = std.Vec.filled(size, 0u8)
+        if size > 0u64 {
+            if !(tar_stream_read_exact(zslot, mut data, size)?) {
+                return .Err(err_refuse("truncated tar entry".clone()))
+            }
+        }
+        return tr_write_durable_bytes(dest, data.view_of(), .Some(0o644u32))
+    }
+    let .Some(c_dst) = cstr_of(dest) else { return .Err(err_generic("invalid path '$dest'")) }
+    let fd = AbSys.rab_open_write_create_new(c_dst, 0o644u32)
+    if fd < 0i32 { return .Err(err_io("creating '$dest'", -fd)) }
+    let rem = size
+    let cap = buf.len()
+    while rem > 0u64 {
+        let ask = min_u64(rem, cap)
+        let n = AbSys.rab_zstd_dec_read(zslot, mut buf, ask)
+        if n <= 0i64 {
+            let _ = AbSys.rab_close(fd)
+            if n < 0i64 { return .Err(err_refuse("invalid zstd stream: ${errno_text((-n).to_i32())}")) }
+            return .Err(err_refuse("truncated tar entry".clone()))
+        }
+        let got = n.to_u64()
+        let w = AbSys.rab_write_fd(fd, buf.view_of()[0..got], got)
+        if w < 0i64 {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_io("writing '$dest'", (-w).to_i32()))
+        }
+        rem -= got
+    }
+    let rc = AbSys.rab_close(fd)
+    if rc < 0i32 { return .Err(err_io("closing '$dest'", -rc)) }
+    .Ok(())
+}
+
+fn tar_stream_skip(zslot: i32, n: u64, mut buf: Vec<u8>) -> Result<(), AbErr> needs { AbSys } {
+    let left = n
+    let cap = buf.len()
+    while left > 0u64 {
+        let ask = min_u64(left, cap)
+        let r = AbSys.rab_zstd_dec_read(zslot, mut buf, ask)
+        if r <= 0i64 {
+            return .Err(err_refuse("truncated tar padding".clone()))
+        }
+        left -= r.to_u64()
+    }
+    .Ok(())
+}
+
 fn unpack_boot(fetched: FetchedRelease) -> Result<(str, str, str), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
     let mpath = path_join(fetched.folder, "release.json")
     let mtext = match read_file_text(mpath) {
@@ -324,19 +413,6 @@ fn unpack_boot(fetched: FetchedRelease) -> Result<(str, str, str), AbErr> needs 
         return .Err(err_refuse("'$mpath' has no boot.sha256"))
     }
     let archive = path_join(fetched.folder, "boot.tar.zst")
-    let raw = match read_file_bytes(archive) {
-        .Ok(b) => b,
-        .Err(c) => return .Err(err_io("opening '$archive'", c)),
-    }
-    // Verify SHA-256 of the compressed archive bytes using pure Blood std.crypto.Sha256
-    let actual = sha256_hex_slice(raw.view_of())
-    if actual != expected {
-        return .Err(err_refuse("'$archive' has SHA-256 $actual, but release.json says $expected"))
-    }
-    // Decompress with pure Blood std.compress.zstd (max 512 MiB)
-    let tar_bytes = std.compress.zstd.decompress(raw.view_of(), 536870912u64) catch {
-        _ => return .Err(err_refuse("'$archive' is not a valid zstd stream")),
-    }
 
     if cstr_of(BOOT_FILES_DIR) is .Some(cs) {
         let rc = AbSys.rab_remove_dir_all(cs)
@@ -348,54 +424,173 @@ fn unpack_boot(fetched: FetchedRelease) -> Result<(str, str, str), AbErr> needs 
         .Ok(()) => (),
         .Err(e) => return .Err(err_io("creating '$BOOT_FILES_DIR'", e)),
     }
-
-    // Inline POSIX/ustar tar reader
-    let view = tar_bytes.view_of()
-    let pos = 0u64
-    let n = view.len()
-    let found: Vec<str> = []
-    while pos + 512u64 <= n {
-        let hdr = view[pos..(pos + 512u64)]
-        if tar_all_zero(hdr) { break }
-        if !tar_verify_checksum(hdr) {
-            cleanup_boot_files()
-            return .Err(err_refuse("'$archive' has an invalid tar header checksum"))
-        }
-        let name_part = tar_cstr(hdr[0..100])
-        let prefix_part = tar_cstr(hdr[345..500])
-        let full_path = if prefix_part.is_empty() { name_part } else { "$prefix_part/$name_part" }
-        let .Some(size) = tar_parse_octal(hdr[124..136]) else {
-            cleanup_boot_files()
-            return .Err(err_refuse("'$archive' has invalid tar entry size"))
-        }
-        let typeflag = hdr[156]
-        pos += 512u64
-        let padded = div_ceil_u64(size, 512u64) * 512u64
-        if pos + padded > n {
-            cleanup_boot_files()
-            return .Err(err_refuse("'$archive' is truncated"))
-        }
-        let clean = strip_prefix(full_path, "./") ?? full_path.clone()
-        clean = trim_end_char(clean, 47u8)
-        let is_dir = typeflag == 53u8 // '5'
-        let is_file = typeflag == 0u8 || typeflag == 48u8 // '\0' or '0'
-        if (clean.is_empty() || clean == ".") && is_dir {
-            pos += padded
-            continue
-        }
-        if !is_file || (clean != KERNEL_FILE && clean != INITRD_FILE) || str_vec_contains(found.clone(), clean) {
-            cleanup_boot_files()
-            return .Err(err_refuse("'$archive' holds '$full_path'; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
-        }
-        let dest = path_join(BOOT_FILES_DIR, clean)
-        if tr_write_durable_bytes(dest, view[pos..(pos + size)], .Some(0o644u32)) is .Err(e) {
-            cleanup_boot_files()
-            return .Err(err_context(e, "unpacking '$clean' from '$archive'"))
-        }
-        found.push(clean)
-        pos += padded
+    let on_tmpfs = match cstr_of(BOOT_FILES_DIR) {
+        .Some(cs) => AbSys.rab_on_memory_fs(cs) == 1i32,
+        .None => false,
     }
-    if !str_vec_contains(found.clone(), KERNEL_FILE) {
+
+    // Fast path: single-pass TeeSha256 -> dlopen("libzstd.so.1") streaming decode -> tar extract directly to tmpfs.
+    let used_stream = false
+    let found: Vec<str> = []
+    if AbSys.rab_zstd_available() != 0i32 {
+        let .Some(c_arch) = cstr_of(archive) else {
+            cleanup_boot_files()
+            return .Err(err_generic("invalid archive path '$archive'"))
+        }
+        let in_fd = AbSys.rab_open_ro(c_arch)
+        if in_fd < 0i32 {
+            cleanup_boot_files()
+            return .Err(err_io("opening '$archive'", -in_fd))
+        }
+        let zslot = AbSys.rab_zstd_dec_open_fd(in_fd, 0u64, 1i32)
+        if zslot >= 0i32 {
+            used_stream = true
+            let hdr = std.Vec.filled(512u64, 0u8)
+            let sbuf = std.Vec.filled(262144u64, 0u8)
+            loop {
+                let hr = tar_stream_read_exact(zslot, mut hdr, 512u64)
+                let .Ok(got_hdr) = hr else {
+                    AbSys.rab_zstd_dec_close(zslot)
+                    let _ = AbSys.rab_close(in_fd)
+                    cleanup_boot_files()
+                    return match hr { .Err(e) => .Err(e), .Ok(_) => .Err(err_refuse("'$archive' is truncated")) }
+                }
+                if !got_hdr { break }
+                let hv = hdr.view_of()
+                if tar_all_zero(hv) { break }
+                if !tar_verify_checksum(hv) {
+                    AbSys.rab_zstd_dec_close(zslot)
+                    let _ = AbSys.rab_close(in_fd)
+                    cleanup_boot_files()
+                    return .Err(err_refuse("'$archive' has an invalid tar header checksum"))
+                }
+                let name_part = tar_cstr(hv[0..100])
+                let prefix_part = tar_cstr(hv[345..500])
+                let full_path = if prefix_part.is_empty() { name_part } else { "$prefix_part/$name_part" }
+                let .Some(size) = tar_parse_octal(hv[124..136]) else {
+                    AbSys.rab_zstd_dec_close(zslot)
+                    let _ = AbSys.rab_close(in_fd)
+                    cleanup_boot_files()
+                    return .Err(err_refuse("'$archive' has invalid tar entry size"))
+                }
+                let typeflag = hv[156]
+                let padded = div_ceil_u64(size, 512u64) * 512u64
+                let pad_rem = padded - size
+                let clean = strip_prefix(full_path, "./") ?? full_path.clone()
+                clean = trim_end_char(clean, 47u8)
+                let is_dir = typeflag == 53u8 // '5'
+                let is_file = typeflag == 0u8 || typeflag == 48u8 // '\0' or '0'
+                if (clean.is_empty() || clean == ".") && is_dir {
+                    if padded > 0u64 {
+                        if tar_stream_skip(zslot, padded, mut sbuf) is .Err(_) {
+                            AbSys.rab_zstd_dec_close(zslot)
+                            let _ = AbSys.rab_close(in_fd)
+                            cleanup_boot_files()
+                            return .Err(err_refuse("'$archive' is truncated"))
+                        }
+                    }
+                    continue
+                }
+                if !is_file || (clean != KERNEL_FILE && clean != INITRD_FILE) || str_vec_contains(found, clean) {
+                    AbSys.rab_zstd_dec_close(zslot)
+                    let _ = AbSys.rab_close(in_fd)
+                    cleanup_boot_files()
+                    return .Err(err_refuse("'$archive' holds '$full_path'; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
+                }
+                let dest = path_join(BOOT_FILES_DIR, clean)
+                if tar_stream_copy_to_file(zslot, dest, size, on_tmpfs, mut sbuf) is .Err(e) {
+                    AbSys.rab_zstd_dec_close(zslot)
+                    let _ = AbSys.rab_close(in_fd)
+                    cleanup_boot_files()
+                    return .Err(err_context(e, "unpacking '$clean' from '$archive'"))
+                }
+                if pad_rem > 0u64 {
+                    if tar_stream_skip(zslot, pad_rem, mut sbuf) is .Err(_) {
+                        AbSys.rab_zstd_dec_close(zslot)
+                        let _ = AbSys.rab_close(in_fd)
+                        cleanup_boot_files()
+                        return .Err(err_refuse("'$archive' is truncated"))
+                    }
+                }
+                found.push(clean)
+            }
+            let dig32 = [0u8; 32]
+            let dr = AbSys.rab_zstd_dec_drain_and_sha256(zslot, mut dig32)
+            let _ = AbSys.rab_close(in_fd)
+            if dr < 0i32 {
+                cleanup_boot_files()
+                return .Err(err_refuse("'$archive' is not a valid zstd stream"))
+            }
+            let actual = bytes_to_hex_lower(dig32[0..32])
+            if actual != expected {
+                cleanup_boot_files()
+                return .Err(err_refuse("'$archive' has SHA-256 $actual, but release.json says $expected"))
+            }
+        } else {
+            let _ = AbSys.rab_close(in_fd)
+        }
+    }
+
+    if !used_stream {
+        // Graceful fallback to pure Blood std.compress.zstd when libzstd.so.1 is unavailable.
+        let raw = match read_file_bytes(archive) {
+            .Ok(b) => b,
+            .Err(c) => { cleanup_boot_files(); return .Err(err_io("opening '$archive'", c)) },
+        }
+        let actual = sha256_hex_slice(raw.view_of())
+        if actual != expected {
+            cleanup_boot_files()
+            return .Err(err_refuse("'$archive' has SHA-256 $actual, but release.json says $expected"))
+        }
+        let tar_bytes = std.compress.zstd.decompress(raw.view_of(), 536870912u64) catch {
+            _ => { cleanup_boot_files(); return .Err(err_refuse("'$archive' is not a valid zstd stream")) },
+        }
+        let view = tar_bytes.view_of()
+        let pos = 0u64
+        let n = view.len()
+        while pos + 512u64 <= n {
+            let hdr = view[pos..(pos + 512u64)]
+            if tar_all_zero(hdr) { break }
+            if !tar_verify_checksum(hdr) {
+                cleanup_boot_files()
+                return .Err(err_refuse("'$archive' has an invalid tar header checksum"))
+            }
+            let name_part = tar_cstr(hdr[0..100])
+            let prefix_part = tar_cstr(hdr[345..500])
+            let full_path = if prefix_part.is_empty() { name_part } else { "$prefix_part/$name_part" }
+            let .Some(size) = tar_parse_octal(hdr[124..136]) else {
+                cleanup_boot_files()
+                return .Err(err_refuse("'$archive' has invalid tar entry size"))
+            }
+            let typeflag = hdr[156]
+            pos += 512u64
+            let padded = div_ceil_u64(size, 512u64) * 512u64
+            if pos + padded > n {
+                cleanup_boot_files()
+                return .Err(err_refuse("'$archive' is truncated"))
+            }
+            let clean = strip_prefix(full_path, "./") ?? full_path.clone()
+            clean = trim_end_char(clean, 47u8)
+            let is_dir = typeflag == 53u8 // '5'
+            let is_file = typeflag == 0u8 || typeflag == 48u8 // '\0' or '0'
+            if (clean.is_empty() || clean == ".") && is_dir {
+                pos += padded
+                continue
+            }
+            if !is_file || (clean != KERNEL_FILE && clean != INITRD_FILE) || str_vec_contains(found, clean) {
+                cleanup_boot_files()
+                return .Err(err_refuse("'$archive' holds '$full_path'; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
+            }
+            let dest = path_join(BOOT_FILES_DIR, clean)
+            if tar_write_file(dest, view[pos..(pos + size)], on_tmpfs) is .Err(e) {
+                cleanup_boot_files()
+                return .Err(err_context(e, "unpacking '$clean' from '$archive'"))
+            }
+            found.push(clean)
+            pos += padded
+        }
+    }
+    if !str_vec_contains(found, KERNEL_FILE) {
         cleanup_boot_files()
         return .Err(err_refuse("'$archive' has no $KERNEL_FILE; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
     }

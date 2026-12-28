@@ -539,10 +539,263 @@ fn limits_also(unit: std.Map<str, Vec<str>>, action: str, caller: u32) -> Result
     limits_others(along, LIMITS_COME_ALONG, true, action, caller)
 }
 
+fn limits_homes() -> Vec<str> needs { McpSys } {
+    let out: Vec<str> = ["/home", "/run/user", "/media", "/run/media"]
+    if read_file_text("/etc/passwd", 0u64) is .Some(pw) {
+        for line in split_by(pw, 10u8) {
+            let fs = split_by(line, 58u8)
+            if fs.len() >= 6u64 {
+                let uid = std.num.parse_u64(fs[2]) catch { _ => continue }
+                let h = fs[5]
+                if uid >= 1000u64 && !(uid >= 61184u64 && uid <= 65535u64) && h.starts_with("/") && h != "/" {
+                    out.push(h.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn limits_is_openrc_path_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 47u8 || b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8 || b == 64u8
+}
+
+fn limits_names_no_persons(line: str, homes: Vec<str>) -> Result<(), str> needs { McpSys } {
+    for home in homes {
+        let hlen = home.len()
+        if hlen == 0u64 { continue }
+        let i = 0u64
+        while i + hlen <= line.len() {
+            if line[i..(i + hlen)] == home {
+                let after_ok = (i + hlen) == line.len()
+                if !after_ok {
+                    let nb = line.byte(i + hlen)
+                    after_ok = !(is_ascii_alnum(nb) || nb == 95u8 || nb == 45u8 || nb == 46u8)
+                }
+                if after_ok { return .Err("$home is people's") }
+            }
+            i += 1u64
+        }
+    }
+    let i = 0u64
+    while i < line.len() {
+        if line.byte(i) == 126u8 {
+            let before_ok = i == 0u64
+            if !before_ok {
+                let bb = line.byte(i - 1u64)
+                before_ok = !(is_ascii_alnum(bb) || bb == 33u8 || bb == 126u8)
+            }
+            let after_ok = (i + 1u64) < line.len()
+            if after_ok {
+                let ab = line.byte(i + 1u64)
+                after_ok = is_ascii_alnum(ab) || ab == 47u8 || ab == 95u8
+            }
+            if before_ok && after_ok { return .Err("`~` is somebody's home") }
+        }
+        i += 1u64
+    }
+    let from = 0u64
+    while from < line.len() {
+        if line.byte(from) != 47u8 { from += 1u64; continue }
+        let end = from
+        while end < line.len() && limits_is_openrc_path_byte(line.byte(end)) { end += 1u64 }
+        let starts = true
+        if from > 0u64 {
+            let b1 = line.byte(from - 1u64)
+            if limits_is_openrc_path_byte(b1) {
+                starts = is_ascii_alnum(b1) && from >= 2u64 && line.byte(from - 2u64) == 45u8
+                    && (from == 2u64 || !limits_is_openrc_path_byte(line.byte(from - 3u64)))
+            }
+        }
+        if starts {
+            limits_not_a_persons(line[from..end], .None)?
+        }
+        from = if end > from { end } else { from + 1u64 }
+    }
+    .Ok(())
+}
+
+fn limits_each_nobody_elses(name: str, files: Vec<str>) -> Result<(), str> needs { McpSys } {
+    let homes = limits_homes()
+    for file in files {
+        root_alone(file)?
+        let bs = match ops_read_regular(file) {
+            .Ok(b) => b,
+            .Err(why) => {
+                if euid() != 0u32 { continue }
+                return .Err("$file cannot be read ($why)")
+            },
+        }
+        let replaced = openrc_with_name(from_utf8_lossy(bs), name)
+        let kept_lines: Vec<str> = []
+        for l in split_by(replaced, 10u8) {
+            if !l.trim_start().starts_with("#") { kept_lines.push(l.clone()) }
+        }
+        let whole = std.text.join(kept_lines, "\n").replace("\\\n", "")
+        for line in split_by(whole, 10u8) {
+            if limits_names_no_persons(line, homes) is .Err(why) {
+                return .Err("`$name` runs with root's rights, and $file names a place where a person can decide what it does: $why")
+            }
+            let stripped = line.replace("\"", "").replace("'", "").replace("\\", "")
+            if limits_names_no_persons(stripped, homes) is .Err(why) {
+                return .Err("`$name` runs with root's rights, and $file names a place where a person can decide what it does: $why")
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn limits_nobody_elses(name: str, script: str) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let files = openrc_settings(name)
+    files.push(script.clone())
+    limits_each_nobody_elses(name, files)
+}
+
+fn limits_recorded() -> Result<std.Map<str, str>, str> needs { McpSys } {
+    let found: std.Map<str, str> = std.Map.new()
+    let receipt_opt = helper_roots_json("/$HELPER_RECEIPT")?
+    let .Some(receipt) = receipt_opt else { return .Ok(found) }
+    let odd = "/$HELPER_RECEIPT is not what this mcp knows"
+    if jval_get_u64(receipt, "schema_version") != .Some(2u64) { return .Err(odd) }
+    let .Some(.Obj(pkgs)) = jval_get(receipt, "packages") else { return .Err(odd) }
+    for pair in pkgs {
+        let .Some(.Arr(recs)) = jval_get(pair.1, "files") else { return .Err(odd) }
+        let path = ""
+        for rec in recs {
+            let .Some(elems) = jval_as_arr(rec) else { return .Err(odd) }
+            if elems.len() < 3u64 { return .Err(odd) }
+            let .Some(shared) = jval_as_u64(elems[0]) else { return .Err(odd) }
+            let .Some(rest) = jval_as_str(elems[1]) else { return .Err(odd) }
+            let .Some(kind) = jval_as_str(elems[2]) else { return .Err(odd) }
+            if shared > path.len() || !path.is_char_boundary(shared) { return .Err(odd) }
+            path = "${path[0..shared]}$rest"
+            if !path.contains("/init.d/") { continue }
+            let at: u64 = if kind.starts_with("f") { 3u64 } else if kind.starts_with("h") { 4u64 } else { continue }
+            if at < elems.len() {
+                if jval_as_str(elems[at]) is .Some(dig) {
+                    std.Map.insert(mut found, path.clone(), dig)
+                }
+            }
+        }
+    }
+    .Ok(found)
+}
+
+fn limits_known(script: str, recorded: std.Map<str, str>) -> Result<Option<bool>, str> needs { McpSys } {
+    let text = match ops_read_regular(script) {
+        .Ok(b) => b,
+        .Err(why) => return .Err("$script cannot be read ($why)"),
+    }
+    let rel = strip_prefix(script, "/") ?? script.clone()
+    let roots = grant_roots()?
+    let shipped: Option<Vec<u8>> = if roots == .Two {
+        match ops_read_regular(path_join(LIMITS_BOOTED, rel)) { .Ok(b) => .Some(b), .Err(_) => .None }
+    } else { .None }
+    if shipped is .Some(sb) {
+        if bytes_eq_slice(sb.view_of(), text.view_of()) { return .Ok(.Some(true)) }
+    }
+    match std.Map.get_cloned_str(recorded, rel) {
+        .Some(dig) => .Ok(.Some(dig == sha256_hex(text.view_of()))),
+        .None => .Ok(if shipped.is_some() { .Some(false) } else { .None }),
+    }
+}
+
+fn limits_ours(name: str, script: str, recorded: std.Map<str, str>) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    match lstat_path(script) {
+        .Ok(st) => {
+            if stat_is_symlink(st) {
+                return .Err("`$name` is an instance: its script $script is a link to another one, and its name becomes a part of what that does")
+            }
+        },
+        _ => return .Err("`$name` is an instance: its script $script is a link to another one, and its name becomes a part of what that does"),
+    }
+    limits_nobody_elses(name, script)?
+    let kn = limits_known(script, recorded)?
+    let roots = grant_roots()?
+    match kn {
+        .Some(true) => .Ok(()),
+        .None if roots == .One => .Ok(()),
+        _ => {
+            if euid() != 0u32 && !path_is_dir(LIMITS_SHIPPED) && roots == .Two {
+                .Ok(())
+            } else {
+                .Err("$script is not as this system came with it, and not as Recipe installed it. A service is a script, and nobody can tell for certain what one that was written or changed by hand will run")
+            }
+        },
+    }
+}
+
+fn limits_renew_ties(recorded: std.Map<str, str>) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    for nm in openrc_names() {
+        let .Some(sc) = openrc_script(nm) else { continue }
+        let _ = root_alone(sc)?
+        if limits_known(sc, recorded)? == .Some(true) {
+            limits_each_nobody_elses(nm, openrc_settings(nm))?
+        } else {
+            limits_nobody_elses(nm, sc)?
+        }
+    }
+    let prog = ops_tool("rc-update")
+    let _ = root_alone(prog)?
+    let dl = McpSys.rm_now_boottime_ms() + 20000u64
+    match ops_exec([prog, "-u"], dl) {
+        .Ok(o) if exec_out_ok(o) => .Ok(()),
+        .Ok(o) => .Err("that went wrong: ${trim_end_char(ops_what_it_said(o).text.trim_end(), 46u8)}"),
+        .Err((_, f)) => .Err("that went wrong: ${trim_end_char(f.text.trim_end(), 46u8)}"),
+    }
+}
+
+fn limits_kept_openrc_ties(name: str, ties: Option<OpenrcTies>) -> Option<str> needs { McpSys, std.sys.Fs } {
+    if limits_kept_openrc(name) is .Some(w) { return .Some(w) }
+    if ties is .Some(t) {
+        for prov in openrc_ties_provides(t, name).items_view() {
+            if prov == "logger" { return .Some("it keeps the log") }
+            if prov == "net" || prov == "firewall" { return .Some("without it the network or firewall may fail") }
+        }
+    }
+    .None
+}
+
+fn limits_along_on_openrc(action: str, name: str, ties: OpenrcTies, recorded: std.Map<str, str>) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let asked: std.Set<str> = std.Set.new()
+    let _ = std.Set.insert(mut asked, name.clone())
+    if action == "stop" || action == "restart" {
+        let ends = openrc_ties_go_along(ties, asked)
+        for other in ends {
+            let kept: Option<str> = if firewalld_keeps(other) {
+                .Some("without it every port is open at once")
+            } else {
+                limits_kept_openrc_ties(other, .Some(ties.clone()))
+            }
+            if kept is .Some(why) {
+                return .Err("`$other` would stop with `$name`, and $why")
+            }
+            let .Some(sc) = openrc_script(other) else {
+                return .Err("`$other` has no script that could be looked at")
+            }
+            if limits_ours(other, sc, recorded) is .Err(why) {
+                return .Err("$why. `$other` stops with `$name`")
+            }
+        }
+        for other in ends { let _ = std.Set.insert(mut asked, other.clone()) }
+    }
+    if action == "start" || action == "restart" || action == "enable" {
+        for other in openrc_ties_come_along(ties, asked, action == "enable") {
+            let .Some(sc) = openrc_script(other) else {
+                return .Err("`$other` has no script that could be looked at")
+            }
+            if limits_ours(other, sc, recorded) is .Err(why) {
+                return .Err("$why. `$other` starts with `$name`")
+            }
+        }
+    }
+    .Ok(())
+}
+
 pub fn limits_service(action: str, unit: str, caller_uid: u32) -> Result<LimitService, Failure> needs { McpSys, std.sys.Fs } {
     if detect_init() == .Openrc {
         let .Some(nm) = openrc_name_of(unit) else {
-            return .Err(failure_new(.Refused, "Nothing was changed: `${chars_take(unit, 128u64)}` is no name of a service that a grant reaches."))
+            return .Err(failure_new(.Refused, "Nothing was changed: `${chars_take(unit, 128u64)}` is no name of a service that a grant reaches. `system` with `part` `services` lists them."))
         }
         let crashed = false
         if action == "start" {
@@ -555,7 +808,8 @@ pub fn limits_service(action: str, unit: str, caller_uid: u32) -> Result<LimitSe
         let .Some(sc) = openrc_script(nm) else {
             return .Err(ops_bad_request("There is no service `$nm` here. `system` with `part` `services` lists them."))
         }
-        if limits_kept_openrc(nm) is .Some(why) {
+        let ties = openrc_ties_read()
+        if limits_kept_openrc_ties(nm, ties) is .Some(why) {
             return .Err(failure_new(.Refused, "Nothing was changed: a grant does not reach `$nm`, because $why. $term"))
         }
         if (act == "stop" || act == "disable") && firewalld_keeps(nm) {
@@ -563,6 +817,33 @@ pub fn limits_service(action: str, unit: str, caller_uid: u32) -> Result<LimitSe
         }
         if root_alone(sc) is .Err(why) {
             return .Err(failure_new(.Refused, "Nothing was changed: $why. $term"))
+        }
+        let recorded = match limits_recorded() {
+            .Ok(r) => r,
+            .Err(why) => return .Err(failure_new(.Refused, "Nothing was changed: $why. $term")),
+        }
+        if limits_ours(nm, sc, recorded) is .Err(why) {
+            return .Err(failure_new(.Refused, "Nothing was changed: $why. $term"))
+        }
+        let is_root = euid() == 0u32
+        let known_in_ties = match ties { .Some(t) => openrc_ties_knows(t, nm), .None => false }
+        if is_root && (openrc_ties_are_old() || !known_in_ties) {
+            if limits_renew_ties(recorded) is .Err(why) {
+                return .Err(failure_new(.Refused, "Nothing was changed: OpenRC has yet to see which services need each other since a script or a setting changed. For that it runs a part of every script as root, and $why. The person can have it done in a terminal, and then this can be asked again: `${as_admin("rc-update -u")}`."))
+            }
+            ties = openrc_ties_read()
+            let still_known = match ties { .Some(t) => openrc_ties_knows(t, nm), .None => false }
+            if !still_known {
+                return .Err(failure_new(.Refused, "Nothing was changed: OpenRC does not say what `$nm` needs. $term"))
+            }
+            if limits_kept_openrc_ties(nm, ties) is .Some(why) {
+                return .Err(failure_new(.Refused, "Nothing was changed: a grant does not reach `$nm`, because $why. $term"))
+            }
+        }
+        if ties is .Some(t) {
+            if limits_along_on_openrc(act, nm, t, recorded) is .Err(why) {
+                return .Err(failure_new(.Refused, "Nothing was changed: $why. $term"))
+            }
         }
         let (act_s, _) = openrc_state(nm, openrc_failures_default())
         if crashed { act_s = "failed" }
@@ -752,6 +1033,90 @@ pub fn limits_nobody_writes() -> Result<i32, Failure> needs { McpSys } {
     .Err(failure_new(.Refused, "Nothing was changed: recab or Recipe is writing to the other root, started in a terminal or by the system. Ask again when it has ended."))
 }
 
+fn limits_nobody_begins() -> Result<i32, Failure> needs { McpSys } {
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(LIMITS_RECAB_LOCK) {
+            .Some(cs) => McpSys.rm_open(cs, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600u32),
+            .None => -1i32,
+        }
+    }
+    if fd >= 0i32 {
+        let _ = McpSys.rm_fchmod(fd, 0o600u32)
+    } else if McpSys.rm_errno() == EEXIST {
+        fd = provide { std.mem.Arena } {
+            match cstr_of(LIMITS_RECAB_LOCK) {
+                .Some(cs) => McpSys.rm_open(cs, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0u32),
+                .None => -1i32,
+            }
+        }
+    }
+    if fd < 0i32 {
+        return .Err(ops_failed("Nothing was changed: $LIMITS_RECAB_LOCK: ${errno_text(McpSys.rm_errno())}."))
+    }
+    match fstat_fd(fd) {
+        .Ok(st) => {
+            if !stat_is_file(st) || st.uid != 0u32 {
+                let _ = McpSys.rm_close(fd)
+                return .Err(ops_failed("Nothing was changed: $LIMITS_RECAB_LOCK: it is no ordinary file of root's."))
+            }
+        },
+        _ => {
+            let _ = McpSys.rm_close(fd)
+            return .Err(ops_failed("Nothing was changed: $LIMITS_RECAB_LOCK: it is no ordinary file of root's."))
+        },
+    }
+    if McpSys.rm_flock_ex_nb(fd) == 0i32 { return .Ok(fd) }
+    let _ = McpSys.rm_close(fd)
+    .Err(failure_new(.Refused, "Nothing was changed: recab or Recipe is writing to the other root, started in a terminal or by the system. Ask again when it has ended."))
+}
+
+fn limits_recipe_rests() -> Result<i32, Failure> needs { McpSys } {
+    let folder = path_join(HELPER_STORE, "system-producer")
+    let lock = path_join(folder, "change.lock")
+    if root_alone(lock) is .Err(why) {
+        return .Err(ops_failed("Nothing was changed: $lock: $why."))
+    }
+    for d in [HELPER_STORE, folder] {
+        let rc = provide { std.mem.Arena } {
+            match cstr_of(d) {
+                .Some(cd) => McpSys.rm_mkdir_mode(cd, 0o755u32),
+                .None => -1i32,
+            }
+        }
+        if rc == 0i32 {
+            provide { std.mem.Arena } {
+                if cstr_of(d) is .Some(cd) { let _ = McpSys.rm_chmod(cd, 0o755u32) }
+            }
+        } else if McpSys.rm_errno() != EEXIST {
+            return .Err(ops_failed("Nothing was changed: $lock: ${errno_text(McpSys.rm_errno())}."))
+        }
+    }
+    let fd = provide { std.mem.Arena } {
+        match cstr_of(lock) {
+            .Some(cs) => McpSys.rm_open(cs, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600u32),
+            .None => -1i32,
+        }
+    }
+    if fd < 0i32 {
+        return .Err(ops_failed("Nothing was changed: $lock: ${errno_text(McpSys.rm_errno())}."))
+    }
+    match fstat_fd(fd) {
+        .Ok(st) => {
+            if !stat_is_file(st) {
+                let _ = McpSys.rm_close(fd)
+                return .Err(ops_failed("Nothing was changed: $lock: it is no ordinary file."))
+            }
+        },
+        _ => {
+            let _ = McpSys.rm_close(fd)
+            return .Err(ops_failed("Nothing was changed: $lock: it is no ordinary file."))
+        },
+    }
+    if McpSys.rm_flock_ex_nb(fd) == 0i32 { return .Ok(fd) }
+    let _ = McpSys.rm_close(fd)
+    .Err(failure_new(.Refused, "Nothing was changed: Recipe is changing the software of this system, started in a terminal or by the system. Ask again when it has ended."))
+}
+
 pub fn limits_all_rests() -> Result<Vec<i32>, Failure> needs { McpSys } {
     let held: Vec<i32> = []
     let ru_fd = provide { std.mem.Arena } {
@@ -766,10 +1131,19 @@ pub fn limits_all_rests() -> Result<Vec<i32>, Failure> needs { McpSys } {
         return .Err(failure_new(.Refused, "Nothing was changed: `recupdate apply` is installing a release. Ask again when it has ended."))
     }
     held.push(ru_fd)
-    let recab_fd = match limits_nobody_writes() {
+    let recab_res: Result<i32, Failure> = match grant_roots() {
+        .Ok(.One) => limits_nobody_writes(),
+        _ => limits_nobody_begins(),
+    }
+    let recab_fd = match recab_res {
         .Ok(fd) => fd,
         .Err(f) => { for h in held { let _ = McpSys.rm_close(h) }; return .Err(f) },
     }
     if recab_fd >= 0i32 { held.push(recab_fd) }
+    let recipe_fd = match limits_recipe_rests() {
+        .Ok(fd) => fd,
+        .Err(f) => { for h in held { let _ = McpSys.rm_close(h) }; return .Err(f) },
+    }
+    if recipe_fd >= 0i32 { held.push(recipe_fd) }
     .Ok(held)
 }

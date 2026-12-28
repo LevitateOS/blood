@@ -246,6 +246,16 @@ pub fn inv_hash_fd(fd: i32) -> Result<str, AbErr> needs { AbSys } {
     .Ok(sha256_finish_hex(mut h))
 }
 
+struct PendingFile {
+    entry_idx: u64,
+    rel: str,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
 fn inv_scan_dir(
     root: Root,
     dirfd: i32,
@@ -254,7 +264,7 @@ fn inv_scan_dir(
     boundaries: std.Map<str, u8>,
     known: Option<std.Map<str, KnownEntry>>,
     mut links: std.Map<str, Vec<u8>>,
-    mut hashed_by_ino: std.Map<str, str>,
+    mut pending: Vec<PendingFile>,
     mut entries: Vec<Node>,
 ) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
     stop_check()?
@@ -307,7 +317,7 @@ fn inv_scan_dir(
                 let hit_content: Option<str> = match known {
                     .Some(km) => {
                         match std.Map.get_cloned_str(km, path) {
-                            .Some(ke) if known_matches(ke.clone(), node.clone()) => .Some(ke.content),
+                            .Some(ke) if known_matches(ke, node) => .Some(ke.content),
                             _ => .None,
                         }
                     },
@@ -322,26 +332,15 @@ fn inv_scan_dir(
                         node.extents = ex?
                     }
                 } else {
-                    let ino_key = "${st.dev}:${st.ino}"
-                    match std.Map.get_cloned_str(hashed_by_ino, ino_key) {
-                        .Some(cached) => {
-                            node.content = .Some(cached)
-                            let fd = fs_open_file_at(dirfd, name)?
-                            let ex = inv_extents_fd(fd, file_size)
-                            let _ = AbSys.rab_close(fd)
-                            node.extents = ex?
-                        },
-                        .None => {
-                            let fd = fs_open_file_at(dirfd, name)?
-                            let hres = inv_hash_fd(fd)
-                            let eres: Result<Option<Vec<Extent>>, AbErr> = if hres is .Ok(_) { inv_extents_fd(fd, file_size) } else { Result.Ok(Option.None) }
-                            let _ = AbSys.rab_close(fd)
-                            let digest = hres?
-                            node.extents = eres?
-                            node.content = .Some(digest.clone())
-                            std.Map.insert(mut hashed_by_ino, ino_key, digest)
-                        },
-                    }
+                    pending.push(PendingFile {
+                        entry_idx: entries.len(),
+                        rel: path.clone(),
+                        dev: st.dev,
+                        ino: st.ino,
+                        size: file_size,
+                        ctime: st.ctime,
+                        ctime_nsec: st.ctime_nsec,
+                    })
                 }
             } else {
                 let fd = fs_open_file_at(dirfd, name)?
@@ -351,12 +350,12 @@ fn inv_scan_dir(
                 node.content = .Some(hres?)
                 node.extents = eres?
                 if path == "etc/fstab" {
-                    let .Some(text) = root_optional_text(root.clone(), path)? else {
+                    let .Some(text) = root_optional_text(root, path)? else {
                         return .Err(err_generic("fstab disappeared during inventory".clone()))
                     }
                     node.normalized = .Some(sha256_hex_str(fstab_normalized(text)))
                 } else {
-                    let .Some(text) = root_optional_text(root.clone(), path)? else {
+                    let .Some(text) = root_optional_text(root, path)? else {
                         return .Err(err_generic("the slot marker disappeared".clone()))
                     }
                     let fields = split_ws(text)
@@ -380,7 +379,7 @@ fn inv_scan_dir(
         entries.push(move node)
         if is_dir {
             let cfd = fs_open_dir_at(dirfd, name)?
-            let cres = inv_scan_dir(root.clone(), cfd, path, device, boundaries.clone(), known.clone(), mut links, mut hashed_by_ino, mut entries)
+            let cres = inv_scan_dir(root, cfd, path, device, boundaries, known, mut links, mut pending, mut entries)
             let _ = AbSys.rab_close(cfd)
             cres?
         }
@@ -394,17 +393,114 @@ fn inv_scan_dir(
     .Ok(())
 }
 
+fn inv_hash_pending(root_fd: i32, pending: Vec<PendingFile>, mut entries: Vec<Node>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    if pending.is_empty() { return .Ok(()) }
+    // Group by (dev, ino) so hardlinks never re-open or re-read.
+    let ino_slots: std.Map<str, u64> = std.Map.new()
+    let pending_slots: Vec<u64> = []
+    let paths_buf = std.bytes.Bytes.new()
+    let sizes: Vec<u64> = []
+    let inos: Vec<u64> = []
+    let ctimes: Vec<i64> = []
+    let ctime_nsecs: Vec<i64> = []
+    for pf in pending {
+        let key = "${pf.dev}:${pf.ino}"
+        match std.Map.get_cloned_str(ino_slots, key) {
+            .Some(si) => pending_slots.push(si),
+            .None => {
+                let si = sizes.len()
+                std.Map.insert(mut ino_slots, key, si)
+                pending_slots.push(si)
+                let pb = std.bytes.of_str(pf.rel)
+                paths_buf.push_bytes(pb.view_of())
+                paths_buf.push_byte(0u8)
+                sizes.push(pf.size)
+                inos.push(pf.ino)
+                ctimes.push(pf.ctime)
+                ctime_nsecs.push(pf.ctime_nsec)
+            },
+        }
+    }
+    let count = sizes.len()
+    let paths_vec = std.bytes.Bytes.into_vec(move paths_buf)
+    let out_digests = std.Vec.filled(count * 32u64, 0u8)
+    let out_ext_meta = std.Vec.filled(count * 3u64, 0u64)
+    let out_ext_slot2: [u64; 2] = [0u64, 0u64]
+    let out_err = [0u8; 512]
+    let rc = AbSys.rab_hash_batch_parallel(
+        root_fd,
+        paths_vec.view_of(), paths_vec.len(), count,
+        sizes.view_of(),
+        inos.view_of(),
+        ctimes.view_of(),
+        ctime_nsecs.view_of(),
+        mut out_digests,
+        mut out_ext_meta,
+        mut out_ext_slot2,
+        mut out_err, 512u64,
+    )
+    if rc != 0i32 {
+        if rc == -ECANCELED { return .Err(stop_stopped_err()) }
+        let msg = tar_cstr(out_err[0..512])
+        if msg.is_empty() { msg = errno_text(-rc) }
+        if rc == -EBADMSG { return .Err(err_refuse(msg)) }
+        return .Err(err_io_plain(msg, -rc))
+    }
+    let ext_slot = out_ext_slot2[0].to_i32()
+    let ext_total = out_ext_slot2[1]
+    let ext_flat: Vec<u64> = if ext_total > 0u64 {
+        let tmp = std.Vec.filled(ext_total, 0u64)
+        let _ = AbSys.rab_buf_copy_u64(ext_slot, 0u64, mut tmp, ext_total)
+        tmp
+    } else {
+        []
+    }
+    AbSys.rab_buf_free(ext_slot)
+
+    let hex_cache: Vec<str> = []
+    let ext_cache: Vec<Option<Vec<Extent>>> = []
+    let dv = out_digests.view_of()
+    let mv = out_ext_meta.view_of()
+    let fv = ext_flat.view_of()
+    for i in 0..count {
+        hex_cache.push(bytes_to_hex_lower(dv[(i * 32u64)..((i + 1u64) * 32u64)]))
+        let has_ext = mv[i * 3u64 + 0u64]
+        let start_p = mv[i * 3u64 + 1u64]
+        let num_p = mv[i * 3u64 + 2u64]
+        if has_ext != 0u64 {
+            let exs: Vec<Extent> = []
+            for j in 0..num_p {
+                let p = (start_p + j) * 2u64
+                exs.push(Extent { offset: fv[p], length: fv[p + 1u64] })
+            }
+            ext_cache.push(.Some(exs))
+        } else {
+            ext_cache.push(.None)
+        }
+    }
+    for pi in 0..pending.len() {
+        let eidx = pending[pi].entry_idx
+        let si = pending_slots[pi]
+        entries[eidx].content = .Some(hex_cache[si].clone())
+        entries[eidx].extents = match ext_cache[si] {
+            .Some(exs) => .Some(exs.clone()),
+            .None => .None,
+        }
+    }
+    .Ok(())
+}
+
 pub fn inv_capture_with_known(
     path: str,
     boundaries: std.Map<str, u8>,
     known: Option<std.Map<str, KnownEntry>>,
 ) -> Result<Inventory, AbErr> needs { AbSys, std.mem.Arena } {
     let root = root_open(path)?
-    let re = match root_root_entry(root.clone()) {
+    let re = match root_root_entry(root) {
         .Ok(e) => e,
         .Err(err) => { root_close(root); return .Err(err) },
     }
-    let meta = match entry_metadata(re.clone()) {
+    let meta = match entry_metadata(re) {
         .Ok(.Some(m)) => m,
         .Ok(.None) => {
             entry_close(re); root_close(root)
@@ -415,12 +511,12 @@ pub fn inv_capture_with_known(
             return .Err(err.clone())
         },
     }
-    let xas = match fs_xattrs(entry_path(re.clone())) {
+    let xas = match fs_xattrs(entry_path(re)) {
         .Ok(x) => x,
         .Err(err) => { entry_close(re); root_close(root); return .Err(err) },
     }
     entry_close(re)
-    let dev = match root_device(root.clone()) {
+    let dev = match root_device(root) {
         .Ok(d) => d,
         .Err(err) => { root_close(root); return .Err(err) },
     }
@@ -445,10 +541,15 @@ pub fn inv_capture_with_known(
         ctime_nsec: meta.ctime_nsec,
     }]
     let links: std.Map<str, Vec<u8>> = std.Map.new()
-    let hashed_by_ino: std.Map<str, str> = std.Map.new()
-    let res = inv_scan_dir(root.clone(), root.fd, "", dev, boundaries, known, mut links, mut hashed_by_ino, mut entries)
+    let pending: Vec<PendingFile> = []
+    let res = inv_scan_dir(root, root.fd, "", dev, boundaries, known, mut links, mut pending, mut entries)
+    if res is .Err(e) {
+        root_close(root)
+        return .Err(e)
+    }
+    let hres = inv_hash_pending(root.fd, pending, mut entries)
     root_close(root)
-    res?
+    hres?
     .Ok(Inventory { version: 1u32, entries })
 }
 

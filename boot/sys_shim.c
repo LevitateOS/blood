@@ -71,7 +71,30 @@ int64_t rb_read(int32_t fd, uint8_t *buf, uint64_t len) {
 }
 
 int64_t rb_write(int32_t fd, const uint8_t *buf, uint64_t len) {
-    return (int64_t)write(fd, buf, (size_t)len);
+    ssize_t n;
+    do {
+        n = write(fd, buf, (size_t)len);
+    } while (n < 0 && errno == EINTR);
+    return (int64_t)n;
+}
+
+void rb_ensure_stdio_null(void) {
+    int need = 0;
+    for (int fd = 0; fd <= 2; fd++) {
+        if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
+            need = 1;
+            break;
+        }
+    }
+    if (!need) return;
+    int null_fd = open("/dev/null", O_RDWR);
+    if (null_fd < 0) return;
+    for (int fd = 0; fd <= 2; fd++) {
+        if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
+            dup2(null_fd, fd);
+        }
+    }
+    if (null_fd > 2) close(null_fd);
 }
 
 int32_t rb_dup2(int32_t oldfd, int32_t newfd) { return dup2(oldfd, newfd); }
@@ -509,21 +532,40 @@ static char **rb_unpack_argv(const uint8_t *args_buf, uint64_t args_len, uint64_
 static int g_kmsg_fd = -1;
 
 int32_t rb_kmsg_write(const uint8_t *buf, uint64_t len) {
-    if (g_kmsg_fd < 0) {
-        g_kmsg_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    /*
+     * Open and close /dev/kmsg per line to avoid Linux's 10-line/5s single-fd
+     * ratelimit. Keep one idle fd opened once as fallback for after MS_MOVE.
+     */
+    int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    int opened_fresh = 0;
+    if (fd >= 0) {
+        opened_fresh = 1;
+        if (g_kmsg_fd < 0) {
+            g_kmsg_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+        }
+    } else {
         if (g_kmsg_fd < 0) return -1;
+        fd = g_kmsg_fd;
     }
+    int rc = 0;
     size_t off = 0;
     while (off < (size_t)len) {
-        ssize_t n = write(g_kmsg_fd, buf + off, (size_t)len - off);
+        ssize_t n = write(fd, buf + off, (size_t)len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return -1;
+            rc = -1;
+            break;
         }
-        if (n == 0) return -1;
+        if (n == 0) {
+            rc = -1;
+            break;
+        }
         off += (size_t)n;
     }
-    return 0;
+    if (opened_fresh) {
+        close(fd);
+    }
+    return rc;
 }
 
 void rb_kmsg_close(void) {
@@ -653,7 +695,11 @@ int32_t rb_run_cmd(const char *exe,
         uint64_t now = rb_mono_ms();
         if (!timed_out && now >= deadline) {
             timed_out = 1;
-            if (!exited) { kill(pid, SIGKILL); waitpid(pid, &status, 0); exited = 1; }
+            if (!exited) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                exited = 1;
+            }
             break;
         }
         if (out_r < 0 && err_r < 0) {
@@ -698,7 +744,9 @@ int32_t rb_run_cmd(const char *exe,
     }
     if (out_r >= 0) close(out_r);
     if (err_r >= 0) close(err_r);
-    if (!exited) waitpid(pid, &status, 0);
+    if (!exited) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
     if (timed_out) {
         free(o_buf);
         free(e_buf);
@@ -841,7 +889,7 @@ int32_t rb_run_status(const char *exe,
         }
     }
     kill(pid, SIGKILL);
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return 137;
 }
 
@@ -958,6 +1006,8 @@ int32_t rb_execve_init(const char *init_path, const char *strip_prefix) {
     size_t plen = strip_prefix ? strlen(strip_prefix) : 0;
     size_t out = 0;
     for (size_t i = 0; i < count; i++) {
+        if (strncmp(environ[i], "RECINIT_", 8) == 0) continue;
+        if (strncmp(environ[i], "INIT_BOOT_", 10) == 0) continue;
         if (plen > 0 && strncmp(environ[i], strip_prefix, plen) == 0) continue;
         envp[out++] = environ[i];
     }

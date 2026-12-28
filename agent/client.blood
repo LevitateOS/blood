@@ -33,7 +33,7 @@ sudo agent stop --user NAME, and sudo agent resume --user NAME.
 `agent notice` says when your AI is stopped, and shows what was started since
 it last did; it runs when you log in.
 
-Every start is written to /var/lib/agent/marks.
+Every start is written to /var/lib/recagent/marks.
 
 The exit status of `run` and `open` is the program's own, or 128 and the number
 of the signal that ended it. 125 means that agent did not start it, 126 that
@@ -176,7 +176,7 @@ fn become_the_account(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, Agen
         say("the account acorn could not be used (${errno_text(AgentSys.ra_errno())}).")
         return NOT_STARTED
     }
-    let full: Vec<str> = ["/usr/bin/agent"]
+    let full: Vec<str> = ["/usr/bin/recagent"]
     for a in args { full.push(a.clone()) }
     let (code, why) = become_program(full, env)
     say(why)
@@ -187,7 +187,7 @@ fn client_stop(uid_opt: Option<u32>) -> Result<str, str> needs { std.sys.Env, Ag
     let .Some(cs) = cstr_of(STOP_SOCKET) else { return .Err("invalid stop socket") }
     let fd = AgentSys.ra_unix_connect(cs)
     if fd < 0i32 {
-        return .Err("nothing was stopped: $STOP_SOCKET does not answer (${errno_text(AgentSys.ra_errno())}). ${start_it("agent-stop.socket")}")
+        return .Err("nothing was stopped: $STOP_SOCKET does not answer (${errno_text(AgentSys.ra_errno())}). ${start_it("recagent-stop.socket")}")
     }
     if uid_opt is .Some(uid) {
         let own = if uid == caller_uid() { " own" } else { "" }
@@ -331,7 +331,17 @@ fn find_opt(opts: Vec<(str, str)>, key: str) -> Option<str> {
     .None
 }
 
-fn rules_build_request(args: [str]) -> Result<(str, bool, u32, bool), str> needs { std.sys.Stdio, std.sys.Env, AgentSys, std.mem.Arena } {
+struct RulesMeta {
+    is_show: bool,
+    uid: u32,
+    other: bool,
+    uid_opt: Option<u32>,
+    kind: str,
+    rule_name: str,
+    rule_prog: Option<str>,
+}
+
+fn rules_build_request(args: [str]) -> Result<(str, RulesMeta), str> needs { std.sys.Stdio, std.sys.Env, AgentSys, std.mem.Arena } {
     let words: Vec<str> = []
     let opts: Vec<(str, str)> = []
     let command: Vec<str> = []
@@ -418,20 +428,34 @@ fn rules_build_request(args: [str]) -> Result<(str, bool, u32, bool), str> needs
         .None => "null",
     }
     let is_show = false
-    let what_json = if words.is_empty() || (words.len() == 1u64 && words[0] == "list") {
-        "{\"kind\":\"list\"}"
+    let act_kind = ""
+    let rule_name = ""
+    let rule_prog: Option<str> = .None
+    let do_json = if words.is_empty() || (words.len() == 1u64 && words[0] == "list") {
+        act_kind = "list"
+        "\"list\""
     } else if words.len() == 1u64 && words[0] == "off" {
-        "{\"kind\":\"off\"}"
+        act_kind = "off"
+        "\"off\""
     } else if words.len() == 1u64 && words[0] == "on" {
-        "{\"kind\":\"on\"}"
+        act_kind = "on"
+        "\"on\""
     } else if words.len() == 2u64 && words[0] == "show" {
         is_show = true
-        "{\"kind\":\"show\",\"name\":${json_quote_str(words[1])}}"
+        act_kind = "show"
+        rule_name = words[1].clone()
+        "{\"show\":${json_quote_str(words[1])}}"
     } else if words.len() == 2u64 && words[0] == "remove" {
-        "{\"kind\":\"remove\",\"name\":${json_quote_str(words[1])}}"
+        act_kind = "remove"
+        rule_name = words[1].clone()
+        "{\"remove\":${json_quote_str(words[1])}}"
     } else if words.len() == 2u64 && words[0] == "try" {
-        "{\"kind\":\"try\",\"name\":${json_quote_str(words[1])}}"
+        act_kind = "try"
+        rule_name = words[1].clone()
+        "{\"try\":${json_quote_str(words[1])}}"
     } else if words.len() == 2u64 && words[0] == "add" {
+        act_kind = "add"
+        rule_name = words[1].clone()
         let ev_opt = find_opt(opts, "--event")
         let ev_kind: Option<EventKind> = match ev_opt {
             .Some(s) => match parse_event_kind(s) {
@@ -495,12 +519,113 @@ fn rules_build_request(args: [str]) -> Result<(str, bool, u32, bool), str> needs
                 .Err(e) => return .Err(e),
             }
         }
-        "{\"kind\":\"add\",\"rule\":${rule_to_json(checked)}}"
+        let cargs = checked.arguments()
+        if !cargs.is_empty() {
+            rule_prog = .Some(cargs[0].clone())
+        }
+        "{\"add\":${rule_to_json(checked)}}"
     } else {
         return .Err("`agent rules` does not know that. `agent rules --help` says more.")
     }
-    let req_json = "{\"uid\":$uid_json,\"other\":${if other { "true" } else { "false" }},\"what\":$what_json}\n"
-    .Ok((req_json, is_show, uid, other))
+    let req_json = "{\"uid\":$uid_json,\"other\":${if other { "true" } else { "false" }},\"do\":$do_json}\n"
+    .Ok((req_json, RulesMeta { is_show, uid, other, uid_opt, kind: act_kind, rule_name, rule_prog }))
+}
+
+fn lacks(uid: u32, program: str) -> bool needs { std.sys.Process, AgentSys, std.mem.Arena } {
+    let .Some(acc) = account(uid) else { return false }
+    let sbin = start_bin()
+    let env = agent_environment(acc)
+    if !has_systemd() {
+        let .Some(gs) = groups_of(acc.name, acc.group) else { return false }
+        let .Some(exe_cs) = cstr_of(sbin) else { return false }
+        let .Some(cwd_cs) = cstr_of(acc.home) else { return false }
+        let .Some(null_cs) = cstr_of("/dev/null") else { return false }
+        let null_fd = AgentSys.ra_open(null_cs, O_RDWR | O_CLOEXEC, 0u32)
+        if null_fd < 0i32 { return false }
+        let pfds = [0i32; 2]
+        if AgentSys.ra_pipe_cloexec(mut pfds) < 0i32 {
+            let _ = AgentSys.ra_close(null_fd)
+            return false
+        }
+        let (ab, an) = pack_strings([sbin, "--find", program.clone()])
+        let (eb, en) = pack_strings(env)
+        let pid = AgentSys.ra_spawn_packed(
+            exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
+            null_fd, pfds[1], null_fd, -1i32, AgentSys.ra_getpid(), SIGKILL, 10u32,
+            uid.to_i32(), acc.group.to_i32(), gs.view_of(), gs.len(), 1i32, 0i32, cwd_cs, 0i32, 0i32,
+        )
+        let _ = AgentSys.ra_close(null_fd)
+        let _ = AgentSys.ra_close(pfds[1])
+        if pid < 0i32 {
+            let _ = AgentSys.ra_close(pfds[0])
+            return false
+        }
+        let raw = read_all_fd(pfds[0], 64u64)
+        let _ = AgentSys.ra_close(pfds[0])
+        let st = [0i32; 1]
+        if AgentSys.ra_waitpid_block(pid, mut st) < 0i32 { return false }
+        if AgentSys.ra_wait_status_exit_code(st[0]) != 0i32 { return false }
+        let out_s = std.text.from_utf8(raw) catch { _ => return false }
+        return out_s == "missing\n"
+    }
+    let cmd = std.sys.command("/usr/bin/systemd-run")
+    cmd.env = .Some([])
+    cmd.stderr = .Null
+    for a in ["--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no", "--unit=recagent-find-${AgentSys.ra_getpid()}.service", "-p", "User=$uid", "-p", "WorkingDirectory=~", "-p", "NoNewPrivileges=yes", "-p", "RuntimeMaxSec=10"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for v in env {
+        std.sys.arg(mut cmd, "--setenv=$v")
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, sbin)
+    std.sys.arg(mut cmd, "--find")
+    std.sys.arg(mut cmd, program)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    (out.status is .Code { code: 0u8 }) && out.stdout == "missing\n"
+}
+
+fn first_rule_program_from_reply(reply_json: str) -> Option<str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(reply_json).view_of())
+    let .Some(rf) = (c.opt_field("rules") catch { _ => .None }) else { return .None }
+    let kc = rf.index(0u64) catch { _ => return .None }
+    let rc = kc.field("rule") catch { _ => return .None }
+    let ag = rc.opt_str("agent") catch { _ => .None }
+    if ag is .Some(a) {
+        if find_agent(a) is .Some(known) {
+            return .Some(known.name.clone())
+        }
+        return .Some(a)
+    }
+    if (rc.opt_field("command") catch { _ => .None }) is .Some(cf) {
+        let el = cf.index(0u64) catch { _ => return .None }
+        let s = el.as_str() catch { _ => return .None }
+        return .Some(s)
+    }
+    .None
+}
+
+fn rules_append_text_json(reply_json: str, suffix: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(reply_json).view_of())
+    let ok = (c.opt_bool("ok") catch { _ => .None }) ?? false
+    let old_text = json_str_field(c, "text")
+    let out = std.bytes.Bytes.with_capacity(reply_json.len() + suffix.len() + 16u64)
+    out.push_str("{\"ok\":${if ok { "true" } else { "false" }},\"text\":")
+    std.json.push_str(mut out, "$old_text$suffix")
+    let cur = c
+    loop {
+        let f_opt = cur.next_field() catch { _ => break }
+        let .Some(f) = f_opt else { break }
+        let k = f.key_str() catch { _ => continue }
+        if k == "ok" || k == "text" { continue }
+        let raw = f.value.raw() catch { _ => continue }
+        out.push_byte(44u8)
+        std.json.push_str(mut out, k)
+        out.push_byte(58u8)
+        out.push_bytes(raw)
+    }
+    out.push_byte(125u8)
+    out.to_str() catch { _ => reply_json.clone() }
 }
 
 fn rules_format_reply(reply_json: str, show_all: bool, uid: u32, other: bool) -> Result<str, str> needs { AgentSys, std.mem.Arena } {
@@ -523,10 +648,30 @@ fn rules_format_reply(reply_json: str, show_all: bool, uid: u32, other: bool) ->
         let rc = kc.field("rule") catch { _ => continue(i + 1u64) }
         let rname = json_str_field(rc, "name")
         let ev_s = json_str_field(rc, "event")
+        let ev_kind = parse_event_kind(ev_s) ?? .ServiceFailed
         let may_s = (rc.opt_str("may") catch { _ => .None }) ?? "look"
-        let ag = match rc.opt_field("agent") catch { _ => .None } {
-            .Some(v) => v.as_str() catch { _ => "" },
-            .None => "",
+        let svc_opt: Option<str> = rc.opt_str("service") catch { _ => .None }
+        let mnt_opt: Option<str> = rc.opt_str("mount") catch { _ => .None }
+        let ag_opt: Option<str> = rc.opt_str("agent") catch { _ => .None }
+        let cmd_vec: Vec<str> = []
+        if (rc.opt_field("command") catch { _ => .None }) is .Some(cf) {
+            loop (j: u64 = 0u64) {
+                let el = cf.index(j) catch { _ => break }
+                let s = el.as_str() catch { _ => continue(j + 1u64) }
+                cmd_vec.push(s.clone())
+                continue(j + 1u64)
+            }
+        }
+        let ag = match ag_opt {
+            .Some(a) => a,
+            .None => std.text.join(cmd_vec, " "),
+        }
+        let filter = match svc_opt {
+            .Some(s) => " $s",
+            .None => match mnt_opt {
+                .Some(m) => " $m",
+                .None => "".clone(),
+            },
         }
         let added = (kc.field("added") catch { _ => continue(i + 1u64) }).as_u64() catch { _ => 0u64 }
         let starts = (kc.field("starts") catch { _ => continue(i + 1u64) }).as_u64() catch { _ => 0u64 }
@@ -535,11 +680,25 @@ fn rules_format_reply(reply_json: str, show_all: bool, uid: u32, other: bool) ->
         let longest = (rc.field("longest_minutes") catch { _ => continue(i + 1u64) }).as_u64() catch { _ => 20u64 }
         let pause = (rc.field("pause_minutes") catch { _ => continue(i + 1u64) }).as_u64() catch { _ => 10u64 }
         let instr = json_str_field(rc, "instructions")
-        let w = if per_day == 1u64 { "start" } else { "starts" }
+        let tmp_rule = Rule {
+            name: rname.clone(),
+            event: ev_kind,
+            service: svc_opt,
+            mount: mnt_opt,
+            agent: .None,
+            command: [],
+            instructions: "",
+            may: if may_s == "fix" { .Fix } else { .Look },
+            longest_minutes: longest,
+            pause_minutes: pause,
+            per_day,
+        }
+        let w_day = if per_day == 1u64 { "start" } else { "starts" }
+        let w_starts = if starts == 1u64 { "start" } else { "starts" }
         if !show_all {
-            out = "$out$rname: $ev_s it starts ${plain(ag)}, may $may_s. $state, $starts of $per_day $w in 24 hours\n"
+            out = "$out$rname: ${tmp_rule.when_text()} it starts ${plain(ag)}, may $may_s. $state, $starts of $per_day $w_day in 24 hours\n"
         } else {
-            out = "${out}Rule:          $rname\nEvent:         $ev_s\nAgent:         ${plain(ag)}\nMay:           $may_s\nLimits:        $longest min a run, $pause min between starts, $per_day $w in 24 hours\nMade:          ${local_time(added)}\nNow:           $state, $starts $w in the last 24 hours\nInstructions:\n${instr.trim()}\n"
+            out = "${out}Rule:          $rname\nEvent:         $ev_s$filter\nAgent:         ${printable(ag)}\nMay:           $may_s\nLimits:        $longest min a run, $pause min between starts, $per_day $w_day in 24 hours\nMade:          ${local_time(added)}\nNow:           $state, $starts $w_starts in the last 24 hours\nInstructions:\n${printable(std.text.trim_end(instr))}\n"
         }
         continue(i + 1u64)
     }
@@ -549,7 +708,7 @@ fn rules_format_reply(reply_json: str, show_all: bool, uid: u32, other: bool) ->
     .Ok(out)
 }
 
-fn rules_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, AgentSys, std.mem.Arena } {
+fn rules_cmd(args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, AgentSys, std.mem.Arena } {
     let own = args.len()
     for i in 0..args.len() {
         if args[i] == "--" { own = i; break }
@@ -562,13 +721,38 @@ fn rules_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, AgentSys, st
         }
         if args[i] == "--json" { json = true }
     }
-    let (req_json, is_show, uid, other) = match rules_build_request(args) {
+    let (req_json, meta) = match rules_build_request(args) {
         .Ok(t) => t,
         .Err(why) => return fail_rules(json, why),
+    }
+    if meta.kind == "try" {
+        if meta.uid_opt is .Some(u) {
+            let show_req = "{\"uid\":$u,\"other\":${if meta.other { "true" } else { "false" }},\"do\":{\"show\":${json_quote_str(meta.rule_name)}}}\n"
+            if rules_ask_raw(show_req) is .Ok(sr) {
+                if first_rule_program_from_reply(sr) is .Some(prog) {
+                    if lacks(u, prog) {
+                        let whom = if meta.other { account_name(u) } else { "you".clone() }
+                        return fail_rules(json, "${plain(prog)} is not installed for $whom yet, so the rule ${meta.rule_name} was not tried and no start was used. Install it, then try again.")
+                    }
+                }
+            }
+        }
     }
     let reply = match rules_ask_raw(req_json) {
         .Ok(r) => r,
         .Err(why) => return fail_rules(json, why),
+    }
+    if meta.kind == "add" {
+        if meta.uid_opt is .Some(u) {
+            if meta.rule_prog is .Some(prog) {
+                let rc = std.json.Cursor.new(std.bytes.of_str(reply).view_of())
+                let is_ok = (rc.opt_bool("ok") catch { _ => .None }) ?? false
+                if is_ok && lacks(u, prog) {
+                    let whom = if meta.other { account_name(u) } else { "you".clone() }
+                    reply = rules_append_text_json(reply, " ${plain(prog)} is not installed for $whom yet: install it before the event comes.")
+                }
+            }
+        }
     }
     if json {
         println_out(reply)
@@ -576,7 +760,7 @@ fn rules_cmd(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, AgentSys, st
         let ok = (c.field("ok") catch { _ => return 1u8 }).as_bool() catch { _ => false }
         return if ok { 0u8 } else { 1u8 }
     }
-    match rules_format_reply(reply, is_show, uid, other) {
+    match rules_format_reply(reply, meta.is_show, meta.uid, meta.other) {
         .Ok(txt) => { print_out(txt); 0u8 },
         .Err(why) => fail_rules(false, why),
     }
@@ -589,7 +773,7 @@ fn ask_password(program: str, token: str) -> Result<(), str> needs { std.sys.Fs,
         return .Err("the launcher did not ask in a way this command understands, so nothing was started.")
     }
     say("this starts ${plain(file_name(program))} as your AI. It then has root without asking again.")
-    let argv: Vec<str> = ["/usr/bin/sudo", "-k", "--", LAUNCHER, "--yes", token.clone()]
+    let argv: Vec<str> = ["/usr/bin/sudo", "-k", "--", launcher_bin(), "--yes", token.clone()]
     let (ab, an) = pack_strings(argv)
     let (eb, en) = pack_strings(read_environ())
     let .Some(exe_cs) = cstr_of("/usr/bin/sudo") else { return .Err("sudo missing") }
@@ -603,7 +787,7 @@ fn ask_password(program: str, token: str) -> Result<(), str> needs { std.sys.Fs,
     let pid = AgentSys.ra_spawn_packed(
         exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
         null_fd, null_fd, 2i32, -1i32, 0i32, 0i32, 0u32,
-        -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs,
+        -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs, 0i32, 0i32,
     )
     if null_fd >= 0i32 { let _ = AgentSys.ra_close(null_fd) }
     if pid < 0i32 {
@@ -618,13 +802,47 @@ fn ask_password(program: str, token: str) -> Result<(), str> needs { std.sys.Fs,
     }
 }
 
+fn tell_user(what: str, from_menu: bool) needs { std.sys.Process, std.sys.Stdio } {
+    say(what)
+    if from_menu {
+        let _ = notify_show(what, false)
+    }
+}
+
+fn cap_first(s: str) -> str {
+    if s.is_empty() { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let first = true
+    for c in s.chars() {
+        if first {
+            first = false
+            if c >= 97u32 && c <= 122u32 {
+                out.push_byte((c - 32u32).to_u8())
+            } else {
+                let _ = out.push_scalar(c)
+            }
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+fn open_fallback(prog_args: Vec<str>, env: Vec<str>, why: str, from_menu: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, AgentSys, std.mem.Arena } {
+    tell_user("${plain(file_name(prog_args[0]))} starts without root. ${cap_first(why)}", from_menu)
+    AgentSys.ra_sigpipe_default()
+    let (code, w2) = become_program(prog_args, env)
+    tell_user(w2, from_menu)
+    code
+}
+
 fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, AgentSys, std.mem.Arena } {
     let raw_env = read_environ()
     let env: Vec<str> = []
     let has_window = false
     for e in raw_env {
-        if e.starts_with("AGENT_WINDOW=") {
-            if e == "AGENT_WINDOW=1" { has_window = true }
+        if e.starts_with("RECAGENT_WINDOW=") {
+            if e == "RECAGENT_WINDOW=1" { has_window = true }
         } else {
             env.push(e.clone())
         }
@@ -639,7 +857,7 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
     if in_own_mark() {
         AgentSys.ra_sigpipe_default()
         let (code, why) = become_program(prog_args, env)
-        say(why)
+        tell_user(why, from_menu)
         return code
     }
     if is_open {
@@ -647,36 +865,34 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
         if is_root() || !is_admin(uid) {
             AgentSys.ra_sigpipe_default()
             let (code, why) = become_program(prog_args, env)
-            say(why)
+            tell_user(why, from_menu)
             return code
         }
         if power_is_on(uid) is .Ok(false) {
             let msg = power_refusal(uid, false) ?? ""
-            say(msg)
+            tell_user(msg, from_menu)
             return NOT_STARTED
         }
         let asks = !is_container() || is_looking()
         if asks && !from_menu && !any_term {
             AgentSys.ra_sigpipe_default()
             let (code, why) = become_program(prog_args, env)
-            say(why)
+            tell_user(why, from_menu)
             return code
         }
         if from_menu && list_runs_path(uid, prog_args[0]) {
             AgentSys.ra_sigpipe_default()
             let (code, why) = become_program(prog_args, env)
-            say(why)
+            tell_user(why, from_menu)
             return code
         }
     }
     let cwd = std.sys.Fs.read_link("/proc/self/cwd") catch { _ => {
+        let why = "this folder cannot be used. Go to another one and try again."
         if is_open {
-            AgentSys.ra_sigpipe_default()
-            let (code, why) = become_program(prog_args, env)
-            say(why)
-            return code
+            return open_fallback(prog_args, env, why, from_menu)
         }
-        say("this folder cannot be used. Go to another one and try again.")
+        tell_user(why, from_menu)
         return NOT_STARTED
     } }
     let rows = 0u16
@@ -696,13 +912,20 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
             if own >= 0i32 { let _ = AgentSys.ra_close(own) }
             AgentSys.ra_dup_cloexec(named)
         }
-        if tty_out >= 0i32 {
-            let r_arr = [0u16; 1]
-            let c_arr = [0u16; 1]
-            if AgentSys.ra_get_winsize(tty_out, mut r_arr, mut c_arr) == 0i32 {
-                rows = r_arr[0]
-                cols = c_arr[0]
+        if tty_out < 0i32 {
+            if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+            let why = "the terminal could not be opened."
+            if is_open {
+                return open_fallback(prog_args, env, why, from_menu)
             }
+            tell_user(why, from_menu)
+            return NOT_STARTED
+        }
+        let r_arr = [0u16; 1]
+        let c_arr = [0u16; 1]
+        if AgentSys.ra_get_winsize(tty_out, mut r_arr, mut c_arr) == 0i32 {
+            rows = r_arr[0]
+            cols = c_arr[0]
         }
     }
     let um = AgentSys.ra_umask(0o077u32).to_u32()
@@ -710,30 +933,31 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
     let req = WireRequest { folder: cwd, args: prog_args.clone(), env: env.clone() }
     let msg_opt = encode_request(req, t0, t1, t2, um, rows, cols)
     let .Some(msg) = msg_opt else {
-        say("the arguments and the environment are too large together (4 MiB at most).")
+        if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+        if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
+        let why = "the arguments and the environment are too large together (4 MiB at most)."
         if is_open {
-            AgentSys.ra_sigpipe_default()
-            let (code, why) = become_program(prog_args, env)
-            say(why)
-            return code
+            return open_fallback(prog_args, env, why, from_menu)
         }
+        tell_user(why, from_menu)
         return NOT_STARTED
     }
-    let .Some(sock_cs) = cstr_of(WIRE_SOCKET) else { return NOT_STARTED }
+    let .Some(sock_cs) = cstr_of(WIRE_SOCKET) else {
+        if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+        if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
+        return NOT_STARTED
+    }
     let sfd = AgentSys.ra_unix_connect(sock_cs)
     if sfd < 0i32 {
+        if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+        if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
         let err_s = errno_text(AgentSys.ra_errno())
-        let start_s = start_it("agent.socket")
+        let start_s = start_it("recagent.socket")
         let why = "the launcher does not answer at $WIRE_SOCKET ($err_s). $start_s"
         if is_open {
-            let cap_why = "The launcher does not answer at $WIRE_SOCKET ($err_s). $start_s"
-            say("${plain(file_name(prog_args[0]))} starts without root. $cap_why")
-            AgentSys.ra_sigpipe_default()
-            let (code, w2) = become_program(prog_args, env)
-            say(w2)
-            return code
+            return open_fallback(prog_args, env, why, from_menu)
         }
-        say(why)
+        tell_user(why, from_menu)
         return NOT_STARTED
     }
     let streams: Vec<i32> = []
@@ -747,25 +971,31 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
         .Some((FRAME_STARTED, _, _)) => .None,
         .Some((FRAME_OFF, body, _)) => {
             let _ = AgentSys.ra_close(sfd)
-            say(std.text.from_utf8(body) catch { _ => "" })
+            if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+            if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
+            tell_user(std.text.from_utf8(body) catch { _ => "" }, from_menu)
             return NOT_STARTED
         },
         .Some((_, body, _)) => {
             let _ = AgentSys.ra_close(sfd)
+            if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+            if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
             let why = std.text.from_utf8(body) catch { _ => "" }
             if is_open {
-                say("${plain(file_name(prog_args[0]))} starts without root. $why")
-                AgentSys.ra_sigpipe_default()
-                let (code, w2) = become_program(prog_args, env)
-                say(w2)
-                return code
+                return open_fallback(prog_args, env, why, from_menu)
             }
-            say(why)
+            tell_user(why, from_menu)
             return NOT_STARTED
         },
         .None => {
             let _ = AgentSys.ra_close(sfd)
-            say("the launcher ended the connection. It takes 64 programs of one account at a time; `${log_of_unit("agent.socket")}` has more.")
+            if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+            if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
+            let why = "the launcher ended the connection. It takes 64 programs of one account at a time; `${log_of_unit("recagent.socket")}` has more."
+            if is_open {
+                return open_fallback(prog_args, env, why, from_menu)
+            }
+            tell_user(why, from_menu)
             return NOT_STARTED
         },
     }
@@ -777,7 +1007,9 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
         } else {
             if ask_password(prog_args[0], tok) is .Err(why) {
                 let _ = AgentSys.ra_close(sfd)
-                say(why)
+                if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+                if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
+                tell_user(why, from_menu)
                 return NOT_STARTED
             }
         }
@@ -786,7 +1018,9 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
     let sigfd = AgentSys.ra_signalfd_create(sigs, 6u64)
     if sigfd < 0i32 {
         let _ = AgentSys.ra_close(sfd)
-        say("the signals could not be set up.")
+        if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+        if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
+        tell_user("the signals could not be set up.", from_menu)
         return NOT_STARTED
     }
     if token is .Some(_) && !from_menu {
@@ -798,19 +1032,23 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
     match ans {
         .Some((FRAME_STARTED, note, m_opt)) => {
             let note_s = std.text.from_utf8(note) catch { _ => "" }
-            if !note_s.is_empty() { say(note_s) }
+            if !note_s.is_empty() { tell_user(note_s, from_menu) }
             master = m_opt ?? -1i32
         },
         .Some((_, body, _)) => {
             let _ = AgentSys.ra_close(sigfd)
             let _ = AgentSys.ra_close(sfd)
-            say(std.text.from_utf8(body) catch { _ => "" })
+            if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+            if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
+            tell_user(std.text.from_utf8(body) catch { _ => "" }, from_menu)
             return NOT_STARTED
         },
         .None => {
             let _ = AgentSys.ra_close(sigfd)
             let _ = AgentSys.ra_close(sfd)
-            say("the launcher ended the connection.")
+            if tty_in >= 0i32 { let _ = AgentSys.ra_close(tty_in) }
+            if tty_out >= 0i32 { let _ = AgentSys.ra_close(tty_out) }
+            tell_user("the launcher ended the connection.", from_menu)
             return NOT_STARTED
         },
     }
@@ -820,7 +1058,8 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
     if master >= 0i32 {
         let _ = AgentSys.ra_set_nonblock(master, 1i32)
         if tty_in >= 0i32 {
-            has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, preserve_oflag) == 0i32
+            let rc = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, if has_raw { 1i32 } else { 0i32 }, preserve_oflag)
+            if rc == 0i32 { has_raw = true } else if rc == 1i32 { has_raw = false }
         }
         if tty_out >= 0i32 {
             let ra = [0u16; 1]
@@ -841,13 +1080,15 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
         let revs = [0i16; 4]
         let _ = AgentSys.ra_poll(fds, evs, mut revs, 4u64, if behind { 1000i32 } else { -1i32 })
         if behind && tty_in >= 0i32 {
-            has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, preserve_oflag) == 0i32
+            let rc = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, if has_raw { 1i32 } else { 0i32 }, preserve_oflag)
+            if rc == 0i32 { has_raw = true } else if rc == 1i32 { has_raw = false }
         }
         if revs[1] != 0i16 {
             let sig = AgentSys.ra_signalfd_read_sig(sigfd)
             if sig == SIGWINCH || sig == SIGCONT {
                 if sig == SIGCONT && master >= 0i32 && tty_in >= 0i32 {
-                    has_raw = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, preserve_oflag) == 0i32
+                    let rc = AgentSys.ra_tty_take_raw(tty_in, mut saved_tty, if has_raw { 1i32 } else { 0i32 }, preserve_oflag)
+                    if rc == 0i32 { has_raw = true } else if rc == 1i32 { has_raw = false }
                 }
                 if master >= 0i32 && tty_out >= 0i32 {
                     let ra = [0u16; 1]
@@ -881,7 +1122,7 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
             let obuf = [0u8; 16384]
             let n = AgentSys.ra_read(master, mut obuf, 16384u64)
             if n > 0i64 && tty_out >= 0i32 {
-                if !write_all_fd(tty_out, obuf[0..n.to_u64()]) {
+                if !write_all_tty(tty_out, obuf[0..n.to_u64()]) {
                     out_code = (128i32 + SIGHUP).to_u8()
                     break
                 }
@@ -918,16 +1159,17 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
             }
         }
         if revs[0] != 0i16 {
+            let end_msg = ""
             match wire_read_frame(sfd) {
                 .Some((FRAME_ENDED, body, _)) => {
                     out_code = if body.is_empty() { NOT_STARTED } else { body[0] }
                 },
                 .Some((_, body, _)) => {
-                    say(std.text.from_utf8(body) catch { _ => "" })
+                    end_msg = std.text.from_utf8(body) catch { _ => "" }
                     out_code = NOT_STARTED
                 },
                 .None => {
-                    say("the connection to the launcher broke, and the program is stopped.")
+                    end_msg = "the connection to the launcher broke, and the program is stopped."
                     out_code = NOT_STARTED
                 },
             }
@@ -939,7 +1181,14 @@ fn client_run_or_open(args: [str], is_open: bool) -> u8 needs { std.sys.Fs, std.
                 let obuf = [0u8; 16384]
                 let n = AgentSys.ra_read(master, mut obuf, 16384u64)
                 if n <= 0i64 { break }
-                if tty_out >= 0i32 { let _ = write_all_fd(tty_out, obuf[0..n.to_u64()]) }
+                if tty_out >= 0i32 { let _ = write_all_tty(tty_out, obuf[0..n.to_u64()]) }
+            }
+            if has_raw && tty_in >= 0i32 {
+                let _ = AgentSys.ra_tty_restore(tty_in, saved_tty)
+                has_raw = false
+            }
+            if !end_msg.is_empty() {
+                tell_user(end_msg, from_menu)
             }
             break
         }
@@ -970,7 +1219,7 @@ fn run_client_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, s
         return 0u8
     }
     if first == "serve" && is_container() && args.len() == 1u64 {
-        let (code, why) = become_program([LAUNCHER, "--serve"], [])
+        let (code, why) = become_program([launcher_bin(), "--serve"], [])
         say(why)
         return code
     }

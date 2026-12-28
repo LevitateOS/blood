@@ -118,7 +118,7 @@ pub fn write_tree(mut w: CpioWriter, root: str) needs { std.sys.Fs } fails { Ini
     }
 }
 
-pub fn build_cpio_bytes(root: str, compression: CompressionKind) -> Vec<u8> needs { std.sys.Fs } fails { InitErr } {
+pub fn build_cpio_bytes(root: str, compression: CompressionKind) -> Vec<u8> needs { std.sys.Fs, InitSys } fails { InitErr } {
     let w = cpio_writer_new()
     write_tree(mut w, root)?
     let raw = cpio_finish(move w)
@@ -127,10 +127,111 @@ pub fn build_cpio_bytes(root: str, compression: CompressionKind) -> Vec<u8> need
             let lv: u8 = if level > 9u32 { 9u8 } else { level.to_u8() }
             std.compress.gzip.compress_level(raw.view_of(), lv)
         },
-        .Zstd(_level) => {
-            std.compress.zstd.compress(raw.view_of())
+        .Zstd(level) => {
+            let handle = [0u64; 1]
+            let out_len = [0u64; 1]
+            let rc = InitSys.ri_zstd_compress_bytes(raw.view_of(), raw.len(), level, mut handle, mut out_len)
+            if rc == 0i32 {
+                take_dyn_bytes(handle[0], out_len[0])
+            } else {
+                std.compress.zstd.compress(raw.view_of())
+            }
         },
     }
+}
+
+fn cpio_stream_write_all(enc: i32, data: [u8]) needs { InitSys } fails { InitErr } {
+    if data.len == 0u64 { return }
+    if InitSys.ri_zstd_enc_write(enc, data, data.len) != 0i32 {
+        let code = InitSys.ri_errno()
+        fail err("writing zstd initramfs stream: ${errno_text(code)}")
+    }
+}
+
+fn cpio_stream_padding(enc: i32, size: u64) needs { InitSys } fails { InitErr } {
+    let padding = (4u64 - (size % 4u64)) % 4u64
+    if padding > 0u64 {
+        let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        cpio_stream_write_all(enc, zeros[0..padding])?
+    }
+}
+
+fn cpio_stream_header(enc: i32, ino: u32, mode: u32, nlink: u32, filesize: u32, name: str) needs { InitSys } fails { InitErr } {
+    let hdr = std.bytes.Bytes.with_capacity(110u64 + name.len() + 4u64)
+    let name_bytes = std.bytes.of_str(name)
+    let namesize = (name_bytes.len() + 1u64).to_u32()
+    hdr.push_str(CPIO_HEADER_MAGIC)
+    hdr.push_str(format_hex8_upper(ino))
+    hdr.push_str(format_hex8_upper(mode))
+    hdr.push_str("00000000")
+    hdr.push_str("00000000")
+    hdr.push_str(format_hex8_upper(nlink))
+    hdr.push_str("00000000")
+    hdr.push_str(format_hex8_upper(filesize))
+    hdr.push_str("00000000")
+    hdr.push_str("00000000")
+    hdr.push_str("00000000")
+    hdr.push_str("00000000")
+    hdr.push_str(format_hex8_upper(namesize))
+    hdr.push_str("00000000")
+    push_bytes_slice(mut hdr, name_bytes.view_of())
+    hdr.push_byte(0u8)
+    let pad = (4u64 - ((110u64 + namesize.to_u64()) % 4u64)) % 4u64
+    for _ in 0..pad { hdr.push_byte(0u8) }
+    cpio_stream_write_all(enc, hdr.view_of())?
+}
+
+fn write_tree_zstd_streaming(enc: i32, root: str) needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    let paths = walk_sorted(root)?
+    let next_ino = 1u32
+    for path in paths {
+        let rel = path_strip_prefix(path, root)
+        let name = if rel.is_empty() { ".".clone() } else { "./$rel" }
+        let meta = std.sys.Fs.stat(path) catch { e => fail err("reading $path: ${io_err_msg(e)}") }
+        let perm: u32 = meta.mode.to_u32() & 0o7777u32
+        let mode: u32 = match meta.kind {
+            .Dir => 0o040000u32 | perm,
+            .Symlink => 0o120000u32 | 0o777u32,
+            .File => 0o100000u32 | perm,
+            .Other => fail err("'$path' is not a file, directory or symlink, which init does not archive"),
+        }
+        let ino = next_ino
+        next_ino = next_ino + 1u32
+        let nlink: u32 = if meta.kind is .Dir { 2u32 } else { 1u32 }
+        match meta.kind {
+            .Dir => {
+                cpio_stream_header(enc, ino, mode, nlink, 0u32, name)?
+            },
+            .Symlink => {
+                let target = read_link_path(path)?
+                let tbytes = std.bytes.of_str(target)
+                if tbytes.len() > U32_MAX {
+                    fail err("'$path' is too large for a newc archive (4 GiB at most)")
+                }
+                cpio_stream_header(enc, ino, mode, nlink, tbytes.len().to_u32(), name)?
+                cpio_stream_write_all(enc, tbytes.view_of())?
+                cpio_stream_padding(enc, tbytes.len())?
+            },
+            .File => {
+                if meta.len > U32_MAX {
+                    fail err("'$path' is too large for a newc archive (4 GiB at most)")
+                }
+                cpio_stream_header(enc, ino, mode, nlink, meta.len.to_u32(), name)?
+                if meta.len > 0u64 {
+                    let .Some(cpath) = cstr_of(path) else { fail err("NUL byte in path '$path'") }
+                    if InitSys.ri_zstd_enc_write_file(enc, cpath, meta.len) != 0i32 {
+                        let code = InitSys.ri_errno()
+                        fail err("reading $path for initramfs: ${errno_text(code)}")
+                    }
+                    cpio_stream_padding(enc, meta.len)?
+                }
+            },
+            .Other => {
+                fail err("'$path' is not a file, directory or symlink, which init does not archive")
+            },
+        }
+    }
+    cpio_stream_header(enc, 0u32, 0u32, 1u32, 0u32, "TRAILER!!!")?
 }
 
 pub fn write_raw_cpio_entry(mut out: std.bytes.Bytes, hdr: [u8], name_bytes: [u8], data: [u8]) {
@@ -155,6 +256,49 @@ pub fn finalize_archive(output: str, scratch: str, compression: CompressionKind,
     if entries.is_empty() {
         remove_quiet(scratch)
         fail err("initramfs build put nothing into the archive")
+    }
+    if compression is .Zstd(level) {
+        let tmpl = path_join(dir, ".initramfs-XXXXXX")
+        let buf: Vec<u8> = std.bytes.of_str(tmpl)
+        buf.push(0u8)
+        let cap = buf.len()
+        let out_len = [0i32; 1]
+        let enc = InitSys.ri_zstd_enc_open_temp(mut buf, cap, level, 0o644u32, prefix, prefix.len, mut out_len)
+        if enc >= 0i32 {
+            let pbytes: Vec<u8> = []
+            pbytes.push_bytes(buf[0..out_len[0].to_u64()])
+            let tmp = std.text.from_utf8_slice(pbytes.view_of()) catch { _ => {
+                InitSys.ri_zstd_enc_abort(enc)
+                remove_quiet(scratch)
+                fail err("temporary file path is not valid UTF-8")
+            } }
+            let write_res: () = try {
+                write_tree_zstd_streaming(enc, scratch)?
+            } catch { e => {
+                InitSys.ri_zstd_enc_abort(enc)
+                remove_quiet(tmp)
+                remove_quiet(scratch)
+                fail e
+            } }
+            let _ = write_res
+            if InitSys.ri_zstd_enc_finish(enc, 1i32) != 0i32 {
+                let code = InitSys.ri_errno()
+                remove_quiet(tmp)
+                remove_quiet(scratch)
+                fail err("finishing the zstd initramfs archive: ${errno_text(code)}")
+            }
+            remove_quiet(scratch)
+            std.sys.Fs.rename(tmp, output) catch { e => {
+                remove_quiet(tmp)
+                fail err("writing $output: ${io_err_msg(e)}")
+            } }
+            return
+        }
+        if enc != -2i32 {
+            let code = InitSys.ri_errno()
+            remove_quiet(scratch)
+            fail err("creating temporary file in '$dir': ${errno_text(code)}")
+        }
     }
     let compressed = build_cpio_bytes(scratch, compression) catch { e => {
         remove_quiet(scratch)

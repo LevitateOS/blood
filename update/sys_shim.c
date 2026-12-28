@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -355,6 +357,156 @@ int32_t ru_open_mkstemp(uint8_t *tmpl_buf, uint64_t tmpl_len) {
     memcpy(tmpl_buf, p, (size_t)tmpl_len);
     free(p);
     return fd;
+}
+
+int32_t ru_memfd_hdr(void) {
+#ifdef MFD_CLOEXEC
+    int fd = memfd_create("recupdate-hdr", MFD_CLOEXEC);
+    if (fd >= 0) return fd;
+#endif
+    char tmpl[] = "/tmp/recupdate-hdr-XXXXXX";
+    int tfd = mkostemp(tmpl, O_CLOEXEC);
+    if (tfd < 0) return -errno;
+    (void)unlink(tmpl);
+    return tfd;
+}
+
+int32_t ru_pread_fd_dyn(int32_t fd, uint64_t limit) {
+    if (fd < 0) return -EINVAL;
+    uint8_t *buf = NULL;
+    uint64_t len = 0, cap = 0;
+    uint8_t tmp[16384];
+    while (len < limit) {
+        uint64_t remain = limit - len;
+        size_t want = remain < sizeof(tmp) ? (size_t)remain : sizeof(tmp);
+        ssize_t n = pread(fd, tmp, want, (off_t)len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            free(buf);
+            return -e;
+        }
+        if (n == 0) break;
+        if (ru_append(&buf, &len, &cap, tmp, (size_t)n) != 0) {
+            free(buf);
+            return -ENOMEM;
+        }
+    }
+    if (!buf) {
+        buf = (uint8_t *)calloc(1, 1);
+        if (!buf) return -ENOMEM;
+    }
+    return ru_buf_alloc_take(buf, len);
+}
+
+int64_t ru_write_fd(int32_t fd, const uint8_t *buf, uint64_t len);
+
+int32_t ru_copy_file_fd(int32_t src_fd, int32_t dst_fd) {
+    /* Try copy_file_range(2) first for zero-copy / reflink acceleration. */
+    int use_cfr = 1;
+    while (use_cfr) {
+        ssize_t n = copy_file_range(src_fd, NULL, dst_fd, NULL, (size_t)(1024U * 1024U * 1024U), 0);
+        if (n > 0) continue;
+        if (n == 0) return 0;
+        if (errno == EINTR) continue;
+        if (errno == EXDEV || errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP || errno == EPERM || errno == EBADF) {
+            use_cfr = 0;
+            break;
+        }
+        return -errno;
+    }
+    const size_t buf_sz = 262144U;
+    uint8_t *buf = (uint8_t *)malloc(buf_sz);
+    uint8_t stack_buf[65536];
+    uint8_t *use_buf = buf ? buf : stack_buf;
+    size_t use_sz = buf ? buf_sz : sizeof(stack_buf);
+    int rc = 0;
+    for (;;) {
+        ssize_t n = read(src_fd, use_buf, use_sz);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        if (n == 0) break;
+        int64_t w = ru_write_fd(dst_fd, use_buf, (uint64_t)n);
+        if (w < 0) {
+            rc = (int)w;
+            break;
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+int32_t ru_set_nonblock_fd(int32_t fd) {
+    if (fd < 0) return -EINVAL;
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0) return -errno;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0 ? 0 : -errno;
+}
+
+int32_t ru_fork_pipe(int32_t *out_pair2) {
+    if (!out_pair2) return -EINVAL;
+    int p[2] = {-1, -1};
+    if (pipe2(p, O_CLOEXEC) != 0) return -errno;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(p[0]);
+        close(p[1]);
+        return -e;
+    }
+    if (pid == 0) {
+        close(p[0]);
+        out_pair2[0] = -1;
+        out_pair2[1] = p[1];
+        return 0;
+    }
+    close(p[1]);
+    out_pair2[0] = p[0];
+    out_pair2[1] = -1;
+    return (int32_t)pid;
+}
+
+int32_t ru_poll_fds(const int32_t *fds, int32_t n, int32_t timeout_ms) {
+    if (!fds || n <= 0) return 0;
+    if (n > 16) n = 16;
+    struct pollfd pfds[16];
+    for (int i = 0; i < n; i++) {
+        pfds[i].fd = fds[i];
+        pfds[i].events = POLLIN;
+        pfds[i].revents = 0;
+    }
+    for (;;) {
+        int r = poll(pfds, (nfds_t)n, timeout_ms);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (r == 0) return 0;
+        int32_t mask = 0;
+        for (int i = 0; i < n; i++) {
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                mask |= (1 << i);
+            }
+        }
+        return mask;
+    }
+}
+
+int32_t ru_waitpid_kill(int32_t pid, int32_t do_kill) {
+    if (pid <= 0) return -EINVAL;
+    if (do_kill) {
+        (void)kill((pid_t)pid, SIGTERM);
+    }
+    int st = 0;
+    while (waitpid((pid_t)pid, &st, 0) < 0) {
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+    return WIFEXITED(st) ? (int32_t)WEXITSTATUS(st) : -(int32_t)WTERMSIG(st);
 }
 
 int32_t ru_close(int32_t fd) {
@@ -768,13 +920,16 @@ static int drain_err_nb(
     }
 }
 
-/* pipe_stderr: 0 = inherit parent stderr, 1 = capture into err_fd */
-int32_t ru_spawn_stream(
+/* pipe_stderr: 0 = inherit parent stderr, 1 = capture into err_fd.
+ * hdr_fd >= 0: exposed to child as fd 3 (/proc/self/fd/3) with FD_CLOEXEC cleared.
+ */
+int32_t ru_spawn_stream_hdr(
     const char *exe,
     const uint8_t *args_buf,
     uint64_t args_len,
     uint64_t args_n,
-    int32_t pipe_stderr
+    int32_t pipe_stderr,
+    int32_t hdr_fd
 ) {
     char **argv = build_argv(exe, args_buf, args_len, args_n);
     if (!argv) return -EINVAL;
@@ -812,7 +967,7 @@ int32_t ru_spawn_stream(
         int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
-            if (devnull > 2) close(devnull);
+            if (devnull > 2 && devnull != hdr_fd) close(devnull);
         }
         dup2(out_p[1], STDOUT_FILENO);
         if (pipe_stderr) {
@@ -821,7 +976,27 @@ int32_t ru_spawn_stream(
         close(out_p[0]); close(out_p[1]);
         if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
         close(exc_p[0]);
+        if (hdr_fd >= 0 && exc_p[1] == 3) {
+            int nfd = fcntl(exc_p[1], F_DUPFD_CLOEXEC, 10);
+            if (nfd >= 0) {
+                close(exc_p[1]);
+                exc_p[1] = nfd;
+            }
+        }
         set_cloexec(exc_p[1]);
+        if (hdr_fd >= 0) {
+            if (hdr_fd != 3) {
+                if (dup2(hdr_fd, 3) < 0) {
+                    int e = errno;
+                    ssize_t ignored = write(exc_p[1], &e, sizeof(e));
+                    (void)ignored;
+                    _exit(127);
+                }
+                close(hdr_fd);
+            } else {
+                (void)fcntl(3, F_SETFD, 0);
+            }
+        }
         execvp(exe, argv);
         int e = errno;
         ssize_t ignored = write(exc_p[1], &e, sizeof(e));
@@ -876,6 +1051,16 @@ int32_t ru_spawn_stream(
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     return -ENOMEM;
+}
+
+int32_t ru_spawn_stream(
+    const char *exe,
+    const uint8_t *args_buf,
+    uint64_t args_len,
+    uint64_t args_n,
+    int32_t pipe_stderr
+) {
+    return ru_spawn_stream_hdr(exe, args_buf, args_len, args_n, pipe_stderr, -1);
 }
 
 static int64_t ru_stream_read_out_poll(int32_t sslot, uint8_t *buf, uint64_t cap) {
@@ -1141,4 +1326,297 @@ void ru_stream_kill_and_close(int32_t sslot) {
 void ru_exit(int32_t code) {
     fflush(NULL);
     _exit(code);
+}
+
+/* ---- Optional runtime libzstd.so.1 streaming loader (no link-time -lzstd) ---- */
+
+typedef struct {
+    const void *src;
+    size_t size;
+    size_t pos;
+} RuZstdInBuf;
+
+typedef struct {
+    void *dst;
+    size_t size;
+    size_t pos;
+} RuZstdOutBuf;
+
+typedef struct {
+    int initialized;
+    int available;
+    void *handle;
+    unsigned (*is_error)(size_t code);
+    const char *(*get_error_name)(size_t code);
+    void *(*create_dstream)(void);
+    size_t (*free_dstream)(void *zds);
+    size_t (*init_dstream)(void *zds);
+    size_t (*decompress_stream)(void *zds, RuZstdOutBuf *out, RuZstdInBuf *in);
+    void *(*create_cstream)(void);
+    size_t (*free_cstream)(void *zcs);
+    size_t (*init_cstream)(void *zcs, int compression_level);
+    size_t (*compress_stream)(void *zcs, RuZstdOutBuf *out, RuZstdInBuf *in);
+    size_t (*end_stream)(void *zcs, RuZstdOutBuf *out);
+} RuZstdApi;
+
+static RuZstdApi g_zstd;
+static pthread_mutex_t g_zstd_mu = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    int used;
+    void *ptr;
+    const char *last_err;
+} RuZstdSlot;
+
+#define RU_MAX_ZSTD_SLOTS 16
+static RuZstdSlot g_zd[RU_MAX_ZSTD_SLOTS];
+static RuZstdSlot g_zc[RU_MAX_ZSTD_SLOTS];
+
+static int ru_zstd_load_locked(void) {
+    if (g_zstd.initialized) return g_zstd.available;
+    g_zstd.initialized = 1;
+    void *h = dlopen("libzstd.so.1", RTLD_LAZY);
+    if (!h) return 0;
+    g_zstd.handle = h;
+    g_zstd.is_error = (unsigned (*)(size_t))dlsym(h, "ZSTD_isError");
+    g_zstd.get_error_name = (const char *(*)(size_t))dlsym(h, "ZSTD_getErrorName");
+    g_zstd.create_dstream = (void *(*)(void))dlsym(h, "ZSTD_createDStream");
+    g_zstd.free_dstream = (size_t (*)(void *))dlsym(h, "ZSTD_freeDStream");
+    g_zstd.init_dstream = (size_t (*)(void *))dlsym(h, "ZSTD_initDStream");
+    g_zstd.decompress_stream = (size_t (*)(void *, RuZstdOutBuf *, RuZstdInBuf *))dlsym(h, "ZSTD_decompressStream");
+    g_zstd.create_cstream = (void *(*)(void))dlsym(h, "ZSTD_createCStream");
+    g_zstd.free_cstream = (size_t (*)(void *))dlsym(h, "ZSTD_freeCStream");
+    g_zstd.init_cstream = (size_t (*)(void *, int))dlsym(h, "ZSTD_initCStream");
+    g_zstd.compress_stream = (size_t (*)(void *, RuZstdOutBuf *, RuZstdInBuf *))dlsym(h, "ZSTD_compressStream");
+    g_zstd.end_stream = (size_t (*)(void *, RuZstdOutBuf *))dlsym(h, "ZSTD_endStream");
+    if (!g_zstd.is_error || !g_zstd.get_error_name ||
+        !g_zstd.create_dstream || !g_zstd.free_dstream ||
+        !g_zstd.init_dstream || !g_zstd.decompress_stream ||
+        !g_zstd.create_cstream || !g_zstd.free_cstream ||
+        !g_zstd.init_cstream || !g_zstd.compress_stream ||
+        !g_zstd.end_stream) {
+        dlclose(h);
+        memset(&g_zstd, 0, sizeof(g_zstd));
+        g_zstd.initialized = 1;
+        return 0;
+    }
+    g_zstd.available = 1;
+    return 1;
+}
+
+static int32_t ru_cstr_to_buf(const char *s) {
+    if (!s) s = "zstd error";
+    size_t n = strlen(s);
+    uint8_t *copy = (uint8_t *)malloc(n + 1);
+    if (!copy) return -ENOMEM;
+    memcpy(copy, s, n + 1);
+    return ru_buf_alloc_take(copy, (uint64_t)n);
+}
+
+int32_t ru_zstd_available(void) {
+    pthread_mutex_lock(&g_zstd_mu);
+    int avail = ru_zstd_load_locked();
+    pthread_mutex_unlock(&g_zstd_mu);
+    return avail ? 1 : 0;
+}
+
+int32_t ru_zstd_d_new(void) {
+    pthread_mutex_lock(&g_zstd_mu);
+    if (!ru_zstd_load_locked()) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -ENOTSUP;
+    }
+    int slot = -1;
+    for (int i = 0; i < RU_MAX_ZSTD_SLOTS; i++) {
+        if (!g_zd[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -ENOMEM;
+    }
+    void *d = g_zstd.create_dstream();
+    if (!d) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -ENOMEM;
+    }
+    size_t r = g_zstd.init_dstream(d);
+    if (g_zstd.is_error(r)) {
+        g_zstd.free_dstream(d);
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -EIO;
+    }
+    g_zd[slot].used = 1;
+    g_zd[slot].ptr = d;
+    g_zd[slot].last_err = NULL;
+    pthread_mutex_unlock(&g_zstd_mu);
+    return slot;
+}
+
+int32_t ru_zstd_d_step(
+    int32_t slot,
+    const uint8_t *in_ptr,
+    uint64_t in_len,
+    uint8_t *out_ptr,
+    uint64_t out_cap,
+    uint64_t *out_meta3
+) {
+    if (slot < 0 || slot >= RU_MAX_ZSTD_SLOTS || !out_ptr || !out_meta3) return -EINVAL;
+    pthread_mutex_lock(&g_zstd_mu);
+    if (!g_zstd.available || !g_zd[slot].used) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -EINVAL;
+    }
+    void *d = g_zd[slot].ptr;
+    pthread_mutex_unlock(&g_zstd_mu);
+
+    RuZstdInBuf in = { in_len ? (const void *)in_ptr : NULL, (size_t)in_len, 0 };
+    RuZstdOutBuf out = { (void *)out_ptr, (size_t)out_cap, 0 };
+    size_t ret = g_zstd.decompress_stream(d, &out, &in);
+    out_meta3[0] = (uint64_t)in.pos;
+    out_meta3[1] = (uint64_t)out.pos;
+    out_meta3[2] = (uint64_t)ret;
+    if (g_zstd.is_error(ret)) {
+        const char *msg = g_zstd.get_error_name(ret);
+        pthread_mutex_lock(&g_zstd_mu);
+        if (g_zd[slot].used) g_zd[slot].last_err = msg;
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -EBADMSG;
+    }
+    return 0;
+}
+
+int32_t ru_zstd_d_err_dyn(int32_t slot) {
+    if (slot < 0 || slot >= RU_MAX_ZSTD_SLOTS) return ru_cstr_to_buf("invalid zstd decoder slot");
+    pthread_mutex_lock(&g_zstd_mu);
+    const char *msg = g_zd[slot].used ? g_zd[slot].last_err : NULL;
+    pthread_mutex_unlock(&g_zstd_mu);
+    return ru_cstr_to_buf(msg);
+}
+
+void ru_zstd_d_free(int32_t slot) {
+    if (slot < 0 || slot >= RU_MAX_ZSTD_SLOTS) return;
+    pthread_mutex_lock(&g_zstd_mu);
+    if (g_zd[slot].used) {
+        void *d = g_zd[slot].ptr;
+        g_zd[slot].used = 0;
+        g_zd[slot].ptr = NULL;
+        g_zd[slot].last_err = NULL;
+        if (g_zstd.available && d) g_zstd.free_dstream(d);
+    }
+    pthread_mutex_unlock(&g_zstd_mu);
+}
+
+int32_t ru_zstd_c_new(int32_t level) {
+    pthread_mutex_lock(&g_zstd_mu);
+    if (!ru_zstd_load_locked()) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -ENOTSUP;
+    }
+    int slot = -1;
+    for (int i = 0; i < RU_MAX_ZSTD_SLOTS; i++) {
+        if (!g_zc[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -ENOMEM;
+    }
+    void *c = g_zstd.create_cstream();
+    if (!c) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -ENOMEM;
+    }
+    size_t r = g_zstd.init_cstream(c, (int)level);
+    if (g_zstd.is_error(r)) {
+        g_zstd.free_cstream(c);
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -EIO;
+    }
+    g_zc[slot].used = 1;
+    g_zc[slot].ptr = c;
+    g_zc[slot].last_err = NULL;
+    pthread_mutex_unlock(&g_zstd_mu);
+    return slot;
+}
+
+int32_t ru_zstd_c_step(
+    int32_t slot,
+    const uint8_t *in_ptr,
+    uint64_t in_len,
+    uint8_t *out_ptr,
+    uint64_t out_cap,
+    uint64_t *out_meta3
+) {
+    if (slot < 0 || slot >= RU_MAX_ZSTD_SLOTS || !out_ptr || !out_meta3) return -EINVAL;
+    pthread_mutex_lock(&g_zstd_mu);
+    if (!g_zstd.available || !g_zc[slot].used) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -EINVAL;
+    }
+    void *c = g_zc[slot].ptr;
+    pthread_mutex_unlock(&g_zstd_mu);
+
+    RuZstdInBuf in = { in_len ? (const void *)in_ptr : NULL, (size_t)in_len, 0 };
+    RuZstdOutBuf out = { (void *)out_ptr, (size_t)out_cap, 0 };
+    size_t ret = g_zstd.compress_stream(c, &out, &in);
+    out_meta3[0] = (uint64_t)in.pos;
+    out_meta3[1] = (uint64_t)out.pos;
+    out_meta3[2] = (uint64_t)ret;
+    if (g_zstd.is_error(ret)) {
+        const char *msg = g_zstd.get_error_name(ret);
+        pthread_mutex_lock(&g_zstd_mu);
+        if (g_zc[slot].used) g_zc[slot].last_err = msg;
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -EIO;
+    }
+    return 0;
+}
+
+int32_t ru_zstd_c_end(
+    int32_t slot,
+    uint8_t *out_ptr,
+    uint64_t out_cap,
+    uint64_t *out_meta2
+) {
+    if (slot < 0 || slot >= RU_MAX_ZSTD_SLOTS || !out_ptr || !out_meta2) return -EINVAL;
+    pthread_mutex_lock(&g_zstd_mu);
+    if (!g_zstd.available || !g_zc[slot].used) {
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -EINVAL;
+    }
+    void *c = g_zc[slot].ptr;
+    pthread_mutex_unlock(&g_zstd_mu);
+
+    RuZstdOutBuf out = { (void *)out_ptr, (size_t)out_cap, 0 };
+    size_t ret = g_zstd.end_stream(c, &out);
+    out_meta2[0] = (uint64_t)out.pos;
+    out_meta2[1] = (uint64_t)ret;
+    if (g_zstd.is_error(ret)) {
+        const char *msg = g_zstd.get_error_name(ret);
+        pthread_mutex_lock(&g_zstd_mu);
+        if (g_zc[slot].used) g_zc[slot].last_err = msg;
+        pthread_mutex_unlock(&g_zstd_mu);
+        return -EIO;
+    }
+    return 0;
+}
+
+int32_t ru_zstd_c_err_dyn(int32_t slot) {
+    if (slot < 0 || slot >= RU_MAX_ZSTD_SLOTS) return ru_cstr_to_buf("invalid zstd encoder slot");
+    pthread_mutex_lock(&g_zstd_mu);
+    const char *msg = g_zc[slot].used ? g_zc[slot].last_err : NULL;
+    pthread_mutex_unlock(&g_zstd_mu);
+    return ru_cstr_to_buf(msg);
+}
+
+void ru_zstd_c_free(int32_t slot) {
+    if (slot < 0 || slot >= RU_MAX_ZSTD_SLOTS) return;
+    pthread_mutex_lock(&g_zstd_mu);
+    if (g_zc[slot].used) {
+        void *c = g_zc[slot].ptr;
+        g_zc[slot].used = 0;
+        g_zc[slot].ptr = NULL;
+        g_zc[slot].last_err = NULL;
+        if (g_zstd.available && c) g_zstd.free_cstream(c);
+    }
+    pthread_mutex_unlock(&g_zstd_mu);
 }

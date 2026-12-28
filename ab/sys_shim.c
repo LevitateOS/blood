@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -510,7 +511,7 @@ static char **rab_build_envp(int remove_lock_env, int set_lock_fd_9) {
     size_t out = 0;
     for (size_t i = 0; i < count; i++) {
         const char *e = environ[i];
-        if ((remove_lock_env || set_lock_fd_9) && strncmp(e, "AB_LOCK_FD=", 11) == 0) {
+        if ((remove_lock_env || set_lock_fd_9) && strncmp(e, "RECAB_LOCK_FD=", 14) == 0) {
             continue;
         }
         envp[out] = strdup(e);
@@ -521,7 +522,7 @@ static char **rab_build_envp(int remove_lock_env, int set_lock_fd_9) {
         out++;
     }
     if (set_lock_fd_9) {
-        envp[out] = strdup("AB_LOCK_FD=9");
+        envp[out] = strdup("RECAB_LOCK_FD=9");
         if (!envp[out]) {
             rab_free_strv(envp);
             return NULL;
@@ -582,7 +583,7 @@ static ssize_t rab_write_nosigpipe(int fd, const uint8_t *buf, size_t len) {
  *   bit 0: has_stdin
  *   bit 1: stream_stderr (also write stderr to parent stderr)
  *   bit 2: stop_track (record child pid in g_child_pid)
- *   bit 3: remove_lock_env (unsetenv AB_LOCK_FD)
+ *   bit 3: remove_lock_env (unsetenv RECAB_LOCK_FD)
  *   bit 4: new_pgrp_pdeath (setpgid(0,0) + PR_SET_PDEATHSIG(SIGKILL), check g_assess_cancelled)
  *   bit 5: stdin_null
  *   bit 6: inherit_stderr
@@ -2224,4 +2225,1218 @@ int32_t rab_get_uid_gid(const char *path, uint32_t *out2) {
     out2[0] = (uint32_t)st.st_uid;
     out2[1] = (uint32_t)st.st_gid;
     return 0;
+}
+
+int64_t rab_buf_copy_u64(int32_t slot, uint64_t off_u64, uint64_t *dst, uint64_t count) {
+    if (!dst) return -EINVAL;
+    if (count > UINT64_MAX / 8ULL || off_u64 > UINT64_MAX / 8ULL) return -EINVAL;
+    int64_t bytes = rab_buf_copy_slice(slot, off_u64 * 8ULL, (uint8_t *)dst, count * 8ULL);
+    if (bytes < 0) return bytes;
+    return bytes / 8;
+}
+
+/* ---- Compact FIPS-180-4 SHA-256 ---- */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bits;
+    uint8_t buf[64];
+    size_t buflen;
+} RabSha256;
+
+static const uint32_t RAB_SHA256_K[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+static inline uint32_t rab_rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void rab_sha256_init(RabSha256 *ctx) {
+    ctx->state[0] = 0x6a09e667U;
+    ctx->state[1] = 0xbb67ae85U;
+    ctx->state[2] = 0x3c6ef372U;
+    ctx->state[3] = 0xa54ff53aU;
+    ctx->state[4] = 0x510e527fU;
+    ctx->state[5] = 0x9b05688cU;
+    ctx->state[6] = 0x1f83d9abU;
+    ctx->state[7] = 0x5be0cd19U;
+    ctx->bits = 0;
+    ctx->buflen = 0;
+}
+
+static void rab_sha256_compress(RabSha256 *ctx, const uint8_t block[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)block[i * 4] << 24) |
+               ((uint32_t)block[i * 4 + 1] << 16) |
+               ((uint32_t)block[i * 4 + 2] << 8) |
+               ((uint32_t)block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rab_rotr32(w[i - 15], 7) ^ rab_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = rab_rotr32(w[i - 2], 17) ^ rab_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = rab_rotr32(e, 6) ^ rab_rotr32(e, 11) ^ rab_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + RAB_SHA256_K[i] + w[i];
+        uint32_t S0 = rab_rotr32(a, 2) ^ rab_rotr32(a, 13) ^ rab_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void rab_sha256_update(RabSha256 *ctx, const uint8_t *data, size_t len) {
+    if (len == 0) return;
+    ctx->bits += (uint64_t)len * 8ULL;
+    size_t off = 0;
+    if (ctx->buflen > 0) {
+        size_t take = 64 - ctx->buflen;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->buflen, data, take);
+        ctx->buflen += take;
+        off += take;
+        if (ctx->buflen == 64) {
+            rab_sha256_compress(ctx, ctx->buf);
+            ctx->buflen = 0;
+        }
+    }
+    while (len - off >= 64) {
+        rab_sha256_compress(ctx, data + off);
+        off += 64;
+    }
+    if (off < len) {
+        ctx->buflen = len - off;
+        memcpy(ctx->buf, data + off, ctx->buflen);
+    }
+}
+
+static void rab_sha256_final(RabSha256 *ctx, uint8_t out[32]) {
+    uint64_t bits = ctx->bits;
+    ctx->buf[ctx->buflen++] = 0x80U;
+    if (ctx->buflen > 56) {
+        while (ctx->buflen < 64) ctx->buf[ctx->buflen++] = 0;
+        rab_sha256_compress(ctx, ctx->buf);
+        ctx->buflen = 0;
+    }
+    while (ctx->buflen < 56) ctx->buf[ctx->buflen++] = 0;
+    for (int i = 0; i < 8; i++) {
+        ctx->buf[56 + i] = (uint8_t)(bits >> (56 - i * 8));
+    }
+    rab_sha256_compress(ctx, ctx->buf);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (uint8_t)(ctx->state[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)(ctx->state[i]);
+    }
+}
+
+/* ---- Dynamic libzstd.so.1 streaming loader (no -lzstd link dependency) ---- */
+
+typedef struct ZSTD_CCtx_s ZSTD_CStream;
+typedef struct ZSTD_DCtx_s ZSTD_DStream;
+typedef struct {
+    const void *src;
+    size_t size;
+    size_t pos;
+} RabZstdInBuf;
+typedef struct {
+    void *dst;
+    size_t size;
+    size_t pos;
+} RabZstdOutBuf;
+
+typedef struct {
+    int loaded;
+    void *handle;
+    ZSTD_CStream *(*createCStream)(void);
+    size_t (*freeCStream)(ZSTD_CStream *);
+    size_t (*initCStream)(ZSTD_CStream *, int);
+    size_t (*compressStream)(ZSTD_CStream *, RabZstdOutBuf *, RabZstdInBuf *);
+    size_t (*endStream)(ZSTD_CStream *, RabZstdOutBuf *);
+    size_t (*CStreamInSize)(void);
+    size_t (*CStreamOutSize)(void);
+    ZSTD_DStream *(*createDStream)(void);
+    size_t (*freeDStream)(ZSTD_DStream *);
+    size_t (*initDStream)(ZSTD_DStream *);
+    size_t (*decompressStream)(ZSTD_DStream *, RabZstdOutBuf *, RabZstdInBuf *);
+    size_t (*DStreamInSize)(void);
+    size_t (*DStreamOutSize)(void);
+    unsigned (*isError)(size_t);
+} RabZstdApi;
+
+static RabZstdApi g_zstd;
+static pthread_once_t g_zstd_once = PTHREAD_ONCE_INIT;
+
+static void rab_zstd_load_impl(void) {
+    void *h = dlopen("libzstd.so.1", RTLD_LAZY);
+    if (!h) return;
+    g_zstd.handle = h;
+    g_zstd.createCStream = (ZSTD_CStream *(*)(void))dlsym(h, "ZSTD_createCStream");
+    g_zstd.freeCStream = (size_t (*)(ZSTD_CStream *))dlsym(h, "ZSTD_freeCStream");
+    g_zstd.initCStream = (size_t (*)(ZSTD_CStream *, int))dlsym(h, "ZSTD_initCStream");
+    g_zstd.compressStream = (size_t (*)(ZSTD_CStream *, RabZstdOutBuf *, RabZstdInBuf *))dlsym(h, "ZSTD_compressStream");
+    g_zstd.endStream = (size_t (*)(ZSTD_CStream *, RabZstdOutBuf *))dlsym(h, "ZSTD_endStream");
+    g_zstd.CStreamInSize = (size_t (*)(void))dlsym(h, "ZSTD_CStreamInSize");
+    g_zstd.CStreamOutSize = (size_t (*)(void))dlsym(h, "ZSTD_CStreamOutSize");
+    g_zstd.createDStream = (ZSTD_DStream *(*)(void))dlsym(h, "ZSTD_createDStream");
+    g_zstd.freeDStream = (size_t (*)(ZSTD_DStream *))dlsym(h, "ZSTD_freeDStream");
+    g_zstd.initDStream = (size_t (*)(ZSTD_DStream *))dlsym(h, "ZSTD_initDStream");
+    g_zstd.decompressStream = (size_t (*)(ZSTD_DStream *, RabZstdOutBuf *, RabZstdInBuf *))dlsym(h, "ZSTD_decompressStream");
+    g_zstd.DStreamInSize = (size_t (*)(void))dlsym(h, "ZSTD_DStreamInSize");
+    g_zstd.DStreamOutSize = (size_t (*)(void))dlsym(h, "ZSTD_DStreamOutSize");
+    g_zstd.isError = (unsigned (*)(size_t))dlsym(h, "ZSTD_isError");
+    if (g_zstd.createCStream && g_zstd.freeCStream && g_zstd.initCStream &&
+        g_zstd.compressStream && g_zstd.endStream && g_zstd.CStreamInSize && g_zstd.CStreamOutSize &&
+        g_zstd.createDStream && g_zstd.freeDStream && g_zstd.initDStream &&
+        g_zstd.decompressStream && g_zstd.DStreamInSize && g_zstd.DStreamOutSize &&
+        g_zstd.isError) {
+        g_zstd.loaded = 1;
+    }
+}
+
+static int rab_zstd_ensure(void) {
+    pthread_once(&g_zstd_once, rab_zstd_load_impl);
+    return g_zstd.loaded;
+}
+
+int32_t rab_zstd_available(void) {
+    return rab_zstd_ensure() ? 1 : 0;
+}
+
+typedef struct {
+    int used;
+    int out_fd;
+    ZSTD_CStream *cs;
+    uint8_t *out_buf;
+    size_t out_cap;
+} RabZstdEnc;
+
+typedef struct {
+    int used;
+    int in_fd;
+    int in_eof;
+    int track_sha;
+    size_t last_ret;
+    ZSTD_DStream *ds;
+    uint8_t *in_buf;
+    size_t in_cap;
+    size_t in_pos;
+    size_t in_size;
+    RabSha256 sha;
+} RabZstdDec;
+
+#define RAB_MAX_ZSTD 8
+static RabZstdEnc g_zenc[RAB_MAX_ZSTD];
+static RabZstdDec g_zdec[RAB_MAX_ZSTD];
+static pthread_mutex_t g_zstd_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int32_t rab_zstd_enc_open_fd(int32_t out_fd, int32_t level) {
+    if (!rab_zstd_ensure()) return -ENOTSUP;
+    if (out_fd < 0) return -EINVAL;
+    int slot = -1;
+    pthread_mutex_lock(&g_zstd_mu);
+    for (int i = 0; i < RAB_MAX_ZSTD; i++) {
+        if (!g_zenc[i].used) { g_zenc[i].used = 1; slot = i; break; }
+    }
+    pthread_mutex_unlock(&g_zstd_mu);
+    if (slot < 0) return -EMFILE;
+    size_t out_cap = g_zstd.CStreamOutSize();
+    if (out_cap < 16384) out_cap = 131072;
+    uint8_t *ob = (uint8_t *)malloc(out_cap);
+    ZSTD_CStream *cs = g_zstd.createCStream();
+    if (!ob || !cs) {
+        if (cs) g_zstd.freeCStream(cs);
+        free(ob);
+        pthread_mutex_lock(&g_zstd_mu); g_zenc[slot].used = 0; pthread_mutex_unlock(&g_zstd_mu);
+        return -ENOMEM;
+    }
+    size_t init_rc = g_zstd.initCStream(cs, level > 0 ? level : 3);
+    if (g_zstd.isError(init_rc)) {
+        g_zstd.freeCStream(cs);
+        free(ob);
+        pthread_mutex_lock(&g_zstd_mu); g_zenc[slot].used = 0; pthread_mutex_unlock(&g_zstd_mu);
+        return -EIO;
+    }
+    g_zenc[slot].out_fd = out_fd;
+    g_zenc[slot].cs = cs;
+    g_zenc[slot].out_buf = ob;
+    g_zenc[slot].out_cap = out_cap;
+    return slot;
+}
+
+int32_t rab_zstd_enc_write(int32_t slot, const uint8_t *buf, uint64_t len) {
+    if (slot < 0 || slot >= RAB_MAX_ZSTD || !g_zenc[slot].used) return -EINVAL;
+    if (len == 0) return 0;
+    if (!buf) return -EINVAL;
+    RabZstdEnc *e = &g_zenc[slot];
+    RabZstdInBuf in = { buf, (size_t)len, 0 };
+    while (in.pos < in.size) {
+        RabZstdOutBuf out = { e->out_buf, e->out_cap, 0 };
+        size_t rc = g_zstd.compressStream(e->cs, &out, &in);
+        if (g_zstd.isError(rc)) return -EIO;
+        if (out.pos > 0) {
+            int64_t w = rab_write_fd(e->out_fd, e->out_buf, (uint64_t)out.pos);
+            if (w < 0) return (int32_t)w;
+        }
+    }
+    return 0;
+}
+
+int32_t rab_zstd_enc_finish(int32_t slot) {
+    if (slot < 0 || slot >= RAB_MAX_ZSTD || !g_zenc[slot].used) return -EINVAL;
+    RabZstdEnc *e = &g_zenc[slot];
+    int32_t res = 0;
+    for (;;) {
+        RabZstdOutBuf out = { e->out_buf, e->out_cap, 0 };
+        size_t rem = g_zstd.endStream(e->cs, &out);
+        if (g_zstd.isError(rem)) { res = -EIO; break; }
+        if (out.pos > 0) {
+            int64_t w = rab_write_fd(e->out_fd, e->out_buf, (uint64_t)out.pos);
+            if (w < 0) { res = (int32_t)w; break; }
+        }
+        if (rem == 0) break;
+    }
+    g_zstd.freeCStream(e->cs);
+    free(e->out_buf);
+    e->cs = NULL; e->out_buf = NULL; e->out_cap = 0; e->out_fd = -1;
+    pthread_mutex_lock(&g_zstd_mu); e->used = 0; pthread_mutex_unlock(&g_zstd_mu);
+    return res;
+}
+
+void rab_zstd_enc_abort(int32_t slot) {
+    if (slot < 0 || slot >= RAB_MAX_ZSTD || !g_zenc[slot].used) return;
+    RabZstdEnc *e = &g_zenc[slot];
+    if (e->cs) g_zstd.freeCStream(e->cs);
+    free(e->out_buf);
+    e->cs = NULL; e->out_buf = NULL; e->out_cap = 0; e->out_fd = -1;
+    pthread_mutex_lock(&g_zstd_mu); e->used = 0; pthread_mutex_unlock(&g_zstd_mu);
+}
+
+int32_t rab_zstd_dec_open_fd(int32_t in_fd, uint64_t start_off, int32_t track_sha256) {
+    if (!rab_zstd_ensure()) return -ENOTSUP;
+    if (in_fd < 0) return -EINVAL;
+    if (lseek(in_fd, (off_t)start_off, SEEK_SET) < 0) return -errno;
+    int slot = -1;
+    pthread_mutex_lock(&g_zstd_mu);
+    for (int i = 0; i < RAB_MAX_ZSTD; i++) {
+        if (!g_zdec[i].used) { g_zdec[i].used = 1; slot = i; break; }
+    }
+    pthread_mutex_unlock(&g_zstd_mu);
+    if (slot < 0) return -EMFILE;
+    size_t in_cap = g_zstd.DStreamInSize();
+    if (in_cap < 16384) in_cap = 131072;
+    uint8_t *ib = (uint8_t *)malloc(in_cap);
+    ZSTD_DStream *ds = g_zstd.createDStream();
+    if (!ib || !ds) {
+        if (ds) g_zstd.freeDStream(ds);
+        free(ib);
+        pthread_mutex_lock(&g_zstd_mu); g_zdec[slot].used = 0; pthread_mutex_unlock(&g_zstd_mu);
+        return -ENOMEM;
+    }
+    size_t init_rc = g_zstd.initDStream(ds);
+    if (g_zstd.isError(init_rc)) {
+        g_zstd.freeDStream(ds);
+        free(ib);
+        pthread_mutex_lock(&g_zstd_mu); g_zdec[slot].used = 0; pthread_mutex_unlock(&g_zstd_mu);
+        return -EIO;
+    }
+    g_zdec[slot].in_fd = in_fd;
+    g_zdec[slot].in_eof = 0;
+    g_zdec[slot].track_sha = track_sha256 ? 1 : 0;
+    g_zdec[slot].last_ret = 0;
+    g_zdec[slot].ds = ds;
+    g_zdec[slot].in_buf = ib;
+    g_zdec[slot].in_cap = in_cap;
+    g_zdec[slot].in_pos = 0;
+    g_zdec[slot].in_size = 0;
+    if (g_zdec[slot].track_sha) rab_sha256_init(&g_zdec[slot].sha);
+    return slot;
+}
+
+int64_t rab_zstd_dec_read(int32_t slot, uint8_t *buf, uint64_t cap) {
+    if (slot < 0 || slot >= RAB_MAX_ZSTD || !g_zdec[slot].used || !buf) return -EINVAL;
+    if (cap == 0) return 0;
+    RabZstdDec *d = &g_zdec[slot];
+    RabZstdOutBuf out = { buf, (size_t)cap, 0 };
+    while (out.pos < out.size) {
+        if (d->in_pos >= d->in_size) {
+            if (d->in_eof) {
+                if (out.pos > 0) return (int64_t)out.pos;
+                if (d->last_ret != 0) return -EBADMSG;
+                return 0;
+            }
+            ssize_t r;
+            do {
+                r = read(d->in_fd, d->in_buf, d->in_cap);
+            } while (r < 0 && errno == EINTR);
+            if (r < 0) return -errno;
+            if (r == 0) {
+                d->in_eof = 1;
+                if (out.pos > 0) return (int64_t)out.pos;
+                if (d->last_ret != 0) return -EBADMSG;
+                return 0;
+            }
+            d->in_pos = 0;
+            d->in_size = (size_t)r;
+            if (d->track_sha) rab_sha256_update(&d->sha, d->in_buf, d->in_size);
+        }
+        RabZstdInBuf in = { d->in_buf, d->in_size, d->in_pos };
+        size_t ret = g_zstd.decompressStream(d->ds, &out, &in);
+        if (g_zstd.isError(ret)) return -EBADMSG;
+        d->in_pos = in.pos;
+        d->last_ret = ret;
+        if (out.pos > 0) return (int64_t)out.pos;
+    }
+    return (int64_t)out.pos;
+}
+
+int32_t rab_zstd_dec_drain_and_sha256(int32_t slot, uint8_t *out_digest32) {
+    if (slot < 0 || slot >= RAB_MAX_ZSTD || !g_zdec[slot].used) return -EINVAL;
+    uint8_t sink[65536];
+    int32_t rc = 0;
+    for (;;) {
+        int64_t n = rab_zstd_dec_read(slot, sink, sizeof(sink));
+        if (n < 0) { rc = (int32_t)n; break; }
+        if (n == 0) break;
+    }
+    RabZstdDec *d = &g_zdec[slot];
+    if (rc == 0 && out_digest32 && d->track_sha) {
+        rab_sha256_final(&d->sha, out_digest32);
+    }
+    g_zstd.freeDStream(d->ds);
+    free(d->in_buf);
+    d->ds = NULL; d->in_buf = NULL; d->in_cap = 0; d->in_pos = 0; d->in_size = 0; d->in_fd = -1;
+    pthread_mutex_lock(&g_zstd_mu); d->used = 0; pthread_mutex_unlock(&g_zstd_mu);
+    return rc;
+}
+
+void rab_zstd_dec_close(int32_t slot) {
+    if (slot < 0 || slot >= RAB_MAX_ZSTD || !g_zdec[slot].used) return;
+    RabZstdDec *d = &g_zdec[slot];
+    if (d->ds) g_zstd.freeDStream(d->ds);
+    free(d->in_buf);
+    d->ds = NULL; d->in_buf = NULL; d->in_cap = 0; d->in_pos = 0; d->in_size = 0; d->in_fd = -1;
+    pthread_mutex_lock(&g_zstd_mu); d->used = 0; pthread_mutex_unlock(&g_zstd_mu);
+}
+
+/* ---- Parallel file open helpers (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) ---- */
+
+static int rab_open_beneath_walk(int root_fd, const char *rel, int leaf_flags, mode_t leaf_mode) {
+    int dir_fd = fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
+    if (dir_fd < 0) return -errno;
+    const char *p = rel;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (!slash) {
+            int fd = openat(dir_fd, p, leaf_flags | O_NOFOLLOW | O_CLOEXEC, leaf_mode);
+            int e = errno;
+            close(dir_fd);
+            return fd < 0 ? -e : fd;
+        }
+        size_t len = (size_t)(slash - p);
+        char stack[256];
+        char *comp = (len < sizeof(stack)) ? stack : (char *)malloc(len + 1);
+        if (!comp) { close(dir_fd); return -ENOMEM; }
+        memcpy(comp, p, len);
+        comp[len] = '\0';
+        int next = openat(dir_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int e = errno;
+        if (comp != stack) free(comp);
+        close(dir_fd);
+        if (next < 0) return -e;
+        dir_fd = next;
+        p = slash + 1;
+    }
+}
+
+static int rab_open_beneath_ro(int root_fd, const char *rel) {
+    struct open_how how;
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    how.mode = 0;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        long fd = syscall(SYS_openat2, root_fd, rel, &how, sizeof(how));
+        if (fd >= 0) return (int)fd;
+        if (errno == ENOSYS) return rab_open_beneath_walk(root_fd, rel, O_RDONLY | O_NONBLOCK, 0);
+        if (errno != EAGAIN) return -errno;
+        if (attempt < 15) sched_yield();
+    }
+    return -EAGAIN;
+}
+
+static int rab_open_beneath_parent_dir(int root_fd, const char *rel, const char **out_leaf) {
+    const char *slash = strrchr(rel, '/');
+    if (!slash) {
+        *out_leaf = rel;
+        int d = fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
+        return d < 0 ? -errno : d;
+    }
+    *out_leaf = slash + 1;
+    size_t plen = (size_t)(slash - rel);
+    char stack[512];
+    char *pdir = (plen < sizeof(stack)) ? stack : (char *)malloc(plen + 1);
+    if (!pdir) return -ENOMEM;
+    memcpy(pdir, rel, plen);
+    pdir[plen] = '\0';
+    struct open_how how;
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    how.mode = 0;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    int res = -EAGAIN;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        long fd = syscall(SYS_openat2, root_fd, pdir, &how, sizeof(how));
+        if (fd >= 0) { res = (int)fd; break; }
+        if (errno == ENOSYS) {
+            res = rab_open_beneath_walk(root_fd, pdir, O_RDONLY | O_DIRECTORY, 0);
+            break;
+        }
+        if (errno != EAGAIN) { res = -errno; break; }
+        if (attempt < 15) sched_yield();
+    }
+    if (pdir != stack) free(pdir);
+    return res;
+}
+
+static int rab_cmp_desc_size(const void *a, const void *b, void *ctx) {
+    const uint64_t *sizes = (const uint64_t *)ctx;
+    uint64_t ia = *(const uint64_t *)a;
+    uint64_t ib = *(const uint64_t *)b;
+    if (sizes[ia] > sizes[ib]) return -1;
+    if (sizes[ia] < sizes[ib]) return 1;
+    return 0;
+}
+
+static int rab_online_cpus_clamped(int max_workers, uint64_t work_len) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    int w = (n > 0) ? (int)n : 4;
+    if (w < 1) w = 1;
+    if (w > max_workers) w = max_workers;
+    if ((uint64_t)w > work_len) w = (int)work_len;
+    return w;
+}
+
+/* ---- Parallel inventory hashing + SEEK_DATA/SEEK_HOLE extent capture ---- */
+
+typedef struct {
+    int32_t root_fd;
+    const char **paths;
+    uint64_t count;
+    const uint64_t *sizes;
+    const uint64_t *inos;
+    const int64_t *ctimes;
+    const int64_t *ctime_nsecs;
+    const uint64_t *order;
+    uint8_t *out_digests;
+    uint64_t *out_ext_meta;
+    uint64_t next_idx;
+    int32_t failed;
+    int32_t first_rc;
+    char first_err[512];
+    pthread_mutex_t err_mu;
+} RabHashJob;
+
+typedef struct {
+    RabHashJob *job;
+    uint64_t *ext_pairs;
+    uint64_t ext_len;
+    uint64_t ext_cap;
+    uint64_t *item_ext_off; /* local offset in ext_pairs for items this worker handled */
+} RabHashWorker;
+
+static void rab_hash_set_err(RabHashJob *j, int32_t rc, const char *msg) {
+    __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&j->err_mu);
+    if (j->first_rc == 0) {
+        j->first_rc = rc;
+        snprintf(j->first_err, sizeof(j->first_err), "%s", msg);
+    }
+    pthread_mutex_unlock(&j->err_mu);
+}
+
+static int rab_hash_ext_push(RabHashWorker *w, uint64_t off, uint64_t len) {
+    if (w->ext_len + 2 > w->ext_cap) {
+        uint64_t ncap = (w->ext_cap == 0) ? 256 : w->ext_cap * 2;
+        uint64_t *p = (uint64_t *)realloc(w->ext_pairs, (size_t)ncap * sizeof(uint64_t));
+        if (!p) return -ENOMEM;
+        w->ext_pairs = p;
+        w->ext_cap = ncap;
+    }
+    w->ext_pairs[w->ext_len++] = off;
+    w->ext_pairs[w->ext_len++] = len;
+    return 0;
+}
+
+static void *rab_hash_worker_fn(void *arg) {
+    RabHashWorker *w = (RabHashWorker *)arg;
+    RabHashJob *j = w->job;
+    const size_t buf_sz = 1048576U;
+    uint8_t *buf = (uint8_t *)malloc(buf_sz);
+    if (!buf) {
+        rab_hash_set_err(j, -ENOMEM, "out of memory allocating hash buffer");
+        return NULL;
+    }
+    while (!__atomic_load_n(&j->failed, __ATOMIC_RELAXED)) {
+        if (g_stopped) {
+            rab_hash_set_err(j, -ECANCELED, "stopped");
+            break;
+        }
+        uint64_t pos = __atomic_fetch_add(&j->next_idx, 1ULL, __ATOMIC_RELAXED);
+        if (pos >= j->count) break;
+        uint64_t idx = j->order[pos];
+        const char *rel = j->paths[idx];
+        int fd = rab_open_beneath_ro(j->root_fd, rel);
+        if (fd < 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "opening '%s': %s", rel, strerror(-fd));
+            rab_hash_set_err(j, fd, msg);
+            break;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            int e = errno;
+            close(fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "system payload '%s' is not a regular file", rel);
+            rab_hash_set_err(j, e ? -e : -EBADMSG, msg);
+            break;
+        }
+        RabSha256 sha;
+        rab_sha256_init(&sha);
+        int read_err = 0;
+        for (;;) {
+            ssize_t r = read(fd, buf, buf_sz);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                read_err = -errno;
+                break;
+            }
+            if (r == 0) break;
+            rab_sha256_update(&sha, buf, (size_t)r);
+        }
+        if (read_err < 0) {
+            close(fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "reading '%s': %s", rel, strerror(-read_err));
+            rab_hash_set_err(j, read_err, msg);
+            break;
+        }
+        rab_sha256_final(&sha, j->out_digests + idx * 32ULL);
+
+        /* Sparse extents via SEEK_DATA/SEEK_HOLE (matches tools/recab/src/inventory.rs). */
+        uint64_t size = j->sizes[idx];
+        uint64_t start_pair = w->ext_len / 2ULL;
+        uint64_t num_pairs = 0;
+        uint64_t has_ext = 1;
+        uint64_t offset = 0;
+        while (offset < size) {
+            off_t ds = lseek(fd, (off_t)offset, SEEK_DATA);
+            if (ds < 0) {
+                if (errno == ENXIO) break;
+                if (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP) {
+                    has_ext = 0;
+                    num_pairs = 0;
+                    break;
+                }
+                int e = errno;
+                close(fd);
+                char msg[512];
+                snprintf(msg, sizeof(msg), "SEEK_DATA '%s': %s", rel, strerror(e));
+                rab_hash_set_err(j, -e, msg);
+                free(buf);
+                return NULL;
+            }
+            off_t de = lseek(fd, ds, SEEK_HOLE);
+            if (de < 0) {
+                int e = errno;
+                close(fd);
+                char msg[512];
+                snprintf(msg, sizeof(msg), "SEEK_HOLE '%s': %s", rel, strerror(e));
+                rab_hash_set_err(j, -e, msg);
+                free(buf);
+                return NULL;
+            }
+            if (de <= ds) {
+                close(fd);
+                char msg[512];
+                snprintf(msg, sizeof(msg), "invalid sparse extent from system filesystem at '%s'", rel);
+                rab_hash_set_err(j, -EBADMSG, msg);
+                free(buf);
+                return NULL;
+            }
+            uint64_t next = ((uint64_t)de < size) ? (uint64_t)de : size;
+            if (rab_hash_ext_push(w, (uint64_t)ds, next - (uint64_t)ds) < 0) {
+                close(fd);
+                rab_hash_set_err(j, -ENOMEM, "out of memory storing extents");
+                free(buf);
+                return NULL;
+            }
+            num_pairs++;
+            offset = next;
+        }
+        close(fd);
+
+        struct stat after;
+        if (fstatat(j->root_fd, rel, &after, AT_SYMLINK_NOFOLLOW) != 0 ||
+            (uint64_t)after.st_ino != j->inos[idx] ||
+            (int64_t)after.st_ctim.tv_sec != j->ctimes[idx] ||
+            (int64_t)after.st_ctim.tv_nsec != j->ctime_nsecs[idx]) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "system changed during inventory at '%s'", rel);
+            rab_hash_set_err(j, -EBADMSG, msg);
+            break;
+        }
+        /* Store worker id in high bits temporarily; fixed up after pthread_join. */
+        j->out_ext_meta[idx * 3ULL + 0ULL] = has_ext;
+        j->out_ext_meta[idx * 3ULL + 1ULL] = start_pair;
+        j->out_ext_meta[idx * 3ULL + 2ULL] = num_pairs;
+        w->item_ext_off[idx] = 1;
+    }
+    free(buf);
+    return NULL;
+}
+
+int32_t rab_hash_batch_parallel(
+    int32_t root_fd,
+    const uint8_t *paths_buf, uint64_t paths_len, uint64_t count,
+    const uint64_t *sizes,
+    const uint64_t *inos,
+    const int64_t *ctimes,
+    const int64_t *ctime_nsecs,
+    uint8_t *out_digests,
+    uint64_t *out_ext_meta,
+    uint64_t *out_ext_slot2,
+    uint8_t *out_err, uint64_t err_cap
+) {
+    if (out_ext_slot2) { out_ext_slot2[0] = 0; out_ext_slot2[1] = 0; }
+    if (out_err && err_cap > 0) out_err[0] = 0;
+    if (count == 0) return 0;
+    if (!paths_buf || !sizes || !inos || !ctimes || !ctime_nsecs || !out_digests || !out_ext_meta || !out_ext_slot2) {
+        return -EINVAL;
+    }
+    const char **paths = (const char **)malloc((size_t)count * sizeof(const char *));
+    uint64_t *order = (uint64_t *)malloc((size_t)count * sizeof(uint64_t));
+    if (!paths || !order) { free(paths); free(order); return -ENOMEM; }
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        if (off >= paths_len) { free(paths); free(order); return -EINVAL; }
+        paths[i] = (const char *)(paths_buf + off);
+        while (off < paths_len && paths_buf[off] != 0) off++;
+        if (off >= paths_len) { free(paths); free(order); return -EINVAL; }
+        off++;
+        order[i] = i;
+    }
+    qsort_r(order, (size_t)count, sizeof(uint64_t), rab_cmp_desc_size, (void *)sizes);
+
+    int nw = rab_online_cpus_clamped(16, count);
+    RabHashJob job;
+    memset(&job, 0, sizeof(job));
+    job.root_fd = root_fd;
+    job.paths = paths;
+    job.count = count;
+    job.sizes = sizes;
+    job.inos = inos;
+    job.ctimes = ctimes;
+    job.ctime_nsecs = ctime_nsecs;
+    job.order = order;
+    job.out_digests = out_digests;
+    job.out_ext_meta = out_ext_meta;
+    pthread_mutex_init(&job.err_mu, NULL);
+
+    RabHashWorker *workers = (RabHashWorker *)calloc((size_t)nw, sizeof(RabHashWorker));
+    pthread_t *threads = (pthread_t *)calloc((size_t)nw, sizeof(pthread_t));
+    if (!workers || !threads) {
+        free(workers); free(threads); free(paths); free(order);
+        pthread_mutex_destroy(&job.err_mu);
+        return -ENOMEM;
+    }
+    for (int i = 0; i < nw; i++) {
+        workers[i].job = &job;
+        workers[i].item_ext_off = (uint64_t *)calloc((size_t)count, sizeof(uint64_t));
+        if (!workers[i].item_ext_off) {
+            rab_hash_set_err(&job, -ENOMEM, "out of memory");
+        }
+    }
+    if (!job.failed) {
+        if (nw == 1) {
+            rab_hash_worker_fn(&workers[0]);
+        } else {
+            int started = 0;
+            for (int i = 0; i < nw; i++) {
+                if (pthread_create(&threads[i], NULL, rab_hash_worker_fn, &workers[i]) != 0) {
+                    rab_hash_set_err(&job, -EAGAIN, "pthread_create failed");
+                    break;
+                }
+                started++;
+            }
+            for (int i = 0; i < started; i++) {
+                (void)pthread_join(threads[i], NULL);
+            }
+        }
+    }
+
+    int32_t rc = job.first_rc;
+    if (rc != 0) {
+        if (out_err && err_cap > 0) {
+            snprintf((char *)out_err, (size_t)err_cap, "%s", job.first_err);
+        }
+    } else {
+        uint64_t total_u64 = 0;
+        for (int i = 0; i < nw; i++) total_u64 += workers[i].ext_len;
+        uint64_t *merged = NULL;
+        if (total_u64 > 0) {
+            merged = (uint64_t *)malloc((size_t)total_u64 * sizeof(uint64_t));
+            if (!merged) {
+                rc = -ENOMEM;
+            } else {
+                uint64_t cursor_u64 = 0;
+                for (int i = 0; i < nw; i++) {
+                    uint64_t base_pair = cursor_u64 / 2ULL;
+                    if (workers[i].ext_len > 0) {
+                        memcpy(merged + cursor_u64, workers[i].ext_pairs, (size_t)workers[i].ext_len * sizeof(uint64_t));
+                        cursor_u64 += workers[i].ext_len;
+                    }
+                    for (uint64_t idx = 0; idx < count; idx++) {
+                        if (workers[i].item_ext_off[idx]) {
+                            out_ext_meta[idx * 3ULL + 1ULL] += base_pair;
+                        }
+                    }
+                }
+            }
+        }
+        if (rc == 0) {
+            int32_t slot = rab_buf_alloc_take((uint8_t *)merged, total_u64 * sizeof(uint64_t));
+            if (slot < 0) {
+                rc = slot;
+            } else {
+                out_ext_slot2[0] = (uint64_t)slot;
+                out_ext_slot2[1] = total_u64;
+            }
+        }
+    }
+
+    for (int i = 0; i < nw; i++) {
+        free(workers[i].ext_pairs);
+        free(workers[i].item_ext_off);
+    }
+    free(workers);
+    free(threads);
+    free(paths);
+    free(order);
+    pthread_mutex_destroy(&job.err_mu);
+    return rc;
+}
+
+/* ---- Parallel apply_fresh file copy (min(cpus, 8), LPT-sorted) ---- */
+
+typedef struct {
+    int32_t src_root_fd;
+    int32_t dst_root_fd;
+    const char **paths;
+    uint64_t count;
+    const uint64_t *sizes;
+    const uint32_t *modes;
+    const uint32_t *uids;
+    const uint32_t *gids;
+    const int64_t *mtimes;
+    const int64_t *mtime_nsecs;
+    const uint8_t *expected_sha256;
+    const uint8_t *has_expected;
+    const uint64_t *ext_meta;
+    const uint64_t *ext_pairs;
+    const uint64_t *xattr_meta;
+    const uint64_t *xattr_desc;
+    const uint8_t *xattr_data;
+    const uint64_t *order;
+    uint64_t *out_stats;
+    uint8_t *out_digests;
+    uint64_t next_idx;
+    uint64_t bytes_written;
+    uint64_t range_writes;
+    uint64_t files_created;
+    uint64_t metadata_updates;
+    int32_t failed;
+    int32_t first_rc;
+    char first_err[512];
+    pthread_mutex_t err_mu;
+} RabCopyJob;
+
+static void rab_copy_set_err(RabCopyJob *j, int32_t rc, const char *msg) {
+    __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&j->err_mu);
+    if (j->first_rc == 0) {
+        j->first_rc = rc;
+        snprintf(j->first_err, sizeof(j->first_err), "%s", msg);
+    }
+    pthread_mutex_unlock(&j->err_mu);
+}
+
+static void rab_sha_feed_zeros(RabSha256 *sha, const uint8_t *zeros, size_t zlen, uint64_t rem) {
+    while (rem > 0) {
+        size_t take = (rem > (uint64_t)zlen) ? zlen : (size_t)rem;
+        rab_sha256_update(sha, zeros, take);
+        rem -= (uint64_t)take;
+    }
+}
+
+static void *rab_copy_worker_fn(void *arg) {
+    RabCopyJob *j = (RabCopyJob *)arg;
+    const size_t buf_sz = 1048576U;
+    uint8_t *buf = NULL; /* Lazily allocated on first non-zero read or copy_file_range fallback. */
+    static const uint8_t zeros[65536] = {0};
+
+    while (!__atomic_load_n(&j->failed, __ATOMIC_RELAXED)) {
+        if (g_stopped) {
+            rab_copy_set_err(j, -ECANCELED, "stopped");
+            break;
+        }
+        uint64_t pos = __atomic_fetch_add(&j->next_idx, 1ULL, __ATOMIC_RELAXED);
+        if (pos >= j->count) break;
+        uint64_t idx = j->order[pos];
+        const char *rel = j->paths[idx];
+        uint64_t size = j->sizes[idx];
+
+        const char *leaf = NULL;
+        int parent_fd = rab_open_beneath_parent_dir(j->dst_root_fd, rel, &leaf);
+        if (parent_fd < 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "opening parent of '%s': %s", rel, strerror(-parent_fd));
+            rab_copy_set_err(j, parent_fd, msg);
+            break;
+        }
+        int out_fd = openat(parent_fd, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (out_fd < 0) {
+            int e = errno;
+            close(parent_fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "creating '%s': %s", rel, strerror(e));
+            rab_copy_set_err(j, -e, msg);
+            break;
+        }
+        if (size > 0) {
+            while (ftruncate(out_fd, (off_t)size) != 0) {
+                if (errno == EINTR) continue;
+                int e = errno;
+                close(out_fd);
+                (void)unlinkat(parent_fd, leaf, 0);
+                close(parent_fd);
+                char msg[512];
+                snprintf(msg, sizeof(msg), "ftruncate '%s': %s", rel, strerror(e));
+                rab_copy_set_err(j, -e, msg);
+                free(buf);
+                return NULL;
+            }
+        }
+        int in_fd = rab_open_beneath_ro(j->src_root_fd, rel);
+        if (in_fd < 0) {
+            close(out_fd);
+            (void)unlinkat(parent_fd, leaf, 0);
+            close(parent_fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "opening source '%s': %s", rel, strerror(-in_fd));
+            rab_copy_set_err(j, in_fd, msg);
+            break;
+        }
+
+        uint64_t has_ext = j->ext_meta[idx * 3ULL + 0ULL];
+        uint64_t ext_start = j->ext_meta[idx * 3ULL + 1ULL];
+        uint64_t ext_num = j->ext_meta[idx * 3ULL + 2ULL];
+        uint64_t fallback_pair[2] = {0, size};
+        const uint64_t *pairs = (has_ext && ext_num > 0) ? (j->ext_pairs + ext_start * 2ULL) : fallback_pair;
+        uint64_t npairs = has_ext ? ext_num : (size > 0 ? 1ULL : 0ULL);
+
+        int need_hash = j->has_expected[idx] != 0;
+        RabSha256 sha;
+        if (need_hash) rab_sha256_init(&sha);
+        uint64_t hash_pos = 0;
+        uint64_t written = 0;
+        uint64_t ranges = 0;
+        int io_err = 0;
+
+        for (uint64_t pi = 0; pi < npairs; pi++) {
+            uint64_t eoff = pairs[pi * 2ULL];
+            uint64_t elen = pairs[pi * 2ULL + 1ULL];
+            if (need_hash && eoff > hash_pos) {
+                rab_sha_feed_zeros(&sha, zeros, sizeof(zeros), eoff - hash_pos);
+                hash_pos = eoff;
+            }
+            uint64_t off = eoff;
+            uint64_t end = eoff + elen;
+            int use_cfr = !need_hash;
+            while (off < end && use_cfr) {
+                loff_t in_o = (loff_t)off;
+                loff_t out_o = (loff_t)off;
+                size_t chunk = (size_t)((end - off > (uint64_t)(1024U * 1024U * 1024U)) ? (1024U * 1024U * 1024U) : (end - off));
+                ssize_t n = copy_file_range(in_fd, &in_o, out_fd, &out_o, chunk, 0);
+                if (n > 0) {
+                    off += (uint64_t)n;
+                    written += (uint64_t)n;
+                    ranges++;
+                } else if (n == 0) {
+                    io_err = -EIO;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EXDEV || errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP || errno == EPERM || errno == EBADF) {
+                    use_cfr = 0;
+                    break;
+                } else {
+                    io_err = -errno;
+                    break;
+                }
+            }
+            if (io_err < 0) break;
+            if (off < end) {
+                if (!buf) {
+                    buf = (uint8_t *)malloc(buf_sz);
+                    if (!buf) { io_err = -ENOMEM; break; }
+                }
+                while (off < end) {
+                    size_t want = (end - off > (uint64_t)buf_sz) ? buf_sz : (size_t)(end - off);
+                    ssize_t r;
+                    do {
+                        r = pread(in_fd, buf, want, (off_t)off);
+                    } while (r < 0 && errno == EINTR);
+                    if (r <= 0) { io_err = (r < 0) ? -errno : -EIO; break; }
+                    int64_t w = rab_pwrite(out_fd, buf, (uint64_t)r, off);
+                    if (w < 0) { io_err = (int)w; break; }
+                    if (need_hash) rab_sha256_update(&sha, buf, (size_t)r);
+                    off += (uint64_t)r;
+                    hash_pos = off;
+                    written += (uint64_t)r;
+                    ranges++;
+                }
+            }
+            if (io_err < 0) break;
+        }
+        close(in_fd);
+        if (io_err < 0) {
+            close(out_fd);
+            (void)unlinkat(parent_fd, leaf, 0);
+            close(parent_fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "copying '%s': %s", rel, strerror(-io_err));
+            rab_copy_set_err(j, io_err, msg);
+            break;
+        }
+        if (need_hash) {
+            if (size > hash_pos) {
+                rab_sha_feed_zeros(&sha, zeros, sizeof(zeros), size - hash_pos);
+            }
+            uint8_t dig[32];
+            rab_sha256_final(&sha, dig);
+            memcpy(j->out_digests + idx * 32ULL, dig, 32);
+            if (memcmp(dig, j->expected_sha256 + idx * 32ULL, 32) != 0) {
+                close(out_fd);
+                (void)unlinkat(parent_fd, leaf, 0);
+                close(parent_fd);
+                char msg[512];
+                snprintf(msg, sizeof(msg), "source file '%s' changed while copying", rel);
+                rab_copy_set_err(j, -EBADMSG, msg);
+                break;
+            }
+        }
+        /* Order: fchown -> fchmod -> fsetxattr -> futimens (fchown clears caps & setuid). */
+        if (fchown(out_fd, (uid_t)j->uids[idx], (gid_t)j->gids[idx]) != 0) {
+            int e = errno;
+            close(out_fd);
+            (void)unlinkat(parent_fd, leaf, 0);
+            close(parent_fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "setting file owner of '%s': %s", rel, strerror(e));
+            rab_copy_set_err(j, -e, msg);
+            break;
+        }
+        if (fchmod(out_fd, (mode_t)j->modes[idx]) != 0) {
+            int e = errno;
+            close(out_fd);
+            (void)unlinkat(parent_fd, leaf, 0);
+            close(parent_fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "setting file mode of '%s': %s", rel, strerror(e));
+            rab_copy_set_err(j, -e, msg);
+            break;
+        }
+        uint64_t xa_start = j->xattr_meta[idx * 2ULL + 0ULL];
+        uint64_t xa_num = j->xattr_meta[idx * 2ULL + 1ULL];
+        int xa_err = 0;
+        for (uint64_t xi = 0; xi < xa_num; xi++) {
+            const uint64_t *d = j->xattr_desc + (xa_start + xi) * 4ULL;
+            uint64_t n_off = d[0], n_len = d[1], v_off = d[2], v_len = d[3];
+            char nstack[256];
+            char *cname = (n_len < sizeof(nstack)) ? nstack : (char *)malloc((size_t)n_len + 1);
+            if (!cname) { xa_err = -ENOMEM; break; }
+            if (n_len > 0) memcpy(cname, j->xattr_data + n_off, (size_t)n_len);
+            cname[n_len] = '\0';
+            const void *vp = (v_len > 0) ? (const void *)(j->xattr_data + v_off) : (const void *)"";
+            int r = fsetxattr(out_fd, cname, vp, (size_t)v_len, 0);
+            int e = errno;
+            if (cname != nstack) free(cname);
+            if (r != 0) { xa_err = -e; break; }
+        }
+        if (xa_err < 0) {
+            close(out_fd);
+            (void)unlinkat(parent_fd, leaf, 0);
+            close(parent_fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "setting xattrs on '%s': %s", rel, strerror(-xa_err));
+            rab_copy_set_err(j, xa_err, msg);
+            break;
+        }
+        struct timespec ts[2];
+        ts[0].tv_sec = 0;
+        ts[0].tv_nsec = UTIME_OMIT;
+        ts[1].tv_sec = (time_t)j->mtimes[idx];
+        ts[1].tv_nsec = (long)j->mtime_nsecs[idx];
+        if (futimens(out_fd, ts) != 0) {
+            int e = errno;
+            close(out_fd);
+            (void)unlinkat(parent_fd, leaf, 0);
+            close(parent_fd);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "setting file mtime of '%s': %s", rel, strerror(e));
+            rab_copy_set_err(j, -e, msg);
+            break;
+        }
+        struct stat st;
+        if (fstat(out_fd, &st) == 0) {
+            j->out_stats[idx * 6ULL + 0ULL] = (uint64_t)st.st_ino;
+            j->out_stats[idx * 6ULL + 1ULL] = (uint64_t)st.st_size;
+            j->out_stats[idx * 6ULL + 2ULL] = (uint64_t)st.st_mtim.tv_sec;
+            j->out_stats[idx * 6ULL + 3ULL] = (uint64_t)st.st_mtim.tv_nsec;
+            j->out_stats[idx * 6ULL + 4ULL] = (uint64_t)st.st_ctim.tv_sec;
+            j->out_stats[idx * 6ULL + 5ULL] = (uint64_t)st.st_ctim.tv_nsec;
+        }
+        close(out_fd);
+        close(parent_fd);
+        __atomic_fetch_add(&j->bytes_written, written, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&j->range_writes, ranges, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&j->files_created, 1ULL, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&j->metadata_updates, 1ULL, __ATOMIC_RELAXED);
+    }
+    free(buf);
+    return NULL;
+}
+
+int32_t rab_copy_fresh_parallel(
+    int32_t src_root_fd,
+    int32_t dst_root_fd,
+    const uint8_t *paths_buf, uint64_t paths_len, uint64_t count,
+    const uint64_t *sizes,
+    const uint32_t *modes,
+    const uint32_t *uids,
+    const uint32_t *gids,
+    const int64_t *mtimes,
+    const int64_t *mtime_nsecs,
+    const uint8_t *expected_sha256,
+    const uint8_t *has_expected,
+    const uint64_t *ext_meta,
+    const uint64_t *ext_pairs,
+    const uint64_t *xattr_meta,
+    const uint64_t *xattr_desc,
+    const uint8_t *xattr_data,
+    uint64_t *out_stats,
+    uint8_t *out_digests,
+    uint64_t *out_counters4,
+    uint8_t *out_err, uint64_t err_cap
+) {
+    if (out_counters4) memset(out_counters4, 0, 4 * sizeof(uint64_t));
+    if (out_err && err_cap > 0) out_err[0] = 0;
+    if (count == 0) return 0;
+    if (!paths_buf || !sizes || !modes || !uids || !gids || !mtimes || !mtime_nsecs ||
+        !expected_sha256 || !has_expected || !ext_meta || !xattr_meta ||
+        !out_stats || !out_digests || !out_counters4) {
+        return -EINVAL;
+    }
+    const char **paths = (const char **)malloc((size_t)count * sizeof(const char *));
+    uint64_t *order = (uint64_t *)malloc((size_t)count * sizeof(uint64_t));
+    if (!paths || !order) { free(paths); free(order); return -ENOMEM; }
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        if (off >= paths_len) { free(paths); free(order); return -EINVAL; }
+        paths[i] = (const char *)(paths_buf + off);
+        while (off < paths_len && paths_buf[off] != 0) off++;
+        if (off >= paths_len) { free(paths); free(order); return -EINVAL; }
+        off++;
+        order[i] = i;
+    }
+    qsort_r(order, (size_t)count, sizeof(uint64_t), rab_cmp_desc_size, (void *)sizes);
+
+    RabCopyJob job;
+    memset(&job, 0, sizeof(job));
+    job.src_root_fd = src_root_fd;
+    job.dst_root_fd = dst_root_fd;
+    job.paths = paths;
+    job.count = count;
+    job.sizes = sizes;
+    job.modes = modes;
+    job.uids = uids;
+    job.gids = gids;
+    job.mtimes = mtimes;
+    job.mtime_nsecs = mtime_nsecs;
+    job.expected_sha256 = expected_sha256;
+    job.has_expected = has_expected;
+    job.ext_meta = ext_meta;
+    job.ext_pairs = ext_pairs;
+    job.xattr_meta = xattr_meta;
+    job.xattr_desc = xattr_desc;
+    job.xattr_data = xattr_data;
+    job.order = order;
+    job.out_stats = out_stats;
+    job.out_digests = out_digests;
+    pthread_mutex_init(&job.err_mu, NULL);
+
+    int nw = rab_online_cpus_clamped(8, count);
+    if (nw == 1) {
+        rab_copy_worker_fn(&job);
+    } else {
+        pthread_t *threads = (pthread_t *)calloc((size_t)nw, sizeof(pthread_t));
+        if (!threads) {
+            rab_copy_set_err(&job, -ENOMEM, "out of memory");
+        } else {
+            int started = 0;
+            for (int i = 0; i < nw; i++) {
+                if (pthread_create(&threads[i], NULL, rab_copy_worker_fn, &job) != 0) {
+                    rab_copy_set_err(&job, -EAGAIN, "pthread_create failed");
+                    break;
+                }
+                started++;
+            }
+            for (int i = 0; i < started; i++) {
+                (void)pthread_join(threads[i], NULL);
+            }
+            free(threads);
+        }
+    }
+
+    out_counters4[0] = job.bytes_written;
+    out_counters4[1] = job.range_writes;
+    out_counters4[2] = job.files_created;
+    out_counters4[3] = job.metadata_updates;
+    int32_t rc = job.first_rc;
+    if (rc != 0 && out_err && err_cap > 0) {
+        snprintf((char *)out_err, (size_t)err_cap, "%s", job.first_err);
+    }
+    free(paths);
+    free(order);
+    pthread_mutex_destroy(&job.err_mu);
+    return rc;
 }

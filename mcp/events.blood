@@ -9,6 +9,18 @@ const EV_FELL_BACK: str = "root_fell_back"
 const EV_SERVICE: str = "service_failed"
 const EV_DISK: str = "disk_nearly_full"
 const EV_CRASHES_EVERY_MS: u64 = 60000u64
+const EV_SURE_AFTER_MS: u64 = 3000u64
+const EV_NOTED_AFTER_MS: u32 = 200u32
+const EV_SETTLES_MS: u64 = 1000u64
+const EV_WORKED_US: u64 = 60000000u64 // 1 minute cooldown
+const EV_MOST_SERVICES: u64 = 500u64
+const EV_START_AGAIN_MS: u64 = 5000u64
+const EV_START_AGAIN_MOST_MS: u64 = 300000u64
+const EV_LONGEST_ENTRY: u64 = 65536u64
+const EV_UNIT_FAILED: str = "d9b373ed55a64feb8242e02dbe79a49c"
+const EV_UNIT_RESTARTS: str = "5eb03494b6584870a536b337290809b3"
+const EV_UNIT_DONE: str = "7ad2d189f7e94e70a38c781354912448"
+const EV_OPENRC_STATE: str = "/run/openrc"
 
 pub enum RootTried {
     No,
@@ -230,10 +242,323 @@ fn ev_print_line(ev_name: str, at: u64, data: JVal, held: bool) needs { McpSys }
     println_out(jval_to_compact(.Obj(move fs)))
 }
 
+fn ev_i32_le(bs: [u8], off: u64) -> i32 {
+    (bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)).to_i32()
+}
+
+fn ev_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1u64].to_u32() << 8u32)
+        | (bs[off + 2u64].to_u32() << 16u32)
+        | (bs[off + 3u64].to_u32() << 24u32)
+}
+
+fn ev_inotify_add_one(ifd: i32, folder: str, extra: u32) -> i32 needs { McpSys } {
+    if ifd < 0i32 { return -1i32 }
+    provide { std.mem.Arena } {
+        match cstr_of(folder) {
+            .Some(cs) => McpSys.rm_inotify_add(ifd, cs, extra),
+            .None => -1i32,
+        }
+    }
+}
+
+fn ev_inotify_watch_anc(ifd: i32, folder: str) needs { McpSys } {
+    if ifd < 0i32 { return }
+    let cur = folder.clone()
+    while true {
+        if ev_inotify_add_one(ifd, cur, 0u32) >= 0i32 { return }
+        let parent = path_parent(cur)
+        if parent == cur { return }
+        cur = parent
+    }
+}
+
+fn ev_inotify_read(ifd: i32) -> Vec<(i32, str)> needs { McpSys } {
+    let out: Vec<(i32, str)> = []
+    if ifd < 0i32 { return out }
+    let h = [0u64; 1]; let l = [0u64; 1]
+    let _ = McpSys.rm_inotify_read_dyn(ifd, mut h, mut l)
+    let buf = take_dyn_bytes(h[0], l[0])
+    let view = buf.view_of()
+    let off = 0u64
+    while off + 16u64 <= view.len() {
+        let wd = ev_i32_le(view, off)
+        let nlen = ev_u32_le(view, off + 12u64).to_u64()
+        let avail = view.len() - (off + 16u64)
+        let take = if nlen < avail { nlen } else { avail }
+        let nm_end = 0u64
+        while nm_end < take && view[off + 16u64 + nm_end] != 0u8 { nm_end += 1u64 }
+        let nm = from_utf8_lossy_slice(view[(off + 16u64)..(off + 16u64 + nm_end)])
+        out.push((wd, nm))
+        off += 16u64 + take
+    }
+    out
+}
+
+fn ev_i32_set_has(xs: Vec<i32>, v: i32) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+fn ev_i32_set_add(mut xs: Vec<i32>, v: i32) {
+    if v >= 0i32 && !ev_i32_set_has(xs, v) { xs.push(v) }
+}
+
+struct EvLogEntry {
+    at_us: u64,
+    since_start_us: u64,
+    boot: str,
+    id: str,
+    message_id: str,
+    unit: str,
+    result: str,
+}
+
+fn ev_parse_log_entry(raw: [u8]) -> Option<EvLogEntry> {
+    let .Some(ev) = jval_parse_bytes(raw) else { return .None }
+    let .Some(at_s) = jval_get_str(ev, "__REALTIME_TIMESTAMP") else { return .None }
+    let at_us = std.num.parse_u64(at_s) catch { _ => return .None }
+    let since_start_us = std.num.parse_u64(jval_get_str(ev, "__MONOTONIC_TIMESTAMP") ?? "0") catch { _ => 0u64 }
+    let cursor = jval_get_str(ev, "__CURSOR") ?? ""
+    let parts: Vec<str> = []
+    for p in split_by(cursor, 59u8) {
+        if p.starts_with("s=") || p.starts_with("i=") { parts.push(p.clone()) }
+    }
+    let id = ev_short_hash(std.text.join(parts, ";"))
+    .Some(EvLogEntry {
+        at_us,
+        since_start_us,
+        boot: jval_get_str(ev, "_BOOT_ID") ?? "",
+        id,
+        message_id: jval_get_str(ev, "MESSAGE_ID") ?? "",
+        unit: jval_get_str(ev, "UNIT") ?? "",
+        result: jval_get_str(ev, "UNIT_RESULT") ?? "",
+    })
+}
+
+fn ev_plain_result(raw: str) -> str {
+    let r = raw.trim()
+    if r.is_empty() { "failed" } else { r.clone() }
+}
+
+fn ev_is_unit_name(unit: str) -> bool {
+    if unit.is_empty() || unit.len() >= 256u64 || unit.contains("/") { return false }
+    for i in 0..unit.len() {
+        let b = unit.byte(i)
+        let ok = is_ascii_alnum(b) || b == 58u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 64u8 || b == 92u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn ev_unit_state(systemctl: str, unit: str) -> Option<(str, str, u64)> needs { McpSys } {
+    let dl = McpSys.rm_now_boottime_ms() + 10000u64
+    let .Ok(o) = ops_exec([systemctl.clone(), "show", "--no-pager", "--property=ActiveState,SubState,ActiveEnterTimestampMonotonic", "--", unit.clone()], dl) else {
+        return .None
+    }
+    if !exec_out_ok(o) { return .None }
+    let act = ""; let sub = ""; let worked_from = 0u64
+    for line in split_by(o.stdout, 10u8) {
+        if strip_prefix(line, "ActiveState=") is .Some(v) { act = v }
+        else if strip_prefix(line, "SubState=") is .Some(v) { sub = v }
+        else if strip_prefix(line, "ActiveEnterTimestampMonotonic=") is .Some(v) {
+            worked_from = std.num.parse_u64(v.trim()) catch { _ => 0u64 }
+        }
+    }
+    .Some((act, sub, worked_from))
+}
+
+struct EvWaiting {
+    entry: EvLogEntry,
+    due_ms: u64,
+    looked: bool,
+}
+
+struct EvJournal {
+    program: str,
+    systemctl: str,
+    from_us: u64,
+    history: bool,
+    child_pid: i32,
+    child_fd: i32,
+    read_buf: std.bytes.Bytes,
+    skipping: bool,
+    again_ms: u64,
+    patience_ms: u64,
+    waiting: Vec<(str, EvWaiting)>,
+    told: std.Map<str, (str, u64)>,
+}
+
+fn ev_journal_stop_child(mut j: EvJournal) needs { McpSys } {
+    if j.child_fd >= 0i32 {
+        let _ = McpSys.rm_close(j.child_fd)
+        j.child_fd = -1i32
+    }
+    if j.child_pid > 0i32 {
+        let _ = McpSys.rm_kill(j.child_pid, SIGKILL)
+        let st = [0i32; 1]
+        let _ = McpSys.rm_waitpid(j.child_pid, 0i32, mut st)
+        j.child_pid = -1i32
+    }
+}
+
+fn ev_journal_since_arg(from_us: u64) -> str {
+    let secs = from_us / 1000000u64
+    let frac = from_us % 1000000u64
+    let fs = "$frac"
+    while fs.len() < 6u64 { fs = "0$fs" }
+    "--since=@$secs.$fs"
+}
+
+fn ev_journal_start_follow(mut j: EvJournal) -> bool needs { McpSys } {
+    let out_p = [-1i32; 2]
+    if McpSys.rm_pipe_cloexec(mut out_p) < 0i32 { return false }
+    let argv: Vec<str> = [
+        j.program.clone(), "--quiet", "--no-pager", "--follow", "--no-tail",
+        "--output=json", "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,MESSAGE",
+        ev_journal_since_arg(j.from_us),
+        "_PID=1",
+        "MESSAGE_ID=$EV_UNIT_FAILED",
+        "MESSAGE_ID=$EV_UNIT_RESTARTS",
+        "MESSAGE_ID=$EV_UNIT_DONE",
+    ]
+    let (args_buf, args_n) = pack_strings(argv)
+    let (env_buf, env_n) = pack_strings(["LC_ALL=C"])
+    let pid = provide { std.mem.Arena } {
+        match cstr_of(j.program) {
+            .None => -ENOENT,
+            .Some(cexe) => match cstr_of("/") {
+                .None => -ENOENT,
+                .Some(ccwd) => McpSys.rm_spawn_packed(
+                    cexe,
+                    args_buf.view_of(), args_buf.len(), args_n,
+                    env_buf.view_of(), env_buf.len(), env_n, 0i32,
+                    ccwd,
+                    -1i32, out_p[1], -1i32,
+                    0i32, 1i32, SIGKILL,
+                ),
+            },
+        }
+    }
+    let _ = McpSys.rm_close(out_p[1])
+    if pid < 0i32 {
+        let _ = McpSys.rm_close(out_p[0])
+        return false
+    }
+    let _ = McpSys.rm_set_nonblock(out_p[0], 1i32)
+    j.child_pid = pid
+    j.child_fd = out_p[0]
+    j.read_buf = std.bytes.Bytes.with_capacity(4096u64)
+    j.skipping = false
+    true
+}
+
+fn ev_journal_hear(mut j: EvJournal, e: EvLogEntry, now_ms: u64) {
+    if e.at_us + 1u64 > j.from_us { j.from_us = e.at_us + 1u64 }
+    if !ev_is_unit_name(e.unit) || !e.unit.ends_with(".service") { return }
+    if e.message_id == EV_UNIT_RESTARTS {
+        let kept: Vec<(str, EvWaiting)> = []
+        for p in j.waiting { if p.0 != e.unit { kept.push(p.clone()) } }
+        j.waiting = move kept
+    } else if e.message_id == EV_UNIT_DONE {
+        let _ = std.Map.remove(mut j.told, e.unit)
+    } else if e.message_id == EV_UNIT_FAILED {
+        let kept: Vec<(str, EvWaiting)> = []
+        for p in j.waiting { if p.0 != e.unit { kept.push(p.clone()) } }
+        kept.push((e.unit.clone(), EvWaiting { entry: e.clone(), due_ms: now_ms + EV_SETTLES_MS, looked: false }))
+        j.waiting = move kept
+    }
+}
+
+fn ev_journal_settle(mut j: EvJournal, now_ms: u64) -> Vec<(str, u64, JVal)> needs { McpSys } {
+    let due_list: Vec<(str, EvWaiting)> = []
+    let keep_list: Vec<(str, EvWaiting)> = []
+    for p in j.waiting {
+        if p.1.due_ms <= now_ms { due_list.push(p.clone()) } else { keep_list.push(p.clone()) }
+    }
+    j.waiting = move keep_list
+    let emitted: Vec<(str, u64, JVal)> = []
+    for p in due_list {
+        let unit = p.0.clone()
+        let w = p.1.clone()
+        let st_opt = ev_unit_state(j.systemctl, unit)
+        let active = ""
+        let sub = ""
+        let worked_from = 0u64
+        if st_opt is .Some(t) {
+            active = t.0.clone()
+            sub = t.1.clone()
+            worked_from = t.2
+        }
+        if sub.starts_with("auto-restart") { continue }
+        if active != "failed" && !w.looked {
+            j.waiting.push((unit, EvWaiting { entry: w.entry.clone(), due_ms: now_ms + EV_SETTLES_MS, looked: true }))
+            continue
+        }
+        let e = w.entry.clone()
+        let holds = false
+        if std.Map.get_cloned_str(j.told, unit) is .Some(prev) {
+            if prev.0 == e.boot {
+                let worked_since = match st_opt {
+                    .None => true,
+                    .Some(_) => worked_from > prev.1 && e.since_start_us >= worked_from && (e.since_start_us - worked_from) >= EV_WORKED_US,
+                }
+                if !worked_since { holds = true }
+            }
+        }
+        if holds { continue }
+        if j.told.len() >= EV_MOST_SERVICES { j.told = std.Map.new() }
+        std.Map.insert(mut j.told, unit.clone(), (e.boot.clone(), e.since_start_us))
+        let at_s = e.at_us / 1000000u64
+        emitted.push((e.id.clone(), at_s, .Obj([
+            ("service", jval_str(unit)),
+            ("result", jval_str(ev_plain_result(e.result))),
+            ("failed_at", jval_str(run_utc(at_s))),
+        ])))
+    }
+    emitted
+}
+
+fn ev_openrc_not_up(name: str) -> bool needs { McpSys } {
+    !openrc_is_state(name, "started") && !openrc_is_state(name, "inactive") && !openrc_is_state(name, "starting")
+}
+
+fn ev_openrc_waits(name: str) -> bool needs { McpSys, std.sys.Fs } {
+    let sched = path_join(EV_OPENRC_STATE, "scheduled")
+    for other in openrc_names_in(sched).items_view() {
+        if lstat_path(path_join(path_join(sched, other), name)).is_ok() { return true }
+    }
+    false
+}
+
+fn ev_openrc_watch_folders(ifd: i32, mut failed_w: Vec<i32>, mut started_w: Vec<i32>, mut starting_w: Vec<i32>) needs { McpSys } {
+    ev_inotify_watch_anc(ifd, EV_OPENRC_STATE)
+    ev_i32_set_add(mut failed_w, ev_inotify_add_one(ifd, path_join(EV_OPENRC_STATE, "failed"), 0u32))
+    ev_i32_set_add(mut started_w, ev_inotify_add_one(ifd, path_join(EV_OPENRC_STATE, "started"), 0u32))
+    ev_i32_set_add(mut starting_w, ev_inotify_add_one(ifd, path_join(EV_OPENRC_STATE, "starting"), IN_DELETE))
+}
+
+fn ev_emit_release_if_new(ctx: OpContext, mut last_rel: str, held: bool) needs { McpSys } {
+    if ev_release_check(ctx) is .Some((rid, at, data)) {
+        if rid != last_rel {
+            last_rel = rid
+            ev_print_line(EV_RELEASE, at, data, held)
+        }
+    }
+}
+
 /// `mcp events`: prints events as JSON lines until standard input closes.
+/// Multiplexes stdin, inotify (OpenRC states, fell-back.json, release state dir),
+/// and `journalctl --follow` (systemd with MESSAGE_ID + 1-min cooldown) in `poll()`.
 pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<(), str> needs { McpSys, std.sys.Fs } {
     let ctx = ops_context_new(surface, app, dev, .Agent)
+    let progs = system_programs_read(ctx)
     let disks = disks_new()
+    let held_ids: std.Set<str> = std.Set.new()
     for h in disks_holding(mut disks) {
         ev_print_line(EV_DISK, h.at, h.data, true)
     }
@@ -246,17 +571,52 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
     let has_two_roots = grant_roots() == .Ok(.Two)
     if has_two_roots {
         if ev_fell_back_record() is .Some((fid, fat, fdata)) {
-            last_fb = fid
+            last_fb = fid.clone()
+            let _ = std.Set.insert(mut held_ids, fid.clone())
             ev_print_line(EV_FELL_BACK, fat, fdata, true)
         }
     }
-    let told_svcs: std.Set<str> = std.Set.new()
+
+    let ifd = McpSys.rm_inotify_init()
+    defer { if ifd >= 0i32 { let _ = McpSys.rm_close(ifd) } }
+    let rel_dir = path_parent(progs.release_file)
+    if ifd >= 0i32 {
+        ev_inotify_watch_anc(ifd, progs.recupdate_state)
+        ev_inotify_watch_anc(ifd, rel_dir)
+        if has_two_roots { ev_inotify_watch_anc(ifd, "/var/lib/recab") }
+    }
+
     let is_orc = detect_init() == .Openrc
+    let has_jctl = !is_orc && path_exists(ops_tool("journalctl"))
+    let orc_failed_w: Vec<i32> = []
+    let orc_started_w: Vec<i32> = []
+    let orc_starting_w: Vec<i32> = []
+    let orc_told: std.Set<str> = std.Set.new()
+    let orc_unsure: std.Set<str> = std.Set.new()
+    let orc_next_crash_ms = McpSys.rm_now_boottime_ms() + EV_CRASHES_EVERY_MS
+
+    let j = EvJournal {
+        program: ops_tool("journalctl"),
+        systemctl: ops_tool("systemctl"),
+        from_us: McpSys.rm_now_unix_micros(),
+        history: has_jctl,
+        child_pid: -1i32,
+        child_fd: -1i32,
+        read_buf: std.bytes.Bytes.with_capacity(0u64),
+        skipping: false,
+        again_ms: if has_jctl { McpSys.rm_now_boottime_ms() } else { 0u64 },
+        patience_ms: EV_START_AGAIN_MS,
+        waiting: [],
+        told: std.Map.new(),
+    }
+    defer { ev_journal_stop_child(mut j) }
+
     let dl = McpSys.rm_now_boottime_ms() + 10000u64
     if is_orc {
+        if ifd >= 0i32 { ev_openrc_watch_folders(ifd, mut orc_failed_w, mut orc_started_w, mut orc_starting_w) }
         let cr = match sys_crashed(dl) { .Ok(c) => c, .Err(_) => std.Set.new() }
         for p in sys_failed_on_openrc(cr) {
-            let _ = std.Set.insert(mut told_svcs, p.0.clone())
+            let _ = std.Set.insert(mut orc_told, p.0.clone())
             let now = run_unix_secs()
             ev_print_line(EV_SERVICE, now, .Obj([
                 ("service", jval_str(p.0)),
@@ -264,11 +624,12 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
                 ("failed_at", jval_str(run_utc(now))),
             ]), true)
         }
-    } else if path_exists(ops_tool("journalctl")) {
-        if ops_exec([ops_tool("systemctl"), "list-units", "--type=service", "--state=failed", "--output=json", "--no-pager"], dl) is .Ok(o) {
+    } else if has_jctl {
+        if ops_exec([j.systemctl.clone(), "list-units", "--type=service", "--state=failed", "--output=json", "--no-pager"], dl) is .Ok(o) {
             if exec_out_ok(o) {
                 for u in sys_failed_units(o.stdout) {
-                    let _ = std.Set.insert(mut told_svcs, u.clone())
+                    let boot = ev_this_boot()
+                    std.Map.insert(mut j.told, u.clone(), (boot, 0u64))
                     let now = run_unix_secs()
                     ev_print_line(EV_SERVICE, now, .Obj([
                         ("service", jval_str(u)),
@@ -280,75 +641,235 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
         }
     }
 
-    let next_check = McpSys.rm_now_boottime_ms() + EV_CRASHES_EVERY_MS
+    let next_disk_ms = McpSys.rm_now_boottime_ms() + EV_CRASHES_EVERY_MS
     let buf = [0u8; 4096]
+    let jtmp = [0u8; 16384]
     while true {
         let now_ms = McpSys.rm_now_boottime_ms()
-        let wait_ms = if next_check > now_ms { (next_check - now_ms).to_i32() } else { 0i32 }
-        let fds = [0i32; 1]; let evs = [POLLIN; 1]; let revs = [0i16; 1]
-        let r = McpSys.rm_poll(fds, evs, mut revs, 1u64, wait_ms)
+        if has_jctl && j.history {
+            let hdl = now_ms + 10000u64
+            let argv: Vec<str> = [
+                j.program.clone(), "--quiet", "--no-pager",
+                "--output=json", "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,MESSAGE",
+                ev_journal_since_arg(j.from_us),
+                "_PID=1",
+                "MESSAGE_ID=$EV_UNIT_FAILED",
+                "MESSAGE_ID=$EV_UNIT_RESTARTS",
+                "MESSAGE_ID=$EV_UNIT_DONE",
+            ]
+            if ops_exec(argv, hdl) is .Ok(o) {
+                if exec_out_ok(o) {
+                    j.history = false
+                    for line in split_by(o.stdout, 10u8) {
+                        if !line.is_empty() {
+                            let lbs = std.bytes.of_str(line)
+                            if ev_parse_log_entry(lbs.view_of()) is .Some(e) {
+                                ev_journal_hear(mut j, e, now_ms)
+                            }
+                        }
+                    }
+                }
+            } else {
+                j.again_ms = now_ms + j.patience_ms
+                let np = j.patience_ms * 2u64
+                j.patience_ms = if np > EV_START_AGAIN_MOST_MS { EV_START_AGAIN_MOST_MS } else { np }
+            }
+        }
+        if has_jctl && !j.history && j.child_fd < 0i32 && j.again_ms > 0u64 && now_ms >= j.again_ms {
+            j.again_ms = 0u64
+            if ev_journal_start_follow(mut j) {
+                j.patience_ms = EV_START_AGAIN_MS
+            } else {
+                j.again_ms = now_ms + j.patience_ms
+                let np = j.patience_ms * 2u64
+                j.patience_ms = if np > EV_START_AGAIN_MOST_MS { EV_START_AGAIN_MOST_MS } else { np }
+            }
+        }
+        let next_due = next_disk_ms
+        if is_orc && orc_next_crash_ms < next_due { next_due = orc_next_crash_ms }
+        if has_jctl && j.again_ms > 0u64 && j.again_ms < next_due { next_due = j.again_ms }
+        for pw in j.waiting {
+            if pw.1.due_ms < next_due { next_due = pw.1.due_ms }
+        }
+        let wait_ms: i32 = if next_due > now_ms { (next_due - now_ms).to_i32() } else { 0i32 }
+        let fds = [0i32; 3]
+        let evs = [POLLIN; 3]
+        let revs = [0i16; 3]
+        let map = [0i32; 3]
+        let nf = 0u64
+        fds[nf] = 0i32; evs[nf] = POLLIN; map[nf] = 0i32; nf += 1u64
+        if ifd >= 0i32 { fds[nf] = ifd; evs[nf] = POLLIN; map[nf] = 1i32; nf += 1u64 }
+        if j.child_fd >= 0i32 { fds[nf] = j.child_fd; evs[nf] = POLLIN; map[nf] = 2i32; nf += 1u64 }
+        let r = McpSys.rm_poll(fds, evs, mut revs, nf, wait_ms)
         if r < 0i32 {
             let e = McpSys.rm_errno()
             if e == EINTR { continue }
             return .Err("could not wait: ${errno_text(e)}")
         }
-        if r > 0i32 {
-            let n = McpSys.rm_read(0i32, mut buf, 4096u64)
-            if n == 0i64 { return .Ok(()) }
-            if n < 0i64 && McpSys.rm_errno() != EINTR { return .Ok(()) }
-            continue
-        }
-        next_check = McpSys.rm_now_boottime_ms() + EV_CRASHES_EVERY_MS
-        for fd_ev in disks_look(mut disks) {
-            ev_print_line(EV_DISK, fd_ev.at, fd_ev.data, false)
-        }
-        if ev_release_check(ctx) is .Some((rid, at, data)) {
-            if rid != last_rel {
-                last_rel = rid
-                ev_print_line(EV_RELEASE, at, data, false)
-            }
-        }
-        if has_two_roots {
-            if ev_fell_back_record() is .Some((fid, fat, fdata)) {
-                if fid != last_fb {
-                    last_fb = fid
-                    ev_print_line(EV_FELL_BACK, fat, fdata, false)
+        let now_after = McpSys.rm_now_boottime_ms()
+        for idx in 0..nf {
+            if revs[idx] == 0i16 { continue }
+            if map[idx] == 0i32 {
+                let n = McpSys.rm_read(0i32, mut buf, 4096u64)
+                if n == 0i64 { return .Ok(()) }
+                if n < 0i64 && McpSys.rm_errno() != EINTR { return .Ok(()) }
+            } else if map[idx] == 1i32 {
+                let notices = ev_inotify_read(ifd)
+                ev_inotify_watch_anc(ifd, progs.recupdate_state)
+                ev_inotify_watch_anc(ifd, rel_dir)
+                ev_emit_release_if_new(ctx, mut last_rel, false)
+                if has_two_roots {
+                    ev_inotify_watch_anc(ifd, "/var/lib/recab")
+                    if ev_fell_back_record() is .Some((fid, fat, fdata)) {
+                        if fid != last_fb && !std.Set.contains_str(held_ids, fid) {
+                            last_fb = fid.clone()
+                            ev_print_line(EV_FELL_BACK, fat, fdata, false)
+                        }
+                    }
+                }
+                if is_orc {
+                    ev_openrc_watch_folders(ifd, mut orc_failed_w, mut orc_started_w, mut orc_starting_w)
+                    let left: std.Set<str> = std.Set.new()
+                    for ev in notices {
+                        if ev_i32_set_has(orc_started_w, ev.0) {
+                            let _ = std.Set.remove(mut orc_told, ev.1)
+                        } else if ev_i32_set_has(orc_failed_w, ev.0) {
+                            if openrc_name_of(ev.1) is .Some(nm) {
+                                if std.Set.insert(mut orc_told, nm.clone()) {
+                                    let now = run_unix_secs()
+                                    ev_print_line(EV_SERVICE, now, .Obj([
+                                        ("service", jval_str(nm)),
+                                        ("result", jval_str("start-failed")),
+                                        ("failed_at", jval_str(run_utc(now))),
+                                    ]), false)
+                                }
+                            }
+                        } else if ev_i32_set_has(orc_starting_w, ev.0) {
+                            if ev_openrc_not_up(ev.1) { let _ = std.Set.insert(mut left, ev.1.clone()) }
+                        }
+                    }
+                    if !left.is_empty() {
+                        McpSys.rm_sleep_ms(EV_NOTED_AFTER_MS)
+                        for nm in left.items_view() {
+                            if ev_openrc_not_up(nm) && !ev_openrc_waits(nm) {
+                                if openrc_name_of(nm) is .Some(cn) {
+                                    if std.Set.insert(mut orc_told, cn.clone()) {
+                                        let now = run_unix_secs()
+                                        ev_print_line(EV_SERVICE, now, .Obj([
+                                            ("service", jval_str(cn)),
+                                            ("result", jval_str("start-failed")),
+                                            ("failed_at", jval_str(run_utc(now))),
+                                        ]), false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for nm in openrc_names_in(path_join(EV_OPENRC_STATE, "failed")).items_view() {
+                        if !openrc_is_state(nm, "started") {
+                            if openrc_name_of(nm) is .Some(cn) {
+                                if std.Set.insert(mut orc_told, cn.clone()) {
+                                    let now = run_unix_secs()
+                                    ev_print_line(EV_SERVICE, now, .Obj([
+                                        ("service", jval_str(cn)),
+                                        ("result", jval_str("start-failed")),
+                                        ("failed_at", jval_str(run_utc(now))),
+                                    ]), false)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if map[idx] == 2i32 {
+                let alive = true
+                while j.child_fd >= 0i32 {
+                    let n = McpSys.rm_read(j.child_fd, mut jtmp, 16384u64)
+                    if n > 0i64 {
+                        j.read_buf.push_bytes(jtmp[0..n.to_u64()])
+                        while true {
+                            let view = j.read_buf.view_of()
+                            let nl = -1i64
+                            let bi = 0u64
+                            while bi < view.len() {
+                                if view[bi] == 10u8 { nl = bi.to_i64(); break }
+                                bi += 1u64
+                            }
+                            if nl < 0i64 { break }
+                            let end = nl.to_u64()
+                            if !j.skipping && end > 0u64 {
+                                if ev_parse_log_entry(view[0..end]) is .Some(e) {
+                                    ev_journal_hear(mut j, e, now_after)
+                                    j.patience_ms = EV_START_AGAIN_MS
+                                }
+                            }
+                            j.skipping = false
+                            let rem = std.bytes.Bytes.with_capacity(if view.len() > end + 1u64 { view.len() - end - 1u64 } else { 256u64 })
+                            if end + 1u64 < view.len() { rem.push_bytes(view[(end + 1u64)..view.len()]) }
+                            j.read_buf = move rem
+                        }
+                        if j.read_buf.len() > EV_LONGEST_ENTRY {
+                            j.read_buf = std.bytes.Bytes.with_capacity(256u64)
+                            j.skipping = true
+                        }
+                        continue
+                    }
+                    if n < 0i64 {
+                        let e = McpSys.rm_errno()
+                        if e == EINTR { continue }
+                        if e == EAGAIN { break }
+                    }
+                    alive = false
+                    break
+                }
+                if !alive {
+                    ev_journal_stop_child(mut j)
+                    j.again_ms = now_after + j.patience_ms
+                    let np = j.patience_ms * 2u64
+                    j.patience_ms = if np > EV_START_AGAIN_MOST_MS { EV_START_AGAIN_MOST_MS } else { np }
                 }
             }
         }
-        let check_dl = McpSys.rm_now_boottime_ms() + 10000u64
-        let cur_failed: std.Set<str> = std.Set.new()
-        if is_orc {
+        if has_jctl && !j.waiting.is_empty() {
+            for ev in ev_journal_settle(mut j, now_after) {
+                if !std.Set.contains_str(held_ids, ev.0) {
+                    ev_print_line(EV_SERVICE, ev.1, ev.2, false)
+                }
+            }
+        }
+        if is_orc && now_after >= orc_next_crash_ms {
+            orc_next_crash_ms = now_after + EV_CRASHES_EVERY_MS
+            let check_dl = now_after + 10000u64
             let cr = match sys_crashed(check_dl) { .Ok(c) => c, .Err(_) => std.Set.new() }
-            for p in sys_failed_on_openrc(cr) {
-                let _ = std.Set.insert(mut cur_failed, p.0.clone())
-                if !std.Set.contains_str(told_svcs, p.0) {
-                    let now = run_unix_secs()
-                    ev_print_line(EV_SERVICE, now, .Obj([
-                        ("service", jval_str(p.0)),
-                        ("result", jval_str(p.1)),
-                        ("failed_at", jval_str(run_utc(now))),
-                    ]), false)
-                }
-            }
-        } else if path_exists(ops_tool("journalctl")) {
-            if ops_exec([ops_tool("systemctl"), "list-units", "--type=service", "--state=failed", "--output=json", "--no-pager"], check_dl) is .Ok(o) {
-                if exec_out_ok(o) {
-                    for u in sys_failed_units(o.stdout) {
-                        let _ = std.Set.insert(mut cur_failed, u.clone())
-                        if !std.Set.contains_str(told_svcs, u) {
+            let new_unsure: std.Set<str> = std.Set.new()
+            for nm in cr.items_view() {
+                if std.Set.contains_str(orc_unsure, nm) {
+                    if openrc_name_of(nm) is .Some(cn) {
+                        if std.Set.insert(mut orc_told, cn.clone()) {
                             let now = run_unix_secs()
                             ev_print_line(EV_SERVICE, now, .Obj([
-                                ("service", jval_str(u)),
-                                ("result", jval_str("failed")),
+                                ("service", jval_str(cn)),
+                                ("result", jval_str("crashed")),
                                 ("failed_at", jval_str(run_utc(now))),
                             ]), false)
                         }
                     }
+                } else {
+                    let _ = std.Set.insert(mut new_unsure, nm.clone())
                 }
             }
+            if !new_unsure.is_empty() {
+                let fast = now_after + EV_SURE_AFTER_MS
+                if fast < orc_next_crash_ms { orc_next_crash_ms = fast }
+            }
+            orc_unsure = move new_unsure
         }
-        told_svcs = move cur_failed
+        if now_after >= next_disk_ms {
+            next_disk_ms = now_after + EV_CRASHES_EVERY_MS
+            for fd_ev in disks_look(mut disks) {
+                ev_print_line(EV_DISK, fd_ev.at, fd_ev.data, false)
+            }
+            ev_emit_release_if_new(ctx, mut last_rel, false)
+        }
     }
     .Ok(())
 }

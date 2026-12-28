@@ -1,10 +1,17 @@
 /// agent-watch: rule watcher (poll + fork event loop, no shared-memory threads).
 namespace agent
 
-const WATCH_UNIT: str = "agent-watch.service"
+const WATCH_UNIT: str = "recagent-watch.service"
+const EVENTS_ACCOUNT: str = "recagent-events"
 const RECMCP_BIN: str = "/usr/bin/recmcp"
 const WATCH_IDLE_MS: i32 = 10000i32
+const WATCH_ROUND_MS: i32 = 600000i32
+const WATCH_PATIENCE_MS: u64 = 5000u64
 const WATCH_AGAIN_SECS: u64 = 60u64
+const MOST_CLIENTS: u64 = 8u64
+const MOST_TOTAL_CLIENTS: u64 = 64u64
+const MAX_EVENT_LINE: u64 = 65536u64
+const SEEN_CAP: u64 = 64u64
 
 struct KeptRule {
     rule: Rule,
@@ -37,6 +44,28 @@ struct RunningAgent {
     pid: i32,
 }
 
+struct ClientConn {
+    fd: i32,
+    uid: u32,
+    until_ms: u64,
+    buf: std.bytes.Bytes,
+}
+
+struct TellMsg {
+    uid: u32,
+    other: bool,
+    account: str,
+    text: str,
+}
+
+struct AskReq {
+    uid_opt: Option<u32>,
+    other: bool,
+    kind: str,
+    name: str,
+    rule_opt: Option<Rule>,
+}
+
 fn watch_has_route() -> bool needs { std.sys.Fs } {
     let v4 = std.sys.Fs.read_text("/proc/net/route") catch { _ => "" }
     for line in v4.lines() {
@@ -57,7 +86,7 @@ fn watch_has_route() -> bool needs { std.sys.Fs } {
     false
 }
 
-fn watch_waiting_for_network() -> bool needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+fn watch_waiting_for_network() -> bool needs { std.sys.Fs, AgentSys } {
     if !(detect_system() is .Openrc) { return false }
     let up = std.sys.Fs.read_text("/proc/uptime") catch { _ => return false }
     let .Some((sec_s, _)) = split_once(up, 46u8) else { return false }
@@ -65,96 +94,310 @@ fn watch_waiting_for_network() -> bool needs { std.sys.Fs, AgentSys, std.mem.Are
     secs < 120u64 && !watch_has_route()
 }
 
-fn watch_load_set(uid: u32, text: str) -> Result<RuleSet, str> {
-    let c = std.json.Cursor.new(std.bytes.of_str(text).view_of())
-    let account = json_str_field(c, "account")
-    if account.is_empty() { return .Err("missing account") }
-    let off = false
-    let off_opt = c.opt_field("off") catch { _ => .None }
-    if off_opt is .Some(of) {
-        off = of.as_bool() catch { _ => false }
-    }
-    let rules: Vec<KeptRule> = []
-    let rules_opt = c.opt_field("rules") catch { _ => .None }
-    if rules_opt is .Some(rf) {
-        loop (i: u64 = 0u64) {
-            let kc = rf.index(i) catch { _ => break }
-            let rc = kc.field("rule") catch { _ => continue(i + 1u64) }
-            let name = json_str_field(rc, "name")
-            if name.is_empty() { continue(i + 1u64) }
-            let ev_s = json_str_field(rc, "event")
-            let .Some(ev) = parse_event_kind(ev_s) else { continue(i + 1u64) }
-            let may_s = (rc.opt_str("may") catch { _ => .None }) ?? "look"
-            let may: May = if may_s == "fix" { .Fix } else { .Look }
-            let svc: Option<str> = match rc.opt_field("service") catch { _ => .None } {
-                .Some(v) => { let sv: Option<str> = try { .Some((v.as_str()?).clone()) } catch { _ => .None }; sv },
-                .None => .None,
+fn parse_rule_strict(rc: std.json.Cursor) -> Result<Rule, str> {
+    let rk = rc.kind() catch { _ => return .Err("invalid rule") }
+    if !(rk is .Object) { return .Err("invalid rule") }
+    let s_name = false
+    let s_event = false
+    let s_svc = false
+    let s_mnt = false
+    let s_ag = false
+    let s_cmd = false
+    let s_instr = false
+    let s_may = false
+    let s_longest = false
+    let s_pause = false
+    let s_per_day = false
+
+    let name = ""
+    let ev_s = ""
+    let svc: Option<str> = .None
+    let mnt: Option<str> = .None
+    let ag: Option<str> = .None
+    let cmd: Vec<str> = []
+    let instr = ""
+    let may: May = .Look
+    let longest = 0u64
+    let pause = 0u64
+    let per_day = 0u64
+
+    let cur = rc
+    loop {
+        let f_opt = cur.next_field() catch { _ => return .Err("invalid rule") }
+        let .Some(f) = f_opt else { break }
+        let key = f.key_str() catch { _ => return .Err("invalid rule") }
+        if key == "name" {
+            if s_name { return .Err("duplicate field name") }
+            s_name = true
+            name = f.value.as_str() catch { _ => return .Err("bad name") }
+        } else if key == "event" {
+            if s_event { return .Err("duplicate field event") }
+            s_event = true
+            ev_s = f.value.as_str() catch { _ => return .Err("bad event") }
+        } else if key == "service" {
+            if s_svc { return .Err("duplicate field service") }
+            s_svc = true
+            let vk = f.value.kind() catch { _ => return .Err("bad service") }
+            if vk is .Null { svc = .None } else { svc = .Some(f.value.as_str() catch { _ => return .Err("bad service") }) }
+        } else if key == "mount" {
+            if s_mnt { return .Err("duplicate field mount") }
+            s_mnt = true
+            let vk = f.value.kind() catch { _ => return .Err("bad mount") }
+            if vk is .Null { mnt = .None } else { mnt = .Some(f.value.as_str() catch { _ => return .Err("bad mount") }) }
+        } else if key == "agent" {
+            if s_ag { return .Err("duplicate field agent") }
+            s_ag = true
+            let vk = f.value.kind() catch { _ => return .Err("bad agent") }
+            if vk is .Null { ag = .None } else { ag = .Some(f.value.as_str() catch { _ => return .Err("bad agent") }) }
+        } else if key == "command" {
+            if s_cmd { return .Err("duplicate field command") }
+            s_cmd = true
+            let ck = f.value.kind() catch { _ => return .Err("bad command") }
+            if !(ck is .Array) { return .Err("bad command") }
+            let ac = f.value
+            loop {
+                let eo = ac.next_elem() catch { _ => return .Err("bad command") }
+                let .Some(el) = eo else { break }
+                cmd.push(el.as_str() catch { _ => return .Err("bad command") })
             }
-            let mnt: Option<str> = match rc.opt_field("mount") catch { _ => .None } {
-                .Some(v) => { let sv: Option<str> = try { .Some((v.as_str()?).clone()) } catch { _ => .None }; sv },
-                .None => .None,
-            }
-            let ag: Option<str> = match rc.opt_field("agent") catch { _ => .None } {
-                .Some(v) => { let sv: Option<str> = try { .Some((v.as_str()?).clone()) } catch { _ => .None }; sv },
-                .None => .None,
-            }
-            let cmd: Vec<str> = []
-            let cmd_opt = rc.opt_field("command") catch { _ => .None }
-            if cmd_opt is .Some(cf) {
-                loop (j: u64 = 0u64) {
-                    let el = cf.index(j) catch { _ => break }
-                    let s = el.as_str() catch { _ => continue(j + 1u64) }
-                    cmd.push(s.clone())
-                    continue(j + 1u64)
-                }
-            }
-            let instr = json_str_field(rc, "instructions")
-            let longest = (rc.field("longest_minutes") catch { _ => return .Err("bad rule") }).as_u64() catch { _ => 20u64 }
-            let pause = (rc.field("pause_minutes") catch { _ => return .Err("bad rule") }).as_u64() catch { _ => 10u64 }
-            let per_day = (rc.field("per_day") catch { _ => return .Err("bad rule") }).as_u64() catch { _ => 3u64 }
-            let added = (kc.field("added") catch { _ => return .Err("bad kept") }).as_u64() catch { _ => 0u64 }
-            let made_in = json_str_field(kc, "made_in")
-            let told = match kc.opt_field("told") catch { _ => .None } {
-                .Some(v) => v.as_u64() catch { _ => 0u64 },
-                .None => 0u64,
-            }
-            let boot = json_str_field(kc, "boot")
-            let starts: Vec<u64> = []
-            let starts_opt = kc.opt_field("starts") catch { _ => .None }
-            if starts_opt is .Some(sf) {
-                loop (j: u64 = 0u64) {
-                    let el = sf.index(j) catch { _ => break }
-                    let v = el.as_u64() catch { _ => continue(j + 1u64) }
-                    starts.push(v)
-                    continue(j + 1u64)
-                }
-            }
-            let seen: Vec<str> = []
-            let seen_opt = kc.opt_field("seen") catch { _ => .None }
-            if seen_opt is .Some(snf) {
-                loop (j: u64 = 0u64) {
-                    let el = snf.index(j) catch { _ => break }
-                    let s = el.as_str() catch { _ => continue(j + 1u64) }
-                    seen.push(s.clone())
-                    continue(j + 1u64)
-                }
-            }
-            rules.push(KeptRule {
-                rule: Rule { name, event: ev, service: svc, mount: mnt, agent: ag, command: cmd, instructions: instr, may, longest_minutes: longest, pause_minutes: pause, per_day },
-                added, made_in, starts, told, boot, seen,
-            })
-            continue(i + 1u64)
+        } else if key == "instructions" {
+            if s_instr { return .Err("duplicate field instructions") }
+            s_instr = true
+            instr = f.value.as_str() catch { _ => return .Err("bad instructions") }
+        } else if key == "may" {
+            if s_may { return .Err("duplicate field may") }
+            s_may = true
+            let ms = f.value.as_str() catch { _ => return .Err("bad may") }
+            if ms == "look" { may = .Look }
+            else if ms == "fix" { may = .Fix }
+            else { return .Err("bad may") }
+        } else if key == "longest_minutes" {
+            if s_longest { return .Err("duplicate field longest_minutes") }
+            s_longest = true
+            longest = f.value.as_u64() catch { _ => return .Err("bad longest_minutes") }
+        } else if key == "pause_minutes" {
+            if s_pause { return .Err("duplicate field pause_minutes") }
+            s_pause = true
+            pause = f.value.as_u64() catch { _ => return .Err("bad pause_minutes") }
+        } else if key == "per_day" {
+            if s_per_day { return .Err("duplicate field per_day") }
+            s_per_day = true
+            per_day = f.value.as_u64() catch { _ => return .Err("bad per_day") }
+        } else {
+            return .Err("unknown field $key")
         }
     }
+    if !s_name || !s_event || !s_instr || !s_may || !s_longest || !s_pause || !s_per_day {
+        return .Err("missing rule field")
+    }
+    let .Some(ev) = parse_event_kind(ev_s) else { return .Err("invalid event") }
+    .Ok(Rule { name, event: ev, service: svc, mount: mnt, agent: ag, command: cmd, instructions: instr, may, longest_minutes: longest, pause_minutes: pause, per_day })
+}
+
+fn parse_kept_strict(kc: std.json.Cursor) -> Result<KeptRule, str> needs { AgentSys, std.mem.Arena } {
+    let kk = kc.kind() catch { _ => return .Err("bad kept") }
+    if !(kk is .Object) { return .Err("bad kept") }
+    let s_rule = false
+    let s_added = false
+    let s_made_in = false
+    let s_starts = false
+    let s_told = false
+    let s_boot = false
+    let s_seen = false
+
+    let rule_opt: Option<Rule> = .None
+    let added = 0u64
+    let made_in = ""
+    let starts: Vec<u64> = []
+    let told = 0u64
+    let boot = ""
+    let seen: Vec<str> = []
+
+    let cur = kc
+    loop {
+        let f_opt = cur.next_field() catch { _ => return .Err("bad kept") }
+        let .Some(f) = f_opt else { break }
+        let key = f.key_str() catch { _ => return .Err("bad kept") }
+        if key == "rule" {
+            if s_rule { return .Err("duplicate field rule") }
+            s_rule = true
+            let r = parse_rule_strict(f.value)?
+            rule_opt = .Some(r.checked()?)
+        } else if key == "added" {
+            if s_added { return .Err("duplicate field added") }
+            s_added = true
+            added = f.value.as_u64() catch { _ => return .Err("bad added") }
+        } else if key == "made_in" {
+            if s_made_in { return .Err("duplicate field made_in") }
+            s_made_in = true
+            made_in = f.value.as_str() catch { _ => return .Err("bad made_in") }
+        } else if key == "starts" {
+            if s_starts { return .Err("duplicate field starts") }
+            s_starts = true
+            let sk = f.value.kind() catch { _ => return .Err("bad starts") }
+            if !(sk is .Array) { return .Err("bad starts") }
+            let ac = f.value
+            loop {
+                let eo = ac.next_elem() catch { _ => return .Err("bad starts") }
+                let .Some(el) = eo else { break }
+                starts.push(el.as_u64() catch { _ => return .Err("bad starts") })
+            }
+        } else if key == "told" {
+            if s_told { return .Err("duplicate field told") }
+            s_told = true
+            told = f.value.as_u64() catch { _ => return .Err("bad told") }
+        } else if key == "boot" {
+            if s_boot { return .Err("duplicate field boot") }
+            s_boot = true
+            boot = f.value.as_str() catch { _ => return .Err("bad boot") }
+        } else if key == "seen" {
+            if s_seen { return .Err("duplicate field seen") }
+            s_seen = true
+            let sk = f.value.kind() catch { _ => return .Err("bad seen") }
+            if !(sk is .Array) { return .Err("bad seen") }
+            let ac = f.value
+            loop {
+                let eo = ac.next_elem() catch { _ => return .Err("bad seen") }
+                let .Some(el) = eo else { break }
+                seen.push(el.as_str() catch { _ => return .Err("bad seen") })
+            }
+        } else {
+            return .Err("unknown field $key")
+        }
+    }
+    if !s_rule || !s_added || !s_made_in || !s_starts || !s_told || !s_boot || !s_seen {
+        return .Err("missing kept field")
+    }
+    let .Some(rule) = rule_opt else { return .Err("missing rule") }
+    .Ok(KeptRule { rule, added, made_in, starts, told, boot, seen })
+}
+
+fn watch_load_set(uid: u32, text: str) -> Result<RuleSet, str> needs { AgentSys, std.mem.Arena } {
+    let jb = std.bytes.of_str(text)
+    if !json_is_only_object(jb.view_of()) { return .Err("invalid JSON") }
+    let c = std.json.Cursor.new(jb.view_of())
+    let s_acc = false
+    let s_off = false
+    let s_rules = false
+    let account = ""
+    let off = false
+    let rules: Vec<KeptRule> = []
+    let cur = c
+    loop {
+        let f_opt = cur.next_field() catch { _ => return .Err("invalid JSON") }
+        let .Some(f) = f_opt else { break }
+        let key = f.key_str() catch { _ => return .Err("invalid JSON") }
+        if key == "account" {
+            if s_acc { return .Err("duplicate field account") }
+            s_acc = true
+            account = f.value.as_str() catch { _ => return .Err("bad account") }
+        } else if key == "off" {
+            if s_off { return .Err("duplicate field off") }
+            s_off = true
+            off = f.value.as_bool() catch { _ => return .Err("bad off") }
+        } else if key == "rules" {
+            if s_rules { return .Err("duplicate field rules") }
+            s_rules = true
+            let rk = f.value.kind() catch { _ => return .Err("bad rules") }
+            if !(rk is .Array) { return .Err("bad rules") }
+            let ac = f.value
+            loop {
+                let eo = ac.next_elem() catch { _ => return .Err("bad rules") }
+                let .Some(el) = eo else { break }
+                rules.push(parse_kept_strict(el)?)
+            }
+        } else {
+            return .Err("unknown field $key")
+        }
+    }
+    if !s_acc || !s_off || !s_rules || account.is_empty() {
+        return .Err("missing set field")
+    }
     .Ok(RuleSet { uid, account, off, rules })
+}
+
+fn parse_ask_strict(line: str) -> Option<AskReq> {
+    let jb = std.bytes.of_str(line)
+    if !json_is_only_object(jb.view_of()) { return .None }
+    let c = std.json.Cursor.new(jb.view_of())
+    let s_uid = false
+    let s_other = false
+    let s_do = false
+    let uid_opt: Option<u32> = .None
+    let other = false
+    let kind = ""
+    let name = ""
+    let rule_opt: Option<Rule> = .None
+    let cur = c
+    loop {
+        let f_opt = cur.next_field() catch { _ => return .None }
+        let .Some(f) = f_opt else { break }
+        let key = f.key_str() catch { _ => return .None }
+        if key == "uid" {
+            if s_uid { return .None }
+            s_uid = true
+            let vk = f.value.kind() catch { _ => return .None }
+            if vk is .Null {
+                uid_opt = .None
+            } else {
+                let uv = f.value.as_u64() catch { _ => return .None }
+                if uv > 4294967295u64 { return .None }
+                uid_opt = .Some(uv.to_u32())
+            }
+        } else if key == "other" {
+            if s_other { return .None }
+            s_other = true
+            other = f.value.as_bool() catch { _ => return .None }
+        } else if key == "do" {
+            if s_do { return .None }
+            s_do = true
+            let dk = f.value.kind() catch { _ => return .None }
+            if dk is .Str {
+                let ds = f.value.as_str() catch { _ => return .None }
+                if ds == "list" || ds == "off" || ds == "on" {
+                    kind = move ds
+                } else {
+                    return .None
+                }
+            } else if dk is .Object {
+                let dc = f.value
+                let inner_opt = dc.next_field() catch { _ => return .None }
+                let .Some(df) = inner_opt else { return .None }
+                let extra_opt = dc.next_field() catch { _ => return .None }
+                if extra_opt is .Some(_) { return .None }
+                let dkey = df.key_str() catch { _ => return .None }
+                if dkey == "show" || dkey == "remove" || dkey == "try" {
+                    kind = move dkey
+                    name = df.value.as_str() catch { _ => return .None }
+                } else if dkey == "add" {
+                    kind = "add"
+                    match parse_rule_strict(df.value) {
+                        .Ok(r) => { rule_opt = .Some(r) },
+                        .Err(_) => return .None,
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if !s_uid || !s_do { return .None }
+    .Some(AskReq { uid_opt, other, kind, name, rule_opt })
 }
 
 fn watch_save_set(set: RuleSet) -> Result<(), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
     let path = "$RULES_DIR/${set.uid}.json"
     if !set.off && set.rules.is_empty() {
-        if cstr_of(path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
-        sync_dir(RULES_DIR)
-        return .Ok(())
+        if cstr_of(path) is .Some(cs) {
+            if AgentSys.ra_unlink(cs) < 0i32 && AgentSys.ra_errno() != ENOENT {
+                return .Err(errno_text(AgentSys.ra_errno()))
+            }
+        }
+        return sync_dir(RULES_DIR)
     }
     let out = std.bytes.Bytes.with_capacity(256u64)
     out.push_str("{\"account\":${json_quote_str(set.account)},\"off\":${if set.off { "true" } else { "false" }},\"rules\":[")
@@ -174,16 +417,28 @@ fn watch_save_set(set: RuleSet) -> Result<(), str> needs { std.sys.Fs, AgentSys,
         out.push_str("]}")
     }
     out.push_str("]}")
-    let tmp = "$path.new"
+    if out.len() > RULES_LARGEST {
+        return .Err("file too large")
+    }
+    let tmp = "$RULES_DIR/.${set.uid}.new"
     if !write_file_durable(tmp, out.view_of(), 0o600u32) {
         return .Err("write failed")
     }
     std.sys.Fs.rename(tmp, path) catch { e => return .Err("${e.kind}") }
     sync_dir(RULES_DIR)
-    .Ok(())
 }
 
-fn watch_load_all() -> (Vec<RuleSet>, Vec<(u32, str)>) needs { std.sys.Fs } {
+fn watch_forget_file(uid: u32) -> Result<(), str> needs { AgentSys, std.mem.Arena } {
+    let path = "$RULES_DIR/$uid.json"
+    if cstr_of(path) is .Some(cs) {
+        if AgentSys.ra_unlink(cs) < 0i32 && AgentSys.ra_errno() != ENOENT {
+            return .Err(errno_text(AgentSys.ra_errno()))
+        }
+    }
+    sync_dir(RULES_DIR)
+}
+
+fn watch_load_all() -> (Vec<RuleSet>, Vec<(u32, str)>) needs { std.sys.Fs, AgentSys, std.mem.Arena } {
     let sets: Vec<RuleSet> = []
     let bad: Vec<(u32, str)> = []
     let entries = std.sys.Fs.list(RULES_DIR) catch { _ => return (sets, bad) }
@@ -191,16 +446,26 @@ fn watch_load_all() -> (Vec<RuleSet>, Vec<(u32, str)>) needs { std.sys.Fs } {
         let .Some(num_s) = strip_suffix(e.name, ".json") else { continue }
         if !is_number(num_s) { continue }
         let uid = (std.num.parse_u64(num_s) catch { _ => continue }).to_u32()
-        let text = std.sys.Fs.read_text("$RULES_DIR/${e.name}") catch {
-            std.sys.IoError { kind, .. } => {
-                bad.push((uid, "$kind"))
-                continue
-            },
-            _ => {
-                bad.push((uid, "utf8"))
-                continue
-            },
+        let path = "$RULES_DIR/${e.name}"
+        let .Some(cs) = cstr_of(path) else {
+            bad.push((uid, "invalid path"))
+            continue
         }
+        let fd = AgentSys.ra_open(cs, O_RDONLY | O_CLOEXEC, 0u32)
+        if fd < 0i32 {
+            bad.push((uid, errno_text(AgentSys.ra_errno())))
+            continue
+        }
+        let raw = read_all_fd(fd, RULES_LARGEST + 1u64)
+        let _ = AgentSys.ra_close(fd)
+        if raw.len() > RULES_LARGEST {
+            bad.push((uid, "file too large"))
+            continue
+        }
+        let text = std.text.from_utf8(raw) catch { _ => {
+            bad.push((uid, "utf8"))
+            continue
+        } }
         match watch_load_set(uid, text) {
             .Ok(s) => sets.push(s),
             .Err(why) => bad.push((uid, why)),
@@ -209,17 +474,21 @@ fn watch_load_all() -> (Vec<RuleSet>, Vec<(u32, str)>) needs { std.sys.Fs } {
     (sets, bad)
 }
 
-fn watch_tell(account_name_s: str, text: str) -> i32 needs { std.sys.Fs, std.sys.Stdio, AgentSys, std.mem.Arena } {
-    if !path_exists(RECMCP_BIN) { return -1i32 }
+fn watch_tell(account_name_s: str, text: str) -> i32 needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
+    if !path_exists(RECMCP_BIN) {
+        std.sys.Stdio.eprintln("a message to $account_name_s was not sent: this system has no $RECMCP_BIN")
+        return -1i32
+    }
     let pfd = [0i32; 2]
     if AgentSys.ra_pipe_cloexec(mut pfd) < 0i32 { return -1i32 }
     let _ = write_all_fd(pfd[1], std.bytes.of_str(text).view_of())
     let _ = AgentSys.ra_close(pfd[1])
     let exe = RECMCP_BIN
     let argv: Vec<str> = []
-    if has_systemd() {
+    let is_sd = has_systemd()
+    if is_sd {
         exe = "/usr/bin/systemd-run"
-        let unit = "agent-tell-${AgentSys.ra_getpid()}-${AgentSys.ra_now_secs()}.service"
+        let unit = "recagent-tell-${AgentSys.ra_getpid()}-${AgentSys.ra_now_mono_ms()}.service"
         argv = [
             exe.clone(), "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no",
             "--unit=$unit",
@@ -239,16 +508,69 @@ fn watch_tell(account_name_s: str, text: str) -> i32 needs { std.sys.Fs, std.sys
     let .Some(exe_cs) = cstr_of(exe) else { let _ = AgentSys.ra_close(pfd[0]); return -1i32 }
     let .Some(cwd_cs) = cstr_of("/") else { let _ = AgentSys.ra_close(pfd[0]); return -1i32 }
     let empty_g: Vec<u32> = []
+    let ro_ns: i32 = if !is_sd && !is_container() { 1i32 } else { 0i32 }
+    let d_caps: i32 = if is_sd { 0i32 } else { 1i32 }
+    let pdeath: i32 = if is_sd { SIGTERM } else { SIGKILL }
     let pid = AgentSys.ra_spawn_packed(
         exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
-        pfd[0], 1i32, 2i32, -1i32, AgentSys.ra_getpid(), SIGTERM, if has_systemd() { 0u32 } else { 20u32 },
-        -1i32, -1i32, empty_g.view_of(), 0u64, if has_systemd() { 0i32 } else { 1i32 }, 0i32, cwd_cs,
+        pfd[0], 1i32, 2i32, -1i32, AgentSys.ra_getpid(), pdeath, if is_sd { 0u32 } else { 20u32 },
+        -1i32, -1i32, empty_g.view_of(), 0u64, if is_sd { 0i32 } else { 1i32 }, 0i32, cwd_cs,
+        ro_ns, d_caps,
     )
     let _ = AgentSys.ra_close(pfd[0])
-    if pid < 0i32 { return -1i32 }
+    if pid < 0i32 {
+        std.sys.Stdio.eprintln("a message to $account_name_s was not sent: spawn failed (${errno_text(AgentSys.ra_errno())})")
+        return -1i32
+    }
     let st = [0i32; 1]
     let _ = AgentSys.ra_waitpid_block(pid, mut st)
-    AgentSys.ra_wait_status_exit_code(st[0])
+    let code = AgentSys.ra_wait_status_exit_code(st[0])
+    if code != 0i32 && code != 3i32 {
+        std.sys.Stdio.eprintln("a message to $account_name_s was not sent: status $code")
+    }
+    code
+}
+
+fn watch_tell_suffix(code: i32, uid: u32, other: bool, acc_name: str) -> str needs { AgentSys, std.mem.Arena } {
+    if code == 0i32 {
+        if other { " $acc_name gets a message each time it starts and ends." } else { " You get a message each time it starts and ends.".clone() }
+    } else if code == 3i32 {
+        let to = if other { "to $acc_name " } else { "" }
+        let gets = if other { "$acc_name gets" } else { "you get" }
+        let their = if other { "$acc_name's" } else { "your" }
+        let how = next_step("To get them on a phone", "sudo recmcp messages ntfy", uid, other)
+        " Messages ${to}are not set up, so $gets none when it starts or ends. $how. Until then, $their `agent rules` and notice at sign-in show its starts."
+    } else {
+        let all_f = if other { " --all" } else { "" }
+        " The message about it could not be sent, so do not count on messages from it. `agent list$all_f` shows what runs."
+    }
+}
+
+fn watch_emit_log(sfd: i32, name: str, raw_line: [u8]) needs { AgentSys, std.mem.Arena } {
+    let decoded = std.text.from_utf8_lossy(raw_line)
+    let trimmed = std.text.trim_end(decoded)
+    let cleaned = std.bytes.Bytes.with_capacity(trimmed.len())
+    for c in trimmed.chars() {
+        if is_control_scalar(c) {
+            cleaned.push_byte(32u8)
+        } else {
+            let _ = cleaned.push_scalar(c)
+        }
+    }
+    let text = cleaned.to_str() catch { _ => "" }
+    if text.is_empty() { return }
+    if sfd >= 0i32 {
+        if cstr_of("/dev/log") is .Some(log_cs) {
+            let mb = std.bytes.of_str("<14>$name: $text")
+            if AgentSys.ra_unix_sendto(sfd, log_cs, mb.view_of(), mb.len()) < 0i32 {
+                let fb = std.bytes.of_str("$name: $text\n")
+                let _ = write_all_fd(2i32, fb.view_of())
+            }
+            return
+        }
+    }
+    let fb = std.bytes.of_str("$name: $text\n")
+    let _ = write_all_fd(2i32, fb.view_of())
 }
 
 fn watch_journal(name: str) -> i32 needs { AgentSys, std.mem.Arena } {
@@ -266,51 +588,24 @@ fn watch_journal(name: str) -> i32 needs { AgentSys, std.mem.Arena } {
     let pid = AgentSys.ra_fork()
     if pid == 0i32 {
         let _ = AgentSys.ra_close(fds[1])
-        let sfd = if is_container() { -1i32 } else { AgentSys.ra_unix_dgram_syslog() }
-        let carry = std.bytes.Bytes.with_capacity(256u64)
-        let buf = [0u8; 4096]
+        let sfd = if is_container() { -1i32 } else { AgentSys.ra_unix_dgram_unbound(0i32) }
+        let line = std.bytes.Bytes.with_capacity(800u64)
+        let b = [0u8; 1]
         loop {
-            let r = AgentSys.ra_read(fds[0], mut buf, 4096u64)
+            let r = AgentSys.ra_read(fds[0], mut b, 1u64)
             if r < 0i64 {
                 if AgentSys.ra_errno() == EINTR { continue }
                 break
             }
             if r == 0i64 { break }
-            carry.push_bytes(buf[0..r.to_u64()])
-            let view = carry.view_of()
-            let start = 0u64
-            for i in 0..view.len() {
-                if view[i] == 10u8 {
-                    let line = (std.text.from_utf8_slice(view[start..i]) catch { _ => "" }).trim().clone()
-                    if !line.is_empty() {
-                        if sfd >= 0i32 {
-                            let mb = std.bytes.of_str("<14>$name: $line")
-                            let _ = write_all_fd(sfd, mb.view_of())
-                        } else {
-                            let mb = std.bytes.of_str("$name: $line\n")
-                            let _ = write_all_fd(2i32, mb.view_of())
-                        }
-                    }
-                    start = i + 1u64
-                }
-            }
-            if start > 0u64 {
-                let nb = std.bytes.Bytes.with_capacity(256u64)
-                if start < view.len() { nb.push_bytes(view[start..view.len()]) }
-                carry = move nb
+            line.push_byte(b[0])
+            if b[0] == 10u8 || line.len() >= 800u64 {
+                watch_emit_log(sfd, name, line.view_of())
+                line = std.bytes.Bytes.with_capacity(800u64)
             }
         }
-        if carry.len() > 0u64 {
-            let line = (std.text.from_utf8_slice(carry.view_of()) catch { _ => "" }).trim().clone()
-            if !line.is_empty() {
-                if sfd >= 0i32 {
-                    let mb = std.bytes.of_str("<14>$name: $line")
-                    let _ = write_all_fd(sfd, mb.view_of())
-                } else {
-                    let mb = std.bytes.of_str("$name: $line\n")
-                    let _ = write_all_fd(2i32, mb.view_of())
-                }
-            }
+        if line.len() > 0u64 {
+            watch_emit_log(sfd, name, line.view_of())
         }
         if sfd >= 0i32 { let _ = AgentSys.ra_close(sfd) }
         let _ = AgentSys.ra_close(fds[0])
@@ -334,19 +629,22 @@ fn watch_agent_input(rule: Rule, event: Event) -> str needs { AgentSys, std.mem.
 }
 
 fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, AgentSys, std.mem.Arena } {
-    let began = AgentSys.ra_now_secs()
+    let began_ms = AgentSys.ra_now_mono_ms()
     let args = rule.arguments()
     let prog = if args.is_empty() { "" } else { plain(args[0]) }
     let .Some(acc) = account(uid) else {
-        let _ = watch_tell(acc_name, "Rule ${rule.name}: $prog did not run to its end. The account does not exist. ${next_step("What it said", log_of("agent-${rule.name}"), uid, false)}")
+        let _ = watch_tell(acc_name, "Rule ${rule.name}: $prog did not run to its end. The account does not exist. ${next_step("What it said", log_of("recagent-${rule.name}"), uid, false)}")
         return
     }
     let req = WireRequest { folder: acc.home.clone(), args, env: agent_environment(acc) }
     let .Some(msg) = encode_request(req, false, false, false, 0o022u32, 0u16, 0u16) else { return }
     let .Some(hdr) = parse_header(msg.view_of()[0..HEADER_LEN]) else { return }
-    let out_fd = watch_journal("agent-${rule.name}")
+    let out_fd = watch_journal("recagent-${rule.name}")
     let err_fd = if out_fd >= 0i32 { AgentSys.ra_dup_cloexec(out_fd) } else { -1i32 }
-    if out_fd < 0i32 || err_fd < 0i32 { return }
+    if out_fd < 0i32 || err_fd < 0i32 {
+        if out_fd >= 0i32 { let _ = AgentSys.ra_close(out_fd) }
+        return
+    }
     let by = "\"rule\":${json_quote_str(rule.name)},\"event\":${event.json_line}"
     let order = LaunchOrder {
         uid,
@@ -363,12 +661,21 @@ fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { st
     let prep = match launch_prepare(order) {
         .Ok(p) => p,
         .Err(why) => {
-            let _ = watch_tell(acc_name, "Rule ${rule.name}: $prog did not run to its end. $why")
+            let trimmed_why = std.text.trim_matches(why, ".")
+            let _ = watch_tell(acc_name, "Rule ${rule.name}: $prog did not run to its end. $trimmed_why. ${next_step("What it said", log_of("recagent-${rule.name}"), uid, false)}")
             return
         },
     }
     let may_note = if rule.may is .Fix { " with root" } else { ", to look only" }
-    let _ = watch_tell(acc_name, "Rule ${rule.name}: ${event.words}. $prog is being started$may_note.")
+    let start_text = "Rule ${rule.name}: ${event.words}. $prog is being started$may_note."
+    if !prep.changed.is_empty() {
+        start_text.push(" Not as this release ships them: ${std.text.join(prep.changed, " ")}")
+    }
+    let tell_pid = AgentSys.ra_fork()
+    if tell_pid == 0i32 {
+        let _ = watch_tell(acc_name, start_text)
+        AgentSys.ra_exit_raw(0i32)
+    }
     let argv: Vec<str> = [prep.cmd_exe.clone()]
     for a in prep.cmd_args { argv.push(a.clone()) }
     let (ab, an) = pack_strings(argv)
@@ -382,7 +689,7 @@ fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { st
             let cpid = AgentSys.ra_spawn_packed(
                 exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
                 prep.stdio[0], prep.stdio[1], prep.stdio[2], prep.log_fd, pdeath_parent, pdeath_sig, 0u32,
-                -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs,
+                -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs, 0i32, 0i32,
             )
             if prep.log_fd >= 0i32 { let _ = AgentSys.ra_close(prep.log_fd) }
             for fd in prep.stdio { let _ = AgentSys.ra_close(fd) }
@@ -393,7 +700,9 @@ fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { st
             }
         }
     }
-    let took = AgentSys.ra_now_secs() - began
+    let now_end_ms = AgentSys.ra_now_mono_ms()
+    let took_ms = if now_end_ms > began_ms { now_end_ms - began_ms } else { 0u64 }
+    let took = took_ms / 1000u64
     let minutes = if took == 0u64 { 1u64 } else { (took + 59u64) / 60u64 }
     let is_on_now = power_is_on(uid) is .Ok(true)
     let fin = launch_finish(prep, uid, run_ok)
@@ -407,12 +716,17 @@ fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { st
             .Ok(127u8) => "was not started, because there is no such program for this account",
             .Ok(st) if rule.agent is .Some(_) && st != 126u8 => "ended with an error (status $st), within $minutes min. If its sign-in has run out, open $prog once and sign in",
             .Ok(st) => "ended with an error (status $st), within $minutes min",
-            .Err(why) => "did not run to its end. $why",
+            .Err(why) => "did not run to its end. ${std.text.trim_matches(why, ".")}",
         }
     }
-    let journal = next_step("What it said", log_of("agent-${rule.name}"), uid, false)
+    let journal = next_step("What it said", log_of("recagent-${rule.name}"), uid, false)
     let text = "Rule ${rule.name}: $prog $end_msg. $journal"
     std.sys.Stdio.eprintln("uid $uid: $text")
+    // Keep start and end messages ordered.
+    if tell_pid > 0i32 {
+        let tst = [0i32; 1]
+        let _ = AgentSys.ra_waitpid_block(tell_pid, mut tst)
+    }
     let _ = watch_tell(acc_name, text)
 }
 
@@ -438,13 +752,15 @@ fn watch_spawn_events() -> (i32, i32, i32) needs { AgentSys, std.mem.Arena } {
     }
     let drop_uid = -1i32
     let drop_gid = -1i32
+    let drop_gs: Vec<u32> = []
     let exe = RECMCP_BIN
     let argv: Vec<str> = [RECMCP_BIN, "events"]
-    if has_systemd() {
+    let is_sd = has_systemd()
+    if is_sd {
         exe = "/usr/bin/systemd-run"
         argv = [
             exe.clone(), "--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no",
-            "--unit=agent-events-${AgentSys.ra_getpid()}.service",
+            "--unit=recagent-events-${AgentSys.ra_getpid()}.service",
             "-p", "BindsTo=$WATCH_UNIT", "-p", "After=$WATCH_UNIT",
             "-p", "NoNewPrivileges=yes", "-p", "CapabilityBoundingSet=",
             "-p", "ProtectSystem=strict", "-p", "PrivateTmp=yes", "-p", "PrivateDevices=yes",
@@ -455,7 +771,21 @@ fn watch_spawn_events() -> (i32, i32, i32) needs { AgentSys, std.mem.Arena } {
             "--", RECMCP_BIN, "events",
         ]
     } else {
-        let .Some(nb) = account_id("agent-events") else {
+        let .Some(nb) = account_id(EVENTS_ACCOUNT) else {
+            let _ = AgentSys.ra_close(pfd[0])
+            let _ = AgentSys.ra_close(pfd[1])
+            let _ = AgentSys.ra_close(in_p[0])
+            let _ = AgentSys.ra_close(in_p[1])
+            return (-1i32, -1i32, -1i32)
+        }
+        let .Some(acc) = account(nb) else {
+            let _ = AgentSys.ra_close(pfd[0])
+            let _ = AgentSys.ra_close(pfd[1])
+            let _ = AgentSys.ra_close(in_p[0])
+            let _ = AgentSys.ra_close(in_p[1])
+            return (-1i32, -1i32, -1i32)
+        }
+        let .Some(gs) = groups_of(acc.name, acc.group) else {
             let _ = AgentSys.ra_close(pfd[0])
             let _ = AgentSys.ra_close(pfd[1])
             let _ = AgentSys.ra_close(in_p[0])
@@ -463,20 +793,27 @@ fn watch_spawn_events() -> (i32, i32, i32) needs { AgentSys, std.mem.Arena } {
             return (-1i32, -1i32, -1i32)
         }
         drop_uid = nb.to_i32()
-        drop_gid = match account(nb) {
-            .Some(acc) => acc.group.to_i32(),
-            .None => nb.to_i32(),
-        }
+        drop_gid = acc.group.to_i32()
+        drop_gs = move gs
     }
     let (ab, an) = pack_strings(argv)
     let (eb, en) = pack_strings(["PATH=/usr/sbin:/usr/bin:/sbin:/bin"])
-    let .Some(exe_cs) = cstr_of(exe) else { return (-1i32, -1i32, -1i32) }
-    let .Some(cwd_cs) = cstr_of("/") else { return (-1i32, -1i32, -1i32) }
-    let empty_g: Vec<u32> = []
+    let .Some(exe_cs) = cstr_of(exe) else {
+        let _ = AgentSys.ra_close(pfd[0]); let _ = AgentSys.ra_close(pfd[1])
+        let _ = AgentSys.ra_close(in_p[0]); let _ = AgentSys.ra_close(in_p[1])
+        return (-1i32, -1i32, -1i32)
+    }
+    let .Some(cwd_cs) = cstr_of("/") else {
+        let _ = AgentSys.ra_close(pfd[0]); let _ = AgentSys.ra_close(pfd[1])
+        let _ = AgentSys.ra_close(in_p[0]); let _ = AgentSys.ra_close(in_p[1])
+        return (-1i32, -1i32, -1i32)
+    }
+    let pdeath: i32 = if is_sd { SIGTERM } else { SIGKILL }
     let pid = AgentSys.ra_spawn_packed(
         exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
-        in_p[0], pfd[1], 2i32, -1i32, AgentSys.ra_getpid(), SIGTERM, 0u32,
-        drop_uid, drop_gid, empty_g.view_of(), 0u64, if has_systemd() { 0i32 } else { 1i32 }, 0i32, cwd_cs,
+        in_p[0], pfd[1], 2i32, -1i32, AgentSys.ra_getpid(), pdeath, 0u32,
+        drop_uid, drop_gid, drop_gs.view_of(), drop_gs.len(), if is_sd { 0i32 } else { 1i32 }, 0i32, cwd_cs,
+        0i32, 0i32,
     )
     let _ = AgentSys.ra_close(in_p[0])
     let _ = AgentSys.ra_close(pfd[1])
@@ -496,45 +833,82 @@ fn watch_find_set(sets: Vec<RuleSet>, uid: u32) -> Option<u64> {
     .None
 }
 
-fn watch_answer_client(client_fd: i32, peer_uid: u32, mut sets: Vec<RuleSet>, bad: Vec<(u32, str)>, running: Vec<RunningAgent>, mut waiting: Vec<WaitingRule>, boot: str) -> (RuleSaid, Option<(str, str)>, Option<WaitingRule>) needs { std.sys.Fs, AgentSys, std.mem.Arena } {
-    let raw = read_line_fd(client_fd, RULES_LARGEST)
-    let line = (std.text.from_utf8(raw) catch { _ => return (RuleSaid { ok: false, text: "bad request" }, .None, .None) }).trim().clone()
-    let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
-    let root = peer_uid == 0u32
-    let req_uid = match c.opt_field("uid") catch { _ => .None } {
-        .Some(v) => v.as_u64() catch { _ => peer_uid.to_u64() },
-        .None => peer_uid.to_u64(),
+fn watch_find_unsaved(unsaved: Vec<(u32, u64)>, uid: u32) -> Option<u64> {
+    for i in 0..unsaved.len() {
+        if unsaved[i].0 == uid { return .Some(i) }
     }
-    let uid = req_uid.to_u32()
-    let other = false
-    let other_opt = c.opt_field("other") catch { _ => .None }
-    if other_opt is .Some(ov) {
-        other = root && (ov.as_bool() catch { _ => false })
+    .None
+}
+
+fn watch_first_unsaved(mut unsaved: Vec<(u32, u64)>, uid: u32, now: u64) -> bool {
+    match watch_find_unsaved(unsaved, uid) {
+        .Some(i) => {
+            let told = unsaved[i].1
+            let first = told + DAY_SECS <= now || told > now
+            if first { unsaved[i] = (uid, now) }
+            first
+        },
+        .None => {
+            unsaved.push((uid, now))
+            true
+        },
     }
+}
+
+fn watch_remove_set(mut sets: Vec<RuleSet>, idx: u64) {
+    let next: Vec<RuleSet> = []
+    for i in 0..sets.len() {
+        if i != idx { next.push(sets[i].clone()) }
+    }
+    sets = move next
+}
+
+fn watch_keep(mut sets: Vec<RuleSet>, uid: u32, set: RuleSet) -> Result<(), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    if watch_save_set(set) is .Err(e) {
+        return .Err("The rules could not be written to $RULES_DIR ($e). An administrator can make room, or make the folder again with: ${folders_again()}")
+    }
+    let idx = watch_find_set(sets, uid)
+    if !set.off && set.rules.is_empty() {
+        if idx is .Some(i) { watch_remove_set(mut sets, i) }
+    } else if idx is .Some(i) {
+        sets[i] = set.clone()
+    } else {
+        sets.push(set.clone())
+    }
+    .Ok(())
+}
+
+fn watch_note_change(uid: u32, rule: Rule, change: str, now: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, AgentSys, std.mem.Arena } {
+    record_write_line("{\"time\":$now,\"uid\":$uid,\"rule\":${json_quote_str(rule.name)},\"change\":${json_quote_str(change)},\"event\":${json_quote_str(rule.event.as_str())},\"may\":${json_quote_str(rule.may.as_str())}}")
+}
+
+fn watch_answer_client(raw_line: str, peer_uid: u32, mut sets: Vec<RuleSet>, bad: Vec<(u32, str)>, running: Vec<RunningAgent>, mut waiting: Vec<WaitingRule>, boot: str) -> (RuleSaid, Option<TellMsg>) needs { std.sys.Fs, std.sys.Stdio, AgentSys, std.mem.Arena } {
     let err_said = RuleSaid { ok: false, text: "" }
+    let .Some(ask) = parse_ask_strict(raw_line) else {
+        err_said.text = "invalid request"
+        return (err_said, .None)
+    }
+    let root = peer_uid == 0u32
+    let uid = ask.uid_opt ?? peer_uid
+    let other = root && ask.other
     if uid != peer_uid && !root {
         err_said.text = "The rules of another account need an administrator."
-        return (err_said, .None, .None)
+        return (err_said, .None)
     }
-    let wc = c.field("what") catch { _ => {
-        err_said.text = "invalid request"
-        return (err_said, .None, .None)
-    } }
-    let kind = (wc.opt_str("kind") catch { _ => .None }) ?? (wc.as_str() catch { _ => "" })
-    if !root && (kind == "add" || kind == "try" || kind == "on") {
+    if !root && (ask.kind == "add" || ask.kind == "try" || ask.kind == "on") {
         err_said.text = "This needs root, because a rule starts an AI later. Run it again with sudo."
-        return (err_said, .None, .None)
+        return (err_said, .None)
     }
     let name_opt: Option<Account> = if uid == 0u32 { .None } else { account(uid) }
     let .Some(acc) = name_opt else {
         err_said.text = "Name the account whose rules they are: --user NAME"
-        return (err_said, .None, .None)
+        return (err_said, .None)
     }
     for b in bad {
         if b.0 == uid {
             let fix = if has_systemd() { "sudo systemctl restart $WATCH_UNIT" } else { folders_again() }
             err_said.text = "The rules of ${acc.name} cannot be read (${b.1}), so none of them starts anything. An administrator can remove them: sudo rm $RULES_DIR/$uid.json and then $fix"
-            return (err_said, .None, .None)
+            return (err_said, .None)
         }
     }
     let idx = watch_find_set(sets, uid)
@@ -543,19 +917,14 @@ fn watch_answer_client(client_fd: i32, peer_uid: u32, mut sets: Vec<RuleSet>, ba
         .None => RuleSet { uid, account: acc.name.clone(), off: false, rules: [] },
     }
     let now = AgentSys.ra_now_secs()
-    if kind == "list" || kind == "show" {
-        let filter_name: Option<str> = if kind == "show" {
-            match wc.opt_field("name") catch { _ => .None } {
-                .Some(v) => { let sv: Option<str> = try { .Some((v.as_str()?).clone()) } catch { _ => .None }; sv },
-                .None => .None,
-            }
-        } else { .None }
+    if ask.kind == "list" || ask.kind == "show" {
+        let filter_name: Option<str> = if ask.kind == "show" { .Some(ask.name.clone()) } else { .None }
         if filter_name is .Some(fnm) {
             let found = false
             for k in set.rules { if k.rule.name == fnm { found = true; break } }
             if !found {
                 err_said.text = "There is no rule \"$fnm\". ${next_step("To see those there are", "agent rules", uid, other)}"
-                return (err_said, .None, .None)
+                return (err_said, .None)
             }
         }
         let shown: Vec<RuleShown> = []
@@ -578,106 +947,115 @@ fn watch_answer_client(client_fd: i32, peer_uid: u32, mut sets: Vec<RuleSet>, ba
             on: .Some(!set.off),
             stopped: .Some(is_stopped),
             rules: .Some(move shown),
-        }, .None, .None)
+        }, .None)
     }
-    if kind == "off" {
+    if ask.kind == "off" {
         set.off = true
-        let _ = watch_save_set(set)
-        if idx is .Some(i) { sets[i] = set } else { sets.push(set) }
+        if watch_keep(mut sets, uid, set) is .Err(e) {
+            err_said.text = e
+            return (err_said, .None)
+        }
         let kept_w: Vec<WaitingRule> = []
         for w in waiting {
             if w.uid != uid { kept_w.push(w.clone()) }
         }
         waiting = move kept_w
-        let msg = "No rule starts an AI any more. ${next_step("To turn them on again", "sudo agent rules on", uid, other)}"
-        return (RuleSaid { ok: true, text: msg }, .None, .None)
+        let runs = false
+        for r in running { if r.uid == uid { runs = true; break } }
+        let still = if runs { " One that was started still runs. ${next_step("To end it", "agent stop", uid, other)}." } else { "" }
+        let msg = "No rule starts an AI any more.$still ${next_step("To turn them on again", "sudo agent rules on", uid, other)}"
+        return (RuleSaid { ok: true, text: msg }, .None)
     }
-    if kind == "on" {
+    if ask.kind == "on" {
         set.off = false
-        let _ = watch_save_set(set)
-        if idx is .Some(i) { sets[i] = set } else { sets.push(set) }
-        let msg = match power_refusal(uid, other) {
-            .Some(why) => "The rules are on. But $why",
-            .None => "The rules are on.",
+        if watch_keep(mut sets, uid, set) is .Err(e) {
+            err_said.text = e
+            return (err_said, .None)
         }
-        return (RuleSaid { ok: true, text: msg }, .None, .None)
+        let msg = match power_is_on(uid) {
+            .Ok(true) => "The rules are on.".clone(),
+            .Ok(false) => {
+                let whose = if other { whose_ai(uid, other) } else { "your AI".clone() }
+                "The rules are on. But nothing starts yet: $whose is stopped. ${turn_on_again(uid, other)}"
+            },
+            .Err(_) => "The rules are on. But ${power_refusal(uid, other) ?? ""}",
+        }
+        return (RuleSaid { ok: true, text: msg }, .None)
     }
-    if kind == "remove" {
-        let nm = json_str_field(wc, "name")
+    if ask.kind == "remove" {
+        let nm = ask.name
         let next_rules: Vec<KeptRule> = []
-        let found = false
+        let removed_rule: Option<Rule> = .None
         for k in set.rules {
-            if k.rule.name == nm { found = true } else { next_rules.push(k.clone()) }
+            if k.rule.name == nm { removed_rule = .Some(k.rule.clone()) } else { next_rules.push(k.clone()) }
         }
-        if !found {
+        let .Some(r_removed) = removed_rule else {
             err_said.text = "There is no rule \"$nm\". ${next_step("To see those there are", "agent rules", uid, other)}"
-            return (err_said, .None, .None)
+            return (err_said, .None)
         }
         set.rules = move next_rules
-        let _ = watch_save_set(set)
-        if idx is .Some(i) { sets[i] = set }
-        return (RuleSaid { ok: true, text: "The rule $nm is removed." }, .None, .None)
+        if watch_keep(mut sets, uid, set) is .Err(e) {
+            err_said.text = e
+            return (err_said, .None)
+        }
+        if watch_note_change(uid, r_removed, "removed", now) is .Err(e) {
+            std.sys.Stdio.eprintln("that $nm was removed could not be written to the record: $e")
+        }
+        let runs = false
+        for r in running { if r.uid == uid && r.name == nm { runs = true; break } }
+        let still = if runs { " Its AI still runs. ${next_step("To end it", "agent stop", uid, other)}" } else { "" }
+        return (RuleSaid { ok: true, text: "The rule $nm is removed.$still" }, .None)
     }
-    if kind == "try" {
-        let nm = json_str_field(wc, "name")
+    if ask.kind == "try" {
+        let nm = ask.name
         let found_rule: Option<Rule> = .None
         for k in set.rules { if k.rule.name == nm { found_rule = .Some(k.rule.clone()); break } }
         let .Some(rule) = found_rule else {
             err_said.text = "There is no rule \"$nm\". ${next_step("To see those there are", "agent rules", uid, other)}"
-            return (err_said, .None, .None)
+            return (err_said, .None)
         }
-        if power_refusal(uid, other) is .Some(why) { err_said.text = why; return (err_said, .None, .None) }
-        if set.off { err_said.text = "The rules are off. ${next_step("Turn them on first", "sudo agent rules on", uid, other)}"; return (err_said, .None, .None) }
+        if power_refusal(uid, other) is .Some(why) { err_said.text = why; return (err_said, .None) }
+        if set.off { err_said.text = "The rules are off. ${next_step("Turn them on first", "sudo agent rules on", uid, other)}"; return (err_said, .None) }
+        if rule.may is .Fix {
+            if !is_admin(uid) {
+                err_said.text = "${acc.name} is no administrator, so an AI of theirs cannot have root. Use --may look, or make them an administrator: sudo usermod -aG wheel ${acc.name}"
+                return (err_said, .None)
+            }
+            if may_have_mark(uid, false) is .Err(why) {
+                err_said.text = why
+                return (err_said, .None)
+            }
+        }
         let subj: Option<str> = match rule.service { .Some(s) => .Some(s), .None => rule.mount }
         let .Some(ev) = made_up_event(rule.event, subj, now) else {
             err_said.text = "There is no example of that event."
-            return (err_said, .None, .None)
+            return (err_said, .None)
         }
-        let w = WaitingRule { uid, name: nm.clone(), event: ev, trial: true, not_before: 0u64 }
+        let busy = false
+        for r in running { if r.uid == uid { busy = true; break } }
+        let next_w: Vec<WaitingRule> = []
+        for w in waiting {
+            if w.uid != uid || w.name != nm { next_w.push(w.clone()) }
+        }
+        next_w.push(WaitingRule { uid, name: nm.clone(), event: ev, trial: true, not_before: 0u64 })
+        waiting = move next_w
+        let verb = if busy { "starts when the AI that runs has ended," } else { "is being started" }
         let all_flag = if other { " --all" } else { "" }
-        let txt = "The rule $nm is being started with a made-up event. It counts as one of its starts in 24 hours. `agent list$all_flag` shows it while it runs, and what it says is in: ${log_of("agent-$nm")}"
-        return (RuleSaid { ok: true, text: txt }, .None, .Some(w))
+        let txt = "The rule $nm $verb with a made-up event. It counts as one of its starts in 24 hours. `agent list$all_flag` shows it while it runs, and what it says is in: ${log_of("recagent-$nm")}"
+        return (RuleSaid { ok: true, text: txt }, .None)
     }
-    if kind == "add" {
-        let rc = wc.field("rule") catch { _ => { err_said.text = "invalid rule"; return (err_said, .None, .None) } }
-        let name = json_str_field(rc, "name")
-        let ev_s = json_str_field(rc, "event")
-        let .Some(ev) = parse_event_kind(ev_s) else { err_said.text = "invalid event"; return (err_said, .None, .None) }
-        let may: May = if ((rc.opt_str("may") catch { _ => .None }) ?? "look") == "fix" { .Fix } else { .Look }
-        let svc: Option<str> = match rc.opt_field("service") catch { _ => .None } {
-            .Some(v) => { let sv: Option<str> = try { .Some((v.as_str()?).clone()) } catch { _ => .None }; sv },
-            .None => .None,
+    if ask.kind == "add" {
+        let .Some(raw_rule) = ask.rule_opt else {
+            err_said.text = "invalid rule"
+            return (err_said, .None)
         }
-        let mnt: Option<str> = match rc.opt_field("mount") catch { _ => .None } {
-            .Some(v) => { let sv: Option<str> = try { .Some((v.as_str()?).clone()) } catch { _ => .None }; sv },
-            .None => .None,
-        }
-        let ag: Option<str> = match rc.opt_field("agent") catch { _ => .None } {
-            .Some(v) => { let sv: Option<str> = try { .Some((v.as_str()?).clone()) } catch { _ => .None }; sv },
-            .None => .None,
-        }
-        let cmd: Vec<str> = []
-        let cmd_opt = rc.opt_field("command") catch { _ => .None }
-        if cmd_opt is .Some(cf) {
-            loop (j: u64 = 0u64) {
-                let el = cf.index(j) catch { _ => break }
-                let s = el.as_str() catch { _ => continue(j + 1u64) }
-                cmd.push(s.clone())
-                continue(j + 1u64)
-            }
-        }
-        let instr = json_str_field(rc, "instructions")
-        let longest = (rc.field("longest_minutes") catch { _ => return (err_said, .None, .None) }).as_u64() catch { _ => 20u64 }
-        let pause = (rc.field("pause_minutes") catch { _ => return (err_said, .None, .None) }).as_u64() catch { _ => 10u64 }
-        let per_day = (rc.field("per_day") catch { _ => return (err_said, .None, .None) }).as_u64() catch { _ => 3u64 }
-        let rule = Rule { name, event: ev, service: svc, mount: mnt, agent: ag, command: cmd, instructions: instr, may, longest_minutes: longest, pause_minutes: pause, per_day }
-        let checked = match rule.checked() {
+        let checked = match raw_rule.checked() {
             .Ok(r) => r,
-            .Err(why) => { err_said.text = why; return (err_said, .None, .None) },
+            .Err(why) => { err_said.text = why; return (err_said, .None) },
         }
         if checked.may is .Fix && !is_admin(uid) {
             err_said.text = "${acc.name} is no administrator, so an AI of theirs cannot have root. Use --may look, or make them an administrator: sudo usermod -aG wheel ${acc.name}"
-            return (err_said, .None, .None)
+            return (err_said, .None)
         }
         let next_rules: Vec<KeptRule> = []
         let old_starts: Vec<u64> = []
@@ -693,33 +1071,183 @@ fn watch_answer_client(client_fd: i32, peer_uid: u32, mut sets: Vec<RuleSet>, ba
             }
         }
         if !replaced && set.rules.len() >= MOST_RULES {
-            err_said.text = "There are already $MOST_RULES rules for ${acc.name}. Remove one first."
-            return (err_said, .None, .None)
+            err_said.text = "There are $MOST_RULES rules, which is the most. Remove one first."
+            return (err_said, .None)
         }
+        let set_off = set.off
         next_rules.push(KeptRule { rule: checked.clone(), added: now, made_in: boot.clone(), starts: move old_starts, told: old_told, boot: "", seen: [] })
         set.rules = move next_rules
-        let _ = record_write_line("{\"time\":$now,\"uid\":$uid,\"rule\":${json_quote_str(checked.name)},\"change\":\"${if replaced { "changed" } else { "added" }}\",\"event\":${json_quote_str(checked.event.as_str())},\"may\":${json_quote_str(checked.may.as_str())}}")
-        if watch_save_set(set) is .Err(e) {
-            err_said.text = "The rules could not be written to $RULES_DIR ($e)."
-            return (err_said, .None, .None)
+        let word = if replaced { "changed" } else { "added" }
+        // Record first before persisting the rule file (matches tools/recagent/src/watch.rs).
+        if watch_note_change(uid, checked, word, now) is .Err(e) {
+            err_said.text = "The rule could not be written to the record ($e), so it was not made."
+            return (err_said, .None)
         }
-        if idx is .Some(i) { sets[i] = set } else { sets.push(set) }
+        if watch_keep(mut sets, uid, set) is .Err(e) {
+            err_said.text = e
+            return (err_said, .None)
+        }
+        let next_w: Vec<WaitingRule> = []
+        for w in waiting {
+            if w.uid != uid || w.name != checked.name { next_w.push(w.clone()) }
+        }
+        waiting = move next_w
         let args = checked.arguments()
         let prog = if args.is_empty() { "" } else { plain(args[0]) }
         let may_s = if checked.may is .Fix { "It may repair things and has root." } else { "It may only look and changes nothing." }
         let what = "${checked.when_text()} it starts $prog, at most ${checked.per_day} times in 24 hours. $may_s"
-        let word = if replaced { "changed" } else { "added" }
         let txt = "The rule ${checked.name} is $word: $what"
-        return (RuleSaid { ok: true, text: txt }, .Some((acc.name.clone(), "A rule was $word for ${acc.name}. ${checked.name}: $what")), .None)
+        if checked.may is .Fix {
+            txt.push(" Whoever can cause that event can wake an AI with root, and may have written what it then reads.")
+        }
+        if set_off {
+            txt.push(" The rules are off. ${next_step("To turn them on", "sudo agent rules on", uid, other)}")
+        }
+        match power_is_on(uid) {
+            .Ok(true) => (),
+            .Ok(false) => txt.push(" ${whose_ai(uid, other)} is stopped, so nothing starts yet. ${turn_on_again(uid, other)}"),
+            .Err(_) => txt.push(" ${power_refusal(uid, other) ?? ""}"),
+        }
+        return (RuleSaid { ok: true, text: txt }, .Some(TellMsg { uid, other, account: acc.name.clone(), text: "A rule was $word for ${acc.name}. ${checked.name}: $what" }))
     }
     err_said.text = "unknown rules command"
-    (err_said, .None, .None)
+    (err_said, .None)
+}
+
+fn watch_forget_gone(mut sets: Vec<RuleSet>, mut bad: Vec<(u32, str)>) needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
+    if account(0u32) is .None { return }
+    let next_sets: Vec<RuleSet> = []
+    for s in sets {
+        let is_gone = match account(s.uid) {
+            .None => true,
+            .Some(acc) => acc.name != s.account,
+        }
+        if is_gone {
+            let res = watch_forget_file(s.uid)
+            let msg = match res { .Ok(()) => "Ok(())", .Err(e) => "Err($e)" }
+            std.sys.Stdio.eprintln("the account of uid ${s.uid} is gone, and so are its rules: $msg")
+        } else {
+            next_sets.push(s.clone())
+        }
+    }
+    sets = move next_sets
+    let next_bad: Vec<(u32, str)> = []
+    for b in bad {
+        if account(b.0) is .None {
+            let res = watch_forget_file(b.0)
+            let msg = match res { .Ok(()) => "Ok(())", .Err(e) => "Err($e)" }
+            std.sys.Stdio.eprintln("the account of uid ${b.0} is gone, and so are its rules: $msg")
+        } else {
+            next_bad.push((b.0, b.1.clone()))
+        }
+    }
+    bad = move next_bad
+}
+
+fn watch_has_any_rules(sets: Vec<RuleSet>) -> bool {
+    for s in sets {
+        if !s.rules.is_empty() { return true }
+    }
+    false
+}
+
+fn watch_pause_of(sets: Vec<RuleSet>, uid: u32, name: str) -> u64 {
+    if watch_find_set(sets, uid) is .Some(si) {
+        for k in sets[si].rules {
+            if k.rule.name == name { return k.rule.pause_minutes * 60u64 }
+        }
+    }
+    0u64
+}
+
+fn watch_spawn_tell(acc_name: str, text: str, mut responders: Vec<i32>) needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
+    let pid = AgentSys.ra_fork()
+    if pid == 0i32 {
+        let _ = watch_tell(acc_name, text)
+        AgentSys.ra_exit_raw(0i32)
+    }
+    if pid > 0i32 {
+        responders.push(pid)
+    }
+}
+
+fn watch_spawn_reply(cfd: i32, move said: RuleSaid, move tell_opt: Option<TellMsg>, mut responders: Vec<i32>) needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
+    let pid = AgentSys.ra_fork()
+    if pid == 0i32 {
+        let _ = AgentSys.ra_set_nonblock(cfd, 0i32)
+        let _ = AgentSys.ra_set_timeout_ms(cfd, 1i32, WATCH_PATIENCE_MS)
+        let out_said = said
+        if tell_opt is .Some(tm) {
+            let code = watch_tell(tm.account, tm.text)
+            out_said.text.push(watch_tell_suffix(code, tm.uid, tm.other, tm.account))
+        }
+        let _ = write_all_fd(cfd, std.bytes.of_str(said_to_json(out_said)).view_of())
+        let _ = AgentSys.ra_close(cfd)
+        AgentSys.ra_exit_raw(0i32)
+    }
+    let _ = AgentSys.ra_close(cfd)
+    if pid > 0i32 {
+        responders.push(pid)
+    }
+}
+
+fn watch_client_count(clients: Vec<ClientConn>, uid: u32) -> u64 {
+    let n = 0u64
+    for c in clients {
+        if c.uid == uid { n += 1u64 }
+    }
+    n
+}
+
+fn watch_drop_ev_stream(mut events_fd: i32, mut events_in: i32, mut events_pid: i32) needs { AgentSys } {
+    if events_fd >= 0i32 { let _ = AgentSys.ra_close(events_fd); events_fd = -1i32 }
+    if events_in >= 0i32 { let _ = AgentSys.ra_close(events_in); events_in = -1i32 }
+    if events_pid > 0i32 {
+        let _ = AgentSys.ra_kill(events_pid, SIGTERM)
+        let est = [0i32; 1]
+        let _ = AgentSys.ra_waitpid_nohang(events_pid, mut est)
+        events_pid = -1i32
+    }
+}
+
+fn watch_handle_event(ev: Event, sets: Vec<RuleSet>, running: Vec<RunningAgent>, mut waiting: Vec<WaitingRule>, boot: str) needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
+    if ev.own { return }
+    let suffix = if ev.held { ", already" } else { "" }
+    std.sys.Stdio.eprintln("${ev.words}$suffix")
+    for s in sets {
+        if s.off || !(power_is_on(s.uid) is .Ok(true)) { continue }
+        for k in s.rules {
+            let subj_f: Option<str> = match k.rule.service { .Some(x) => .Some(x.clone()), .None => k.rule.mount.clone() }
+            let subj_ok = match subj_f { .Some(x) => ev.subject == .Some(x), .None => true }
+            if k.rule.event != ev.kind || !subj_ok { continue }
+            let looked = (ev.kind is .ReleaseAvailable) || (ev.kind is .DiskNearlyFull) || ((ev.kind is .ServiceFailed) && !has_systemd())
+            let before = ev.at < k.added || (looked && k.made_in == boot)
+            let known = ev.held && (before || (k.boot == boot && str_contains(k.seen, ev.key)))
+            if known { continue }
+            let already_run = false
+            for ra in running {
+                if ra.uid == s.uid && ra.name == k.rule.name { already_run = true; break }
+            }
+            if already_run { continue }
+            let updated = false
+            for wi in 0..waiting.len() {
+                if waiting[wi].uid == s.uid && waiting[wi].name == k.rule.name {
+                    waiting[wi].event = ev.clone()
+                    updated = true
+                    break
+                }
+            }
+            if !updated {
+                waiting.push(WaitingRule { uid: s.uid, name: k.rule.name.clone(), event: ev.clone(), trial: false, not_before: 0u64 })
+            }
+        }
+    }
 }
 
 pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, AgentSys, std.mem.Arena } {
     if socket_opt is .None {
         if std.sys.Env.var("LISTEN_FDS") != .Some("1") {
-            std.sys.Stdio.eprintln("the rules are not watched: systemd starts this, with agent-rules.socket")
+            std.sys.Stdio.eprintln("the rules are not watched: systemd starts this, with recagent-rules.socket")
             return 1u8
         }
     }
@@ -736,22 +1264,20 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
     }
     let waiting: Vec<WaitingRule> = []
     let running: Vec<RunningAgent> = []
+    let responders: Vec<i32> = []
+    let unsaved: Vec<(u32, u64)> = []
+    let clients: Vec<ClientConn> = []
     let events_fd = -1i32
     let events_in = -1i32
     let events_pid = -1i32
-    let events_retry_at = 0u64
+    let events_retry_ms = 0u64
     let ev_buf = std.bytes.Bytes.with_capacity(256u64)
     defer {
-        if events_fd >= 0i32 { let _ = AgentSys.ra_close(events_fd) }
-        if events_in >= 0i32 { let _ = AgentSys.ra_close(events_in) }
-        if events_pid > 0i32 {
-            let _ = AgentSys.ra_kill(events_pid, SIGTERM)
-            let est = [0i32; 1]
-            let _ = AgentSys.ra_waitpid_nohang(events_pid, mut est)
-        }
+        for c in clients { let _ = AgentSys.ra_close(c.fd) }
+        watch_drop_ev_stream(mut events_fd, mut events_in, mut events_pid)
     }
     loop {
-        // Reap finished agent children
+        // Reap finished agent and responder children.
         loop {
             let st = [0i32; 1]
             let pid = AgentSys.ra_waitpid_nohang(-1i32, mut st)
@@ -760,7 +1286,7 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
                 if events_fd >= 0i32 { let _ = AgentSys.ra_close(events_fd); events_fd = -1i32 }
                 if events_in >= 0i32 { let _ = AgentSys.ra_close(events_in); events_in = -1i32 }
                 events_pid = -1i32
-                events_retry_at = AgentSys.ra_now_secs() + WATCH_AGAIN_SECS
+                events_retry_ms = AgentSys.ra_now_mono_ms() + WATCH_AGAIN_SECS * 1000u64
                 continue
             }
             let next_run: Vec<RunningAgent> = []
@@ -768,32 +1294,55 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
                 if r.pid != pid { next_run.push(RunningAgent { uid: r.uid, name: r.name.clone(), pid: r.pid }) }
             }
             running = move next_run
+            let next_resp: Vec<i32> = []
+            for rp in responders {
+                if rp != pid { next_resp.push(rp) }
+            }
+            responders = move next_resp
         }
+        watch_forget_gone(mut sets, mut bad)
         let now = AgentSys.ra_now_secs()
-        // Start events stream if we have rules
-        if !sets.is_empty() && events_fd < 0i32 && now >= events_retry_at {
+        let now_ms = AgentSys.ra_now_mono_ms()
+        // Start events stream if any set has rules.
+        if watch_has_any_rules(sets) && events_fd < 0i32 && now_ms >= events_retry_ms {
             let (ef, ein, epid) = watch_spawn_events()
             events_fd = ef
             events_in = ein
             events_pid = epid
             if events_fd < 0i32 {
-                events_retry_at = now + WATCH_AGAIN_SECS
+                events_retry_ms = now_ms + WATCH_AGAIN_SECS * 1000u64
             }
         }
-        // Launch due waiting rules
+        // Launch due waiting rules (one per account).
         let next_wait: Vec<WaitingRule> = []
         for w in waiting {
             let busy = false
             for r in running { if r.uid == w.uid { busy = true; break } }
-            if w.not_before > now || busy {
+            let pause_s = watch_pause_of(sets, w.uid, w.name)
+            let early = w.not_before > now && w.not_before <= now + pause_s
+            if early || busy {
                 next_wait.push(w.clone())
                 continue
             }
-            let idx = watch_find_set(sets, w.uid)
-            let .Some(si) = idx else { continue }
+            let .Some(si) = watch_find_set(sets, w.uid) else { continue }
             let set = sets[si].clone()
-            if set.off || !(power_is_on(w.uid) is .Ok(true)) {
+            if set.off || (power_refusal(w.uid, false) is .Some(_)) {
                 continue
+            }
+            // If any start timestamp for this rule is in the future (clock stepped back), clamp and save.
+            let had_future = false
+            for ki in 0..set.rules.len() {
+                if set.rules[ki].rule.name == w.name {
+                    for st in set.rules[ki].starts {
+                        if st > now { had_future = true; break }
+                    }
+                }
+            }
+            if had_future {
+                for ki in 0..set.rules.len() {
+                    set.rules[ki].starts = watch_recent(set.rules[ki], now)
+                }
+                let _ = watch_keep(mut sets, w.uid, set.clone())
             }
             let k_idx: Option<u64> = .None
             for ki in 0..set.rules.len() {
@@ -801,23 +1350,50 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
             }
             let .Some(ki) = k_idx else { continue }
             let kept = set.rules[ki].clone()
-            if kept.rule.may is .Fix && (may_have_mark(w.uid, false) is .Err(_)) {
-                continue
-            }
             kept.starts = watch_recent(kept, now)
-            if !w.trial && kept.starts.len() >= kept.rule.per_day {
+            let deny_why: Option<str> = if kept.rule.may is .Fix {
+                match may_have_mark(w.uid, false) {
+                    .Ok(()) => .None,
+                    .Err(why) => .Some(why),
+                }
+            } else {
+                .None
+            }
+            let defer_until: Option<u64> = .None
+            if deny_why is .None && !w.trial {
+                if kept.starts.len() >= kept.rule.per_day {
+                    let s_sorted = kept.starts.clone()
+                    s_sorted.sort_by { a, b => {
+                        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+                    } }
+                    let until_s = local_time(s_sorted[s_sorted.len() - kept.rule.per_day] + DAY_SECS)
+                    deny_why = .Some("It was started ${s_sorted.len()} times in 24 hours, which is its limit. It rests until $until_s. `agent rules show ${w.name}` has more.")
+                } else if !kept.starts.is_empty() {
+                    let last = 0u64
+                    for s in kept.starts { if s > last { last = s } }
+                    let later = last + kept.rule.pause_minutes * 60u64
+                    if later > now {
+                        defer_until = .Some(later)
+                    }
+                }
+            }
+            if defer_until is .Some(later) {
+                let nw = w.clone()
+                nw.not_before = later
+                next_wait.push(nw)
                 continue
             }
-            if !w.trial && !kept.starts.is_empty() {
-                let last = 0u64
-                for s in kept.starts { if s > last { last = s } }
-                let later = last + kept.rule.pause_minutes * 60u64
-                if later > now {
-                    let nw = w.clone()
-                    nw.not_before = later
-                    next_wait.push(nw)
-                    continue
+            if deny_why is .Some(why) {
+                if kept.told + DAY_SECS <= now || kept.told > now {
+                    kept.told = now
+                    set.rules[ki] = kept.clone()
+                    let save_res = watch_keep(mut sets, w.uid, set)
+                    if save_res is .Ok(()) || watch_first_unsaved(mut unsaved, w.uid, now) {
+                        watch_spawn_tell(set.account, "Rule ${w.name}: ${w.event.words}, and no AI was started. $why", mut responders)
+                    }
                 }
+                std.sys.Stdio.eprintln("${w.name} of uid ${w.uid} did not start: $why")
+                continue
             }
             kept.starts.push(now)
             if kept.boot != boot {
@@ -827,9 +1403,21 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
             if !str_contains(kept.seen, w.event.key) {
                 kept.seen.push(w.event.key.clone())
             }
+            while kept.seen.len() > SEEN_CAP {
+                let trimmed_seen: Vec<str> = []
+                for si2 in 1..kept.seen.len() {
+                    trimmed_seen.push(kept.seen[si2].clone())
+                }
+                kept.seen = move trimmed_seen
+            }
             set.rules[ki] = kept.clone()
-            let _ = watch_save_set(set)
-            sets[si] = set.clone()
+            if watch_keep(mut sets, w.uid, set) is .Err(save_err) {
+                if watch_first_unsaved(mut unsaved, w.uid, now) {
+                    watch_spawn_tell(set.account, "Rule ${w.name}: ${w.event.words}, and no AI was started. $save_err", mut responders)
+                }
+                std.sys.Stdio.eprintln("${w.name} of uid ${w.uid} did not start: $save_err")
+                continue
+            }
             let cpid = AgentSys.ra_fork()
             if cpid == 0i32 {
                 watch_run_agent(w.uid, set.account, kept.rule, w.event)
@@ -840,80 +1428,188 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
             }
         }
         waiting = move next_wait
-        let idle = sets.is_empty() && running.is_empty()
+
+        let idle = sets.is_empty() && bad.is_empty() && running.is_empty() && responders.is_empty() && clients.is_empty()
         let net_wait = events_fd >= 0i32 && watch_waiting_for_network()
         let poll_ev_fd = if net_wait { -1i32 } else { events_fd }
-        let fds = [listen_fd, poll_ev_fd]
-        let evs = [POLLIN, POLLIN]
-        let revs = [0i16; 2]
-        let timeout_ms: i32 = if idle { WATCH_IDLE_MS } else if net_wait { 1000i32 } else { 5000i32 }
-        let n = AgentSys.ra_poll(fds, evs, mut revs, 2u64, timeout_ms)
-        if n == 0i32 && idle { return 0u8 }
+        let timeout_ms: i32 = if idle {
+            WATCH_IDLE_MS
+        } else {
+            let t: i32 = WATCH_ROUND_MS
+            if net_wait && t > 1000i32 { t = 1000i32 }
+            for w in waiting {
+                let busy = false
+                for r in running { if r.uid == w.uid { busy = true; break } }
+                if !busy {
+                    let rem_s = if w.not_before > now { w.not_before - now } else { 1u64 }
+                    let rem_ms = if rem_s > 600u64 { 600000i32 } else { (rem_s * 1000u64).to_i32() }
+                    if rem_ms < t { t = rem_ms }
+                }
+            }
+            if watch_has_any_rules(sets) && events_fd < 0i32 {
+                let nm = AgentSys.ra_now_mono_ms()
+                let rem_ms = if events_retry_ms > nm { events_retry_ms - nm } else { 1u64 }
+                let ri = if rem_ms > 600000u64 { 600000i32 } else { rem_ms.to_i32() }
+                if ri < t { t = ri }
+            }
+            let nm2 = AgentSys.ra_now_mono_ms()
+            for c in clients {
+                let rem = if c.until_ms > nm2 { c.until_ms - nm2 } else { 1u64 }
+                let ri = if rem > 600000u64 { 600000i32 } else { rem.to_i32() }
+                if ri < t { t = ri }
+            }
+            t
+        }
+        let nfds = 2u64 + clients.len()
+        let fds: Vec<i32> = [listen_fd, poll_ev_fd]
+        let evs: Vec<i16> = [POLLIN, POLLIN]
+        let revs: Vec<i16> = [0i16, 0i16]
+        for c in clients {
+            fds.push(c.fd)
+            evs.push(POLLIN)
+            revs.push(0i16)
+        }
+        let n = AgentSys.ra_poll(fds.view_of(), evs.view_of(), mut revs, nfds, timeout_ms)
+        if n == 0i32 && idle && responders.is_empty() { return 0u8 }
+
+        // Accept new rule clients (bounded per-uid and total).
         if revs[0] != 0i16 {
-            let cfd = AgentSys.ra_unix_accept(listen_fd)
-            if cfd >= 0i32 {
-                let _ = AgentSys.ra_set_nonblock(cfd, 0i32)
-                let _ = AgentSys.ra_set_timeout_ms(cfd, 0i32, 5000u64)
+            loop {
+                let cfd = AgentSys.ra_unix_accept(listen_fd)
+                if cfd < 0i32 { break }
+                let _ = AgentSys.ra_set_nonblock(cfd, 1i32)
                 if wire_peer(cfd) is .Some(p) {
-                    let (said, tell_msg, maybe_wait) = watch_answer_client(cfd, p.uid, mut sets, bad, running, mut waiting, boot)
-                    if maybe_wait is .Some(w) { waiting.push(w) }
-                    let _ = write_all_fd(cfd, std.bytes.of_str(said_to_json(said)).view_of())
-                    let _ = AgentSys.ra_close(cfd)
-                    if tell_msg is .Some((tell_acc, tell_text)) {
-                        let _ = watch_tell(tell_acc, tell_text)
+                    if clients.len() < MOST_TOTAL_CLIENTS && watch_client_count(clients, p.uid) < MOST_CLIENTS {
+                        clients.push(ClientConn {
+                            fd: cfd,
+                            uid: p.uid,
+                            until_ms: AgentSys.ra_now_mono_ms() + WATCH_PATIENCE_MS,
+                            buf: std.bytes.Bytes.with_capacity(256u64),
+                        })
+                    } else {
+                        let _ = AgentSys.ra_close(cfd)
                     }
                 } else {
                     let _ = AgentSys.ra_close(cfd)
                 }
             }
         }
+
+        // Service active client connections without blocking the main loop.
+        let now_cli = AgentSys.ra_now_mono_ms()
+        let old_clients = move clients
+        let next_clients: Vec<ClientConn> = []
+        while !old_clients.is_empty() {
+            let ci = old_clients.len() - 1u64
+            let cc = old_clients.pop() catch { _ => break }
+            let r_ev = revs[2u64 + ci]
+            let drop_it = now_cli >= cc.until_ms
+            if !drop_it && r_ev != 0i16 {
+                let pbuf = [0u8; 4096]
+                loop {
+                    let r = AgentSys.ra_read(cc.fd, mut pbuf, 4096u64)
+                    if r > 0i64 {
+                        cc.buf.push_bytes(pbuf[0..r.to_u64()])
+                        if cc.buf.len() > RULES_LARGEST {
+                            drop_it = true
+                            break
+                        }
+                        let view = cc.buf.view_of()
+                        let has_nl = false
+                        for bi in 0..view.len() {
+                            if view[bi] == 10u8 { has_nl = true; break }
+                        }
+                        if has_nl { break }
+                    } else if r == 0i64 {
+                        drop_it = true
+                        break
+                    } else {
+                        let err = AgentSys.ra_errno()
+                        if err == EINTR { continue }
+                        if err == EAGAIN { break }
+                        drop_it = true
+                        break
+                    }
+                }
+            }
+            if drop_it {
+                let _ = AgentSys.ra_close(cc.fd)
+                continue
+            }
+            let view = cc.buf.view_of()
+            let nl_pos: Option<u64> = .None
+            for bi in 0..view.len() {
+                if view[bi] == 10u8 { nl_pos = .Some(bi); break }
+            }
+            if nl_pos is .Some(pos) {
+                let line_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(view[0..pos])?)
+                } catch { _ => .None }
+                match line_opt {
+                    .Some(line) => {
+                        let (said, tell_opt) = watch_answer_client(line, cc.uid, mut sets, bad, running, mut waiting, boot)
+                        watch_spawn_reply(cc.fd, move said, move tell_opt, mut responders)
+                    },
+                    .None => {
+                        let _ = AgentSys.ra_close(cc.fd)
+                    },
+                }
+            } else {
+                next_clients.push(move cc)
+            }
+        }
+        clients = move next_clients
+
+        // Read event stream bytes and split on '\n' without decoding the whole buffer.
         if revs[1] != 0i16 && events_fd >= 0i32 {
             let buf = [0u8; 4096]
             let r = AgentSys.ra_read(events_fd, mut buf, 4096u64)
             if r <= 0i64 {
-                let _ = AgentSys.ra_close(events_fd)
-                if events_in >= 0i32 { let _ = AgentSys.ra_close(events_in) }
-                if events_pid > 0i32 {
-                    let _ = AgentSys.ra_kill(events_pid, SIGTERM)
-                    let est = [0i32; 1]
-                    let _ = AgentSys.ra_waitpid_nohang(events_pid, mut est)
+                let err = if r < 0i64 { AgentSys.ra_errno() } else { 0i32 }
+                if r == 0i64 || (err != EAGAIN && err != EINTR) {
+                    watch_drop_ev_stream(mut events_fd, mut events_in, mut events_pid)
+                    events_retry_ms = AgentSys.ra_now_mono_ms() + WATCH_AGAIN_SECS * 1000u64
                 }
-                events_fd = -1i32
-                events_in = -1i32
-                events_pid = -1i32
-                events_retry_at = AgentSys.ra_now_secs() + WATCH_AGAIN_SECS
             } else {
                 ev_buf.push_bytes(buf[0..r.to_u64()])
-                let text = std.text.from_utf8_slice(ev_buf.view_of()) catch { _ => "" }
-                while split_once(text, 10u8) is .Some((line, rest)) {
-                    if parse_event_line("$line\n") is .Some(ev) {
-                        if !ev.own {
-                            for s in sets {
-                                if s.off || !(power_is_on(s.uid) is .Ok(true)) { continue }
-                                for k in s.rules {
-                                    let subj_f: Option<str> = match k.rule.service { .Some(x) => .Some(x.clone()), .None => k.rule.mount.clone() }
-                                    let subj_ok = match subj_f { .Some(x) => ev.subject == .Some(x), .None => true }
-                                    if k.rule.event != ev.kind || !subj_ok { continue }
-                                    let already_seen = ev.held && k.boot == boot && str_contains(k.seen, ev.key)
-                                    let already_run = false
-                                    for ra in running {
-                                        if ra.uid == s.uid && ra.name == k.rule.name { already_run = true; break }
-                                    }
-                                    let already_wait = false
-                                    for wr in waiting {
-                                        if wr.uid == s.uid && wr.name == k.rule.name && wr.event.key == ev.key { already_wait = true; break }
-                                    }
-                                    if !already_seen && !already_run && !already_wait {
-                                        waiting.push(WaitingRule { uid: s.uid, name: k.rule.name.clone(), event: ev.clone(), trial: false, not_before: 0u64 })
-                                    }
-                                }
-                            }
+                let view = ev_buf.view_of()
+                let start = 0u64
+                let bad_stream = false
+                for i in 0..view.len() {
+                    if view[i] == 10u8 {
+                        let line_len = (i + 1u64) - start
+                        if line_len > MAX_EVENT_LINE {
+                            bad_stream = true
+                            break
                         }
+                        let line_opt: Option<str> = try {
+                            .Some(std.text.from_utf8_slice(view[start..i + 1u64])?)
+                        } catch { _ => .None }
+                        match line_opt {
+                            .Some(line) => match parse_event_line(line) {
+                                .Some(ev) => watch_handle_event(ev, sets, running, mut waiting, boot),
+                                .None => std.sys.Stdio.eprintln("an event was left out, for it is not as it should be: ${beginning_chars(line, 300u64)}"),
+                            },
+                            .None => {
+                                bad_stream = true
+                                break
+                            },
+                        }
+                        start = i + 1u64
                     }
-                    text = move rest
                 }
-                ev_buf = std.bytes.Bytes.with_capacity(256u64)
-                ev_buf.push_str(text)
+                if bad_stream || (view.len() - start) >= MAX_EVENT_LINE {
+                    std.sys.Stdio.eprintln("`recmcp events` ended, so nothing is heard of events for a minute: malformed or oversized line")
+                    watch_drop_ev_stream(mut events_fd, mut events_in, mut events_pid)
+                    ev_buf = std.bytes.Bytes.with_capacity(256u64)
+                    events_retry_ms = AgentSys.ra_now_mono_ms() + WATCH_AGAIN_SECS * 1000u64
+                } else {
+                    let nb = std.bytes.Bytes.with_capacity(256u64)
+                    if start < view.len() {
+                        nb.push_bytes(view[start..view.len()])
+                    }
+                    ev_buf = move nb
+                }
             }
         }
     }

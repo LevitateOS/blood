@@ -19,15 +19,49 @@ fn cgroup_is_empty(unit: str) -> bool needs { std.sys.Fs, AgentSys, std.mem.Aren
     let p = "${control_group(unit)}/cgroup.events"
     let text = std.sys.Fs.read_text(p) catch {
         std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return true }
-            return true
+            return match kind {
+                .NotFound => true,
+                .Other { code } => code == ENODEV,
+                _ => false,
+            }
         },
-        _ => return true,
+        _ => return false,
     }
     for line in text.lines() {
         if line == "populated 0" { return true }
     }
     false
+}
+
+fn is_session(path: str, name: str) -> bool needs { AgentSys, std.mem.Arena } {
+    if has_systemd() {
+        return name.starts_with("session-") && name.ends_with(".scope")
+    }
+    let number = strip_prefix(name, "c") ?? name.clone()
+    if path != name || number.is_empty() { return false }
+    for i in 0..number.len() {
+        let b = number.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+struct ProcEntry {
+    pid: i64,
+    ppid: i64,
+    cgroup: str,
+}
+
+fn bsearch_proc(procs: Vec<ProcEntry>, target: i64) -> Option<u64> {
+    let lo = 0u64
+    let hi = procs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let p = procs[mid].pid
+        if p == target { return .Some(mid) }
+        if p < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
 }
 
 fn own_marks(uid: u32) -> Vec<str> needs { std.sys.Fs } {
@@ -43,10 +77,8 @@ fn own_marks(uid: u32) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-fn sessions_of_marks(uid: u32) -> Vec<str> needs { std.sys.Fs } {
-    let pids: Vec<i64> = []
-    let ppids: Vec<i64> = []
-    let cgroups: Vec<str> = []
+fn sessions_of_marks(uid: u32) -> Vec<str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    let procs: Vec<ProcEntry> = []
     let entries = std.sys.Fs.list("/proc") catch { _ => return [] }
     for e in entries {
         if !is_number(e.name) { continue }
@@ -57,34 +89,33 @@ fn sessions_of_marks(uid: u32) -> Vec<str> needs { std.sys.Fs } {
         let fields = split_ws(rest)
         if fields.len() < 2u64 { continue }
         let ppid = std.num.parse_i64(fields[1]) catch { _ => continue }
-        pids.push(pid)
-        ppids.push(ppid)
-        cgroups.push(move cg)
+        procs.push(ProcEntry { pid, ppid, cgroup: move cg })
     }
+    procs.sort_by { a, b => {
+        if a.pid < b.pid { .Less } else if a.pid > b.pid { .Greater } else { .Equal }
+    } }
+    let seen = Set.new<str>()
     let out: Vec<str> = []
-    for i in 0..pids.len() {
+    let limit = procs.len()
+    for i in 0..limit {
         let cgp = ""
-        for line in cgroups[i].lines() {
+        for line in procs[i].cgroup.lines() {
             if strip_prefix(line, "0::/") is .Some(rest) { cgp = move rest; break }
         }
         if cgp.is_empty() { continue }
         let nm = file_name(cgp)
-        if !(nm.starts_with("session-") && nm.ends_with(".scope")) && !is_number(nm) { continue }
-        // Walk ancestors
-        let cur = pids[i]
+        if !is_session(cgp, nm) { continue }
+        // Walk ancestors via binary search on sorted pid table
+        let cur = procs[i].pid
         let hit = false
-        for _step in 0..pids.len() {
-            let idx_opt: Option<u64> = .None
-            for j in 0..pids.len() {
-                if pids[j] == cur { idx_opt = .Some(j); break }
-            }
-            let .Some(idx) = idx_opt else { break }
-            if mark_owner(cgroups[idx]) == .Some(uid) { hit = true; break }
-            cur = ppids[idx]
+        for _step in 0..limit {
+            let .Some(idx) = bsearch_proc(procs, cur) else { break }
+            if mark_owner(procs[idx].cgroup) == .Some(uid) { hit = true; break }
+            cur = procs[idx].ppid
         }
         if hit {
             let full = "/sys/fs/cgroup/$cgp"
-            if !str_contains(out, full) { out.push(move full) }
+            if seen.insert(full.clone()) { out.push(move full) }
         }
     }
     out
@@ -161,6 +192,7 @@ pub fn stop_serve(client_fd: i32) needs { std.sys.Fs, std.sys.Process, std.sys.S
         let parsed = std.num.parse_u64(uid_s) catch { _ => {
             let msg = "Nothing was stopped: the request could not be read."
             std.sys.Stdio.eprintln(msg)
+            let _ = AgentSys.ra_set_timeout_ms(client_fd, 1i32, 5000u64)
             let _ = wire_send(client_fd, wire_frame(FRAME_REFUSED, std.bytes.of_str(msg).view_of()).view_of(), [])
             return
         } }
@@ -170,7 +202,7 @@ pub fn stop_serve(client_fd: i32) needs { std.sys.Fs, std.sys.Process, std.sys.S
 
     let wrong: Vec<str> = []
     if turn_off(uid) is .Err(err) {
-        wrong.push("that it is off could not be written to /var/lib/agent ($err), so it can be started again")
+        wrong.push("that it is off could not be written to /var/lib/recagent ($err), so it can be started again")
     }
     let sessions = sessions_of_marks(uid)
     let marks = kill_marks(uid, mut wrong)
@@ -183,7 +215,8 @@ pub fn stop_serve(client_fd: i32) needs { std.sys.Fs, std.sys.Process, std.sys.S
             }
         } }
         if killed_sess {
-            marks.push(file_name(sess))
+            let nm = file_name(sess)
+            marks.push(if has_systemd() { nm } else { "login session $nm" })
         }
     }
     let left = ledger_stop(uid)
@@ -199,7 +232,7 @@ pub fn stop_serve(client_fd: i32) needs { std.sys.Fs, std.sys.Process, std.sys.S
     let text = if all_ok { "$whose is stopped." } else { "$whose is not stopped completely." }
     let allowed = recmcp_allows(uid)
     if marks.is_empty() && left.units.is_empty() && left.left.is_empty() && left.jobs.is_empty() {
-        text.push(if allowed { " Nothing started with agent was running." } else { " Nothing of it was running." })
+        text.push(if allowed { " Nothing started with recagent was running." } else { " Nothing of it was running." })
     }
     if !marks.is_empty() { text.push("\nEnded: ${std.text.join(marks, ", ")}") }
     if !left.units.is_empty() { text.push("\nStopped, started by it with sudo: ${std.text.join(left.units, ", ")}") }

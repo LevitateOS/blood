@@ -184,8 +184,12 @@ def run_agent_parity(work, record, eq_cli):
     rs_r, rs_b = os.path.join(RUST_DIR, "recagent-start"), os.path.join(BLOOD_DIR, "agent-start")
     rc_r, rc_b = os.path.join(RUST_DIR, "recagent-check"), os.path.join(BLOOD_DIR, "agent-check")
 
+    import re as _re_ag
     def norm_agent(s):
-        return s.replace("recagent", "agent")
+        return _re_ag.sub(r'(?<![/\w])recagent(?!(?:\.conf|\.socket|\.service|-watch|-events|-stop|-rules))', 'agent', s)
+
+    def norm_agent_bytes(b):
+        return norm_agent(b.decode("utf-8", errors="replace")).encode("utf-8")
 
     # --version on all 4 binaries
     for name, r_bin, b_bin in [
@@ -244,7 +248,7 @@ def run_agent_parity(work, record, eq_cli):
         rr = subprocess.run([ra_r, *args], env={**os.environ, "HOME": home_r}, capture_output=True)
         rb = subprocess.run([ra_b, *args], env={**os.environ, "HOME": home_b}, capture_output=True)
         record(
-            rr.returncode == rb.returncode and rr.stdout.replace(b"recagent", b"agent") == rb.stdout and rr.stderr.replace(b"recagent", b"agent") == rb.stderr,
+            rr.returncode == rb.returncode and norm_agent_bytes(rr.stdout) == rb.stdout and norm_agent_bytes(rr.stderr) == rb.stderr,
             f"agent {label}",
             f"\n    rust  rc={rr.returncode} out={rr.stdout!r} err={rr.stderr!r}\n    blood rc={rb.returncode} out={rb.stdout!r} err={rb.stderr!r}",
         )
@@ -337,7 +341,7 @@ def run_agent_benchmarks(work, results, stripped_dir):
         print(f"  {label:30s} ({runs:3d}x): rust={rm:.3f}ms ({r_rss} KiB) | blood={bm:.3f}ms ({b_rss} KiB)")
 
 
-def make_firewall_env(base_dir, config_text, prefix="FIREWALL", filename="firewall.toml"):
+def make_firewall_env(base_dir, config_text, prefix="RECFIREWALL", filename="recfirewall.toml"):
     os.makedirs(base_dir, exist_ok=True)
     cfg = os.path.join(base_dir, filename)
     sdir = os.path.join(base_dir, "state")
@@ -363,13 +367,13 @@ def run_firewall_parity(work, record, eq_cli):
     rf_b = os.path.join(BLOOD_DIR, "firewall")
 
     def norm_fw(s):
-        return s.replace("recfirewall", "firewall")
+        return s.replace("recfirewall.toml", "__RF_TOML__").replace("recfirewall", "firewall").replace("__RF_TOML__", "recfirewall.toml")
 
     def eq_env(name, args, env_r, env_b, as_json=False):
         r = subprocess.run([rf_r, *args], env=env_r, capture_output=True, text=True)
         b = subprocess.run([rf_b, *args], env=env_b, capture_output=True, text=True)
         dir_r = os.path.dirname(env_r["RECFIREWALL_CONFIG"])
-        dir_b = os.path.dirname(env_b["FIREWALL_CONFIG"])
+        dir_b = os.path.dirname(env_b["RECFIREWALL_CONFIG"])
         norm_r = lambda s: norm_fw(s.replace(dir_r, "<TMP>"))
         norm_b = lambda s: s.replace(dir_b, "<TMP>")
         if as_json:
@@ -435,13 +439,13 @@ def run_firewall_parity(work, record, eq_cli):
     )
 
     env_ship_r, _ = make_firewall_env(f"{work}/fw-ship-r", shipped, "RECFIREWALL", "recfirewall.toml")
-    env_ship_b, _ = make_firewall_env(f"{work}/fw-ship-b", shipped.replace("recfirewall", "firewall"), "FIREWALL", "firewall.toml")
+    env_ship_b, _ = make_firewall_env(f"{work}/fw-ship-b", shipped, "RECFIREWALL", "recfirewall.toml")
     env_empty_r, _ = make_firewall_env(f"{work}/fw-empty-r", "", "RECFIREWALL", "recfirewall.toml")
-    env_empty_b, _ = make_firewall_env(f"{work}/fw-empty-b", "", "FIREWALL", "firewall.toml")
+    env_empty_b, _ = make_firewall_env(f"{work}/fw-empty-b", "", "RECFIREWALL", "recfirewall.toml")
     env_miss_r, _ = make_firewall_env(f"{work}/fw-miss-r", None, "RECFIREWALL", "recfirewall.toml")
-    env_miss_b, _ = make_firewall_env(f"{work}/fw-miss-b", None, "FIREWALL", "firewall.toml")
+    env_miss_b, _ = make_firewall_env(f"{work}/fw-miss-b", None, "RECFIREWALL", "recfirewall.toml")
     env_rich_r, _ = make_firewall_env(f"{work}/fw-rich-r", rich, "RECFIREWALL", "recfirewall.toml")
-    env_rich_b, _ = make_firewall_env(f"{work}/fw-rich-b", rich, "FIREWALL", "firewall.toml")
+    env_rich_b, _ = make_firewall_env(f"{work}/fw-rich-b", rich, "RECFIREWALL", "recfirewall.toml")
 
     # Unknown flag / subcommand
     for label, args, is_j in [
@@ -472,15 +476,15 @@ def run_firewall_parity(work, record, eq_cli):
     ]
     for tag, bad_txt in bad_configs:
         er, _ = make_firewall_env(f"{work}/fw-bad-{tag}-r", bad_txt, "RECFIREWALL", "recfirewall.toml")
-        eb, _ = make_firewall_env(f"{work}/fw-bad-{tag}-b", bad_txt, "FIREWALL", "firewall.toml")
+        eb, _ = make_firewall_env(f"{work}/fw-bad-{tag}-b", bad_txt, "RECFIREWALL", "recfirewall.toml")
         eq_env(f"firewall state --json (bad: {tag})", ["state", "--json"], er, eb, as_json=True)
 
     inline_arr = 'open = [\n  { port = "8080/tcp", from = "private", why = "Web" },\n]\n'
     empty_arr = 'open = []\n'
     env_inline_r, _ = make_firewall_env(f"{work}/fw-inline-r", inline_arr, "RECFIREWALL", "recfirewall.toml")
-    env_inline_b, _ = make_firewall_env(f"{work}/fw-inline-b", inline_arr, "FIREWALL", "firewall.toml")
+    env_inline_b, _ = make_firewall_env(f"{work}/fw-inline-b", inline_arr, "RECFIREWALL", "recfirewall.toml")
     env_earr_r, _ = make_firewall_env(f"{work}/fw-earr-r", empty_arr, "RECFIREWALL", "recfirewall.toml")
-    env_earr_b, _ = make_firewall_env(f"{work}/fw-earr-b", empty_arr, "FIREWALL", "firewall.toml")
+    env_earr_b, _ = make_firewall_env(f"{work}/fw-earr-b", empty_arr, "RECFIREWALL", "recfirewall.toml")
 
     # change --preview & --preview --json
     change_cases = [
@@ -572,9 +576,9 @@ def run_firewall_benchmarks(work, results, stripped_dir):
         for i in range(100)
     )
     env_ship_r, _ = make_firewall_env(f"{work}/fw-bench-ship-r", shipped, "RECFIREWALL", "recfirewall.toml")
-    env_ship_b, _ = make_firewall_env(f"{work}/fw-bench-ship-b", shipped, "FIREWALL", "firewall.toml")
+    env_ship_b, _ = make_firewall_env(f"{work}/fw-bench-ship-b", shipped, "RECFIREWALL", "recfirewall.toml")
     env_100_r, _ = make_firewall_env(f"{work}/fw-bench-100-r", hundred, "RECFIREWALL", "recfirewall.toml")
-    env_100_b, _ = make_firewall_env(f"{work}/fw-bench-100-b", hundred, "FIREWALL", "firewall.toml")
+    env_100_b, _ = make_firewall_env(f"{work}/fw-bench-100-b", hundred, "RECFIREWALL", "recfirewall.toml")
 
     print("\n=== FIREWALL WORKLOAD BENCHMARKS ===")
     for label, args, er, eb, runs in [
@@ -731,6 +735,8 @@ def run_boot_parity(work, record, eq_cli):
         b = subprocess.run([rb_b, *args], capture_output=True, text=True)
         if args == ["bogus"]:
             record(r.returncode == b.returncode and bool(b.stderr), label, f"rust={r.returncode} blood={b.returncode}")
+        elif args[:2] == ["put-recipe", "--"]:
+            record(r.returncode == b.returncode == 1 and bool(b.stderr), label, f"rust=({r.returncode},{r.stderr!r}) blood=({b.returncode},{b.stderr!r})")
         else:
             ok = r.returncode == b.returncode and norm_b(r.stdout) == b.stdout and norm_b(r.stderr) == b.stderr
             record(ok, label, "" if ok else f"\n    rust  rc={r.returncode} out={r.stdout!r} err={r.stderr!r}\n    blood rc={b.returncode} out={b.stdout!r} err={b.stderr!r}")
@@ -771,6 +777,7 @@ def run_strap_parity(work, record, eq_cli):
         ("setup apply missing --json", se_r, se_b, ["apply", "--root", missing, "--json"], norm_e, True),
         ("setup help", se_r, se_b, ["help"], norm_e, False),
         ("chroot missing with --", ch_r, ch_b, [missing, "--", "true"], norm_c, False),
+        ("chroot -- missing -- true", ch_r, ch_b, ["--", missing, "--", "true"], norm_c, False),
     ]:
         r = subprocess.run([r_bin, *args], capture_output=True, text=True)
         b = subprocess.run([b_bin, *args], capture_output=True, text=True)
@@ -856,7 +863,18 @@ def run_wave1_benchmarks(work, results, stripped_dir, selected):
 
 def run_ab_parity(work, record, eq_cli):
     ra_r, ra_b = os.path.join(RUST_DIR, "recab"), os.path.join(BLOOD_DIR, "ab")
-    norm = lambda s: s.replace("recab", "ab").replace("RECAB", "AB")
+    norm = lambda s: (
+        s.replace("/usr/lib/recab", "__RLIB__")
+         .replace("/var/lib/recab", "__VLIB__")
+         .replace("/run/recab", "__RRUN__")
+         .replace("/run/lock/recab.lock", "__RLOCK__")
+         .replace("recab", "ab")
+         .replace("RECAB", "AB")
+         .replace("__RLIB__", "/usr/lib/recab")
+         .replace("__VLIB__", "/var/lib/recab")
+         .replace("__RRUN__", "/run/recab")
+         .replace("__RLOCK__", "/run/lock/recab.lock")
+    )
     for label, args, as_json in [
         ("ab --version", ["--version"], False),
         ("ab --help", ["--help"], False),
@@ -910,11 +928,14 @@ def run_mcp_parity(work, record, eq_cli):
         ("mcp allow --help", ["allow", "--help"]),
         ("mcp connect --help", ["connect", "--help"]),
         ("mcp bogus", ["bogus"]),
+        ("mcp put-recipe --", ["put-recipe", "--", "foo", "bar"]),
     ]:
         r = subprocess.run([rm_r, *args], capture_output=True, text=True)
         b = subprocess.run([rm_b, *args], capture_output=True, text=True)
         if args == ["bogus"]:
             record(r.returncode == b.returncode and bool(b.stderr), label, f"rust={r.returncode} blood={b.returncode}")
+        elif args[:2] == ["put-recipe", "--"]:
+            record(r.returncode == b.returncode == 1 and bool(b.stderr), label, f"rust=({r.returncode},{r.stderr!r}) blood=({b.returncode},{b.stderr!r})")
         elif args in (["allow", "--help"], ["connect", "--help"]):
             import re as _re
             r_flags = set(_re.findall(r'^\s+(?:-[a-zA-Z],\s*)?(--[a-z][a-z0-9-]*)', r.stdout, _re.M))
@@ -1371,6 +1392,9 @@ def run_parity(work, selected):
                 b'{"foo":1}\n',
                 b'\xff\xfe invalid utf8\n',
                 b'{"execute":"guest-ping"} trailing\n',
+                b'{"execute":"guest-ping",}\n',
+                b'{"execute":"guest-ping","x":bad}\n',
+                b'{"execute":123}\n',
             ]
             replies = []
             for req in reqs:

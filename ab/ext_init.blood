@@ -4,7 +4,7 @@ namespace ab
 
 // External initramfs / cmdline contracts shared with recinit & initramfs.
 pub const IMMUTABLE_OPTION: str = "recab.immutable"
-pub const IMMUTABLE_CONFIG: str = "usr/lib/ab/immutable"
+pub const IMMUTABLE_CONFIG: str = "usr/lib/recab/immutable"
 pub const IMMUTABLE_INIT_MARKER: str = "# recab-immutable-v4"
 pub const LUKS_INIT_MARKER: str = "# recinit-luks2-v1"
 pub const LUKS_CRYPTSETUP: str = "usr/sbin/cryptsetup"
@@ -12,15 +12,15 @@ pub const FAIL_REBOOT_OPTION: str = "rd.emergency=reboot"
 pub const SWITCH_ROOT_INIT: str = "/sbin/init"
 
 pub const SETTINGS_TEMPORARY_OPTION: str = "recab.settings=temporary"
-pub const SETTINGS_DIR: str = "var/lib/ab/etc"
+pub const SETTINGS_DIR: str = "var/lib/recab/etc"
 pub const SETTINGS_UPPER: str = "upper"
 pub const SETTINGS_SET_ASIDE_DIR: str = "set-aside"
-pub const SETTINGS_MOVED_LIST: str = ".ab-moved"
+pub const SETTINGS_MOVED_LIST: str = ".recab-moved"
 pub const SETTINGS_REQUESTS: str = "requests"
 pub const SETTINGS_SAVED_PREFIX: str = "before-"
 pub const SETTINGS_SAVE_POINT_PREFIX: str = "saved-"
-pub const BOOTED_BIND: str = "/run/ab/booted"
-pub const SETTINGS_FILE: str = "/run/ab/settings"
+pub const BOOTED_BIND: str = "/run/recab/booted"
+pub const SETTINGS_FILE: str = "/run/recab/settings"
 pub const SETTINGS_SHARED: str = "shared"
 pub const SETTINGS_TEMPORARY: str = "temporary"
 pub const SETTINGS_LOCKED: str = "locked"
@@ -201,8 +201,506 @@ pub fn init_configured_keymap(root: str) -> str needs { AbSys, std.mem.Arena } {
     }
 }
 
-/// Optional host-tailoring hook: returns Ok(false) when no tailoring is needed
-/// (caller copies the prebuilt initramfs verbatim, matching tools/recab fallback).
-pub fn init_tailor_initramfs_for_host(_src: str, _dst: str, _keymap: Option<str>) -> Result<bool, str> {
-    .Ok(false)
+fn init_microcode_vendors() -> [str; 2] {
+    ["AuthenticAMD", "GenuineIntel"]
+}
+
+fn init_microcode_member(vendor: str) -> str {
+    "kernel/x86/microcode/$vendor.bin"
+}
+
+fn init_host_cpu_vendor() -> Option<str> needs { AbSys, std.mem.Arena } {
+    let text = match read_file_text_lossy("/proc/cpuinfo") {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let vendors = init_microcode_vendors()
+    for line in text.lines() {
+        if strip_prefix(line, "vendor_id") is .Some(rest) {
+            if split_once(rest, 58u8) is .Some((_, val_raw)) {
+                let val = val_raw.trim()
+                for v in vendors {
+                    if v == val { return .Some(v.clone()) }
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+fn init_read_exact_fd(fd: i32, mut buf: Vec<u8>, len: u64) -> Result<bool, str> needs { AbSys } {
+    let off = 0u64
+    while off < len {
+        let rem = len - off
+        let tmp = [0u8; 4096]
+        let ask = min_u64(rem, 4096u64)
+        let n = AbSys.rab_read_fd(fd, mut tmp, ask)
+        if n < 0i64 { return .Err("reading initramfs: ${errno_text((-n).to_i32())}") }
+        if n == 0i64 {
+            if off == 0u64 { return .Ok(false) }
+            return .Err("unexpected EOF in initramfs".clone())
+        }
+        let got = n.to_u64()
+        for i in 0..got { buf[off + i] = tmp[i] }
+        off += got
+    }
+    .Ok(true)
+}
+
+fn init_read_exact_vec_fd(fd: i32, len: u64) -> Result<Option<Vec<u8>>, str> needs { AbSys } {
+    let out = std.Vec.filled(len, 0u8)
+    if len == 0u64 { return .Ok(.Some(out)) }
+    let ok = init_read_exact_fd(fd, mut out, len)?
+    if !ok { return .Ok(.None) }
+    .Ok(.Some(out))
+}
+
+fn init_skip_fd(fd: i32, n: u64) -> Result<(), str> needs { AbSys } {
+    let left = n
+    let buf = [0u8; 65536]
+    while left > 0u64 {
+        let ask = min_u64(left, 65536u64)
+        let r = AbSys.rab_read_fd(fd, mut buf, ask)
+        if r <= 0i64 {
+            return .Err("skipping bytes in initramfs".clone())
+        }
+        left -= r.to_u64()
+    }
+    .Ok(())
+}
+
+fn init_copy_fd_range(in_fd: i32, out_fd: i32, n: u64, mut buf: Vec<u8>) -> Result<(), str> needs { AbSys } {
+    let left = n
+    let cap = buf.len()
+    while left > 0u64 {
+        let ask = min_u64(left, cap)
+        let r = AbSys.rab_read_fd(in_fd, mut buf, ask)
+        if r <= 0i64 {
+            return .Err("copying initramfs bytes".clone())
+        }
+        let got = r.to_u64()
+        let w = AbSys.rab_write_fd(out_fd, buf.view_of()[0..got], got)
+        if w < 0i64 {
+            return .Err("writing tailored initramfs: ${errno_text((-w).to_i32())}")
+        }
+        left -= got
+    }
+    .Ok(())
+}
+
+struct InitDecStream {
+    mode: i32, // 0 = libzstd streaming, 1 = in-memory buffer
+    zslot: i32,
+    mem: Vec<u8>,
+    pos: u64,
+}
+
+fn init_dec_read(mut s: InitDecStream, mut dst: Vec<u8>, ask: u64) -> Result<u64, str> needs { AbSys } {
+    if ask == 0u64 { return .Ok(0u64) }
+    if s.mode == 0i32 {
+        let n = AbSys.rab_zstd_dec_read(s.zslot, mut dst, ask)
+        if n < 0i64 { return .Err("decompressing initramfs stream: ${errno_text((-n).to_i32())}") }
+        return .Ok(n.to_u64())
+    }
+    let avail = sat_sub_u64(s.mem.len(), s.pos)
+    if avail == 0u64 { return .Ok(0u64) }
+    let take = min_u64(avail, ask)
+    let mv = s.mem.view_of()
+    for i in 0..take { dst[i] = mv[s.pos + i] }
+    s.pos += take
+    .Ok(take)
+}
+
+fn init_dec_read_exact(mut s: InitDecStream, mut dst: Vec<u8>, len: u64) -> Result<bool, str> needs { AbSys } {
+    if len == 0u64 { return .Ok(true) }
+    let off = 0u64
+    let tmp = std.Vec.filled(min_u64(len, 65536u64), 0u8)
+    while off < len {
+        let ask = min_u64(len - off, tmp.len())
+        let got = init_dec_read(mut s, mut tmp, ask)?
+        if got == 0u64 {
+            if off == 0u64 { return .Ok(false) }
+            return .Err("unexpected EOF in cpio stream".clone())
+        }
+        let tv = tmp.view_of()
+        for i in 0..got { dst[off + i] = tv[i] }
+        off += got
+    }
+    .Ok(true)
+}
+
+fn init_dec_skip(mut s: InitDecStream, n: u64, mut scratch: Vec<u8>) -> Result<(), str> needs { AbSys } {
+    let left = n
+    let cap = scratch.len()
+    while left > 0u64 {
+        let ask = min_u64(left, cap)
+        let got = init_dec_read(mut s, mut scratch, ask)?
+        if got == 0u64 { return .Err("unexpected EOF skipping cpio bytes".clone()) }
+        left -= got
+    }
+    .Ok(())
+}
+
+fn init_dec_drain(mut s: InitDecStream, mut scratch: Vec<u8>) -> Result<(), str> needs { AbSys } {
+    let cap = scratch.len()
+    loop {
+        let got = init_dec_read(mut s, mut scratch, cap)?
+        if got == 0u64 { break }
+    }
+    .Ok(())
+}
+
+fn init_dec_close(s: InitDecStream) needs { AbSys } {
+    if s.mode == 0i32 && s.zslot >= 0i32 {
+        AbSys.rab_zstd_dec_close(s.zslot)
+    }
+}
+
+struct InitEncStream {
+    mode: i32, // 0 = libzstd streaming level 3, 1 = Blood std.compress.zstd fallback
+    zslot: i32,
+    out_fd: i32,
+    mem: std.bytes.Bytes,
+}
+
+fn init_enc_write(mut e: InitEncStream, bs: [u8]) -> Result<(), str> needs { AbSys } {
+    if bs.is_empty() { return .Ok(()) }
+    if e.mode == 0i32 {
+        let rc = AbSys.rab_zstd_enc_write(e.zslot, bs, bs.len())
+        if rc < 0i32 { return .Err("compressing tailored initramfs: ${errno_text(-rc)}") }
+        return .Ok(())
+    }
+    e.mem.push_bytes(bs)
+    .Ok(())
+}
+
+fn init_enc_finish(e: InitEncStream) -> Result<(), str> needs { AbSys } {
+    if e.mode == 0i32 {
+        let rc = AbSys.rab_zstd_enc_finish(e.zslot)
+        if rc < 0i32 { return .Err("finishing tailored initramfs zstd stream: ${errno_text(-rc)}") }
+        return .Ok(())
+    }
+    let comp = std.compress.zstd.compress(e.mem.view_of())
+    let w = AbSys.rab_write_fd(e.out_fd, comp.view_of(), comp.len())
+    if w < 0i64 { return .Err("writing tailored initramfs: ${errno_text((-w).to_i32())}") }
+    .Ok(())
+}
+
+fn init_enc_abort(e: InitEncStream) needs { AbSys } {
+    if e.mode == 0i32 && e.zslot >= 0i32 {
+        AbSys.rab_zstd_enc_abort(e.zslot)
+    }
+}
+
+fn init_write_cpio_raw_fd(
+    in_fd: i32,
+    out_fd: i32,
+    hdr: [u8],
+    name_bytes: [u8],
+    size: u64,
+    mut buf: Vec<u8>,
+) -> Result<(), str> needs { AbSys } {
+    if AbSys.rab_write_fd(out_fd, hdr, hdr.len()) < 0i64 { return .Err("writing cpio header".clone()) }
+    if AbSys.rab_write_fd(out_fd, name_bytes, name_bytes.len()) < 0i64 { return .Err("writing cpio name".clone()) }
+    let name_pad = (4u64 - ((110u64 + name_bytes.len()) % 4u64)) % 4u64
+    let zeros: [u8; 3] = [0u8, 0u8, 0u8]
+    if name_pad > 0u64 {
+        if AbSys.rab_write_fd(out_fd, zeros[0..name_pad], name_pad) < 0i64 { return .Err("writing cpio name pad".clone()) }
+    }
+    if size > 0u64 { init_copy_fd_range(in_fd, out_fd, size, mut buf)? }
+    let data_pad = (4u64 - (size % 4u64)) % 4u64
+    if data_pad > 0u64 {
+        if AbSys.rab_write_fd(out_fd, zeros[0..data_pad], data_pad) < 0i64 { return .Err("writing cpio data pad".clone()) }
+    }
+    .Ok(())
+}
+
+fn init_tailor_cleanup(in_fd: i32, out_fd: i32, dst: str) needs { AbSys, std.mem.Arena } {
+    if in_fd >= 0i32 { let _ = AbSys.rab_close(in_fd) }
+    if out_fd >= 0i32 { let _ = AbSys.rab_close(out_fd) }
+    if cstr_of(dst) is .Some(cs) { let _ = AbSys.rab_remove_file(cs) }
+}
+
+/// Tailor an installed initramfs for this machine (ported from tools/recinit/src/microcode.rs):
+/// 1. Strip non-matching CPU vendor early-microcode blob when /proc/cpuinfo identifies
+///    AuthenticAMD or GenuineIntel and the prefix carries it.
+/// 2. Filter usr/share/recinit/kmaps/*.bmap to keep only us.bmap and <keymap>.bmap.
+/// 3. Recompress the trailing cpio stream to ZSTD level 3 via dlopen("libzstd.so.1"),
+///    falling back to Blood std.compress.zstd when libzstd.so.1 is unavailable.
+pub fn init_tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> Result<bool, str> needs { AbSys, std.mem.Arena } {
+    let .Some(c_src) = cstr_of(src) else { return .Err("invalid source path '$src'") }
+    let .Some(c_dst) = cstr_of(dst) else { return .Err("invalid destination path '$dst'") }
+    let in_fd = AbSys.rab_open_ro(c_src)
+    if in_fd < 0i32 { return .Err("reading '$src': ${errno_text(-in_fd)}") }
+    let host_vendor = init_host_cpu_vendor()
+    let magic = [0u8; 6]
+    let mr = AbSys.rab_read_fd(in_fd, mut magic, 6u64)
+    let has_prefix = mr == 6i64 && bytes_eq_str(magic[0..6], "070701")
+    if AbSys.rab_lseek_set(in_fd, 0u64) < 0i32 {
+        let _ = AbSys.rab_close(in_fd)
+        return .Err("seeking '$src'".clone())
+    }
+    let out_fd = AbSys.rab_open_write_trunc(c_dst, 0o644u32)
+    if out_fd < 0i32 {
+        let _ = AbSys.rab_close(in_fd)
+        return .Err("creating tailored initramfs '$dst': ${errno_text(-out_fd)}")
+    }
+    let io_buf = std.Vec.filled(262144u64, 0u8)
+    let stream_pos = 0u64
+
+    // 1. Optional uncompressed early-microcode newc cpio prefix.
+    if has_prefix {
+        let found_host = false
+        let parse_ok = true
+        let saw_trailer = false
+        let prefix_len = 0u64
+        let hdr = std.Vec.filled(110u64, 0u8)
+        loop {
+            let ok_r = init_read_exact_fd(in_fd, mut hdr, 110u64)
+            if ok_r is .Err(_) { parse_ok = false; break }
+            if !(ok_r is .Ok(true)) { parse_ok = false; break }
+            if !bytes_eq_str(hdr.view_of()[0..6], "070701") { parse_ok = false; break }
+            let .Some(size) = parse_hex_u64_bytes(hdr.view_of()[54..62]) else { parse_ok = false; break }
+            let .Some(namesize) = parse_hex_u64_bytes(hdr.view_of()[94..102]) else { parse_ok = false; break }
+            if namesize == 0u64 || namesize > 4096u64 { parse_ok = false; break }
+            let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+            let data_pad = (4u64 - (size % 4u64)) % 4u64
+            let nb_opt = init_read_exact_vec_fd(in_fd, namesize)
+            let .Ok(.Some(name_bytes)) = nb_opt else { parse_ok = false; break }
+            if name_bytes[namesize - 1u64] != 0u8 { parse_ok = false; break }
+            let name_str = utf8_lossy(name_bytes.view_of()[0..(namesize - 1u64)])
+            let trimmed = strip_prefix(name_str, "./") ?? name_str.clone()
+            if init_skip_fd(in_fd, name_pad + size + data_pad) is .Err(_) { parse_ok = false; break }
+            prefix_len += 110u64 + namesize + name_pad + size + data_pad
+            if trimmed == "TRAILER!!!" { saw_trailer = true; break }
+            if host_vendor is .Some(v) {
+                if trimmed == init_microcode_member(v) { found_host = true }
+            }
+        }
+        if !(parse_ok && saw_trailer) {
+            init_tailor_cleanup(in_fd, out_fd, dst)
+            return .Ok(false)
+        }
+        if AbSys.rab_lseek_set(in_fd, 0u64) < 0i32 {
+            init_tailor_cleanup(in_fd, out_fd, dst)
+            return .Err("seeking '$src'".clone())
+        }
+        if (host_vendor is .Some(vendor)) && found_host {
+            let want_member = init_microcode_member(vendor)
+            let all_vendors = init_microcode_vendors()
+            loop {
+                let hr = init_read_exact_fd(in_fd, mut hdr, 110u64)
+                if hr is .Err(e) { init_tailor_cleanup(in_fd, out_fd, dst); return .Err(e.clone()) }
+                if !(hr is .Ok(true)) { init_tailor_cleanup(in_fd, out_fd, dst); return .Ok(false) }
+                let .Some(size) = parse_hex_u64_bytes(hdr.view_of()[54..62]) else { init_tailor_cleanup(in_fd, out_fd, dst); return .Ok(false) }
+                let .Some(namesize) = parse_hex_u64_bytes(hdr.view_of()[94..102]) else { init_tailor_cleanup(in_fd, out_fd, dst); return .Ok(false) }
+                let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+                let data_pad = (4u64 - (size % 4u64)) % 4u64
+                let nb_res = init_read_exact_vec_fd(in_fd, namesize)
+                let .Ok(.Some(name_bytes)) = nb_res else { init_tailor_cleanup(in_fd, out_fd, dst); return .Ok(false) }
+                if init_skip_fd(in_fd, name_pad) is .Err(e) { init_tailor_cleanup(in_fd, out_fd, dst); return .Err(e) }
+                let name_str = utf8_lossy(name_bytes.view_of()[0..(namesize - 1u64)])
+                let trimmed = strip_prefix(name_str, "./") ?? name_str.clone()
+                let is_other_vendor = false
+                for v in all_vendors {
+                    if init_microcode_member(v) == trimmed && trimmed != want_member {
+                        is_other_vendor = true
+                        break
+                    }
+                }
+                if is_other_vendor {
+                    if init_skip_fd(in_fd, size + data_pad) is .Err(e) { init_tailor_cleanup(in_fd, out_fd, dst); return .Err(e) }
+                } else {
+                    if init_write_cpio_raw_fd(in_fd, out_fd, hdr.view_of(), name_bytes.view_of(), size, mut io_buf) is .Err(e) {
+                        init_tailor_cleanup(in_fd, out_fd, dst)
+                        return .Err(e)
+                    }
+                    if init_skip_fd(in_fd, data_pad) is .Err(e) { init_tailor_cleanup(in_fd, out_fd, dst); return .Err(e) }
+                }
+                if trimmed == "TRAILER!!!" { break }
+            }
+        } else {
+            if init_copy_fd_range(in_fd, out_fd, prefix_len, mut io_buf) is .Err(e) {
+                init_tailor_cleanup(in_fd, out_fd, dst)
+                return .Err(e)
+            }
+        }
+        stream_pos = prefix_len
+    }
+
+    // 2. Trailing gzip- or zstd-compressed initramfs cpio stream.
+    let head = [0u8; 4]
+    let hn = AbSys.rab_read_fd(in_fd, mut head, 4u64)
+    if hn < 0i64 {
+        init_tailor_cleanup(in_fd, out_fd, dst)
+        return .Err("reading initramfs stream header".clone())
+    }
+    let hlen = hn.to_u64()
+    let is_gzip = hlen >= 2u64 && head[0] == 0x1Fu8 && head[1] == 0x8Bu8
+    let is_zstd = hlen >= 4u64 && head[0] == 0x28u8 && head[1] == 0xB5u8 && head[2] == 0x2Fu8 && head[3] == 0xFDu8
+    if AbSys.rab_lseek_set(in_fd, stream_pos) < 0i32 {
+        init_tailor_cleanup(in_fd, out_fd, dst)
+        return .Err("seeking initramfs stream".clone())
+    }
+    if is_gzip || is_zstd {
+        let dec_opt: Option<InitDecStream> = if is_zstd && AbSys.rab_zstd_available() != 0i32 {
+            let zslot = AbSys.rab_zstd_dec_open_fd(in_fd, stream_pos, 0i32)
+            if zslot >= 0i32 {
+                .Some(InitDecStream { mode: 0i32, zslot, mem: [], pos: 0u64 })
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let dec = match dec_opt {
+            .Some(d) => d,
+            .None => {
+                let raw_tail = match read_file_bytes_fd(in_fd, 0u64) {
+                    .Ok(b) => b,
+                    .Err(e) => {
+                        init_tailor_cleanup(in_fd, out_fd, dst)
+                        return .Err("reading compressed initramfs: ${errno_text(e)}")
+                    },
+                }
+                let uncomp = match decompress_initramfs(raw_tail.view_of()) {
+                    .Ok(u) => u,
+                    .Err(_) => {
+                        init_tailor_cleanup(in_fd, out_fd, dst)
+                        return .Ok(false)
+                    },
+                }
+                InitDecStream { mode: 1i32, zslot: -1i32, mem: uncomp, pos: 0u64 }
+            },
+        }
+
+        let first_hdr = std.Vec.filled(110u64, 0u8)
+        let first_ok = init_dec_read_exact(mut dec, mut first_hdr, 110u64)
+        let is_cpio = (first_ok is .Ok(true)) && bytes_eq_str(first_hdr.view_of()[0..6], "070701")
+        if !is_cpio {
+            init_dec_close(dec)
+            if AbSys.rab_lseek_set(in_fd, stream_pos) < 0i32 {
+                init_tailor_cleanup(in_fd, out_fd, dst)
+                return .Err("seeking initramfs stream".clone())
+            }
+            if sys_fstat(in_fd) is .Ok(st) {
+                let rem = sat_sub_u64(st.size, stream_pos)
+                if init_copy_fd_range(in_fd, out_fd, rem, mut io_buf) is .Err(e) {
+                    init_tailor_cleanup(in_fd, out_fd, dst)
+                    return .Err(e)
+                }
+            }
+        } else {
+            let want_bmap: Option<str> = match keymap {
+                .Some(km) if !km.is_empty() => .Some("$km.bmap"),
+                _ => .None,
+            }
+            let enc = if AbSys.rab_zstd_available() != 0i32 {
+                let eslot = AbSys.rab_zstd_enc_open_fd(out_fd, 3i32)
+                if eslot >= 0i32 {
+                    InitEncStream { mode: 0i32, zslot: eslot, out_fd, mem: std.bytes.Bytes.new() }
+                } else {
+                    InitEncStream { mode: 1i32, zslot: -1i32, out_fd, mem: std.bytes.Bytes.new() }
+                }
+            } else {
+                InitEncStream { mode: 1i32, zslot: -1i32, out_fd, mem: std.bytes.Bytes.new() }
+            }
+            let have_pending = true
+            let hdr_cur = std.Vec.filled(110u64, 0u8)
+            let ok = true
+            let saw_trailer = false
+            let scratch = std.Vec.filled(65536u64, 0u8)
+            let zeros3: [u8; 3] = [0u8, 0u8, 0u8]
+            loop {
+                let h_view: [u8] = if have_pending {
+                    have_pending = false
+                    first_hdr.view_of()
+                } else {
+                    if !(init_dec_read_exact(mut dec, mut hdr_cur, 110u64) is .Ok(true)) {
+                        ok = false
+                        break
+                    }
+                    hdr_cur.view_of()
+                }
+                if !bytes_eq_str(h_view[0..6], "070701") { ok = false; break }
+                let .Some(size) = parse_hex_u64_bytes(h_view[54..62]) else { ok = false; break }
+                let .Some(namesize) = parse_hex_u64_bytes(h_view[94..102]) else { ok = false; break }
+                if namesize == 0u64 || namesize > 4096u64 { ok = false; break }
+                let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+                let data_pad = (4u64 - (size % 4u64)) % 4u64
+                let name_bytes = std.Vec.filled(namesize, 0u8)
+                if !(init_dec_read_exact(mut dec, mut name_bytes, namesize) is .Ok(true)) { ok = false; break }
+                if name_bytes[namesize - 1u64] != 0u8 { ok = false; break }
+                if init_dec_skip(mut dec, name_pad, mut scratch) is .Err(_) { ok = false; break }
+                let name_str = utf8_lossy(name_bytes.view_of()[0..(namesize - 1u64)])
+                let trimmed = strip_prefix(name_str, "./") ?? name_str.clone()
+
+                let skip_bmap = false
+                if strip_prefix(trimmed, "usr/share/recinit/kmaps/") is .Some(f) {
+                    if f.ends_with(".bmap") {
+                        if want_bmap is .Some(want) {
+                            if f != "us.bmap" && f != want { skip_bmap = true }
+                        }
+                    }
+                }
+                if !skip_bmap {
+                    if init_enc_write(mut enc, h_view) is .Err(e) { init_enc_abort(enc); init_dec_close(dec); init_tailor_cleanup(in_fd, out_fd, dst); return .Err(e) }
+                    if init_enc_write(mut enc, name_bytes.view_of()) is .Err(e) { init_enc_abort(enc); init_dec_close(dec); init_tailor_cleanup(in_fd, out_fd, dst); return .Err(e) }
+                    if name_pad > 0u64 {
+                        if init_enc_write(mut enc, zeros3[0..name_pad]) is .Err(e) { init_enc_abort(enc); init_dec_close(dec); init_tailor_cleanup(in_fd, out_fd, dst); return .Err(e) }
+                    }
+                    let left = size
+                    while left > 0u64 {
+                        let ask = min_u64(left, scratch.len())
+                        let gr = init_dec_read(mut dec, mut scratch, ask)
+                        let .Ok(got) = gr else { ok = false; break }
+                        if got == 0u64 { ok = false; break }
+                        if init_enc_write(mut enc, scratch.view_of()[0..got]) is .Err(e) {
+                            init_enc_abort(enc); init_dec_close(dec); init_tailor_cleanup(in_fd, out_fd, dst)
+                            return .Err(e)
+                        }
+                        left -= got
+                    }
+                    if !ok { break }
+                    if data_pad > 0u64 {
+                        if init_enc_write(mut enc, zeros3[0..data_pad]) is .Err(e) { init_enc_abort(enc); init_dec_close(dec); init_tailor_cleanup(in_fd, out_fd, dst); return .Err(e) }
+                    }
+                } else {
+                    if init_dec_skip(mut dec, size, mut scratch) is .Err(_) { ok = false; break }
+                }
+                if init_dec_skip(mut dec, data_pad, mut scratch) is .Err(_) { ok = false; break }
+                if trimmed == "TRAILER!!!" { saw_trailer = true; break }
+            }
+            let whole = ok && saw_trailer && (init_dec_drain(mut dec, mut scratch) is .Ok(()))
+            init_dec_close(dec)
+            if whole {
+                if init_enc_finish(enc) is .Err(e) {
+                    init_tailor_cleanup(in_fd, out_fd, dst)
+                    return .Err(e)
+                }
+            } else {
+                init_enc_abort(enc)
+                init_tailor_cleanup(in_fd, out_fd, dst)
+                return .Ok(false)
+            }
+        }
+    } else {
+        if sys_fstat(in_fd) is .Ok(st) {
+            let rem = sat_sub_u64(st.size, stream_pos)
+            if init_copy_fd_range(in_fd, out_fd, rem, mut io_buf) is .Err(e) {
+                init_tailor_cleanup(in_fd, out_fd, dst)
+                return .Err(e)
+            }
+        }
+    }
+
+    let fs = AbSys.rab_fsync(out_fd)
+    let _ = AbSys.rab_close(in_fd)
+    let _ = AbSys.rab_close(out_fd)
+    if fs < 0i32 && -fs != EINVAL {
+        if cstr_of(dst) is .Some(cs) { let _ = AbSys.rab_remove_file(cs) }
+        return .Err("syncing tailored initramfs '$dst': ${errno_text(-fs)}")
+    }
+    .Ok(true)
 }

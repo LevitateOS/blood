@@ -4,7 +4,7 @@ namespace agent
 const LAUNCHER_PATIENCE_MS: u64 = 5000u64
 const ASKED_MS: u64 = 600000u64
 const PKCHECK: str = "/usr/bin/pkcheck"
-const POLKIT_ACTION: str = "org.levitateos.agent.start"
+const POLKIT_ACTION: str = "org.levitateos.recagent.start"
 const NOT_UNDERSTOOD: str = "The launcher did not understand the request. `agent run` of this system asks it the right way."
 
 struct CallerInfo {
@@ -158,10 +158,14 @@ fn check_caller(client_fd: i32) -> Result<CallerInfo, str> needs { std.sys.Fs, A
 }
 
 fn receive_request(client_fd: i32) -> Result<(WireHeader, WireRequest, Vec<u8>, Vec<i32>), str> needs { AgentSys } {
-    let deadline = AgentSys.ra_now_secs() + 5u64
-    let _ = AgentSys.ra_set_timeout_ms(client_fd, 0i32, LAUNCHER_PATIENCE_MS)
+    let late = "The whole request did not come within 5 seconds."
+    let until_ms = AgentSys.ra_now_mono_ms() + LAUNCHER_PATIENCE_MS
+    let now0 = AgentSys.ra_now_mono_ms()
+    let left0 = if until_ms > now0 { until_ms - now0 } else { 1u64 }
+    let _ = AgentSys.ra_set_timeout_ms(client_fd, 0i32, left0)
     let .Some((hdr_bytes, streams)) = wire_receive(client_fd, HEADER_LEN) else {
-        return .Err(NOT_UNDERSTOOD)
+        let err = AgentSys.ra_errno()
+        return .Err(if err == EAGAIN { late } else { NOT_UNDERSTOOD })
     }
     let .Some(header) = parse_header(hdr_bytes.view_of()) else {
         for fd in streams { let _ = AgentSys.ra_close(fd) }
@@ -177,23 +181,44 @@ fn receive_request(client_fd: i32) -> Result<(WireHeader, WireRequest, Vec<u8>, 
             return .Err("A terminal was sent along, and an AI gets one of its own. `agent run` of this system asks the right way.")
         }
     }
-    let _ = deadline
-    let .Some(payload) = read_exact_fd(client_fd, header.length) else {
-        for fd in streams { let _ = AgentSys.ra_close(fd) }
-        return .Err(NOT_UNDERSTOOD)
+    let payload = std.bytes.Bytes.with_capacity(header.length)
+    let chunk = [0u8; 4096]
+    while payload.len() < header.length {
+        let now = AgentSys.ra_now_mono_ms()
+        if now >= until_ms {
+            for fd in streams { let _ = AgentSys.ra_close(fd) }
+            return .Err(late)
+        }
+        let left = until_ms - now
+        let _ = AgentSys.ra_set_timeout_ms(client_fd, 0i32, if left > 0u64 { left } else { 1u64 })
+        let want = header.length - payload.len()
+        let take = if want > 4096u64 { 4096u64 } else { want }
+        let n = AgentSys.ra_read(client_fd, mut chunk, take)
+        if n < 0i64 {
+            let err = AgentSys.ra_errno()
+            if err == EINTR { continue }
+            for fd in streams { let _ = AgentSys.ra_close(fd) }
+            return .Err(if err == EAGAIN { late } else { NOT_UNDERSTOOD })
+        }
+        if n == 0i64 {
+            for fd in streams { let _ = AgentSys.ra_close(fd) }
+            return .Err(NOT_UNDERSTOOD)
+        }
+        payload.push_bytes(chunk[0..n.to_u64()])
     }
-    let .Some(req) = parse_request(header, payload.view_of()) else {
+    let payload_vec = std.bytes.Bytes.into_vec(move payload)
+    let .Some(req) = parse_request(header, payload_vec.view_of()) else {
         for fd in streams { let _ = AgentSys.ra_close(fd) }
         return .Err(NOT_UNDERSTOOD)
     }
     let msg = std.bytes.Bytes.with_capacity(HEADER_LEN + header.length)
     msg.push_bytes(hdr_bytes.view_of())
-    msg.push_bytes(payload.view_of())
+    msg.push_bytes(payload_vec.view_of())
     .Ok((header, req, std.bytes.Bytes.into_vec(move msg), streams))
 }
 
 fn yes_file(token: str) -> str {
-    "/run/agent/yes-$token"
+    "/run/recagent/yes-$token"
 }
 
 fn hex_random_16() -> Option<str> needs { AgentSys, std.mem.Arena } {
@@ -213,7 +238,7 @@ fn hex_random_16() -> Option<str> needs { AgentSys, std.mem.Arena } {
     .Some(out.to_str() catch { _ => return .None })
 }
 
-fn ask_in_window(client_fd: i32, caller: CallerInfo, req: WireRequest) -> Result<(), str> needs { AgentSys, std.mem.Arena } {
+fn ask_in_window(client_fd: i32, caller: CallerInfo, req: WireRequest, until_ms: u64) -> Result<(), str> needs { AgentSys, std.mem.Arena } {
     let given = if req.args.is_empty() { "" } else { req.args[0] }
     let nm = file_name(given)
     let clean = std.bytes.Bytes.with_capacity(60u64)
@@ -248,18 +273,35 @@ fn ask_in_window(client_fd: i32, caller: CallerInfo, req: WireRequest) -> Result
     let pid = AgentSys.ra_spawn_packed(
         pk_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
         null_fd, null_fd, 2i32, -1i32, AgentSys.ra_getpid(), SIGTERM, 0u32,
-        -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, root_cs,
+        -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, root_cs, 0i32, 0i32,
     )
     if null_fd >= 0i32 { let _ = AgentSys.ra_close(null_fd) }
     if pid < 0i32 {
         return .Err("It was not started: polkit could not be asked for your password (${errno_text(AgentSys.ra_errno())}). Start it from a terminal.")
     }
     let pk_pidfd = AgentSys.ra_pidfd_open(pid)
+    if pk_pidfd < 0i32 {
+        let _ = AgentSys.ra_kill(pid, SIGKILL)
+        let st = [0i32; 1]
+        let _ = AgentSys.ra_waitpid_block(pid, mut st)
+        return .Err("It was not started: the launcher could not wait for your password.")
+    }
     let fds = [pk_pidfd, caller.pidfd, client_fd]
     let evs = [POLLIN, POLLIN, POLLIN]
     let revs = [0i16; 3]
-    let waited = AgentSys.ra_poll(fds, evs, mut revs, 3u64, ASKED_MS.to_i32())
-    if pk_pidfd >= 0i32 { let _ = AgentSys.ra_close(pk_pidfd) }
+    let waited = loop {
+        let now = AgentSys.ra_now_mono_ms()
+        if now >= until_ms { break 0i32 }
+        let left = until_ms - now
+        let lim = if left >= 2147483646u64 { 2147483647i32 } else { (left + 1u64).to_i32() }
+        let rc = AgentSys.ra_poll(fds, evs, mut revs, 3u64, lim)
+        if rc < 0i32 {
+            if AgentSys.ra_errno() == EINTR { continue }
+            break -1i32
+        }
+        if rc > 0i32 { break rc }
+    }
+    let _ = AgentSys.ra_close(pk_pidfd)
     let first_hit = revs[0] != 0i16
     if waited <= 0i32 || !first_hit {
         let _ = AgentSys.ra_kill(pid, SIGKILL)
@@ -285,11 +327,12 @@ fn ask_in_window(client_fd: i32, caller: CallerInfo, req: WireRequest) -> Result
     } else if code == 3i32 {
         .Err("It was not started: the password was not given.")
     } else {
-        .Err("It was not started: polkit could not ask for your password. Start it from a terminal. `${log_of_unit("'agent*'")}` has more.")
+        .Err("It was not started: polkit could not ask for your password. Start it from a terminal. `${log_of_unit("'recagent*'")}` has more.")
     }
 }
 
 fn ask_password_from_client(client_fd: i32, caller: CallerInfo, req: WireRequest) -> Result<(), str> needs { AgentSys, std.mem.Arena } {
+    let until_ms = AgentSys.ra_now_mono_ms() + ASKED_MS
     let .Some(token) = hex_random_16() else {
         return .Err(launch_because_msg("The launcher could not make a number to ask for the password with", "urandom failed"))
     }
@@ -303,7 +346,7 @@ fn ask_password_from_client(client_fd: i32, caller: CallerInfo, req: WireRequest
     }
     if cstr_of(file) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
     match ans {
-        .Some(b) if b.len() == 1u64 && b[0] == BYTE_WINDOW => ask_in_window(client_fd, caller, req),
+        .Some(b) if b.len() == 1u64 && b[0] == BYTE_WINDOW => ask_in_window(client_fd, caller, req, until_ms),
         .Some(_) if is_root_file => .Ok(()),
         _ => .Err("It was not started: the password was not given."),
     }
@@ -379,7 +422,7 @@ fn launcher_answer(client_fd: i32, own_unit: str) -> (u8, Vec<u8>) needs { std.s
     } else {
         let verb = if prep.changed.len() == 1u64 { "is" } else { "are" }
         let pron = if prep.changed.len() == 1u64 { "it" } else { "them" }
-        "${std.text.join(prep.changed, " and ")} $verb not as this system shipped $pron, so sudo may ask the AI for a password, or not hold it to the rules. An administrator can compare with /usr/share/agent/."
+        "${std.text.join(prep.changed, " and ")} $verb not as this system shipped $pron, so sudo may ask the AI for a password, or not hold it to the rules. An administrator can compare with /usr/share/recagent/."
     }
     let send_fds: Vec<i32> = []
     if prep.terminal is .Some(tp) { send_fds.push(tp.master) }
@@ -404,21 +447,42 @@ fn launcher_answer(client_fd: i32, own_unit: str) -> (u8, Vec<u8>) needs { std.s
     let child_pid = AgentSys.ra_spawn_packed(
         exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
         prep.stdio[0], prep.stdio[1], prep.stdio[2], prep.log_fd, pdeath_parent, pdeath_sig, 0u32,
-        -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs,
+        -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs, 0i32, 0i32,
     )
     if prep.log_fd >= 0i32 { let _ = AgentSys.ra_close(prep.log_fd) }
     for fd in prep.stdio { let _ = AgentSys.ra_close(fd) }
     let run_ok = false
     if child_pid >= 0i32 {
         run_ok = true
-        // Wait for either client disconnect or child exit
+        // Wait for either client disconnect or child exit; on disconnect retry stop every 1s.
         let child_pidfd = AgentSys.ra_pidfd_open(child_pid)
         let stop_sent = false
+        let next_stop_ms = 0u64
         loop {
+            let now = AgentSys.ra_now_mono_ms()
+            if stop_sent && now >= next_stop_ms {
+                if has_systemd() {
+                    let _ = systemctl(["--quiet", "stop", prep.unit.clone()], 5000u64)
+                } else if child_pidfd >= 0i32 {
+                    let _ = AgentSys.ra_pidfd_send_signal(child_pidfd, SIGTERM)
+                } else {
+                    let _ = AgentSys.ra_kill(child_pid, SIGTERM)
+                }
+                next_stop_ms = AgentSys.ra_now_mono_ms() + 1000u64
+            }
+            let timeout_ms: i32 = if stop_sent {
+                let n2 = AgentSys.ra_now_mono_ms()
+                let rem = if next_stop_ms > n2 { next_stop_ms - n2 } else { 0u64 }
+                if child_pidfd < 0i32 && rem > 50u64 { 50i32 } else { rem.to_i32() }
+            } else if child_pidfd < 0i32 {
+                50i32
+            } else {
+                -1i32
+            }
             let fds = [child_pidfd, if stop_sent { -1i32 } else { client_fd }]
             let evs = [POLLIN, POLLIN]
             let revs = [0i16; 2]
-            let _ = AgentSys.ra_poll(fds, evs, mut revs, 2u64, if child_pidfd >= 0i32 { -1i32 } else { 50i32 })
+            let _ = AgentSys.ra_poll(fds, evs, mut revs, 2u64, timeout_ms)
             if revs[0] != 0i16 { break }
             if child_pidfd < 0i32 {
                 let nst = [0i32; 1]
@@ -426,11 +490,7 @@ fn launcher_answer(client_fd: i32, own_unit: str) -> (u8, Vec<u8>) needs { std.s
             }
             if !stop_sent && revs[1] != 0i16 {
                 stop_sent = true
-                if has_systemd() {
-                    let _ = systemctl(["--quiet", "stop", prep.unit.clone()], 5000u64)
-                } else {
-                    let _ = AgentSys.ra_kill(child_pid, SIGTERM)
-                }
+                next_stop_ms = AgentSys.ra_now_mono_ms()
             }
         }
         if child_pidfd >= 0i32 { let _ = AgentSys.ra_close(child_pidfd) }
@@ -463,7 +523,7 @@ pub fn run_launcher_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.St
     if args.len() == 2u64 && args[0] == "--yes" { return yes_main(args[1]) }
     if args.len() == 1u64 && args[0] == "--save-settings" { return settings_save() }
     if args.len() != 1u64 {
-        std.sys.Stdio.eprintln("agent-launcher is started by agent.socket. The command is `agent run`.")
+        std.sys.Stdio.eprintln("agent-launcher is started by recagent.socket. The command is `agent run`.")
         return 1u8
     }
     let own_unit = args[0]

@@ -2,13 +2,18 @@
 /// verify them against the signed manifest, and unpack them into Recipe's offline package cache.
 /// Ported from tools/recupdate/src/parts.rs.
 ///
-/// NOTE: Blood v0.0.25 `std.compress.zstd` is buffer-based rather than a streaming Read adapter;
-/// SHA-256 is verified over the full compressed bytes before decompressing and unpacking.
-/// Parts are processed sequentially rather than across 3 scoped OS threads.
+/// Uses runtime `dlopen("libzstd.so.1")` streaming decompression (zero `-lzstd` link dependency)
+/// with graceful fallback to Blood's streaming `std.compress.zstd.Decoder`, single-pass
+/// `TeeSha256` directly to disk, and up to `MAX_CONCURRENT_PARTS = 3` forked workers with
+/// serialized parent `merge_staged`.
 namespace update
 
 pub const DEFAULT_RECIPE_CACHE_DIR: str = "/usr/share/recipe/cache"
-const MAX_PART_DECOMPRESSED: u64 = 2147483648u64 // 2 GiB safety bound
+const MAX_CONCURRENT_PARTS: u64 = 3u64
+const MAX_TAR_META: u64 = 16777216u64 // 16 MiB bound for PAX/GNU header records
+const STREAM_CHUNK: u64 = 262144u64  // 256 KiB streaming chunk size
+const ZSTD_FALLBACK_MAX_WINDOW: u64 = 134217728u64 // 128 MiB
+const ZSTD_FALLBACK_MAX_OUT: u64 = 17179869184u64  // 16 GiB safety cap for Blood fallback
 
 pub struct PartsArgs {
     json: bool,
@@ -78,6 +83,140 @@ fn emit_parts_step(json_mode: bool, n: u64, total_steps: u64, text: str) needs {
     }
 }
 
+fn emit_parts_progress(json_mode: bool, done: u64, total: u64) needs { std.sys.Stdio } {
+    if json_mode {
+        let clamped = if total > 0u64 && done > total { total } else { done }
+        println_out("{\"done\":$clamped,\"event\":\"progress\",\"total\":$total}")
+    }
+}
+
+fn sanitize_single_line(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(msg.len())
+    let bs = std.bytes.of_str(msg)
+    for i in 0..bs.len() {
+        let b = bs.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    utf8_lossy(out.view_of())
+}
+
+fn send_worker_line(pipe_fd: i32, line: str) needs { UpdSys } {
+    if pipe_fd < 0i32 { return }
+    let lb = std.bytes.of_str("$line\n")
+    let _ = UpdSys.ru_write_fd(pipe_fd, lb.view_of(), lb.len())
+}
+
+fn worker_fetch_and_unpack(
+    part: Part,
+    from_opt: Option<str>,
+    dir: str,
+    recipe_cache: str,
+    plain_http: bool,
+    json_mode: bool,
+    pipe_fd: i32,
+) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if !sha_ok(part.sha256) || part.url.is_empty() {
+        return .Err(err_msg("the manifest does not publish the part ${part.name} (no address or SHA-256 yet)"))
+    }
+    let want = ascii_lower(part.sha256)
+    let file_name = "${part.name}.tar.zst"
+    let stage_dir = path_join(recipe_cache, ".part-stage-${part.name}")
+    let _ = remove_dir_all(stage_dir)
+    create_dir_all(stage_dir)?
+
+    let res = match from_opt {
+        .Some(from_dir) => {
+            let path = path_join(from_dir, file_name)
+            let st = match sys_stat(path) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    let _ = remove_dir_all(stage_dir)
+                    return .Err(err_io("cannot read $path (the folder must hold $file_name)", e))
+                },
+            }
+            if !st.is_file() || st.size != part.size {
+                let _ = remove_dir_all(stage_dir)
+                return .Err(err_msg("$path is ${st.size} bytes, the signed manifest says ${part.size}"))
+            }
+            let pfd = if json_mode { pipe_fd } else { -1i32 }
+            unpack_tar_zst_stream_file(path, stage_dir, .Some(part.size), want, pfd, part.size)
+        },
+        .None => {
+            let prog = if json_mode {
+                progress_pipe(pipe_fd, part.size)
+            } else {
+                progress_none()
+            }
+            if get_archive(dir, file_name, part_archive(part.clone()), plain_http, prog) is .Err(e) {
+                let _ = remove_dir_all(stage_dir)
+                return .Err(e)
+            }
+            let cached = path_join(dir, file_name)
+            let ures = unpack_tar_zst_stream_file(cached, stage_dir, .Some(part.size), want, -1i32, part.size)
+            if ures is .Ok(()) {
+                let _ = remove_file_if_exists(cached)
+            }
+            ures
+        },
+    }
+    if res is .Err(e) {
+        let _ = remove_dir_all(stage_dir)
+        return .Err(e)
+    }
+    if json_mode {
+        send_worker_line(pipe_fd, "P\t${part.size}")
+    }
+    .Ok(())
+}
+
+fn drain_worker_buf(mut buf: std.bytes.Bytes, slot_idx: u64, fd: i32) -> (bool, bool) needs { UpdSys } {
+    // Returns (got_eof, read_error)
+    let tmp: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = UpdSys.ru_read_fd(fd, mut tmp, 4096u64)
+        if n > 0i64 {
+            buf.push_bytes(tmp[0..n.to_u64()])
+            continue
+        }
+        if n == 0i64 {
+            return (true, false)
+        }
+        let e = (-n).to_i32()
+        if e == EAGAIN || e == EWOULDBLOCK {
+            return (false, false)
+        }
+        let _ = slot_idx
+        return (true, true)
+    }
+}
+
+fn pop_complete_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let lines: Vec<str> = []
+    let v = buf.view_of()
+    let start = 0u64
+    let n = v.len()
+    for i in 0..n {
+        if v[i] == 10u8 {
+            let end = if i > start && v[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            lines.push(utf8_lossy(v[start..end]))
+            start = i + 1u64
+        }
+    }
+    if start > 0u64 {
+        let rem = std.bytes.Bytes.with_capacity(n - start)
+        if start < n {
+            rem.push_bytes(v[start..n])
+        }
+        buf.clear()
+        buf.push_bytes(rem.view_of())
+    }
+    lines
+}
+
 fn go_parts(args: PartsArgs) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
     let json_mode = args.json && !args.list
     let release = load_medium_release(args.from.clone())?
@@ -130,6 +269,8 @@ fn go_parts(args: PartsArgs) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio
     let total_all_bytes = 0u64
     for p in wanted { total_all_bytes += p.size }
     let agg_done = 0u64
+    let pending_steps: Vec<u64> = []
+    let pending_parts: Vec<Part> = []
 
     for i in 0..wanted.len() {
         let part = wanted[i]
@@ -137,73 +278,194 @@ fn go_parts(args: PartsArgs) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio
         if is_part_present(dir, part.clone()) {
             emit_parts_step(json_mode, n, total_steps, "The ${part.category} part is already unpacked")
             agg_done += part.size
-            if json_mode {
-                println_out("{\"done\":$agg_done,\"event\":\"progress\",\"total\":$total_all_bytes}")
-            }
-            continue
+            emit_parts_progress(json_mode, agg_done, total_all_bytes)
+        } else {
+            pending_steps.push(n)
+            pending_parts.push(part.clone())
         }
-        emit_parts_step(json_mode, n, total_steps, "Fetching the ${part.category} part")
-        if !sha_ok(part.sha256) || part.url.is_empty() {
-            return .Err(err_msg("the manifest does not publish the part ${part.name} (no address or SHA-256 yet)"))
-        }
-        let want = ascii_lower(part.sha256)
-        let file_name = "${part.name}.tar.zst"
-        let stage_dir = path_join(recipe_cache, ".part-stage-${part.name}")
-        let _ = remove_dir_all(stage_dir)
-        create_dir_all(stage_dir)?
+    }
 
-        let res = match args.from.clone() {
-            .Some(from_dir) => {
-                let path = path_join(from_dir, file_name)
-                let st = match sys_stat(path) {
-                    .Ok(s) => s,
-                    .Err(e) => {
-                        let _ = remove_dir_all(stage_dir)
-                        return .Err(err_io("cannot read $path (the folder must hold $file_name)", e))
-                    },
-                }
-                if !st.is_file() || st.size != part.size {
-                    let _ = remove_dir_all(stage_dir)
-                    return .Err(err_msg("$path is ${st.size} bytes, the signed manifest says ${part.size}"))
-                }
-                // `unpack_tar_zst_file` verifies `raw.len() == part.size` and
-                // SHA-256 against `want` before decompressing or writing anything.
-                unpack_tar_zst_file(path, stage_dir, part.size, want)
-            },
-            .None => {
-                let prog = if json_mode {
-                    progress_json_offset(agg_done, total_all_bytes)
-                } else {
-                    progress_none()
-                }
-                if get_archive(dir, file_name, part_archive(part.clone()), release.plain_http, prog) is .Err(e) {
-                    let _ = remove_dir_all(stage_dir)
-                    return .Err(e)
-                }
-                let cached = path_join(dir, file_name)
-                let ures = unpack_tar_zst_file(cached, stage_dir, part.size, want)
-                if ures is .Ok(_) {
-                    let _ = remove_file_if_exists(cached)
-                }
-                ures
-            },
-        }
-        if res is .Err(e) {
-            let _ = remove_dir_all(stage_dir)
-            return .Err(e)
-        }
-        agg_done += part.size
-        if json_mode {
-            println_out("{\"done\":$agg_done,\"event\":\"progress\",\"total\":$total_all_bytes}")
-        }
+    if !pending_parts.is_empty() {
+        let per_part_done: Vec<u64> = []
+        for _ in 0..pending_parts.len() { per_part_done.push(0u64) }
         let known: std.Set<str> = std.Set.new()
-        if merge_staged(stage_dir, recipe_cache, mut known) is .Err(me) {
-            let _ = remove_dir_all(stage_dir)
-            return .Err(me)
+
+        let active: [bool; 3] = [false, false, false]
+        let pids: [i32; 3] = [-1i32, -1i32, -1i32]
+        let fds: [i32; 3] = [-1i32, -1i32, -1i32]
+        let pidx: [u64; 3] = [0u64, 0u64, 0u64]
+        let got_ok: [bool; 3] = [false, false, false]
+        let eof: [bool; 3] = [false, false, false]
+        let buf0 = std.bytes.Bytes.new()
+        let buf1 = std.bytes.Bytes.new()
+        let buf2 = std.bytes.Bytes.new()
+
+        let next_i = 0u64
+        let active_count = 0u64
+        let first_err: Option<UpdErr> = .None
+        let max_workers = if pending_parts.len() < MAX_CONCURRENT_PARTS { pending_parts.len() } else { MAX_CONCURRENT_PARTS }
+
+        while (next_i < pending_parts.len() || active_count > 0u64) && first_err is .None {
+            // Fill free worker slots up to MAX_CONCURRENT_PARTS.
+            for s in 0..max_workers {
+                if next_i >= pending_parts.len() { break }
+                if active[s] { continue }
+                let step_n = pending_steps[next_i]
+                let part = pending_parts[next_i]
+                emit_parts_step(json_mode, step_n, total_steps, "Fetching the ${part.category} part")
+                let pair: [i32; 2] = [-1i32, -1i32]
+                let pid = UpdSys.ru_fork_pipe(mut pair)
+                if pid < 0i32 {
+                    first_err = .Some(err_io("spawning worker for part ${part.name}", -pid))
+                    break
+                }
+                if pid == 0i32 {
+                    let wfd = pair[1]
+                    let wres = worker_fetch_and_unpack(
+                        part.clone(),
+                        args.from.clone(),
+                        dir,
+                        recipe_cache,
+                        release.plain_http,
+                        json_mode,
+                        wfd,
+                    )
+                    match wres {
+                        .Ok(()) => {
+                            send_worker_line(wfd, "O")
+                            let _ = UpdSys.ru_close(wfd)
+                            UpdSys.ru_exit(0i32)
+                        },
+                        .Err(we) => {
+                            send_worker_line(wfd, "E\t${sanitize_single_line(we.msg)}")
+                            let _ = UpdSys.ru_close(wfd)
+                            UpdSys.ru_exit(1i32)
+                        },
+                    }
+                }
+                let _ = UpdSys.ru_set_nonblock_fd(pair[0])
+                active[s] = true
+                pids[s] = pid
+                fds[s] = pair[0]
+                pidx[s] = next_i
+                got_ok[s] = false
+                eof[s] = false
+                if s == 0u64 { buf0.clear() }
+                else if s == 1u64 { buf1.clear() }
+                else { buf2.clear() }
+                next_i += 1u64
+                active_count += 1u64
+            }
+            if first_err is .Some(_) { break }
+            if active_count == 0u64 { break }
+
+            let poll_fds: [i32; 3] = [-1i32, -1i32, -1i32]
+            let poll_slots: [u64; 3] = [0u64, 0u64, 0u64]
+            let pn = 0u64
+            for s in 0..max_workers {
+                if active[s] && !eof[s] {
+                    poll_fds[pn] = fds[s]
+                    poll_slots[pn] = s
+                    pn += 1u64
+                }
+            }
+            if pn > 0u64 {
+                let mask = UpdSys.ru_poll_fds(poll_fds[0..pn], pn.to_i32(), 500i32)
+                if mask < 0i32 {
+                    first_err = .Some(err_io("waiting for part workers", -mask))
+                    break
+                }
+                for pi in 0..pn {
+                    if (mask & (1i32 << pi.to_i32())) == 0i32 { continue }
+                    let s = poll_slots[pi]
+                    let res_pair = if s == 0u64 {
+                        drain_worker_buf(mut buf0, s, fds[s])
+                    } else if s == 1u64 {
+                        drain_worker_buf(mut buf1, s, fds[s])
+                    } else {
+                        drain_worker_buf(mut buf2, s, fds[s])
+                    }
+                    if res_pair.0 { eof[s] = true }
+                    let lines = if s == 0u64 {
+                        pop_complete_lines(mut buf0)
+                    } else if s == 1u64 {
+                        pop_complete_lines(mut buf1)
+                    } else {
+                        pop_complete_lines(mut buf2)
+                    }
+                    let idx = pidx[s]
+                    let part_sz = pending_parts[idx].size
+                    for line in lines {
+                        if line == "O" {
+                            got_ok[s] = true
+                        } else if strip_prefix(line, "P\t") is .Some(num_s) {
+                            if parse_u64_strict(num_s) is .Some(done_val) {
+                                let clamped = if done_val > part_sz { part_sz } else { done_val }
+                                if clamped > per_part_done[idx] {
+                                    agg_done += clamped - per_part_done[idx]
+                                    per_part_done[idx] = clamped
+                                    emit_parts_progress(json_mode, agg_done, total_all_bytes)
+                                }
+                            }
+                        } else if strip_prefix(line, "E\t") is .Some(emsg) {
+                            if first_err is .None {
+                                first_err = .Some(err_msg(emsg))
+                            }
+                        }
+                    }
+                }
+            }
+            if first_err is .Some(_) { break }
+
+            // Reap finished workers and serialize `merge_staged` in the parent.
+            for s in 0..max_workers {
+                if !active[s] || !eof[s] { continue }
+                let _ = UpdSys.ru_close(fds[s])
+                let rc = UpdSys.ru_waitpid_kill(pids[s], 0i32)
+                let idx = pidx[s]
+                active[s] = false
+                fds[s] = -1i32
+                pids[s] = -1i32
+                active_count -= 1u64
+                let part = pending_parts[idx]
+                let stage_dir = path_join(recipe_cache, ".part-stage-${part.name}")
+                if !got_ok[s] || rc != 0i32 {
+                    let _ = remove_dir_all(stage_dir)
+                    if first_err is .None {
+                        first_err = .Some(err_msg("worker for part ${part.name} failed (status $rc)"))
+                    }
+                    break
+                }
+                if merge_staged(stage_dir, recipe_cache, mut known) is .Err(me) {
+                    let _ = remove_dir_all(stage_dir)
+                    first_err = .Some(me)
+                    break
+                }
+                let _ = remove_dir_all(stage_dir)
+                let wb = std.bytes.of_str(ascii_lower(part.sha256))
+                if write_atomic(done_file(dir, part), wb.view_of(), .Some(0o644u32)) is .Err(we) {
+                    first_err = .Some(we)
+                    break
+                }
+                if part.size > per_part_done[idx] {
+                    agg_done += part.size - per_part_done[idx]
+                    per_part_done[idx] = part.size
+                    emit_parts_progress(json_mode, agg_done, total_all_bytes)
+                }
+            }
         }
-        let _ = remove_dir_all(stage_dir)
-        let wb = std.bytes.of_str(want)
-        write_atomic(done_file(dir, part), wb.view_of(), 0o644u32)?
+
+        if first_err is .Some(err) {
+            for s in 0..max_workers {
+                if active[s] {
+                    let _ = UpdSys.ru_close(fds[s])
+                    let _ = UpdSys.ru_waitpid_kill(pids[s], 1i32)
+                    let part = pending_parts[pidx[s]]
+                    let _ = remove_dir_all(path_join(recipe_cache, ".part-stage-${part.name}"))
+                }
+            }
+            return .Err(err)
+        }
     }
 
     if json_mode {
@@ -214,7 +476,469 @@ fn go_parts(args: PartsArgs) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio
     .Ok(())
 }
 
-// ---- Pure Blood tar.zst extraction ----
+// ---- Streaming decompression (dlopen libzstd.so.1 + Blood fallback) + TeeSha256 ----
+
+pub struct TeeDec {
+    in_fd: i32,
+    label: str,
+    kind: i32, // 0 = libzstd.so.1, 1 = Blood zstd, 2 = Blood gzip
+    zslot: i32,
+    zd_blood: std.compress.zstd.Decoder,
+    zg_blood: std.compress.gzip.Decoder,
+    in_buf: std.bytes.Bytes,
+    in_pos: u64,
+    in_eof: bool,
+    last_ret: u64,
+    dec_done: bool,
+    out_buf: std.bytes.Bytes,
+    out_pos: u64,
+    do_hash: bool,
+    h: std.crypto.Sha256,
+    total_in: u64,
+    max_in: Option<u64>,
+    total_out: u64,
+    max_out: Option<u64>,
+    prog_pipe_fd: i32,
+    prog_total: u64,
+    last_prog_ms: u64,
+}
+
+pub fn tee_dec_open_zstd(
+    in_fd: i32,
+    label: str,
+    do_hash: bool,
+    max_in: Option<u64>,
+    max_out: Option<u64>,
+    prog_pipe_fd: i32,
+    prog_total: u64,
+) -> Result<TeeDec, UpdErr> needs { UpdSys } {
+    let slot = UpdSys.ru_zstd_d_new()
+    let kind = if slot >= 0i32 { 0i32 } else { 1i32 }
+    let fb_max_out = match max_out {
+        .Some(m) => m,
+        .None => ZSTD_FALLBACK_MAX_OUT,
+    }
+    let opts = std.compress.zstd.DecodeOptions {
+        max_out: fb_max_out,
+        max_window: ZSTD_FALLBACK_MAX_WINDOW,
+        reject_large_window: false,
+    }
+    .Ok(TeeDec {
+        in_fd,
+        label: label.clone(),
+        kind,
+        zslot: slot,
+        zd_blood: std.compress.zstd.Decoder.with_options(opts),
+        zg_blood: std.compress.gzip.Decoder.new(),
+        in_buf: std.bytes.Bytes.with_capacity(STREAM_CHUNK),
+        in_pos: 0u64,
+        in_eof: false,
+        last_ret: 1u64,
+        dec_done: false,
+        out_buf: std.bytes.Bytes.with_capacity(STREAM_CHUNK),
+        out_pos: 0u64,
+        do_hash,
+        h: std.crypto.Sha256.new(),
+        total_in: 0u64,
+        max_in,
+        total_out: 0u64,
+        max_out,
+        prog_pipe_fd,
+        prog_total,
+        last_prog_ms: UpdSys.ru_mono_ms(),
+    })
+}
+
+pub fn tee_dec_open_gzip(
+    in_fd: i32,
+    label: str,
+    max_out: Option<u64>,
+) -> TeeDec needs { UpdSys } {
+    let opts = std.compress.gzip.Options {
+        max_out: match max_out { .Some(m) => m, .None => ZSTD_FALLBACK_MAX_OUT },
+    }
+    TeeDec {
+        in_fd,
+        label: label.clone(),
+        kind: 2i32,
+        zslot: -1i32,
+        zd_blood: std.compress.zstd.Decoder.new(),
+        zg_blood: std.compress.gzip.Decoder.with_options(opts),
+        in_buf: std.bytes.Bytes.with_capacity(STREAM_CHUNK),
+        in_pos: 0u64,
+        in_eof: false,
+        last_ret: 1u64,
+        dec_done: false,
+        out_buf: std.bytes.Bytes.with_capacity(STREAM_CHUNK),
+        out_pos: 0u64,
+        do_hash: false,
+        h: std.crypto.Sha256.new(),
+        total_in: 0u64,
+        max_in: .None,
+        total_out: 0u64,
+        max_out,
+        prog_pipe_fd: -1i32,
+        prog_total: 0u64,
+        last_prog_ms: 0u64,
+    }
+}
+
+pub fn tee_dec_close(mut d: TeeDec) needs { UpdSys } {
+    if d.kind == 0i32 && d.zslot >= 0i32 {
+        UpdSys.ru_zstd_d_free(d.zslot)
+        d.zslot = -1i32
+    }
+}
+
+fn tee_dec_read_more_in(mut d: TeeDec) -> Result<bool, UpdErr> needs { UpdSys } {
+    if d.in_eof { return .Ok(false) }
+    let tmp: [u8; 262144] = [0u8; 262144]
+    let n = UpdSys.ru_read_fd(d.in_fd, mut tmp, STREAM_CHUNK)
+    if n < 0i64 {
+        return .Err(err_io("reading ${d.label}", (-n).to_i32()))
+    }
+    if n == 0i64 {
+        d.in_eof = true
+        return .Ok(false)
+    }
+    let nu = n.to_u64()
+    d.total_in += nu
+    if d.max_in is .Some(limit) {
+        if d.total_in > limit {
+            return .Err(err_msg("${d.label} is larger than the $limit bytes the signed manifest names"))
+        }
+    }
+    if d.do_hash {
+        d.h.update(tmp[0..nu])
+    }
+    d.in_buf.clear()
+    d.in_buf.push_bytes(tmp[0..nu])
+    d.in_pos = 0u64
+    if d.prog_pipe_fd >= 0i32 {
+        let now_ms = UpdSys.ru_mono_ms()
+        if now_ms >= d.last_prog_ms + 250u64 {
+            let clamped = if d.prog_total > 0u64 && d.total_in > d.prog_total { d.prog_total } else { d.total_in }
+            send_worker_line(d.prog_pipe_fd, "P\t$clamped")
+            d.last_prog_ms = now_ms
+        }
+    }
+    .Ok(true)
+}
+
+fn tee_dec_check_out(mut d: TeeDec, added: u64) -> Result<(), UpdErr> {
+    d.total_out += added
+    if d.max_out is .Some(limit) {
+        if d.total_out > limit {
+            return .Err(err_msg("decompressed stream ${d.label} exceeds $limit bytes"))
+        }
+    }
+    .Ok(())
+}
+
+fn tee_dec_fill(mut d: TeeDec) -> Result<bool, UpdErr> needs { UpdSys } {
+    if d.out_pos < d.out_buf.len() { return .Ok(true) }
+    if d.dec_done { return .Ok(false) }
+
+    d.out_buf.clear()
+    d.out_pos = 0u64
+
+    loop {
+        if d.in_pos >= d.in_buf.len() && !d.in_eof {
+            let _ = tee_dec_read_more_in(mut d)?
+        }
+        let in_avail = d.in_buf.len() - d.in_pos
+        if d.kind == 0i32 {
+            // libzstd.so.1 streaming path
+            if d.in_eof && in_avail == 0u64 && d.last_ret == 0u64 {
+                d.dec_done = true
+                return .Ok(false)
+            }
+            let out_tmp: [u8; 262144] = [0u8; 262144]
+            let meta3: [u64; 3] = [0u64; 3]
+            let empty: [u8; 0] = []
+            let in_slice = if in_avail > 0u64 { d.in_buf.view_of()[d.in_pos..d.in_buf.len()] } else { empty[0..0] }
+            let rc = UpdSys.ru_zstd_d_step(d.zslot, in_slice, in_avail, mut out_tmp, STREAM_CHUNK, mut meta3)
+            if rc < 0i32 {
+                let eslot = UpdSys.ru_zstd_d_err_dyn(d.zslot)
+                let emsg = if eslot >= 0i32 { read_dyn_buf_lossy(eslot) } else { "corrupt zstd stream".clone() }
+                return .Err(err_msg("failed to decompress ${d.label}: $emsg"))
+            }
+            let consumed = meta3[0]
+            let produced = meta3[1]
+            d.last_ret = meta3[2]
+            d.in_pos += consumed
+            if produced > 0u64 {
+                tee_dec_check_out(mut d, produced)?
+                d.out_buf.push_bytes(out_tmp[0..produced])
+                d.out_pos = 0u64
+                return .Ok(true)
+            }
+            if d.in_eof && d.in_pos >= d.in_buf.len() {
+                if d.last_ret == 0u64 {
+                    d.dec_done = true
+                    return .Ok(false)
+                }
+                return .Err(err_msg("truncated zstd stream ${d.label}"))
+            }
+            if consumed == 0u64 && in_avail > 0u64 {
+                return .Err(err_msg("zstd decoder stalled on ${d.label}"))
+            }
+        } else if d.kind == 1i32 {
+            // Blood std.compress.zstd.Decoder fallback path
+            let out_vec: Vec<u8> = []
+            if in_avail > 0u64 {
+                let in_slice = d.in_buf.view_of()[d.in_pos..d.in_buf.len()]
+                let (consumed, produced) = d.zd_blood.push_bounded(in_slice, STREAM_CHUNK, mut out_vec) catch {
+                    _ => return .Err(err_msg("failed to decompress zstd stream ${d.label}")),
+                }
+                d.in_pos += consumed
+                if produced > 0u64 {
+                    tee_dec_check_out(mut d, produced)?
+                    d.out_buf.push_bytes(out_vec.view_of())
+                    d.out_pos = 0u64
+                    return .Ok(true)
+                }
+                if consumed == 0u64 {
+                    return .Err(err_msg("zstd decoder stalled on ${d.label}"))
+                }
+            } else {
+                let produced = d.zd_blood.finish_reuse(mut out_vec) catch {
+                    _ => return .Err(err_msg("truncated or corrupt zstd stream ${d.label}")),
+                }
+                if produced > 0u64 {
+                    tee_dec_check_out(mut d, produced)?
+                    d.out_buf.push_bytes(out_vec.view_of())
+                    d.out_pos = 0u64
+                    return .Ok(true)
+                }
+                d.dec_done = true
+                return .Ok(false)
+            }
+        } else {
+            // Blood std.compress.gzip.Decoder streaming path
+            let out_vec: Vec<u8> = []
+            if in_avail > 0u64 {
+                let in_slice = d.in_buf.view_of()[d.in_pos..d.in_buf.len()]
+                let (consumed, produced) = d.zg_blood.push_bounded(in_slice, STREAM_CHUNK, mut out_vec) catch {
+                    _ => return .Err(err_msg("failed to decompress gzip stream ${d.label}")),
+                }
+                d.in_pos += consumed
+                if produced > 0u64 {
+                    tee_dec_check_out(mut d, produced)?
+                    d.out_buf.push_bytes(out_vec.view_of())
+                    d.out_pos = 0u64
+                    return .Ok(true)
+                }
+                if consumed == 0u64 {
+                    return .Err(err_msg("gzip decoder stalled on ${d.label}"))
+                }
+            } else {
+                let produced = d.zg_blood.finish_bounded(STREAM_CHUNK, mut out_vec) catch {
+                    _ => return .Err(err_msg("truncated or corrupt gzip stream ${d.label}")),
+                }
+                if produced > 0u64 {
+                    tee_dec_check_out(mut d, produced)?
+                    d.out_buf.push_bytes(out_vec.view_of())
+                    d.out_pos = 0u64
+                    return .Ok(true)
+                }
+                d.dec_done = true
+                return .Ok(false)
+            }
+        }
+    }
+}
+
+pub fn tee_dec_read_exact(mut d: TeeDec, mut out: std.bytes.Bytes, want: u64) -> Result<bool, UpdErr> needs { UpdSys } {
+    out.clear()
+    let got = 0u64
+    while got < want {
+        if !tee_dec_fill(mut d)? {
+            if got == 0u64 { return .Ok(false) }
+            return .Err(err_msg("unexpected end of stream ${d.label}"))
+        }
+        let avail = d.out_buf.len() - d.out_pos
+        let need = want - got
+        let take = if avail < need { avail } else { need }
+        out.push_bytes(d.out_buf.view_of()[d.out_pos..(d.out_pos + take)])
+        d.out_pos += take
+        got += take
+    }
+    .Ok(true)
+}
+
+pub fn tee_dec_skip(mut d: TeeDec, count: u64) -> Result<(), UpdErr> needs { UpdSys } {
+    let left = count
+    while left > 0u64 {
+        if !tee_dec_fill(mut d)? {
+            return .Err(err_msg("unexpected end of stream ${d.label}"))
+        }
+        let avail = d.out_buf.len() - d.out_pos
+        let take = if avail < left { avail } else { left }
+        d.out_pos += take
+        left -= take
+    }
+    .Ok(())
+}
+
+pub fn tee_dec_copy_to_fd(mut d: TeeDec, out_fd: i32, count: u64) -> Result<(), UpdErr> needs { UpdSys } {
+    let left = count
+    while left > 0u64 {
+        if !tee_dec_fill(mut d)? {
+            return .Err(err_msg("unexpected end of stream ${d.label}"))
+        }
+        let avail = d.out_buf.len() - d.out_pos
+        let take = if avail < left { avail } else { left }
+        let chunk = d.out_buf.view_of()[d.out_pos..(d.out_pos + take)]
+        let w = UpdSys.ru_write_fd(out_fd, chunk, take)
+        if w < 0i64 {
+            return .Err(err_io("unpacking ${d.label}", (-w).to_i32()))
+        }
+        d.out_pos += take
+        left -= take
+    }
+    .Ok(())
+}
+
+pub fn tee_dec_drain_and_finish(mut d: TeeDec) -> Result<(u64, str), UpdErr> needs { UpdSys } {
+    while tee_dec_fill(mut d)? {
+        d.out_pos = d.out_buf.len()
+    }
+    while tee_dec_read_more_in(mut d)? {
+        d.in_pos = d.in_buf.len()
+    }
+    let hex_dig = if d.do_hash { sha256_finish_hex(mut d.h) } else { "".clone() }
+    .Ok((d.total_in, hex_dig))
+}
+
+// ---- Streaming ZSTD encoder (dlopen libzstd.so.1 level 3 + Blood fallback) ----
+
+pub struct ZstdFileEnc {
+    out_fd: i32,
+    label: str,
+    kind: i32, // 0 = libzstd.so.1 (level 3), 1 = Blood std.compress.zstd.Encoder
+    cslot: i32,
+    enc_blood: std.compress.zstd.Encoder,
+    file_buf: std.bytes.Bytes,
+}
+
+pub fn zstd_enc_open(out_fd: i32, label: str, level: i32) -> ZstdFileEnc needs { UpdSys } {
+    let slot = UpdSys.ru_zstd_c_new(level)
+    let kind = if slot >= 0i32 { 0i32 } else { 1i32 }
+    ZstdFileEnc {
+        out_fd,
+        label: label.clone(),
+        kind,
+        cslot: slot,
+        enc_blood: std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions.standard()),
+        file_buf: std.bytes.Bytes.with_capacity(STREAM_CHUNK),
+    }
+}
+
+pub fn zstd_enc_close(mut e: ZstdFileEnc) needs { UpdSys } {
+    if e.kind == 0i32 && e.cslot >= 0i32 {
+        UpdSys.ru_zstd_c_free(e.cslot)
+        e.cslot = -1i32
+    }
+}
+
+fn zstd_enc_flush_file(mut e: ZstdFileEnc) -> Result<(), UpdErr> needs { UpdSys } {
+    if e.file_buf.len() == 0u64 { return .Ok(()) }
+    let v = e.file_buf.view_of()
+    let w = UpdSys.ru_write_fd(e.out_fd, v, v.len())
+    e.file_buf.clear()
+    if w < 0i64 {
+        return .Err(err_io("writing ${e.label}", (-w).to_i32()))
+    }
+    .Ok(())
+}
+
+fn zstd_enc_emit_raw(mut e: ZstdFileEnc, data: [u8]) -> Result<(), UpdErr> needs { UpdSys } {
+    if data.is_empty() { return .Ok(()) }
+    if e.file_buf.len() + data.len() > STREAM_CHUNK {
+        zstd_enc_flush_file(mut e)?
+    }
+    if data.len() >= STREAM_CHUNK {
+        let w = UpdSys.ru_write_fd(e.out_fd, data, data.len())
+        if w < 0i64 {
+            return .Err(err_io("writing ${e.label}", (-w).to_i32()))
+        }
+    } else {
+        e.file_buf.push_bytes(data)
+    }
+    .Ok(())
+}
+
+pub fn zstd_enc_write(mut e: ZstdFileEnc, data: [u8]) -> Result<(), UpdErr> needs { UpdSys } {
+    if data.is_empty() { return .Ok(()) }
+    if e.kind == 0i32 {
+        let pos = 0u64
+        let n = data.len()
+        let out_tmp: [u8; 262144] = [0u8; 262144]
+        let meta3: [u64; 3] = [0u64; 3]
+        while pos < n {
+            let slice = data[pos..n]
+            let rc = UpdSys.ru_zstd_c_step(e.cslot, slice, n - pos, mut out_tmp, STREAM_CHUNK, mut meta3)
+            if rc < 0i32 {
+                let eslot = UpdSys.ru_zstd_c_err_dyn(e.cslot)
+                let emsg = if eslot >= 0i32 { read_dyn_buf_lossy(eslot) } else { "zstd compress error".clone() }
+                return .Err(err_msg("compressing ${e.label}: $emsg"))
+            }
+            let consumed = meta3[0]
+            let produced = meta3[1]
+            pos += consumed
+            if produced > 0u64 {
+                zstd_enc_emit_raw(mut e, out_tmp[0..produced])?
+            }
+            if consumed == 0u64 && produced == 0u64 {
+                return .Err(err_msg("zstd encoder stalled on ${e.label}"))
+            }
+        }
+        .Ok(())
+    } else {
+        let out_vec: Vec<u8> = []
+        e.enc_blood.push(data, mut out_vec)
+        if !out_vec.is_empty() {
+            zstd_enc_emit_raw(mut e, out_vec.view_of())?
+        }
+        .Ok(())
+    }
+}
+
+pub fn zstd_enc_finish(mut e: ZstdFileEnc) -> Result<(), UpdErr> needs { UpdSys } {
+    if e.kind == 0i32 {
+        let out_tmp: [u8; 262144] = [0u8; 262144]
+        let meta2: [u64; 2] = [0u64; 2]
+        loop {
+            let rc = UpdSys.ru_zstd_c_end(e.cslot, mut out_tmp, STREAM_CHUNK, mut meta2)
+            if rc < 0i32 {
+                let eslot = UpdSys.ru_zstd_c_err_dyn(e.cslot)
+                let emsg = if eslot >= 0i32 { read_dyn_buf_lossy(eslot) } else { "zstd finalize error".clone() }
+                return .Err(err_msg("finalizing ${e.label}: $emsg"))
+            }
+            let produced = meta2[0]
+            let remaining = meta2[1]
+            if produced > 0u64 {
+                zstd_enc_emit_raw(mut e, out_tmp[0..produced])?
+            }
+            if remaining == 0u64 { break }
+            if produced == 0u64 {
+                return .Err(err_msg("zstd encoder stalled while finalizing ${e.label}"))
+            }
+        }
+    } else {
+        let out_vec: Vec<u8> = []
+        e.enc_blood.finish_reuse(mut out_vec) catch {
+            _ => return .Err(err_msg("finalizing zstd stream ${e.label}")),
+        }
+        if !out_vec.is_empty() {
+            zstd_enc_emit_raw(mut e, out_vec.view_of())?
+        }
+    }
+    zstd_enc_flush_file(mut e)
+}
+
+// ---- Pure Blood tar.zst helpers (zstd_decompress_verified retained for boot.blood luks check) ----
 
 pub fn zstd_decompress_verified(raw: [u8], label: str, max_out: u64) -> Result<Vec<u8>, UpdErr> {
     let pos = 0u64
@@ -354,31 +1078,53 @@ fn make_dirs_nosym(root: str, rel: str, mut known: std.Set<str>) -> Result<str, 
     .Ok(cur)
 }
 
-fn unpack_tar_zst_file(archive_path: str, dest: str, expected_size: u64, want_sha256: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
-    let raw = match read_file_bytes(archive_path) {
-        .Ok(b) => b,
-        .Err(e) => return .Err(err_io("opening $archive_path", e)),
-    }
-    if raw.len() != expected_size {
-        return .Err(err_msg("$archive_path is ${raw.len()} bytes, the signed manifest says $expected_size"))
-    }
-    let got = sha256_hex_slice(raw.view_of())
-    if got != want_sha256 {
-        return .Err(err_msg("$archive_path has SHA-256 $got, the signed manifest says $want_sha256"))
-    }
-    let tar_bytes = zstd_decompress_verified(raw.view_of(), archive_path, MAX_PART_DECOMPRESSED)?
+fn unpack_tar_zst_stream_file(
+    archive_path: str,
+    dest: str,
+    expected_size: Option<u64>,
+    want_sha256: str,
+    prog_pipe_fd: i32,
+    prog_total: u64,
+) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
     create_dir_all(dest)?
-    let tv = tar_bytes.view_of()
-    let pos = 0u64
-    let n = tv.len()
+    let .Some(acs) = cstr_of(archive_path) else {
+        return .Err(err_msg("opening $archive_path: invalid path"))
+    }
+    let in_fd = UpdSys.ru_open_ro(acs)
+    if in_fd < 0i32 {
+        return .Err(err_io("opening $archive_path", -in_fd))
+    }
+    let dec = match tee_dec_open_zstd(in_fd, archive_path, true, expected_size, .None, prog_pipe_fd, prog_total) {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = UpdSys.ru_close(in_fd)
+            return .Err(e)
+        },
+    }
+    let res = unpack_tar_stream_inner(mut dec, archive_path, dest, expected_size, want_sha256)
+    tee_dec_close(mut dec)
+    let _ = UpdSys.ru_close(in_fd)
+    res
+}
+
+fn unpack_tar_stream_inner(
+    mut dec: TeeDec,
+    archive_path: str,
+    dest: str,
+    expected_size: Option<u64>,
+    want_sha256: str,
+) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    let hdr_buf = std.bytes.Bytes.with_capacity(512u64)
+    let meta_buf = std.bytes.Bytes.new()
     let known: std.Set<str> = std.Set.new()
     let pax_path: Option<str> = .None
     let pax_link: Option<str> = .None
     let gnu_path: Option<str> = .None
     let gnu_link: Option<str> = .None
 
-    while pos + 512u64 <= n {
-        let hdr = tv[pos..(pos + 512u64)]
+    loop {
+        if !tee_dec_read_exact(mut dec, mut hdr_buf, 512u64)? { break }
+        let hdr = hdr_buf.view_of()
         if tar_is_zero_block(hdr) { break }
         let .Some(mode_u64) = tar_parse_octal(hdr[100..108]) else {
             return .Err(err_msg("$archive_path has an invalid tar mode"))
@@ -387,36 +1133,49 @@ fn unpack_tar_zst_file(archive_path: str, dest: str, expected_size: u64, want_sh
             return .Err(err_msg("$archive_path has an invalid tar entry size"))
         }
         let typeflag = hdr[156]
-        let data_start = pos + 512u64
-        if size > n - data_start {
-            return .Err(err_msg("$archive_path ends inside a tar entry"))
-        }
         let rem = size % 512u64
         let pad = if rem == 0u64 { 0u64 } else { 512u64 - rem }
-        if pad > (n - data_start) - size {
-            return .Err(err_msg("$archive_path ends inside a tar entry"))
-        }
-        let data = tv[data_start..(data_start + size)]
-        pos = data_start + size + pad
 
         // PAX extended header
         if typeflag == 120u8 { // 'x'
-            let parsed = tar_parse_pax_kv(data, pax_path, pax_link)
+            if size > MAX_TAR_META {
+                return .Err(err_msg("$archive_path has an oversized PAX header ($size bytes)"))
+            }
+            if !tee_dec_read_exact(mut dec, mut meta_buf, size)? {
+                return .Err(err_msg("$archive_path ends inside a PAX header"))
+            }
+            tee_dec_skip(mut dec, pad)?
+            let parsed = tar_parse_pax_kv(meta_buf.view_of(), pax_path, pax_link)
             pax_path = parsed.0
             pax_link = parsed.1
             continue
         }
         // PAX global header (ignored)
         if typeflag == 103u8 { // 'g'
+            tee_dec_skip(mut dec, size + pad)?
             continue
         }
         // GNU long name / long link
         if typeflag == 76u8 { // 'L'
-            gnu_path = .Some(tar_cstr(data))
+            if size > MAX_TAR_META {
+                return .Err(err_msg("$archive_path has an oversized GNU long name ($size bytes)"))
+            }
+            if !tee_dec_read_exact(mut dec, mut meta_buf, size)? {
+                return .Err(err_msg("$archive_path ends inside a GNU long name"))
+            }
+            tee_dec_skip(mut dec, pad)?
+            gnu_path = .Some(tar_cstr(meta_buf.view_of()))
             continue
         }
         if typeflag == 75u8 { // 'K'
-            gnu_link = .Some(tar_cstr(data))
+            if size > MAX_TAR_META {
+                return .Err(err_msg("$archive_path has an oversized GNU long link ($size bytes)"))
+            }
+            if !tee_dec_read_exact(mut dec, mut meta_buf, size)? {
+                return .Err(err_msg("$archive_path ends inside a GNU long link"))
+            }
+            tee_dec_skip(mut dec, pad)?
+            gnu_link = .Some(tar_cstr(meta_buf.view_of()))
             continue
         }
 
@@ -450,13 +1209,17 @@ fn unpack_tar_zst_file(archive_path: str, dest: str, expected_size: u64, want_sh
             .None => {
                 if is_dir && !raw_path.starts_with("/") {
                     let check_root = clean_relative(path_join(raw_path, "x"))
-                    if check_root is .Some(_) { continue }
+                    if check_root is .Some(_) {
+                        tee_dec_skip(mut dec, size + pad)?
+                        continue
+                    }
                 }
                 return .Err(err_msg("$archive_path holds the path ${jval_escape_str(raw_path)}, which is absolute or leaves the cache folder; part archives hold paths relative to it"))
             },
         }
         if is_dir {
             let _ = make_dirs_nosym(dest, rel, mut known)?
+            tee_dec_skip(mut dec, size + pad)?
             continue
         }
         let parent_rel = match path_parent(rel) {
@@ -478,9 +1241,10 @@ fn unpack_tar_zst_file(archive_path: str, dest: str, expected_size: u64, want_sh
             let .Some(tcs) = cstr_of(target) else { return .Err(err_msg("invalid path '$target'")) }
             let fd = UpdSys.ru_open_write_create_new_nofollow(tcs, mode)
             if fd < 0i32 { return .Err(err_io("creating $target", -fd)) }
-            let wr = UpdSys.ru_write_fd(fd, data, size)
+            let cp_res = tee_dec_copy_to_fd(mut dec, fd, size)
             let _ = UpdSys.ru_close(fd)
-            if wr < 0i64 { return .Err(err_io("unpacking $rel from $archive_path", (-wr).to_i32())) }
+            cp_res?
+            tee_dec_skip(mut dec, pad)?
         } else if is_sym {
             if !link_stays_inside(rel, raw_link) {
                 return .Err(err_msg("$archive_path holds the link $rel -> $raw_link, which points outside the cache folder"))
@@ -489,9 +1253,20 @@ fn unpack_tar_zst_file(archive_path: str, dest: str, expected_size: u64, want_sh
             let .Some(tcs) = cstr_of(target) else { return .Err(err_msg("invalid symlink path")) }
             let rc = UpdSys.ru_symlink(lcs, tcs)
             if rc < 0i32 { return .Err(err_io("creating $target", -rc)) }
+            tee_dec_skip(mut dec, size + pad)?
         } else {
             return .Err(err_msg("$archive_path holds $rel of a kind part archives do not carry (files, folders and links only)"))
         }
+    }
+
+    let (read_bytes, got_sha) = tee_dec_drain_and_finish(mut dec)?
+    if expected_size is .Some(exp) {
+        if read_bytes != exp {
+            return .Err(err_msg("$archive_path is $read_bytes bytes, the signed manifest says $exp"))
+        }
+    }
+    if got_sha != want_sha256 {
+        return .Err(err_msg("$archive_path has SHA-256 $got_sha, the signed manifest says $want_sha256"))
     }
     .Ok(())
 }

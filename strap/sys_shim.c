@@ -504,6 +504,32 @@ void rs_buf_free(int32_t slot) {
     memset(&g_dyn_bufs[slot], 0, sizeof(g_dyn_bufs[slot]));
 }
 
+int32_t rs_read_stdin_dyn(uint64_t *out_len) {
+    *out_len = 0;
+    int slot = dyn_buf_alloc_slot();
+    if (slot < 0) return -EAGAIN;
+    uint8_t tmp[8192];
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, tmp, sizeof(tmp));
+        if (n > 0) {
+            if (dyn_buf_append(&g_dyn_bufs[slot], tmp, (uint64_t)n) != 0) {
+                rs_buf_free(slot);
+                return -ENOMEM;
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            int e = errno;
+            rs_buf_free(slot);
+            return -e;
+        }
+    }
+    *out_len = g_dyn_bufs[slot].len;
+    return slot;
+}
+
 /*
  * Allocate len bytes and fill them from fd at offset using pread(2).
  * Returns slot handle >= 0 (with length written to *out_got), or -errno on error.
@@ -585,7 +611,10 @@ static int32_t exec_status_impl(const char *chroot_root,
     }
     close(errpipe[1]);
     int exec_err = 0;
-    ssize_t got = read(errpipe[0], &exec_err, sizeof(exec_err));
+    ssize_t got;
+    do {
+        got = read(errpipe[0], &exec_err, sizeof(exec_err));
+    } while (got < 0 && errno == EINTR);
     close(errpipe[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
@@ -804,7 +833,10 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
     }
 
     int exec_err = 0;
-    ssize_t got = read(pexec[0], &exec_err, sizeof(exec_err));
+    ssize_t got;
+    do {
+        got = read(pexec[0], &exec_err, sizeof(exec_err));
+    } while (got < 0 && errno == EINTR);
     close(pexec[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
@@ -1144,6 +1176,11 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
     pthread_mutex_unlock(&g_jobs_mu);
 
     job->src_root = strdup(src_root);
+    if (!job->src_root) {
+        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", src_root);
+        job_free(job);
+        return -1;
+    }
     struct stat rst;
     if (lstat(src_root, &rst) != 0) {
         snprintf((char *)err_buf, (size_t)err_cap, "cannot resolve '%s': %s", src_root, strerror(errno));
@@ -1151,6 +1188,11 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
         return -1;
     }
     job->root_meta.rel = strdup("");
+    if (!job->root_meta.rel) {
+        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", src_root);
+        job_free(job);
+        return -1;
+    }
     job->root_meta.mode = rst.st_mode;
     job->root_meta.uid = rst.st_uid;
     job->root_meta.gid = rst.st_gid;
@@ -1159,15 +1201,35 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
 
     char **pending = (char **)malloc(sizeof(char *) * 64);
     size_t p_len = 0, p_cap = 64;
-    pending[p_len++] = strdup("");
-
     size_t hl_cap = 1024;
     size_t hl_used = 0;
     rs_hl_entry_t *hl_map = (rs_hl_entry_t *)calloc(hl_cap, sizeof(rs_hl_entry_t));
+    if (!pending || !hl_map) {
+        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", src_root);
+        free(pending); free(hl_map);
+        job_free(job);
+        return -1;
+    }
+    pending[0] = strdup("");
+    if (!pending[0]) {
+        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", src_root);
+        free(pending); free(hl_map);
+        job_free(job);
+        return -1;
+    }
+    p_len = 1;
 
     while (p_len > 0) {
         char *rel_dir = pending[--p_len];
         char *abs_dir = join_rel(src_root, rel_dir);
+        if (!abs_dir) {
+            snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", src_root);
+            free(rel_dir);
+            for (size_t i = 0; i < p_len; i++) free(pending[i]);
+            free(pending); free(hl_map);
+            job_free(job);
+            return -1;
+        }
         DIR *d = opendir(abs_dir);
         if (!d) {
             snprintf((char *)err_buf, (size_t)err_cap, "cannot resolve '%s': %s", abs_dir, strerror(errno));
@@ -1182,6 +1244,14 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
             if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
             char *rel = join_rel(rel_dir, ent->d_name);
             char *abs = join_rel(abs_dir, ent->d_name);
+            if (!rel || !abs) {
+                snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs_dir);
+                free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                free(pending); free(hl_map);
+                job_free(job);
+                return -1;
+            }
             struct stat st;
             if (lstat(abs, &st) != 0) {
                 snprintf((char *)err_buf, (size_t)err_cap, "cannot resolve '%s': %s", abs, strerror(errno));
@@ -1194,20 +1264,50 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
             job->total_entries++;
             if (S_ISDIR(st.st_mode)) {
                 if (job->dirs_len == job->dirs_cap) {
-                    job->dirs_cap = job->dirs_cap ? job->dirs_cap * 2 : 256;
-                    job->dirs = (rs_dir_meta_t *)realloc(job->dirs, job->dirs_cap * sizeof(rs_dir_meta_t));
+                    size_t ncap = job->dirs_cap ? job->dirs_cap * 2 : 256;
+                    rs_dir_meta_t *nd = (rs_dir_meta_t *)realloc(job->dirs, ncap * sizeof(rs_dir_meta_t));
+                    if (!nd) {
+                        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                        free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                        for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                        free(pending); free(hl_map);
+                        job_free(job);
+                        return -1;
+                    }
+                    job->dirs = nd;
+                    job->dirs_cap = ncap;
+                }
+                char *rel_dup = strdup(rel);
+                if (!rel_dup) {
+                    snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                    free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                    for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                    free(pending); free(hl_map);
+                    job_free(job);
+                    return -1;
+                }
+                if (p_len == p_cap) {
+                    size_t ncap = p_cap * 2;
+                    char **np = (char **)realloc(pending, ncap * sizeof(char *));
+                    if (!np) {
+                        free(rel_dup);
+                        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                        free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                        for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                        free(pending); free(hl_map);
+                        job_free(job);
+                        return -1;
+                    }
+                    pending = np;
+                    p_cap = ncap;
                 }
                 rs_dir_meta_t *dm = &job->dirs[job->dirs_len++];
-                dm->rel = strdup(rel);
+                dm->rel = rel_dup;
                 dm->mode = st.st_mode;
                 dm->uid = st.st_uid;
                 dm->gid = st.st_gid;
                 dm->atime = st.st_atim;
                 dm->mtime = st.st_mtim;
-                if (p_len == p_cap) {
-                    p_cap *= 2;
-                    pending = (char **)realloc(pending, p_cap * sizeof(char *));
-                }
                 pending[p_len++] = rel;
                 free(abs);
             } else if (S_ISREG(st.st_mode)) {
@@ -1216,6 +1316,14 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
                     if (hl_used * 2 >= hl_cap) {
                         size_t new_cap = hl_cap * 2;
                         rs_hl_entry_t *nm = (rs_hl_entry_t *)calloc(new_cap, sizeof(rs_hl_entry_t));
+                        if (!nm) {
+                            snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                            free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                            for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                            free(pending); free(hl_map);
+                            job_free(job);
+                            return -1;
+                        }
                         for (size_t i = 0; i < hl_cap; i++) {
                             if (hl_map[i].ino != 0) {
                                 size_t pos = hl_hash(hl_map[i].dev, hl_map[i].ino) & (new_cap - 1);
@@ -1232,8 +1340,18 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
                         if (hl_map[pos].dev == (uint64_t)st.st_dev && hl_map[pos].ino == (uint64_t)st.st_ino) {
                             rs_file_work_t *fw = &job->files[hl_map[pos].file_idx];
                             if (fw->hardlink_count == fw->hardlink_cap) {
-                                fw->hardlink_cap = fw->hardlink_cap ? fw->hardlink_cap * 2 : 4;
-                                fw->hardlinks = (char **)realloc(fw->hardlinks, fw->hardlink_cap * sizeof(char *));
+                                size_t ncap = fw->hardlink_cap ? fw->hardlink_cap * 2 : 4;
+                                char **nh = (char **)realloc(fw->hardlinks, ncap * sizeof(char *));
+                                if (!nh) {
+                                    snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                                    free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                                    for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                                    free(pending); free(hl_map);
+                                    job_free(job);
+                                    return -1;
+                                }
+                                fw->hardlinks = nh;
+                                fw->hardlink_cap = ncap;
                             }
                             fw->hardlinks[fw->hardlink_count++] = rel;
                             is_hl = 1;
@@ -1250,8 +1368,18 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
                 }
                 if (!is_hl) {
                     if (job->files_len == job->files_cap) {
-                        job->files_cap = job->files_cap ? job->files_cap * 2 : 1024;
-                        job->files = (rs_file_work_t *)realloc(job->files, job->files_cap * sizeof(rs_file_work_t));
+                        size_t ncap = job->files_cap ? job->files_cap * 2 : 1024;
+                        rs_file_work_t *nf = (rs_file_work_t *)realloc(job->files, ncap * sizeof(rs_file_work_t));
+                        if (!nf) {
+                            snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                            free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                            for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                            free(pending); free(hl_map);
+                            job_free(job);
+                            return -1;
+                        }
+                        job->files = nf;
+                        job->files_cap = ncap;
                     }
                     rs_file_work_t *fw = &job->files[job->files_len++];
                     memset(fw, 0, sizeof(*fw));
@@ -1278,12 +1406,31 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
                 }
                 lbuf[lsz] = '\0';
                 if (job->syms_len == job->syms_cap) {
-                    job->syms_cap = job->syms_cap ? job->syms_cap * 2 : 256;
-                    job->syms = (rs_sym_work_t *)realloc(job->syms, job->syms_cap * sizeof(rs_sym_work_t));
+                    size_t ncap = job->syms_cap ? job->syms_cap * 2 : 256;
+                    rs_sym_work_t *ns = (rs_sym_work_t *)realloc(job->syms, ncap * sizeof(rs_sym_work_t));
+                    if (!ns) {
+                        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                        free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                        for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                        free(pending); free(hl_map);
+                        job_free(job);
+                        return -1;
+                    }
+                    job->syms = ns;
+                    job->syms_cap = ncap;
+                }
+                char *tdup = strdup(lbuf);
+                if (!tdup) {
+                    snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                    free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                    for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                    free(pending); free(hl_map);
+                    job_free(job);
+                    return -1;
                 }
                 rs_sym_work_t *sw = &job->syms[job->syms_len++];
                 sw->rel = rel;
-                sw->target = strdup(lbuf);
+                sw->target = tdup;
                 sw->uid = st.st_uid;
                 sw->gid = st.st_gid;
                 sw->atime = st.st_atim;
@@ -1291,8 +1438,18 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
                 free(abs);
             } else {
                 if (job->specs_len == job->specs_cap) {
-                    job->specs_cap = job->specs_cap ? job->specs_cap * 2 : 64;
-                    job->specs = (rs_special_work_t *)realloc(job->specs, job->specs_cap * sizeof(rs_special_work_t));
+                    size_t ncap = job->specs_cap ? job->specs_cap * 2 : 64;
+                    rs_special_work_t *nsp = (rs_special_work_t *)realloc(job->specs, ncap * sizeof(rs_special_work_t));
+                    if (!nsp) {
+                        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                        free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                        for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                        free(pending); free(hl_map);
+                        job_free(job);
+                        return -1;
+                    }
+                    job->specs = nsp;
+                    job->specs_cap = ncap;
                 }
                 rs_special_work_t *sp = &job->specs[job->specs_len++];
                 sp->rel = rel;
@@ -1317,12 +1474,21 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
     return slot;
 }
 
+static _Atomic int g_cfr_enosys = 0;
+
 static void *erofs_worker(void *arg) {
     rs_erofs_job_t *job = (rs_erofs_job_t *)arg;
-    uint8_t *copy_buf = (uint8_t *)malloc(RS_COPY_BUF_SIZE);
+    uint8_t *copy_buf = NULL;
     size_t names_cap = 4096, val_cap = 4096;
     char *names_buf = (char *)malloc(names_cap);
     char *val_buf = (char *)malloc(val_cap);
+    if (!names_buf || !val_buf) {
+        job_set_err(job, "out of memory allocating xattr buffers");
+        free(names_buf);
+        free(val_buf);
+        atomic_fetch_sub_explicit(&job->active_workers, 1, memory_order_release);
+        return NULL;
+    }
     char err_local[512];
     err_local[0] = '\0';
 
@@ -1333,6 +1499,11 @@ static void *erofs_worker(void *arg) {
         const rs_file_work_t *fw = &job->files[idx];
         char *src = join_rel(job->src_root, fw->rel);
         char *dst = join_rel(job->dst_root, fw->rel);
+        if (!src || !dst) {
+            job_set_err(job, "out of memory building path for %s", fw->rel);
+            free(src); free(dst);
+            break;
+        }
 
         int sfd = open(src, O_RDONLY | O_CLOEXEC);
         if (sfd < 0) {
@@ -1354,32 +1525,85 @@ static void *erofs_worker(void *arg) {
         }
 
         int io_fail = 0;
-        for (;;) {
+        int need_rw_fallback = atomic_load_explicit(&g_cfr_enosys, memory_order_relaxed) ? 1 : 0;
+        uint64_t copied = 0;
+        while (!need_rw_fallback) {
             if (atomic_load_explicit(&job->failed, memory_order_relaxed) ||
                 atomic_load_explicit(&g_stop, memory_order_relaxed)) {
                 break;
             }
-            ssize_t n = read(sfd, copy_buf, RS_COPY_BUF_SIZE);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                job_set_err(job, "reading %s: %s", src, strerror(errno));
-                io_fail = 1;
+            ssize_t n = copy_file_range(sfd, NULL, dfd, NULL, RS_COPY_BUF_SIZE, 0);
+            if (n > 0) {
+                copied += (uint64_t)n;
+                atomic_fetch_add_explicit(&job->done_bytes, (uint64_t)n, memory_order_relaxed);
+                continue;
+            }
+            if (n == 0) {
+                if (copied >= fw->size) {
+                    break;
+                }
+                /* Short-zero guard: fall back to read/write loop cleanly. */
+                need_rw_fallback = 1;
                 break;
             }
-            if (n == 0) break;
-            size_t off = 0;
-            while (off < (size_t)n) {
-                ssize_t w = write(dfd, copy_buf + off, (size_t)n - off);
-                if (w < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOSYS) {
+                atomic_store_explicit(&g_cfr_enosys, 1, memory_order_relaxed);
+                need_rw_fallback = 1;
+                break;
+            }
+            if (errno == EXDEV || errno == EINVAL || errno == EOPNOTSUPP) {
+                need_rw_fallback = 1;
+                break;
+            }
+            job_set_err(job, "copying %s -> %s: %s", src, dst, strerror(errno));
+            io_fail = 1;
+            break;
+        }
+        if (need_rw_fallback && !io_fail &&
+            !atomic_load_explicit(&job->failed, memory_order_relaxed) &&
+            !atomic_load_explicit(&g_stop, memory_order_relaxed)) {
+            if (copied > 0) {
+                atomic_fetch_sub_explicit(&job->done_bytes, copied, memory_order_relaxed);
+                if (lseek(sfd, 0, SEEK_SET) < 0 || lseek(dfd, 0, SEEK_SET) < 0 || ftruncate(dfd, 0) != 0) {
+                    job_set_err(job, "resetting %s after copy_file_range fallback: %s", dst, strerror(errno));
+                    io_fail = 1;
+                }
+            }
+            if (!io_fail && !copy_buf) {
+                copy_buf = (uint8_t *)malloc(RS_COPY_BUF_SIZE);
+                if (!copy_buf) {
+                    job_set_err(job, "out of memory allocating copy buffer");
+                    io_fail = 1;
+                }
+            }
+            while (!io_fail) {
+                if (atomic_load_explicit(&job->failed, memory_order_relaxed) ||
+                    atomic_load_explicit(&g_stop, memory_order_relaxed)) {
+                    break;
+                }
+                ssize_t n = read(sfd, copy_buf, RS_COPY_BUF_SIZE);
+                if (n < 0) {
                     if (errno == EINTR) continue;
-                    job_set_err(job, "writing %s: %s", dst, strerror(errno));
+                    job_set_err(job, "reading %s: %s", src, strerror(errno));
                     io_fail = 1;
                     break;
                 }
-                off += (size_t)w;
+                if (n == 0) break;
+                size_t off = 0;
+                while (off < (size_t)n) {
+                    ssize_t w = write(dfd, copy_buf + off, (size_t)n - off);
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        job_set_err(job, "writing %s: %s", dst, strerror(errno));
+                        io_fail = 1;
+                        break;
+                    }
+                    off += (size_t)w;
+                }
+                if (io_fail) break;
+                atomic_fetch_add_explicit(&job->done_bytes, (uint64_t)n, memory_order_relaxed);
             }
-            if (io_fail) break;
-            atomic_fetch_add_explicit(&job->done_bytes, (uint64_t)n, memory_order_relaxed);
         }
         close(sfd);
         if (io_fail || atomic_load_explicit(&job->failed, memory_order_relaxed) ||
@@ -1413,6 +1637,11 @@ static void *erofs_worker(void *arg) {
         int hl_fail = 0;
         for (size_t h = 0; h < fw->hardlink_count; h++) {
             char *ldst = join_rel(job->dst_root, fw->hardlinks[h]);
+            if (!ldst) {
+                job_set_err(job, "out of memory building hardlink path %s", fw->hardlinks[h]);
+                hl_fail = 1;
+                break;
+            }
             struct stat lst;
             if (lstat(ldst, &lst) == 0) (void)unlink(ldst);
             if (link(dst, ldst) != 0) {
