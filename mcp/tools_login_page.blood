@@ -1,0 +1,282 @@
+// Ported from tools/recmcp/src/tools/login_page.rs
+// Agent Page Standard 0.1 tools for `reclogin`.
+
+namespace mcp;
+
+const LOGIN_PAGE_CLI_TIMEOUT_MS: u64 = 120000u64
+
+fn lp_preview_dir() -> Result<str, Stop> needs { McpSys } {
+    if env_var("XDG_STATE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Ok(path_join(xdg, "reclogin/previews"))
+        }
+    }
+    if env_var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return .Ok(path_join(home, ".local/state/reclogin/previews"))
+        }
+    }
+    .Err(tools_failed("Cannot determine private preview directory (neither XDG_STATE_HOME nor HOME is set)."))
+}
+
+fn lp_run_cli(caller: Caller, argv: Vec<str>) -> Result<(bool, JVal), Stop> needs { McpSys } {
+    let bin = login_page_binary(caller.app)
+    let empty_env: Vec<str> = []
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(bin, argv, empty_env, false, "/", empty_in.view_of(), LOGIN_PAGE_CLI_TIMEOUT_MS, false)
+    if res.spawn_err != 0i32 {
+        return .Err(tools_failed("Could not run `$bin`: ${errno_text(res.spawn_err)}"))
+    }
+    let stdout = res.stdout_lossy()
+    let trimmed = stdout.trim()
+    let parsed: JVal = match jval_parse(trimmed) {
+        .Some(v) => v,
+        .None => {
+            let stderr = res.stderr_lossy()
+            let err_trim = stderr.trim()
+            let tail = if err_trim.is_empty() { "" } else { " ($err_trim)" }
+            let code = if res.signal.is_some() { -1i32 } else { res.status }
+            jval_obj([
+                ("status", jval_str("try_again_later")),
+                ("errors", jval_obj([
+                    ("reclogin_page", jval_str("Unexpected output from reclogin-page (exit $code): $trimmed$tail")),
+                ])),
+            ])
+        },
+    }
+    .Ok((res.ok(), parsed))
+}
+
+fn lp_check_target(raw: str) -> Result<str, Stop> {
+    if raw == "me" || raw == "system" {
+        .Ok(raw.clone())
+    } else {
+        .Err(tools_bad("`target` must be `me` or `system`."))
+    }
+}
+
+fn lp_push_brand_dir(mut argv: Vec<str>, caller: Caller) {
+    if caller.options.dev {
+        if caller.app.reclogin_brand_dir is .Some(bdir) {
+            argv.push("--brand-dir")
+            argv.push(bdir.clone())
+        }
+    }
+}
+
+fn lp_json_arr_len(v: JVal, key: str) -> u64 {
+    match jval_get(v, key) {
+        .Some(.Arr(xs)) => xs.len(),
+        _ => 0u64,
+    }
+}
+
+fn lp_first_error_text(val: JVal) -> str {
+    if jval_get(val, "errors") is .Some(.Obj(fs)) {
+        if fs.len() > 0u64 {
+            if jval_as_str(fs[0].1) is .Some(s) {
+                return s
+            }
+        }
+    }
+    "Preview failed."
+}
+
+pub fn tool_login_page_guide(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys } {
+    let given = tools_args(arguments, "login_page_guide", ["target"])?
+    let target = lp_check_target(args_text(given, "target")? ?? "me")?
+    let argv: Vec<str> = [
+        "guide",
+        "--mcp-names", "recmcp",
+        "--target", target,
+        "--json",
+    ]
+    lp_push_brand_dir(mut argv, caller)
+    let (_, val) = lp_run_cli(caller, argv)?
+    let doc = doc_new()
+    doc_line(mut doc, jval_get_str(val, "guide") ?? "Guide unavailable.")
+    tools_reply(doc, val)
+}
+
+pub fn tool_login_page_get(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys } {
+    let given = tools_args(arguments, "login_page_get", ["target", "what", "preview_id", "version_id"])?
+    let target = lp_check_target(args_text(given, "target")? ?? "me")?
+    let what = args_text(given, "what")? ?? "page"
+    let argv: Vec<str> = []
+    if what == "pages" {
+        argv = ["list", "--json"]
+    } else if what == "images" {
+        argv = ["images", "--target", target.clone(), "--json"]
+        lp_push_brand_dir(mut argv, caller)
+    } else if what == "page" || what == "versions" {
+        argv = ["get", "--target", target.clone(), "--json"]
+        lp_push_brand_dir(mut argv, caller)
+        if args_text(given, "preview_id")? is .Some(pid) {
+            let pdir = lp_preview_dir()?
+            argv.push("--preview")
+            argv.push(pid)
+            argv.push("--preview-dir")
+            argv.push(pdir)
+        } else if args_text(given, "version_id")? is .Some(vid) {
+            argv.push("--version")
+            argv.push(vid)
+        }
+    } else {
+        return .Err(tools_bad("`what` must be `page`, `versions`, `images`, or `pages`."))
+    }
+    let (ok, val) = lp_run_cli(caller, argv)?
+    let doc = doc_new()
+    doc_line(mut doc, if ok {
+        "Login page ($target) read."
+    } else {
+        "Could not read login page."
+    })
+    if !ok || jval_get_str(val, "status") != .Some("ok") {
+        return .Err(.Answered(Reply {
+            text: doc_finish(doc),
+            structured: val,
+            images: [],
+        }))
+    }
+    tools_reply(doc, val)
+}
+
+fn lp_preview_inner(given: ToolArgs, caller: Caller, target: str, pdir: str, work: str) -> Result<Reply, Stop> needs { McpSys } {
+    let argv: Vec<str> = [
+        "preview",
+        "--target", target.clone(),
+        "--preview-dir", pdir.clone(),
+        "--json",
+    ]
+    if args_text(given, "size")? is .Some(size) {
+        argv.push("--size")
+        argv.push(size)
+    }
+    if args_text(given, "state")? is .Some(state) {
+        argv.push("--preset")
+        argv.push(state)
+    }
+    lp_push_brand_dir(mut argv, caller)
+    if args_text(given, "disclosure")? is .Some(disc) {
+        argv.push("--disclosure")
+        argv.push(disc)
+    }
+    let edits_opt: Option<JVal> = match jval_get(given.map, "edits") {
+        .Some(v) => if jval_is_null(v) { .None } else { .Some(v) },
+        .None => .None,
+    }
+    if edits_opt is .Some(edits) {
+        let ef = path_join(work, "edits.json")
+        let bs = std.bytes.of_str(jval_to_compact(edits))
+        if write_atomic_mode(ef, bs.view_of(), 0o600u32) is .Err(e) {
+            return .Err(tools_failed("Could not write edits file: $e"))
+        }
+        argv.push("--edits")
+        argv.push(ef)
+    } else if args_text(given, "version_id")? is .Some(vid) {
+        argv.push("--version")
+        argv.push(vid)
+    } else {
+        let html = args_need(given, "html")?
+        let css = args_need(given, "css")?
+        let hf = path_join(work, "page.html")
+        let cf = path_join(work, "page.css")
+        let hbs = std.bytes.of_str(html)
+        let cbs = std.bytes.of_str(css)
+        if write_atomic_mode(hf, hbs.view_of(), 0o600u32) is .Err(e) {
+            return .Err(tools_failed("Could not write page.html: $e"))
+        }
+        if write_atomic_mode(cf, cbs.view_of(), 0o600u32) is .Err(e) {
+            return .Err(tools_failed("Could not write page.css: $e"))
+        }
+        argv.push("--html")
+        argv.push(hf)
+        argv.push("--css")
+        argv.push(cf)
+    }
+
+    let (ok, val) = lp_run_cli(caller, argv)?
+    let doc = doc_new()
+    if !ok || jval_get_str(val, "status") != .Some("ok") {
+        let html_n = lp_json_arr_len(val, "html_errors")
+        let css_n = lp_json_arr_len(val, "css_errors")
+        if html_n == 0u64 && css_n == 0u64 {
+            let req_err = lp_first_error_text(val)
+            doc_line(mut doc, "Agent Page preview refused: $req_err")
+        } else {
+            doc_line(mut doc, "Agent Page preview refused ($html_n HTML error(s), $css_n CSS/layout error(s)). Fix every reported problem and preview again.")
+        }
+        return .Err(.Answered(Reply {
+            text: doc_finish(doc),
+            structured: val,
+            images: [],
+        }))
+    }
+    let preview_id = jval_get_str(val, "preview_id") ?? ""
+    doc_line(mut doc, "Preview $preview_id created for `$target`. Show it to the person and ask before calling `login_page_publish`.")
+    let images: Vec<ImageBlock> = []
+    if jval_get_str(val, "preview_png") is .Some(png_path) {
+        if read_file_bytes(png_path, 0u64) is .Some(png_bs) {
+            images.push(ImageBlock {
+                mime_type: "image/png",
+                data_base64: base64_encode(png_bs.view_of()),
+            })
+        }
+    }
+    tools_reply_with_images(doc, val, images)
+}
+
+pub fn tool_login_page_preview(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let given = tools_args(
+        arguments,
+        "login_page_preview",
+        ["target", "html", "css", "edits", "version_id", "disclosure", "state", "size"],
+    )?
+    let target = lp_check_target(args_text(given, "target")? ?? "me")?
+    let pdir = lp_preview_dir()?
+    let tmp_base = path_join(pdir, ".tmp")
+    if make_dir_all_mode(tmp_base, 0o700u32) is .Err(e) {
+        return .Err(tools_failed("Could not create preview temp folder: $e"))
+    }
+    let stamp = "${McpSys.rm_getpid()}-${McpSys.rm_now_unix_micros()}"
+    let work = path_join(tmp_base, stamp)
+    if make_dir_all_mode(work, 0o700u32) is .Err(e) {
+        return .Err(tools_failed("Could not create preview work folder: $e"))
+    }
+    let res = lp_preview_inner(given, caller, target, pdir, work)
+    remove_dir_all(work)
+    res
+}
+
+pub fn tool_login_page_publish(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let given = tools_args(arguments, "login_page_publish", ["target", "preview_id"])?
+    let target = lp_check_target(args_text(given, "target")? ?? "me")?
+    let preview_id = args_need(given, "preview_id")?
+    let pdir = lp_preview_dir()?
+    let change = jval_obj([
+        ("target", jval_str(target)),
+        ("preview_id", jval_str(preview_id)),
+        ("preview_dir", jval_str(pdir)),
+    ])
+    let plan = change_may(caller, "login_page.publish", change)?
+    let told = "Publish login Agent Page preview `$preview_id` to `$target` on ${mcp_system_name()}.\nThe previous live page (if any) will be kept in version history. Press F1 on the login screen at any time to fall back to the built-in screen."
+    let (answer, _) = change_ask_and_do(mut caller, "login_page_publish", mut plan, told, "Publish login page", "Do not publish")?
+    let doc = doc_new()
+    doc_line(mut doc, "Published login Agent Page `$preview_id` to `$target`.")
+    tools_reply(doc, answer)
+}
+
+pub fn tool_login_page_remove(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let given = tools_args(arguments, "login_page_remove", ["target", "confirm"])?
+    let target = lp_check_target(args_text(given, "target")? ?? "me")?
+    if !args_flag(given, "confirm")? {
+        return .Err(tools_bad("Pass `confirm: true` to archive and remove the live login page."))
+    }
+    let change = jval_obj([("target", jval_str(target))])
+    let plan = change_may(caller, "login_page.remove", change)?
+    let told = "Remove the active login Agent Page for `$target` on ${mcp_system_name()} and restore the built-in login screen.\nThe removed page is archived in version history."
+    let (answer, _) = change_ask_and_do(mut caller, "login_page_remove", mut plan, told, "Remove login page", "Keep it")?
+    let doc = doc_new()
+    doc_line(mut doc, "Removed login Agent Page for `$target` and restored the built-in screen.")
+    tools_reply(doc, answer)
+}

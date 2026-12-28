@@ -1,0 +1,189 @@
+// Ported from tools/recmcp/src/ops/login_page.rs
+// `reclogin-page` operations for `mcp root-helper`: only `login_page.publish`
+// and `login_page.remove` run as root through the helper; guide, get, and
+// preview run unprivileged as the calling account.
+
+namespace mcp;
+
+pub fn ops_login_page_all() -> Vec<Op> {
+    [
+        Op {
+            name: "login_page.publish",
+            arguments: [
+                Argument { name: "target", kind: .LoginTarget, required: true },
+                Argument { name: "preview_id", kind: .LoginId, required: true },
+                Argument { name: "preview_dir", kind: .LoginPath, required: true },
+            ],
+            who: .Root,
+            answer: .Json,
+            changes: true,
+        },
+        Op {
+            name: "login_page.remove",
+            arguments: [
+                Argument { name: "target", kind: .LoginTarget, required: true },
+            ],
+            who: .Root,
+            answer: .Json,
+            changes: true,
+        },
+    ]
+}
+
+pub fn login_page_binary(app: AppState) -> str needs { McpSys } {
+    if app.dev {
+        if app.reclogin_page_bin is .Some(p) {
+            return p.clone()
+        }
+    }
+    ops_tool("reclogin-page")
+}
+
+pub fn login_page_binary_ctx(ctx: OpContext) -> str needs { McpSys } {
+    if ctx.dev {
+        if ctx.reclogin_page_bin is .Some(p) {
+            return p.clone()
+        }
+    }
+    ops_tool("reclogin-page")
+}
+
+pub fn login_page_available(app: AppState) -> bool needs { McpSys } {
+    if app.reclogin_page_bin is .Some(p) {
+        return path_is_file(p)
+    }
+    path_is_file(ops_tool("reclogin-page"))
+}
+
+fn login_page_path_within(child: str, parent: str) -> bool {
+    if parent == "/" {
+        return child.starts_with("/")
+    }
+    let clean_parent = trim_end_char(parent, 47u8)
+    let clean_child = trim_end_char(child, 47u8)
+    clean_child == clean_parent || clean_child.starts_with("$clean_parent/")
+}
+
+/// Rewrite caller-facing `args` inside `mcp root-helper` so `target == "me"`
+/// becomes `user:<authenticated_caller>` and `preview_dir` is verified to
+/// reside strictly inside the caller's home directory.
+pub fn login_page_bind_caller(op_name: str, args: JVal, uid: u32) -> Result<JVal, Failure> needs { McpSys } {
+    if op_name != "login_page.publish" && op_name != "login_page.remove" {
+        return .Ok(args.clone())
+    }
+    let .Some(info) = user_info(uid) else {
+        return .Err(ops_bad_request("cannot resolve account for uid $uid"))
+    }
+    if !jval_is_obj(args) {
+        return .Err(ops_bad_request("arguments must be a JSON object"))
+    }
+    let next = jval_clone(args)
+    let target = jval_get_str(next, "target") ?? ""
+    if target == "me" {
+        next = jval_set(next, "target", jval_str("user:${info.name}"))
+    } else if target == "system" {
+        // leave unchanged
+    } else {
+        return .Err(ops_bad_request("`target` must be `me` or `system`."))
+    }
+    if op_name == "login_page.publish" {
+        let .Some(raw_dir) = jval_get_str(next, "preview_dir") else {
+            return .Err(ops_bad_request("`preview_dir` is required."))
+        }
+        let .Some(canon_home) = realpath_str(info.home) else {
+            return .Err(ops_bad_request("caller home directory does not exist"))
+        }
+        let .Some(canon_dir) = realpath_str(raw_dir) else {
+            return .Err(ops_bad_request("`preview_dir` does not exist"))
+        }
+        if !login_page_path_within(canon_dir, canon_home) {
+            return .Err(ops_bad_request("`preview_dir` must lie inside the calling account's home directory."))
+        }
+        next = jval_set(next, "preview_dir", jval_str(canon_dir))
+    }
+    .Ok(next)
+}
+
+pub fn login_page_check_target(v: JVal) -> Result<JVal, Failure> {
+    let .Some(s) = jval_as_str(v) else {
+        return .Err(ops_bad_request("`target` must be `me` or `system`."))
+    }
+    if s == "me" || s == "system" {
+        return .Ok(v.clone())
+    }
+    if strip_prefix(s, "user:") is .Some(u) {
+        if !u.is_empty() && u.len() <= 64u64 && !u.starts_with("-") && !u.starts_with(".") {
+            let ok = true
+            for i in 0..u.len() {
+                let b = u.byte(i)
+                if !(is_ascii_alnum(b) || b == 95u8 || b == 45u8) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return .Ok(v.clone())
+            }
+        }
+    }
+    .Err(ops_bad_request("`target` must be `me` or `system`."))
+}
+
+pub fn login_page_check_id(v: JVal) -> Result<JVal, Failure> {
+    let .Some(s) = jval_as_str(v) else {
+        return .Err(ops_bad_request("`preview_id` must be text."))
+    }
+    if s.len() >= 4u64 && s.len() <= 64u64 && !s.starts_with("-") {
+        let ok = true
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if !(is_ascii_alnum(b) || b == 45u8 || b == 95u8) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return .Ok(v.clone())
+        }
+    }
+    .Err(ops_bad_request("`preview_id` is not a valid preview identifier."))
+}
+
+pub fn login_page_check_path(v: JVal) -> Result<JVal, Failure> {
+    let .Some(s) = jval_as_str(v) else {
+        return .Err(ops_bad_request("`preview_dir` must be an absolute path."))
+    }
+    let has_nul = false
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { has_nul = true; break }
+    }
+    if !s.starts_with("/") || s.len() > 4096u64 || has_nul || s.contains("..") {
+        return .Err(ops_bad_request("`preview_dir` must be a clean absolute path."))
+    }
+    .Ok(v.clone())
+}
+
+pub fn ops_login_page_build(call: OpCall, ctx: OpContext) -> Result<Prepared, Failure> needs { McpSys } {
+    let target = call_text(call, "target") ?? "me"
+    let program = login_page_binary_ctx(ctx)
+    let cmd: Vec<str> = [program]
+    if call.op.name == "login_page.publish" {
+        let preview_id = call_text(call, "preview_id") ?? ""
+        let preview_dir = call_text(call, "preview_dir") ?? ""
+        cmd.push("publish")
+        cmd.push("--target")
+        cmd.push(target)
+        cmd.push("--preview")
+        cmd.push(preview_id)
+        cmd.push("--preview-dir")
+        cmd.push(preview_dir)
+        cmd.push("--json")
+    } else {
+        cmd.push("remove")
+        cmd.push("--confirm")
+        cmd.push("--target")
+        cmd.push(target)
+        cmd.push("--json")
+    }
+    .Ok(read_one(.JsonOrText, cmd, OPS_READ_LIMIT_SECS))
+}
