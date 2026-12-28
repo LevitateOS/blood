@@ -81,6 +81,7 @@ fn action_program_and_args(a: ExecutionAction) -> (str, Vec<str>) {
             }
             args.push("--key-file".clone())
             args.push(key_file.clone())
+            args.push("--".clone())
             args.push(partition.clone())
             args.push(mapper.clone())
             ("cryptsetup".clone(), args)
@@ -91,11 +92,12 @@ fn action_program_and_args(a: ExecutionAction) -> (str, Vec<str>) {
                 args.push("-o".clone())
                 args.push(opts.clone())
             }
+            args.push("--".clone())
             args.push(device.clone())
             args.push(target.clone())
             ("mount".clone(), args)
         },
-        .Swapon { target } => ("swapon".clone(), [target.clone()]),
+        .Swapon { target } => ("swapon".clone(), ["--".clone(), target.clone()]),
     }
 }
 
@@ -210,6 +212,7 @@ pub fn execute_plan(
     let handoff = match build_handoff(plan.clone(), mounted, swaps) {
         .Ok(h) => h,
         .Err(e) => {
+            if recovery_opt is .Some(rec) { let r = rec; zeroize_vec(mut r) }
             remove_secrets(plan.disk.path)
             remove_disk_key(plan.disk.path)
             return .Err(e)
@@ -233,6 +236,7 @@ pub fn execute_plan(
                 },
                 .Err(err) => {
                     let rolled = rollback(err, activated)
+                    if recovery_opt is .Some(rec) { let r = rec; zeroize_vec(mut r) }
                     remove_secrets(plan.disk.path)
                     remove_disk_key(plan.disk.path)
                     return .Err(rolled)
@@ -251,6 +255,7 @@ pub fn execute_plan(
                         },
                         .Err(err) => {
                             let rolled = rollback(err, activated)
+                            if recovery_opt is .Some(rec) { let r = rec; zeroize_vec(mut r) }
                             remove_secrets(plan.disk.path)
                             remove_disk_key(plan.disk.path)
                             return .Err(rolled)
@@ -265,6 +270,7 @@ pub fn execute_plan(
                 },
                 .Err(err) => {
                     let rolled = rollback(err, activated)
+                    if recovery_opt is .Some(rec) { let r = rec; zeroize_vec(mut r) }
                     remove_secrets(plan.disk.path)
                     remove_disk_key(plan.disk.path)
                     return .Err(rolled)
@@ -281,6 +287,7 @@ pub fn execute_plan(
                 },
                 .Err(err) => {
                     let rolled = rollback(err, activated)
+                    if recovery_opt is .Some(rec) { let r = rec; zeroize_vec(mut r) }
                     remove_secrets(plan.disk.path)
                     remove_disk_key(plan.disk.path)
                     return .Err(rolled)
@@ -293,13 +300,20 @@ pub fn execute_plan(
     let handoff = handoff_with_encryption(plan.clone(), handoff)
     let encryption: Option<ApplyEncryption> = match (recovery_opt, plan.encryption) {
         (.Some(rec), .Some(_)) if !opts.dry_run => {
-            let rec_str = std.text.from_utf8(rec) catch { _ => "" }
+            let rec_str = std.text.from_utf8_slice(rec.view_of()) catch { _ => "" }
+            let r = rec
+            zeroize_vec(mut r)
             let kf: Option<str> = if plan.mode is .Ab { .Some(disk_key_path(plan.disk.path)) } else { .None }
             .Some(ApplyEncryption {
                 recovery_key: rec_str,
                 key_file: kf,
                 devices: encrypted_devices(plan.clone()),
             })
+        },
+        (.Some(rec), _) => {
+            let r = rec
+            zeroize_vec(mut r)
+            .None
         },
         _ => .None,
     }
@@ -328,23 +342,50 @@ fn secrets_for_apply(plan: PartitionPlan, encrypt: EncryptArgs) -> Result<Option
     let passphrase = match encrypt.passphrase_file {
         .Some(path) => {
             let pp = pp_read_from_file(path)?
-            pp_validate(pp.clone(), encrypt.short_passphrase)?
+            if pp_validate(pp.clone(), encrypt.short_passphrase) is .Err(e) {
+                zeroize_vec(mut pp)
+                return .Err(e)
+            }
             pp
         },
         .None => {
             let pp = pp_prompt()?
-            pp_validate(pp.clone(), encrypt.short_passphrase)?
+            if pp_validate(pp.clone(), encrypt.short_passphrase) is .Err(e) {
+                zeroize_vec(mut pp)
+                return .Err(e)
+            }
             pp
         },
     }
-    let recovery = new_recovery_key()?
+    let recovery = match new_recovery_key() {
+        .Ok(r) => r,
+        .Err(e) => {
+            zeroize_vec(mut passphrase)
+            return .Err(e)
+        },
+    }
     let disk_key: Option<Vec<u8>> = if plan.mode is .Ab {
-        .Some(random_bytes(DISK_KEY_LEN)?)
+        match random_bytes(DISK_KEY_LEN) {
+            .Ok(k) => .Some(k),
+            .Err(e) => {
+                zeroize_vec(mut passphrase)
+                zeroize_vec(mut recovery)
+                return .Err(e)
+            },
+        }
     } else {
         .None
     }
-    write_run_files(plan.disk.path, passphrase, recovery.clone(), disk_key)?
-    .Ok(.Some(recovery))
+    let res = write_run_files(plan.disk.path, passphrase.clone(), recovery.clone(), disk_key.clone())
+    zeroize_vec(mut passphrase)
+    if disk_key is .Some(k) { let kv = k; zeroize_vec(mut kv) }
+    match res {
+        .Ok(()) => .Ok(.Some(recovery)),
+        .Err(e) => {
+            zeroize_vec(mut recovery)
+            .Err(e)
+        },
+    }
 }
 
 fn passphrase_file_advice(encrypt: EncryptArgs) -> Vec<str> needs { PartSys, std.mem.Arena } {
@@ -354,10 +395,12 @@ fn passphrase_file_advice(encrypt: EncryptArgs) -> Vec<str> needs { PartSys, std
     }
 }
 
-fn passphrase_for_dry_run(encrypt: EncryptArgs) -> Result<(), PartError> needs { std.sys.Fs } {
+fn passphrase_for_dry_run(encrypt: EncryptArgs) -> Result<(), PartError> needs { PartSys, std.mem.Arena } {
     if encrypt.passphrase_file is .Some(path) {
         let pp = pp_read_from_file(path)?
-        pp_validate(pp, encrypt.short_passphrase)?
+        let res = pp_validate(pp.clone(), encrypt.short_passphrase)
+        zeroize_vec(mut pp)
+        res?
     }
     .Ok(())
 }
@@ -392,11 +435,11 @@ fn rollback(err: PartError, activated: Vec<Activated>) -> PartError needs { Part
         match item {
             .Mapper(mapper) => {
                 undone.push(mapper.clone())
-                let _ = run_cmd("cryptsetup", ["close".clone(), mapper], "", false)
+                let _ = run_cmd("cryptsetup", ["close".clone(), "--".clone(), mapper], "", false)
             },
             .Mount(target) => {
                 undone.push(target.clone())
-                let out = run_cmd("umount", [target.clone()], "", false)
+                let out = run_cmd("umount", ["--".clone(), target.clone()], "", false)
                 if out.spawn_err is .Some(e) {
                     failed.push("$target ($e)")
                 } else if !out.ok {
@@ -405,7 +448,7 @@ fn rollback(err: PartError, activated: Vec<Activated>) -> PartError needs { Part
             },
             .Swap(target) => {
                 undone.push(target.clone())
-                let out = run_cmd("swapoff", [target.clone()], "", false)
+                let out = run_cmd("swapoff", ["--".clone(), target.clone()], "", false)
                 if out.spawn_err is .Some(e) {
                     failed.push("$target ($e)")
                 } else if !out.ok {
@@ -450,6 +493,7 @@ fn format_command(change: PartitionChange) -> Option<ExecutionAction> {
         _ => .None,
     }
     let (program, args) = fs_mkfs(fs, lbl)
+    args.push("--".clone())
     args.push(change.device.clone())
     .Some(action_run(.Format, program, args))
 }
@@ -474,6 +518,7 @@ fn luks_actions(change: PartitionChange, mode: InstallMode, disk: str) -> Vec<Ex
             "--iter-time".clone(), "2000".clone(),
             "--label".clone(), label,
             "--key-file".clone(), key_file.clone(),
+            "--".clone(),
             device.clone(),
         ]),
     ]
@@ -484,12 +529,12 @@ fn luks_actions(change: PartitionChange, mode: InstallMode, disk: str) -> Vec<Ex
         actions.push(action_run(.Format, "cryptsetup", [
             "luksAddKey".clone(), "--key-file".clone(), key_file, "--key-slot".clone(), "2".clone(),
             "--pbkdf".clone(), "pbkdf2".clone(), "--pbkdf-force-iterations".clone(), "1000".clone(),
-            device.clone(), dk.clone(),
+            "--".clone(), device.clone(), dk.clone(),
         ]))
         actions.push(action_run(.Format, "cryptsetup", [
             "luksAddKey".clone(), "--key-file".clone(), dk.clone(), "--key-slot".clone(), "1".clone(),
             "--pbkdf-memory".clone(), "1048576".clone(), "--pbkdf-parallel".clone(), "4".clone(),
-            "--iter-time".clone(), "2000".clone(), device.clone(), recovery,
+            "--iter-time".clone(), "2000".clone(), "--".clone(), device.clone(), recovery,
         ]))
         open_key = dk
         open_slot = .Some(2u8)
@@ -497,7 +542,7 @@ fn luks_actions(change: PartitionChange, mode: InstallMode, disk: str) -> Vec<Ex
         actions.push(action_run(.Format, "cryptsetup", [
             "luksAddKey".clone(), "--key-file".clone(), key_file,
             "--pbkdf-memory".clone(), "1048576".clone(), "--pbkdf-parallel".clone(), "4".clone(),
-            "--iter-time".clone(), "2000".clone(), device.clone(), recovery,
+            "--iter-time".clone(), "2000".clone(), "--".clone(), device.clone(), recovery,
         ]))
     }
     actions.push(.LuksOpen { partition: device, mapper: mapper.clone(), key_file: open_key, key_slot: open_slot })
@@ -509,6 +554,7 @@ fn luks_actions(change: PartitionChange, mode: InstallMode, disk: str) -> Vec<Ex
         .None => .None,
     }
     let (program, args) = fs_mkfs(.Ext4, fs_label)
+    args.push("--".clone())
     args.push("/dev/mapper/$mapper")
     actions.push(action_run(.Format, program, args))
     actions
@@ -526,11 +572,11 @@ fn resize_actions(change: PartitionChange) -> Vec<ExecutionAction> {
             let fsck: ExecutionAction = .Run {
                 phase: .Resize,
                 program: "e2fsck".clone(),
-                args: ["-f".clone(), "-p".clone(), device.clone()],
+                args: ["-f".clone(), "-p".clone(), "--".clone(), device.clone()],
                 stdin: .None,
                 ok: [0i32, 1i32],
             }
-            let rs_args: Vec<str> = if shrink { [device, size_m] } else { [device] }
+            let rs_args: Vec<str> = if shrink { ["--".clone(), device, size_m] } else { ["--".clone(), device] }
             [fsck, action_run(.Resize, "resize2fs", rs_args)]
         },
         .Ntfs => {
@@ -543,7 +589,9 @@ fn resize_actions(change: PartitionChange) -> Vec<ExecutionAction> {
                 real_args.push("--size".clone())
                 real_args.push(bytes)
             }
+            test_args.push("--".clone())
             test_args.push(device.clone())
+            real_args.push("--".clone())
             real_args.push(device)
             let real: ExecutionAction = .Run {
                 phase: .Resize,
@@ -779,7 +827,7 @@ fn build_apply_actions_grouped(plan: PartitionPlan, mount_root: str) -> Structur
     let disk = plan.disk.path.clone()
     let pre: Vec<ExecutionAction> = []
     if plan.wipes_disk {
-        pre.push(action_run(.Partition, "wipefs", ["-a".clone(), disk.clone()]))
+        pre.push(action_run(.Partition, "wipefs", ["-a".clone(), "--".clone(), disk.clone()]))
     }
     for c in plan.summary {
         if !(c.change is .Resized) { continue }
@@ -791,9 +839,9 @@ fn build_apply_actions_grouped(plan: PartitionPlan, mount_root: str) -> Structur
         }
     }
     let sf_args: Vec<str> = if plan.wipes_disk {
-        ["--lock=yes".clone(), disk.clone()]
+        ["--lock=yes".clone(), "--".clone(), disk.clone()]
     } else {
-        ["--lock=yes".clone(), "--wipe".clone(), "never".clone(), "--wipe-partitions".clone(), "never".clone(), disk.clone()]
+        ["--lock=yes".clone(), "--wipe".clone(), "never".clone(), "--wipe-partitions".clone(), "never".clone(), "--".clone(), disk.clone()]
     }
     pre.push(.Run {
         phase: .Partition,
@@ -873,9 +921,9 @@ fn build_apply_actions_grouped(plan: PartitionPlan, mount_root: str) -> Structur
         let rel = trim_start_char(file.path, 47u8)
         let path = if rel.is_empty() { mount_root.clone() } else { path_join(mount_root, rel) }
         let size = "${file.size_mb}MiB"
-        post.push(action_run(.Swap, "fallocate", ["-l".clone(), size, path.clone()]))
-        post.push(action_run(.Swap, "chmod", ["600".clone(), path.clone()]))
-        post.push(action_run(.Swap, "mkswap", [path.clone()]))
+        post.push(action_run(.Swap, "fallocate", ["-l".clone(), size, "--".clone(), path.clone()]))
+        post.push(action_run(.Swap, "chmod", ["600".clone(), "--".clone(), path.clone()]))
+        post.push(action_run(.Swap, "mkswap", ["--".clone(), path.clone()]))
         post.push(.Swapon { target: path })
     }
 
@@ -964,13 +1012,14 @@ fn run_action(action: ExecutionAction, plan: PartitionPlan, mount_root: str) -> 
                 args.push("-o".clone())
                 args.push(o.clone())
             }
+            args.push("--".clone())
             args.push(device.clone())
             args.push(target.clone())
             let out = run_cmd("mount", args, "", false)
             finish_action_output(action, out, plan, mount_root)
         },
         .Swapon { target } => {
-            let out = run_cmd("swapon", [target.clone()], "", false)
+            let out = run_cmd("swapon", ["--".clone(), target.clone()], "", false)
             finish_action_output(action, out, plan, mount_root)
         },
         .LuksOpen { partition, mapper, key_file, key_slot } => {
@@ -981,12 +1030,22 @@ fn run_action(action: ExecutionAction, plan: PartitionPlan, mount_root: str) -> 
             }
             args.push("--key-file".clone())
             args.push(key_file.clone())
+            args.push("--".clone())
             args.push(partition.clone())
             args.push(mapper.clone())
             let out = run_cmd("cryptsetup", args, "", false)
             finish_action_output(action, out, plan, mount_root)
         },
-        .Run { program, args, stdin, .. } => {
+        .Run { phase, program, args, stdin, .. } => {
+            if (phase is .Swap) && program == "fallocate" && !args.is_empty() {
+                let swap_path = args[args.len() - 1u64].clone()
+                let .Some(c_swap) = cstr_of(swap_path) else {
+                    return .Err(exec_fail(.Swap, "swap file '$swap_path' created with mode 0600", "invalid path", plan, mount_root))
+                }
+                if PartSys.rp_create_swapfile_0600(c_swap) != 0i32 {
+                    return .Err(exec_fail(.Swap, "swap file '$swap_path' created with mode 0600", errno_text(PartSys.rp_errno()), plan, mount_root))
+                }
+            }
             let out = run_cmd(program, args, stdin ?? "", false)
             finish_action_output(action, out, plan, mount_root)
         },

@@ -10,8 +10,20 @@ namespace guest
 
 const VERSION: str = "0.3.2"
 const DEFAULT_PORT: str = "/dev/virtio-ports/org.qemu.guest_agent.0"
+const MAX_LINE_BYTES: u64 = 65536u64
+const BUFFER_SHRINK_THRESHOLD: u64 = 4096u64
+const BUFFER_BASE_CAP: u64 = 256u64
 
 const EINTR: i32 = 4i32
+const O_RDWR: i32 = 2i32
+const O_NOCTTY: i32 = 256i32
+const O_CLOEXEC: i32 = 524288i32
+const SIGPIPE: i32 = 13i32
+const SIG_IGN: u64 = 1u64
+
+extern service GuestLibc {
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+}
 
 enum Port {
     File { raw_fd: i32 },
@@ -66,15 +78,17 @@ fn Port.close(p: Port) needs { std.os.Libc } {
     std.os.close_quiet(move fd)
 }
 
-fn open_port(path: str) -> Port needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+fn open_port(path: str) -> Port needs { std.os.Libc } fails { std.os.Errno } {
     // Try Unix domain socket connect first.
     let sock_res = std.os.unix_connect(path) catch { _ => { return open_port_file(path)? } }
     Port.Unix { raw_fd: std.os.into_raw(move sock_res) }
 }
 
-fn open_port_file(path: str) -> Port needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadWrite)?
-    Port.File { raw_fd: std.os.into_raw(move fd) }
+fn open_port_file(path: str) -> Port needs { std.os.Libc } fails { std.os.Errno } {
+    // Allow symlinks since /dev/virtio-ports/... is a udev symlink, but prevent
+    // the character device from becoming a controlling terminal.
+    let raw_fd = std.os.Libc.open(path, O_RDWR | O_NOCTTY | O_CLOEXEC, 0u32)?
+    Port.File { raw_fd }
 }
 
 fn json_err(class_name: str, desc: str) -> str {
@@ -294,6 +308,9 @@ fn handle(line: str) -> Response {
     if !root.is_object() {
         return plain(json_err("InvalidParameter", "missing \"execute\""))
     }
+    if check_trailing_garbage(src.view_of()) is .Some(msg) {
+        return plain(json_err("InvalidParameter", "invalid JSON: $msg"))
+    }
     let .Some(exec_node) = root.get("execute") else {
         return plain(json_err("InvalidParameter", "missing \"execute\""))
     }
@@ -323,7 +340,10 @@ fn handle(line: str) -> Response {
         "guest-shutdown" => {
             let mode = match args_opt {
                 .Some(args_n) => match args_n.get("mode") {
-                    .Some(mn) => mn.as_str() ?? "powerdown",
+                    .Some(mn) => match mn.as_str() {
+                        .Some(s) => s,
+                        .None => return plain(json_err("InvalidParameter", "guest-shutdown \"mode\" must be a string")),
+                    },
                     .None => "powerdown",
                 },
                 .None => "powerdown",
@@ -337,8 +357,19 @@ fn handle(line: str) -> Response {
     }
 }
 
-fn poweroff() -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("poweroff")
+fn is_file_path(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    st.kind is .File
+}
+
+fn poweroff_program() -> str needs { std.sys.Fs } {
+    if is_file_path("/sbin/poweroff") { return "/sbin/poweroff" }
+    if is_file_path("/usr/sbin/poweroff") { return "/usr/sbin/poweroff" }
+    "poweroff"
+}
+
+fn poweroff() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(poweroff_program())
     let opts = std.sys.SpawnOptions {
         stdin: .Inherit,
         stdout: .Inherit,
@@ -371,15 +402,25 @@ fn send(p: Port, mut out: std.bytes.Bytes, delimited: bool, body: str) needs { s
     p.write_all_bytes(out.view_of())?
 }
 
-fn serve(p: Port, dry_run_shutdown: bool) needs { std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno } {
-    let line_buf = std.bytes.Bytes.with_capacity(256u64)
+fn clear_line_buf(mut line_buf: std.bytes.Bytes) {
+    if line_buf.cap() > BUFFER_SHRINK_THRESHOLD {
+        line_buf = std.bytes.Bytes.with_capacity(BUFFER_BASE_CAP)
+    } else {
+        line_buf.clear()
+    }
+}
+
+fn serve(p: Port, dry_run_shutdown: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno } {
+    let line_buf = std.bytes.Bytes.with_capacity(BUFFER_BASE_CAP)
+    let too_long = false
     let out = std.bytes.Bytes.with_capacity(256u64)
     let read_buf = [0u8; 4096]
     while true {
         let n = p.read_chunk(mut read_buf)?
         if n == 0u64 {
             if p.is_file() {
-                line_buf.clear()
+                clear_line_buf(mut line_buf)
+                too_long = false
                 std.time.sleep(std.time.millis(100i64))
                 continue
             }
@@ -387,10 +428,17 @@ fn serve(p: Port, dry_run_shutdown: bool) needs { std.os.Libc, std.sys.Process, 
         }
         for b in read_buf[0..n] {
             if b == 255u8 { // 0xFF sentinel flushes partially read input
-                line_buf.clear()
+                clear_line_buf(mut line_buf)
+                too_long = false
             } else if b == 10u8 { // '\n'
+                if too_long {
+                    too_long = false
+                    clear_line_buf(mut line_buf)
+                    send(p, mut out, false, json_err("InvalidParameter", "line too long"))?
+                    continue
+                }
                 let raw = utf8_lossy(line_buf.view_of())
-                line_buf.clear()
+                clear_line_buf(mut line_buf)
                 let line = raw.trim()
                 if !line.is_empty() {
                     let resp = handle(line)
@@ -408,6 +456,11 @@ fn serve(p: Port, dry_run_shutdown: bool) needs { std.os.Libc, std.sys.Process, 
                         send(p, mut out, resp.delimited, resp.body)?
                     }
                 }
+            } else if too_long {
+                // Discard until next '\n' or 0xFF
+            } else if line_buf.len() >= MAX_LINE_BYTES {
+                too_long = true
+                clear_line_buf(mut line_buf)
             } else {
                 line_buf.push_byte(b)
             }
@@ -420,7 +473,8 @@ fn print_out(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(bytes.view_of()) catch { _ => () }
 }
 
-fn run_main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+fn run_main() -> u8 needs { GuestLibc, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let _ = GuestLibc.signal(SIGPIPE, SIG_IGN)
     let args = std.os.args()
     let port_path = DEFAULT_PORT
     let explicit_port = false
@@ -454,7 +508,7 @@ fn run_main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio,
 
     let port = open_port(port_path) catch { e => {
         if explicit_port {
-            std.sys.Stdio.eprintln("guest: cannot open $port_path: ${e.kind}")
+            std.sys.Stdio.eprintln("guest: cannot open $port_path: ${e.message()}")
             return 1u8
         }
         std.sys.Stdio.eprintln("guest: no guest agent port ($port_path): not a VM, exiting")
@@ -476,7 +530,7 @@ fn run_main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, GuestLibc } {
         run_main()
     }
 }

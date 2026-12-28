@@ -5,9 +5,17 @@ namespace part
 pub const RUN_DIR: str = "/run/recpart"
 pub const MIN_PASSPHRASE_LEN: u64 = 8u64
 pub const MAX_PASSPHRASE_LEN: u64 = 512u64
+pub const MAX_PASSPHRASE_FILE_BYTES: u64 = 65536u64
 pub const MODHEX: str = "cbdefghijklnrtuv"
 pub const RECOVERY_LEN: u64 = 64u64
 pub const DISK_KEY_LEN: u64 = 64u64
+
+pub fn zeroize_vec(mut v: Vec<u8>) needs { PartSys } {
+    let n = v.len()
+    if n > 0u64 {
+        PartSys.rp_zeroize(mut v, n)
+    }
+}
 
 pub fn untypeable(passphrase: Vec<u8>) -> Option<str> {
     for i in 0..passphrase.len() {
@@ -58,20 +66,44 @@ pub fn pp_validate(passphrase: Vec<u8>, short_ok: bool) -> Result<(), PartError>
     .Ok(())
 }
 
-pub fn pp_read_from_file(path: str) -> Result<Vec<u8>, PartError> needs { std.sys.Fs } {
-    let bytes = match read_file_bytes(path) {
-        .Ok(bs) => bs,
-        .Err(msg) => return .Err(pp_refuse(
+pub fn pp_read_from_file(path: str) -> Result<Vec<u8>, PartError> needs { PartSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else {
+        return .Err(pp_refuse(
+            "'$path' is readable",
+            "invalid path",
+            "Pass a readable file with --passphrase-file, or leave it out to be asked on the terminal.",
+        ))
+    }
+    let buf: Vec<u8> = std.Vec.filled(MAX_PASSPHRASE_FILE_BYTES, 0u8)
+    let got = PartSys.rp_read_file_capped(cs, mut buf, MAX_PASSPHRASE_FILE_BYTES)
+    if got == -2i64 {
+        zeroize_vec(mut buf)
+        return .Err(pp_refuse(
+            "the passphrase file is at most $MAX_PASSPHRASE_FILE_BYTES bytes",
+            "'$path' exceeds 64 KiB",
+            "Pass a small file containing only the passphrase on one line.",
+        ))
+    }
+    if got < 0i64 {
+        let msg = errno_text(PartSys.rp_errno())
+        zeroize_vec(mut buf)
+        return .Err(pp_refuse(
             "'$path' is readable",
             msg,
             "Pass a readable file with --passphrase-file, or leave it out to be asked on the terminal.",
-        )),
+        ))
     }
+    let n = got.to_u64()
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0..n])
+    zeroize_vec(mut buf)
+    let bytes = std.bytes.Bytes.into_vec(move out)
     if !bytes.is_empty() && bytes[bytes.len() - 1u64] == 10u8 {
         let _ = bytes.pop() catch { _ => 0u8 }
     }
     for b in bytes {
         if b == 10u8 || b == 0u8 {
+            zeroize_vec(mut bytes)
             return .Err(pp_refuse(
                 "the passphrase file holds the passphrase on one line",
                 "'$path' holds a line break or a NUL byte inside the passphrase",
@@ -106,14 +138,24 @@ pub fn pp_prompt() -> Result<Vec<u8>, PartError> needs { PartSys, std.mem.Arena 
     }
     let first = pp_read_secret("Passphrase for the encrypted disk: ")?
     if first.is_empty() {
+        zeroize_vec(mut first)
         return .Err(pp_refuse(
             "the passphrase is not empty",
             "nothing was typed",
             "Type a passphrase, or leave out --encrypt for a plain install.",
         ))
     }
-    let second = pp_read_secret("Type it again: ")?
-    if !bytes_eq(first.clone(), second) {
+    let second = match pp_read_secret("Type it again: ") {
+        .Ok(s) => s,
+        .Err(e) => {
+            zeroize_vec(mut first)
+            return .Err(e)
+        },
+    }
+    let matches = bytes_eq(first.clone(), second.clone())
+    zeroize_vec(mut second)
+    if !matches {
+        zeroize_vec(mut first)
         return .Err(pp_refuse(
             "the two passphrases match",
             "they differ",
@@ -138,6 +180,7 @@ fn pp_read_secret(prompt_text: str) -> Result<Vec<u8>, PartError> needs { PartSy
     let buf = [0u8; 4096]
     let n = PartSys.rp_read_secret(pcs, mut buf, 4096u64)
     if n == -1i32 {
+        PartSys.rp_zeroize(mut buf, 4096u64)
         return .Err(pp_refuse(
             "the terminal accepts the passphrase",
             "no terminal for the prompt (${errno_text(PartSys.rp_errno())})",
@@ -145,6 +188,7 @@ fn pp_read_secret(prompt_text: str) -> Result<Vec<u8>, PartError> needs { PartSy
         ))
     }
     if n < 0i32 {
+        PartSys.rp_zeroize(mut buf, 4096u64)
         let msg = if n == -4i32 { "passphrase exceeded 4096 bytes".clone() } else { errno_text(PartSys.rp_errno()) }
         return .Err(pp_refuse(
             "the terminal accepts the passphrase",
@@ -154,6 +198,7 @@ fn pp_read_secret(prompt_text: str) -> Result<Vec<u8>, PartError> needs { PartSy
     }
     let out = std.bytes.Bytes.with_capacity(n.to_u64())
     out.push_bytes(buf[0..n.to_u64()])
+    PartSys.rp_zeroize(mut buf, 4096u64)
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
@@ -164,10 +209,12 @@ pub fn random_bytes(n: u64) -> Result<Vec<u8>, PartError> needs { PartSys } {
     }
     let rc = PartSys.rp_random_bytes(mut buf, n)
     if rc != 0i32 {
+        PartSys.rp_zeroize(mut buf, 256u64)
         return .Err(err_new(.Internal, "passphrase", "a random key can be made", errno_text(-rc), "Check /dev/urandom and run apply again."))
     }
     let out = std.bytes.Bytes.with_capacity(n)
     out.push_bytes(buf[0..n])
+    PartSys.rp_zeroize(mut buf, 256u64)
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
@@ -177,6 +224,7 @@ pub fn new_recovery_key() -> Result<Vec<u8>, PartError> needs { PartSys } {
     for b in bs {
         out.push_byte(MODHEX.byte((b % 16u8).to_u64()))
     }
+    zeroize_vec(mut bs)
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
@@ -211,21 +259,19 @@ pub fn write_run_files(disk: str, passphrase: Vec<u8>, recovery: Vec<u8>, disk_k
 }
 
 fn write_files_inner(disk: str, passphrase: Vec<u8>, recovery: Vec<u8>, disk_key: Option<Vec<u8>>) -> Result<(), PartError> needs { std.sys.Fs, PartSys, std.mem.Arena } {
-    std.sys.Fs.make_dir_all(RUN_DIR) catch {
-        std.sys.IoError { kind, .. } => {
-            return .Err(err_new(.Internal, "passphrase", "'$RUN_DIR' can be made", io_err_text(kind), "Run apply as root on the live system."))
-        },
-    }
     let .Some(dir_cs) = cstr_of(RUN_DIR) else {
-        return .Err(err_new(.Internal, "passphrase", "'$RUN_DIR' keeps its 0700 mode", "invalid path", "Run apply as root on the live system."))
+        return .Err(err_new(.Internal, "passphrase", "'$RUN_DIR' is a root-owned non-symlink directory", "invalid path", "Run apply as root on the live system."))
     }
-    if PartSys.rp_chmod(dir_cs, 0o700u32) != 0i32 {
-        return .Err(err_new(.Internal, "passphrase", "'$RUN_DIR' keeps its 0700 mode", errno_text(PartSys.rp_errno()), "Run apply as root on the live system."))
+    if PartSys.rp_ensure_run_dir_0700(dir_cs) != 0i32 {
+        return .Err(err_new(.Internal, "passphrase", "'$RUN_DIR' is a root-owned 0700 non-symlink directory", errno_text(PartSys.rp_errno()), "Run apply as root on the live system and remove any non-root or symlink /run/recpart."))
     }
     note_ending_signals()
     write_secret_file(passphrase_path(disk), passphrase)?
     write_secret_file(recovery_path(disk), recovery)?
     if disk_key is .Some(key) {
+        if PartSys.rp_on_memory_fs(dir_cs) == 0i32 {
+            return .Err(err_new(.Internal, "passphrase", "'$RUN_DIR' is on tmpfs or ramfs before writing the disk key", "'$RUN_DIR' is not on a memory filesystem", "Mount tmpfs on /run before running encrypted apply."))
+        }
         write_secret_file(disk_key_path(disk), key)?
     }
     .Ok(())

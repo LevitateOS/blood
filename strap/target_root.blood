@@ -77,22 +77,100 @@ pub fn dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { StrapErr } {
     names
 }
 
+fn resolve_inside_root(root: str, rel: str) -> (i32, str) needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    // Returns (1, resolved_path) if found, (0, "") if missing, (-1, "") if >8 hops or loop.
+    let pending: Vec<str> = []
+    for p in split_by(rel, 47u8) {
+        if !p.is_empty() && p != "." {
+            pending.push(p.clone())
+        }
+    }
+    let resolved: Vec<str> = []
+    let hops = 0u64
+    let idx = 0u64
+    while idx < pending.len() {
+        let part = pending[idx].clone()
+        idx += 1u64
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !resolved.is_empty() {
+                let _ = resolved.pop() catch { _ => "" }
+            }
+            continue
+        }
+        let cand = if resolved.is_empty() {
+            path_join(root, part)
+        } else {
+            path_join(path_join(root, std.text.join(resolved, "/")), part)
+        }
+        let (st_opt, st_rc) = sys_lstat(cand)
+        if st_rc == ENOENT { return (0i32, "") }
+        if st_rc != 0i32 { fail err_path_unresolvable(cand, errno_text(st_rc)) }
+        let .Some(st) = st_opt else { return (0i32, "") }
+        if st.is_symlink() {
+            if hops >= 8u64 { return (-1i32, "") }
+            hops += 1u64
+            let (link_opt, rl_rc) = sys_readlink(cand)
+            if rl_rc == ENOENT { return (0i32, "") }
+            if rl_rc != 0i32 { fail err_path_unresolvable(cand, errno_text(rl_rc)) }
+            let .Some(link) = link_opt else { return (0i32, "") }
+            if link.starts_with("/") {
+                resolved = []
+            }
+            let next_pending: Vec<str> = []
+            for lp in split_by(link, 47u8) {
+                if !lp.is_empty() && lp != "." {
+                    next_pending.push(lp.clone())
+                }
+            }
+            for k in idx..pending.len() {
+                next_pending.push(pending[k].clone())
+            }
+            pending = move next_pending
+            idx = 0u64
+        } else {
+            resolved.push(part)
+        }
+    }
+    let final_path = if resolved.is_empty() {
+        root.clone()
+    } else {
+        path_join(root, std.text.join(resolved, "/"))
+    }
+    (1i32, final_path)
+}
+
+fn read_file_nofollow(path: str) -> Option<str> needs { StrapSys, std.mem.Arena } fails { StrapErr } {
+    let .Some(cs) = cstr_of(path) else { fail err_path_unresolvable(path, "invalid path") }
+    let fd = StrapSys.rs_open_ro_nofollow(cs)
+    if fd < 0i32 {
+        let code = -fd
+        if code == ENOENT || code == 40i32 { return .None } // ENOENT or ELOOP
+        fail err_path_unresolvable(path, errno_text(code))
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let buf = [0u8; 4096]
+    loop {
+        let n = StrapSys.rs_read_fd(fd, mut buf, 4096u64)
+        if n < 0i64 {
+            let _ = StrapSys.rs_close(fd)
+            fail err_path_unresolvable(path, errno_text((-n).to_i32()))
+        }
+        if n == 0i64 { break }
+        out.push_bytes(buf[0..n.to_u64()])
+    }
+    let _ = StrapSys.rs_close(fd)
+    let text = out.to_str() catch { _ => fail err_path_unresolvable(path, "invalid UTF-8") }
+    .Some(text)
+}
+
 pub fn tr_os_release(root: str) -> Option<str> needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
     let rels: [str; 2] = ["etc/os-release", "usr/lib/os-release"]
     for rel in rels {
-        let path = path_join(root, rel)
-        for _ in 0..8 {
-            let (link_opt, rc) = sys_readlink(path)
-            if rc != 0i32 { break }
-            let .Some(link) = link_opt else { break }
-            if link.starts_with("/") {
-                let rest = trim_start_char(link, 47u8)
-                path = path_join(root, rest)
-            } else {
-                path = path_join(path_parent(path), link)
-            }
-        }
-        if read_optional(path)? is .Some(text) {
+        let (status, resolved_path) = resolve_inside_root(root, rel)?
+        if status < 0i32 { return .None }
+        if status == 0i32 { continue }
+        if read_file_nofollow(resolved_path)? is .Some(text) {
             return .Some(text)
         }
     }
@@ -253,7 +331,7 @@ pub fn block_rdev(path: str) -> (u64, i32) needs { StrapSys, std.mem.Arena } {
 }
 
 pub fn blkid_tag(device: str, tag: str) -> Option<str> needs { StrapSys, std.mem.Arena } fails { StrapErr } {
-    let out = run_capture(["blkid", "-s", tag.clone(), "-o", "value", device.clone()], [], .None, false, false)
+    let out = run_capture(["blkid", "-s", tag.clone(), "-o", "value", "--", device.clone()], [], .None, false, false)
     if out.spawn_errno != 0i32 {
         fail err_path_unresolvable("blkid", errno_text(out.spawn_errno))
     }
@@ -261,14 +339,14 @@ pub fn blkid_tag(device: str, tag: str) -> Option<str> needs { StrapSys, std.mem
         return .None
     }
     if !out.success() {
-        fail err_tool_failed("blkid -s $tag -o value $device", out.stderr)
+        fail err_tool_failed("blkid -s $tag -o value -- $device", out.stderr)
     }
     let v = out.stdout.trim()
     if v.is_empty() { .None } else { .Some(v.clone()) }
 }
 
 pub fn blkid_probe_tag(device: str, tag: str) -> Option<str> needs { StrapSys, std.mem.Arena } fails { StrapErr } {
-    let out = run_capture(["blkid", "-p", "-s", tag.clone(), "-o", "value", device.clone()], [], .None, false, false)
+    let out = run_capture(["blkid", "-p", "-s", tag.clone(), "-o", "value", "--", device.clone()], [], .None, false, false)
     if out.spawn_errno != 0i32 {
         fail err_path_unresolvable("blkid", errno_text(out.spawn_errno))
     }
@@ -276,7 +354,7 @@ pub fn blkid_probe_tag(device: str, tag: str) -> Option<str> needs { StrapSys, s
         return .None
     }
     if !out.success() {
-        fail err_tool_failed("blkid -p -s $tag -o value $device", out.stderr)
+        fail err_tool_failed("blkid -p -s $tag -o value -- $device", out.stderr)
     }
     let v = out.stdout.trim()
     if v.is_empty() { .None } else { .Some(v.clone()) }
@@ -311,13 +389,29 @@ pub fn tr_partuuid(device: str) -> Option<str> needs { std.sys.Fs, StrapSys, std
 
 pub fn sync_dir(dir: str) needs { StrapSys, std.mem.Arena } fails { StrapErr } {
     let .Some(cs) = cstr_of(dir) else { fail err_path_unresolvable(dir, "invalid path") }
-    let fd = StrapSys.rs_open_ro(cs)
+    let fd = StrapSys.rs_open_dir_ro(cs)
     if fd < 0i32 { fail err_path_unresolvable(dir, errno_text(-fd)) }
     let rc = StrapSys.rs_fsync(fd)
     let _ = StrapSys.rs_close(fd)
     if rc < 0i32 && -rc != EINVAL {
         fail err_path_unresolvable(dir, errno_text(-rc))
     }
+}
+
+fn tr_random_hex_suffix() -> str needs { StrapSys } fails { StrapErr } {
+    let buf = [0u8; 8]
+    let rc = StrapSys.rs_getrandom(mut buf, 8u64)
+    if rc < 0i32 {
+        fail err_create_failed("getrandom", errno_text(-rc))
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..8u64 {
+        let b = buf[i]
+        out.push_byte(hex.byte(((b >> 4u8) & 15u8).to_u64()))
+        out.push_byte(hex.byte((b & 15u8).to_u64()))
+    }
+    out.to_str() catch { _ => "0000000000000000" }
 }
 
 pub fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, StrapSys, std.mem.Arena } fails { StrapErr } {
@@ -327,19 +421,31 @@ pub fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, Str
     }
     std.sys.Fs.make_dir_all(parent) catch { e => fail err_create_failed(parent, "${e.kind}") }
     let name = path_file_name(path)
-    let pid = StrapSys.rs_getpid()
-    let tmp = path_with_file_name(path, ".$name.tmp-$pid")
-    let .Some(c_tmp) = cstr_of(tmp) else { fail err_create_failed(tmp, "invalid path") }
     let .Some(c_dst) = cstr_of(path) else { fail err_create_failed(path, "invalid path") }
 
-    let rm_rc = StrapSys.rs_remove_file(c_tmp)
-    if rm_rc < 0i32 && -rm_rc != ENOENT {
-        fail err_create_failed(tmp, errno_text(-rm_rc))
+    let tmp = ""
+    let fd = -1i32
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 {
+            fail err_create_failed(path, "failed to allocate unique temp file")
+        }
+        let suffix = tr_random_hex_suffix()?
+        let cand = path_with_file_name(path, ".$name.tmp-$suffix")
+        let .Some(c_cand) = cstr_of(cand) else { fail err_create_failed(cand, "invalid path") }
+        let opened = StrapSys.rs_open_write_create_new(c_cand, mode)
+        if opened < 0i32 {
+            if -opened == EEXIST { continue(attempt + 1u64) }
+            fail err_create_failed(cand, errno_text(-opened))
+        }
+        tmp = cand
+        fd = opened
+        break
     }
-    let fd = StrapSys.rs_open_write_create_new(c_tmp, mode)
-    if fd < 0i32 {
-        fail err_create_failed(tmp, errno_text(-fd))
+    let .Some(c_tmp) = cstr_of(tmp) else {
+        let _ = StrapSys.rs_close(fd)
+        fail err_create_failed(tmp, "invalid path")
     }
+
     let bytes = std.bytes.of_str(content)
     let wrc = StrapSys.rs_write_fd(fd, bytes.view_of(), bytes.len())
     if wrc < 0i64 {
@@ -364,7 +470,7 @@ pub fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, Str
         let _ = StrapSys.rs_remove_file(c_tmp)
         fail err_create_failed(path, errno_text(-rrc))
     }
-    let rfd = StrapSys.rs_open_ro(c_dst)
+    let rfd = StrapSys.rs_open_ro_nofollow(c_dst)
     if rfd < 0i32 {
         fail err_create_failed(path, errno_text(-rfd))
     }

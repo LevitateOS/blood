@@ -5,6 +5,29 @@ namespace part
 const MIN_ALIGNMENT: u64 = 4096u64
 const MAX_PARTITIONS: u32 = 128u32
 
+fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if b == 0u64 { return .Some(0u64) }
+    if a > U64_MAX / b { return .None }
+    .Some(a * b)
+}
+
+fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > U64_MAX - b { return .None }
+    .Some(a + b)
+}
+
+fn checked_mib(mb: u64, what: str) -> Result<u64, PartError> {
+    match checked_mul_u64(mb, MIB) {
+        .Some(v) => .Ok(v),
+        .None => .Err(m_refuse(
+            .InvalidLayout,
+            "$what fits in 64-bit byte count",
+            "$mb MiB overflows u64 bytes",
+            "Use a smaller size in MiB.",
+        )),
+    }
+}
+
 fn m_refuse(code: ErrorCode, expectation: str, observed: str, remediation: str) -> PartError {
     err_new(code, "layout", expectation, observed, remediation)
 }
@@ -457,17 +480,21 @@ pub fn build_manual_plan(
                 "resize of ${planned_what(p)} to 0 MiB",
                 "Give a positive size, or delete the partition.",
             )),
-            .Some(mb) => mb * MIB,
+            .Some(mb) => checked_mib(mb, "resize size of ${planned_what(p)}")?,
             .None => {
                 let avail = sat_sub_u64(align_down(limit, MIB), p.start)
                 if avail > p.size { avail } else { p.size }
             },
         }
-        if p.start + new_size > limit {
+        let fits_limit = match checked_add_u64(p.start, new_size) {
+            .Some(end) => end <= limit,
+            .None => false,
+        }
+        if !fits_limit {
             return .Err(m_refuse(
                 .LayoutDoesNotFit,
                 "${planned_what(p)} grows only into the free space after it",
-                "${new_size / MIB} MiB asked, ${(limit - p.start) / MIB} MiB available",
+                "${new_size / MIB} MiB asked, ${sat_sub_u64(limit, p.start) / MIB} MiB available",
                 "Grow it less, or delete the partition after it first.",
             ))
         }
@@ -499,7 +526,10 @@ pub fn build_manual_plan(
     }
 
     let extents: Vec<(u64, u64)> = []
-    for p in planned { extents.push((p.start, p.start + p.size)) }
+    for p in planned {
+        let pend = checked_add_u64(p.start, p.size) ?? U64_MAX
+        extents.push((p.start, pend))
+    }
     let gaps = free_gaps(usable_start, usable_end, extents)
     let creates: Vec<LayoutAction> = []
     for a in layout.actions {
@@ -517,26 +547,28 @@ pub fn build_manual_plan(
                 "Give a positive size, or omit size_mb for the rest of the free space.",
             ))
         }
-        let size_opt: Option<u64> = match size_mb {
-            .Some(mb) => .Some(mb * MIB),
-            .None => .None,
-        }
         let rname = match role {
             .Some(r) => role_as_str(r),
             .None => "unassigned".clone(),
         }
         let what = "the new $rname partition"
+        let size_opt: Option<u64> = match size_mb {
+            .Some(mb) => .Some(checked_mib(mb, "size_mb of $what")?),
+            .None => .None,
+        }
         let placed: Option<(u64, u64, u64)> = match start_mb {
             .Some(smb) => {
-                let start = smb * MIB
+                let start = checked_mib(smb, "start_mb of $what")?
                 let found: Option<(u64, u64, u64)> = .None
                 for gi in 0..gaps.len() {
                     let g = gaps[gi]
-                    if g.start_bytes <= start && start < g.start_bytes + g.size_bytes {
-                        let gend = g.start_bytes + g.size_bytes
+                    let .Some(gend) = checked_add_u64(g.start_bytes, g.size_bytes) else { continue }
+                    if g.start_bytes <= start && start < gend {
                         let sz = size_opt ?? (gend - start)
-                        if start + sz <= gend {
-                            found = .Some((gi, start, sz))
+                        if checked_add_u64(start, sz) is .Some(part_end) {
+                            if part_end <= gend {
+                                found = .Some((gi, start, sz))
+                            }
                         }
                         break
                     }
@@ -591,15 +623,21 @@ pub fn build_manual_plan(
             ))
         }
         let gap = gaps[gap_index]
-        let gap_end = gap.start_bytes + gap.size_bytes
+        let gap_end = checked_add_u64(gap.start_bytes, gap.size_bytes) ?? U64_MAX
         let next_gaps: Vec<FreeGap> = []
         for gi in 0..gaps.len() {
             if gi == gap_index {
-                if start >= gap.start_bytes + MIB {
-                    next_gaps.push(FreeGap { start_bytes: gap.start_bytes, size_bytes: start - gap.start_bytes })
+                if checked_add_u64(gap.start_bytes, MIB) is .Some(min_start) {
+                    if start >= min_start {
+                        next_gaps.push(FreeGap { start_bytes: gap.start_bytes, size_bytes: start - gap.start_bytes })
+                    }
                 }
-                if gap_end >= start + size + MIB {
-                    next_gaps.push(FreeGap { start_bytes: start + size, size_bytes: gap_end - start - size })
+                if checked_add_u64(start, size) is .Some(part_end) {
+                    if checked_add_u64(part_end, MIB) is .Some(min_end) {
+                        if gap_end >= min_end {
+                            next_gaps.push(FreeGap { start_bytes: part_end, size_bytes: gap_end - part_end })
+                        }
+                    }
                 }
             } else {
                 next_gaps.push(gaps[gi].clone())
@@ -1088,7 +1126,8 @@ fn plan_swap_file(layout: ManualLayout, planned: Vec<Planned>, mode: InstallMode
             "Give a partition role state for /var, or put the swap file on root (mutable).",
         ))
     }
-    if req.size_mb * MIB > host.size / 2u64 {
+    let swap_bytes = checked_mib(req.size_mb, "swap_file.size_mb")?
+    if swap_bytes > host.size / 2u64 {
         return .Err(m_refuse(
             .LayoutDoesNotFit,
             "the swap file takes at most half of its ${role_as_str(role)} partition",

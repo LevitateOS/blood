@@ -307,7 +307,9 @@ int32_t rm_prctl_get_no_new_privs(void) { return prctl(PR_GET_NO_NEW_PRIVS, 0, 0
 int32_t rm_prctl_pdeathsig(int32_t sig) { return prctl(PR_SET_PDEATHSIG, (unsigned long)sig, 0, 0, 0); }
 
 int32_t rm_drop_bset_and_keepcaps(void) {
-    (void)prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+    if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) < 0) {
+        return -2;
+    }
     int rc = 0;
     for (unsigned long cap = 0; cap < 64; cap++) {
         int present = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
@@ -543,6 +545,7 @@ int32_t rm_unlink(const char *path) { return unlink(path); }
 int32_t rm_rmdir(const char *path) { return rmdir(path); }
 int32_t rm_mkdir_mode(const char *path, uint32_t mode) { return mkdir(path, (mode_t)mode); }
 int32_t rm_rename(const char *from, const char *to) { return rename(from, to); }
+int32_t rm_link(const char *from, const char *to) { return link(from, to); }
 int32_t rm_access(const char *path, int32_t mode) { return access(path, mode); }
 int32_t rm_set_mtime_now(int32_t fd) {
     struct timespec ts[2];
@@ -728,10 +731,15 @@ int32_t rm_read_file_nofollow_dyn(const char *path, uint64_t max_bytes, uint64_t
     int fd = rm_open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0);
     if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
-        int saved = S_ISREG(st.st_mode) ? errno : EINVAL;
+    if (fstat(fd, &st) < 0) {
+        int saved = errno;
         close(fd);
         errno = saved;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = EINVAL;
         return -1;
     }
     rm_buf_t b = { NULL, 0, 0 };
@@ -996,6 +1004,16 @@ int32_t rm_unix_accept(int32_t lfd) {
     return cfd;
 }
 
+int32_t rm_unix_peer_uid(int32_t fd, uint32_t *out_uid) {
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || len != sizeof(cred)) {
+        return -1;
+    }
+    *out_uid = (uint32_t)cred.uid;
+    return 0;
+}
+
 int32_t rm_unix_connect(const char *path) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
@@ -1068,13 +1086,16 @@ int32_t rm_clearenv(void) {
 /* -------------------- subprocess execution with O_CLOEXEC exec-error pipe -------------------- */
 
 static char **unpack_argv(const uint8_t *buf, uint64_t len, uint64_t n) {
+    if (n == UINT64_MAX || n >= (uint64_t)(SIZE_MAX / sizeof(char *))) return NULL;
+    if (n > 0 && (!buf || len == 0)) return NULL;
     char **argv = (char **)calloc((size_t)n + 1, sizeof(char *));
     if (!argv) return NULL;
     uint64_t off = 0;
     for (uint64_t i = 0; i < n; i++) {
-        if (off >= len) { argv[i] = (char *)""; continue; }
+        if (off >= len) { free(argv); return NULL; }
         argv[i] = (char *)(buf + off);
         while (off < len && buf[off] != 0) off++;
+        if (off >= len) { free(argv); return NULL; }
         off++;
     }
     argv[n] = NULL;
@@ -1083,15 +1104,16 @@ static char **unpack_argv(const uint8_t *buf, uint64_t len, uint64_t n) {
 
 /*
  * Run command dynamically with timeout_ms (0 = no timeout), optional stdin,
- * optional cwd, optional env_override (env_clear=1 clears inherited env).
- * Uses an O_CLOEXEC exec-error pipe to report execve errno accurately.
+ * optional cwd, optional env_override (env_clear=1 clears inherited env),
+ * optional inherited fd dup2'd to inherit_target_fd (cleared of FD_CLOEXEC).
+ * Uses an O_CLOEXEC exec-error pipe to report execve/chdir errno accurately.
  * Captures stdout and stderr into unbounded dynamic heap buffers.
  * Returns exit code (0..255), 128+sig on signal, -124 on timeout, or -errno on spawn/exec error.
  */
 #define RM_RUN_OUT_CAP (16ULL * 1024ULL * 1024ULL + 1ULL)
 #define RM_RUN_ERR_CAP (1ULL * 1024ULL * 1024ULL + 1ULL)
 
-int32_t rm_run_cmd_dyn(
+static int32_t rm_run_cmd_impl(
     const char *exe,
     const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
     const uint8_t *env_buf, uint64_t env_len, uint64_t env_n, int32_t env_clear,
@@ -1099,6 +1121,7 @@ int32_t rm_run_cmd_dyn(
     const uint8_t *stdin_buf, uint64_t stdin_len,
     uint64_t timeout_ms,
     int32_t new_setsid,
+    int32_t inherit_fd, int32_t inherit_target_fd,
     uint64_t *out_handle, uint64_t *out_len,
     uint64_t *err_handle, uint64_t *err_len,
     int32_t *out_signal
@@ -1126,14 +1149,14 @@ int32_t rm_run_cmd_dyn(
     }
 
     char **argv = unpack_argv(args_buf, args_len, args_n);
-    char **envp = env_clear ? unpack_argv(env_buf, env_len, env_n) : NULL;
-    if (!argv || (env_clear && !envp)) {
+    char **envp = (env_clear || env_n > 0) ? unpack_argv(env_buf, env_len, env_n) : NULL;
+    if (!argv || ((env_clear || env_n > 0) && !envp)) {
         free(argv); free(envp);
         if (in_p[0] >= 0) { close(in_p[0]); close(in_p[1]); }
         close(out_p[0]); close(out_p[1]);
         close(err_p[0]); close(err_p[1]);
         close(exec_p[0]); close(exec_p[1]);
-        return -ENOMEM;
+        return -EINVAL;
     }
 
     pid_t pid = fork();
@@ -1149,7 +1172,12 @@ int32_t rm_run_cmd_dyn(
     if (pid == 0) {
         close(out_p[0]); close(err_p[0]); close(exec_p[0]);
         if (new_setsid) setsid();
-        if (cwd && cwd[0]) (void)chdir(cwd);
+        if (cwd && cwd[0] && chdir(cwd) != 0) {
+            int e = errno;
+            (void)write(exec_p[1], &e, sizeof(e));
+            close(exec_p[1]);
+            _exit(127);
+        }
         if (in_p[0] >= 0) {
             close(in_p[1]);
             dup2(in_p[0], 0);
@@ -1160,19 +1188,38 @@ int32_t rm_run_cmd_dyn(
         }
         dup2(out_p[1], 1); close(out_p[1]);
         dup2(err_p[1], 2); close(err_p[1]);
+        if (inherit_fd >= 0 && inherit_target_fd >= 3) {
+            if (exec_p[1] == inherit_target_fd) {
+                int nf = fcntl(exec_p[1], F_DUPFD_CLOEXEC, inherit_target_fd + 1);
+                if (nf < 0) {
+                    int e = errno;
+                    (void)write(exec_p[1], &e, sizeof(e));
+                    close(exec_p[1]);
+                    _exit(127);
+                }
+                close(exec_p[1]);
+                exec_p[1] = nf;
+            }
+            if (inherit_fd != inherit_target_fd && dup2(inherit_fd, inherit_target_fd) < 0) {
+                int e = errno;
+                (void)write(exec_p[1], &e, sizeof(e));
+                close(exec_p[1]);
+                _exit(127);
+            }
+            int fl = fcntl(inherit_target_fd, F_GETFD);
+            if (fl < 0 || fcntl(inherit_target_fd, F_SETFD, fl & ~FD_CLOEXEC) < 0) {
+                int e = errno;
+                (void)write(exec_p[1], &e, sizeof(e));
+                close(exec_p[1]);
+                _exit(127);
+            }
+        }
         if (env_clear) {
             execve(exe, argv, envp);
         } else {
-            for (uint64_t i = 0; i < env_n; i++) {
-                /* handled via putenv when !env_clear */
-                (void)i;
-            }
-            if (env_n > 0 && env_len > 0) {
-                char **extras = unpack_argv(env_buf, env_len, env_n);
-                if (extras) {
-                    for (uint64_t i = 0; i < env_n; i++) {
-                        if (extras[i] && extras[i][0]) putenv(extras[i]);
-                    }
+            if (env_n > 0 && envp) {
+                for (uint64_t i = 0; i < env_n; i++) {
+                    if (envp[i] && envp[i][0]) putenv(envp[i]);
                 }
             }
             execvp(exe, argv);
@@ -1299,6 +1346,47 @@ int32_t rm_run_cmd_dyn(
     return 1;
 }
 
+int32_t rm_run_cmd_dyn(
+    const char *exe,
+    const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+    const uint8_t *env_buf, uint64_t env_len, uint64_t env_n, int32_t env_clear,
+    const char *cwd,
+    const uint8_t *stdin_buf, uint64_t stdin_len,
+    uint64_t timeout_ms,
+    int32_t new_setsid,
+    uint64_t *out_handle, uint64_t *out_len,
+    uint64_t *err_handle, uint64_t *err_len,
+    int32_t *out_signal
+) {
+    return rm_run_cmd_impl(
+        exe, args_buf, args_len, args_n, env_buf, env_len, env_n, env_clear,
+        cwd, stdin_buf, stdin_len, timeout_ms, new_setsid,
+        -1, -1,
+        out_handle, out_len, err_handle, err_len, out_signal
+    );
+}
+
+int32_t rm_run_cmd_pass_fd_dyn(
+    const char *exe,
+    const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
+    const uint8_t *env_buf, uint64_t env_len, uint64_t env_n, int32_t env_clear,
+    const char *cwd,
+    const uint8_t *stdin_buf, uint64_t stdin_len,
+    uint64_t timeout_ms,
+    int32_t new_setsid,
+    int32_t inherit_fd, int32_t inherit_target_fd,
+    uint64_t *out_handle, uint64_t *out_len,
+    uint64_t *err_handle, uint64_t *err_len,
+    int32_t *out_signal
+) {
+    return rm_run_cmd_impl(
+        exe, args_buf, args_len, args_n, env_buf, env_len, env_n, env_clear,
+        cwd, stdin_buf, stdin_len, timeout_ms, new_setsid,
+        inherit_fd, inherit_target_fd,
+        out_handle, out_len, err_handle, err_len, out_signal
+    );
+}
+
 /* Spawn child with explicit fds, O_CLOEXEC exec-error pipe, optional setsid/pgroup/pdeathsig/cwd. */
 int32_t rm_spawn_packed(
     const char *exe,
@@ -1311,11 +1399,11 @@ int32_t rm_spawn_packed(
     int exec_p[2];
     if (pipe2(exec_p, O_CLOEXEC) < 0) return -errno;
     char **argv = unpack_argv(args_buf, args_len, args_n);
-    char **envp = env_clear ? unpack_argv(env_buf, env_len, env_n) : NULL;
-    if (!argv || (env_clear && !envp)) {
+    char **envp = (env_clear || env_n > 0) ? unpack_argv(env_buf, env_len, env_n) : NULL;
+    if (!argv || ((env_clear || env_n > 0) && !envp)) {
         free(argv); free(envp);
         close(exec_p[0]); close(exec_p[1]);
-        return -ENOMEM;
+        return -EINVAL;
     }
     pid_t pid = fork();
     if (pid < 0) {
@@ -1329,7 +1417,12 @@ int32_t rm_spawn_packed(
         if (new_setsid) setsid();
         else if (new_pgroup) setpgid(0, 0);
         if (pdeathsig > 0) prctl(PR_SET_PDEATHSIG, (unsigned long)pdeathsig, 0, 0, 0);
-        if (cwd && cwd[0]) (void)chdir(cwd);
+        if (cwd && cwd[0] && chdir(cwd) != 0) {
+            int e = errno;
+            (void)write(exec_p[1], &e, sizeof(e));
+            close(exec_p[1]);
+            _exit(127);
+        }
         if (stdin_fd >= 0 && stdin_fd != 0) { dup2(stdin_fd, 0); }
         if (stdout_fd >= 0 && stdout_fd != 1) { dup2(stdout_fd, 1); }
         if (stderr_fd >= 0 && stderr_fd != 2) { dup2(stderr_fd, 2); }
@@ -1339,12 +1432,9 @@ int32_t rm_spawn_packed(
         if (env_clear) {
             execve(exe, argv, envp);
         } else {
-            if (env_n > 0 && env_len > 0) {
-                char **extras = unpack_argv(env_buf, env_len, env_n);
-                if (extras) {
-                    for (uint64_t i = 0; i < env_n; i++) {
-                        if (extras[i] && extras[i][0]) putenv(extras[i]);
-                    }
+            if (env_n > 0 && envp) {
+                for (uint64_t i = 0; i < env_n; i++) {
+                    if (envp[i] && envp[i][0]) putenv(envp[i]);
                 }
             }
             execvp(exe, argv);

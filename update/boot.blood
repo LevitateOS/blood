@@ -282,6 +282,9 @@ fn get_loader_var(v: LoaderVar) -> Result<Option<str>, UpdErr> needs { UpdSys, s
 }
 
 fn set_loader_var(v: LoaderVar, val: Option<str>) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+    if efi_can_write() is .Err(why) {
+        return .Err(err_msg(why))
+    }
     let p = path_join(EFIVARS, "${loader_var_name(v)}-$LOADER_GUID")
     let .Some(pcs) = cstr_of(p) else { return .Err(err_msg("invalid EFI variable path")) }
     match val {
@@ -819,59 +822,90 @@ fn boot_files_size(dir: str) -> Result<u64, UpdErr> needs { UpdSys, std.mem.Aren
     .Ok(total)
 }
 
+fn create_random_boot_dir() -> Result<str, UpdErr> needs { UpdSys, std.mem.Arena } {
+    if path_parent(BOOT_FILES_DIR) is .Some(parent) {
+        create_dir_all(parent)?
+    }
+    let pid = UpdSys.ru_getpid()
+    for _ in 0..8 {
+        let suffix = random_hex8()?
+        let dir = "$BOOT_FILES_DIR-$pid-$suffix"
+        let .Some(dcs) = cstr_of(dir) else { return .Err(err_msg("invalid path '$dir'")) }
+        let rc = UpdSys.ru_mkdir(dcs, 0o700u32)
+        if rc == 0i32 { return .Ok(dir) }
+        if -rc != EEXIST { return .Err(err_io("creating $dir", -rc)) }
+    }
+    .Err(err_io("creating temporary boot directory", EEXIST))
+}
+
 /// Unpack `boot.tar.zst` via streaming libzstd (with Blood fallback) + single-pass TeeSha256,
 /// verify its SHA-256 against the manifest, and ensure it holds exactly the two top-level
 /// regular files `vmlinuz` and `initramfs.img`.
 fn unpack_boot_archive(folder: str, m: Manifest) -> Result<str, UpdErr> needs { UpdSys, std.mem.Arena } {
     let archive = path_join(folder, "boot.tar.zst")
     let want = ascii_lower(m.boot.sha256)
-    let _ = remove_dir_all(BOOT_FILES_DIR)
-    create_dir_all(BOOT_FILES_DIR)?
+    let out_dir = create_random_boot_dir()?
 
     let .Some(acs) = cstr_of(archive) else {
-        let _ = remove_dir_all(BOOT_FILES_DIR)
+        let _ = remove_dir_all(out_dir)
         return .Err(err_msg("opening $archive: invalid path"))
     }
     let in_fd = UpdSys.ru_open_ro(acs)
     if in_fd < 0i32 {
-        let _ = remove_dir_all(BOOT_FILES_DIR)
+        let _ = remove_dir_all(out_dir)
         return .Err(err_io("opening $archive", -in_fd))
     }
     let dec = match tee_dec_open_zstd(in_fd, archive, true, .None, .Some(MAX_BOOT_DECOMPRESSED), -1i32, 0u64) {
         .Ok(d) => d,
         .Err(e) => {
             let _ = UpdSys.ru_close(in_fd)
-            let _ = remove_dir_all(BOOT_FILES_DIR)
+            let _ = remove_dir_all(out_dir)
             return .Err(e)
         },
     }
-    let res = unpack_boot_stream_inner(mut dec, archive, want)
+    let res = unpack_boot_stream_inner(mut dec, out_dir, archive, want)
     tee_dec_close(mut dec)
     let _ = UpdSys.ru_close(in_fd)
     if res is .Err(e) {
-        let _ = remove_dir_all(BOOT_FILES_DIR)
+        let _ = remove_dir_all(out_dir)
         return .Err(e)
     }
-    .Ok(BOOT_FILES_DIR.clone())
+    .Ok(out_dir)
 }
 
-fn unpack_boot_stream_inner(mut dec: TeeDec, archive: str, want: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
+fn unpack_boot_stream_inner(mut dec: TeeDec, out_dir: str, archive: str, want: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
     let hdr_buf = std.bytes.Bytes.with_capacity(512u64)
     let meta_buf = std.bytes.Bytes.new()
     let found: Vec<str> = []
     let pax_path: Option<str> = .None
+    let pax_size: Option<u64> = .None
     let gnu_path: Option<str> = .None
 
     loop {
         if !tee_dec_read_exact(mut dec, mut hdr_buf, 512u64)? { break }
         let hdr = hdr_buf.view_of()
         if tar_is_zero_block(hdr) { break }
-        let .Some(size) = tar_parse_octal(hdr[124..136]) else {
+        if !tar_verify_checksum(hdr) {
+            return .Err(err_msg("$archive has an invalid tar header checksum"))
+        }
+        let .Some(hdr_size) = tar_parse_octal(hdr[124..136]) else {
             return .Err(err_msg("$archive has an invalid tar entry size"))
         }
         let typeflag = hdr[156]
+        let is_meta = typeflag == 120u8 || typeflag == 103u8 || typeflag == 76u8
+        let size = if is_meta {
+            hdr_size
+        } else {
+            match pax_size {
+                .Some(ps) => ps,
+                .None => hdr_size,
+            }
+        }
         let rem = size % 512u64
         let pad = if rem == 0u64 { 0u64 } else { 512u64 - rem }
+        let .Some(size_plus_pad) = checked_add_u64(size, pad) else {
+            return .Err(err_msg("$archive has an overflowing tar entry size"))
+        }
 
         if typeflag == 120u8 { // 'x'
             if size > 16777216u64 {
@@ -881,12 +915,13 @@ fn unpack_boot_stream_inner(mut dec: TeeDec, archive: str, want: str) -> Result<
                 return .Err(err_msg("$archive ends inside a PAX header"))
             }
             tee_dec_skip(mut dec, pad)?
-            let parsed = tar_parse_pax_kv(meta_buf.view_of(), pax_path.clone(), .None)
+            let parsed = tar_parse_pax_kv(meta_buf.view_of(), pax_path.clone(), .None, pax_size)
             pax_path = parsed.0
+            pax_size = parsed.2
             continue
         }
         if typeflag == 103u8 { // 'g'
-            tee_dec_skip(mut dec, size + pad)?
+            tee_dec_skip(mut dec, size_plus_pad)?
             continue
         }
         if typeflag == 76u8 { // 'L'
@@ -900,31 +935,34 @@ fn unpack_boot_stream_inner(mut dec: TeeDec, archive: str, want: str) -> Result<
             gnu_path = .Some(tar_cstr(meta_buf.view_of()))
             continue
         }
+        let name_part = tar_cstr(hdr[0..100])
+        let prefix = if bytes_eq_str(hdr[257..262], "ustar") { tar_cstr(hdr[345..500]) } else { "".clone() }
         let raw_path = match pax_path {
             .Some(p) => p,
             .None => match gnu_path {
                 .Some(p) => p,
-                .None => tar_cstr(hdr[0..100]),
+                .None => if prefix.is_empty() { name_part } else { "$prefix/$name_part" },
             },
         }
         pax_path = .None
+        pax_size = .None
         gnu_path = .None
 
         let nm = trim_end_char(strip_dot_slashes(raw_path), 47u8)
         let is_dir = typeflag == 53u8
         let is_file = typeflag == 48u8 || typeflag == 0u8
         if (nm.is_empty() || nm == ".") && is_dir {
-            tee_dec_skip(mut dec, size + pad)?
+            tee_dec_skip(mut dec, size_plus_pad)?
             continue
         }
         if !is_file || (nm != KERNEL_FILE && nm != INITRD_FILE) || str_vec_contains(found.clone(), nm) {
             return .Err(err_msg("$archive holds '$raw_path'; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
         }
-        let dest = path_join(BOOT_FILES_DIR, nm)
+        let dest = path_join(out_dir, nm)
         let .Some(dcs) = cstr_of(dest) else {
             return .Err(err_msg("invalid path '$dest'"))
         }
-        let out_fd = UpdSys.ru_open_write_trunc(dcs, 0o644u32)
+        let out_fd = UpdSys.ru_open_write_create_new_nofollow(dcs, 0o644u32)
         if out_fd < 0i32 {
             return .Err(err_wrap(err_io("creating $dest", -out_fd), "unpacking $nm from $archive"))
         }
@@ -1132,7 +1170,7 @@ fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> Result<
         let _ = UpdSys.ru_close(in_fd)
         return .Ok(false)
     }
-    let out_fd = UpdSys.ru_open_write_trunc(dcs, 0o644u32)
+    let out_fd = UpdSys.ru_open_write_create_new_nofollow(dcs, 0o644u32)
     if out_fd < 0i32 {
         let _ = UpdSys.ru_close(in_fd)
         return .Err(err_io("creating tailored initramfs $dst", -out_fd))
@@ -1190,6 +1228,11 @@ fn tailor_initramfs_inner(
             if namesize == 0u64 || namesize > 4096u64 { parse_ok = false; break }
             let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
             let data_pad = (4u64 - (size % 4u64)) % 4u64
+            let .Some(skip1) = checked_add_u64(name_pad, size) else { parse_ok = false; break }
+            let .Some(skip_total) = checked_add_u64(skip1, data_pad) else { parse_ok = false; break }
+            let .Some(rec_a) = checked_add_u64(110u64, namesize) else { parse_ok = false; break }
+            let .Some(rec_total) = checked_add_u64(rec_a, skip_total) else { parse_ok = false; break }
+            let .Some(next_prefix) = checked_add_u64(prefix_len, rec_total) else { parse_ok = false; break }
             if !(fd_read_exact(in_fd, mut name_buf, namesize) is .Ok(true)) {
                 parse_ok = false
                 break
@@ -1197,11 +1240,11 @@ fn tailor_initramfs_inner(
             let nb = name_buf.view_of()
             if nb[namesize - 1u64] != 0u8 { parse_ok = false; break }
             let trimmed = strip_single_dot_slash(utf8_lossy(nb[0..(namesize - 1u64)]))
-            if fd_skip(in_fd, name_pad + size + data_pad) is .Err(_) {
+            if fd_skip(in_fd, skip_total) is .Err(_) {
                 parse_ok = false
                 break
             }
-            prefix_len += 110u64 + namesize + name_pad + size + data_pad
+            prefix_len = next_prefix
             if trimmed == "TRAILER!!!" {
                 saw_trailer = true
                 break
@@ -1224,15 +1267,17 @@ fn tailor_initramfs_inner(
                 let hdr = hdr_buf.view_of()
                 let .Some(size) = parse_hex_u64_slice(hdr[54..62]) else { return .Ok(false) }
                 let .Some(namesize) = parse_hex_u64_slice(hdr[94..102]) else { return .Ok(false) }
+                if namesize == 0u64 || namesize > 4096u64 { return .Ok(false) }
                 let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
                 let data_pad = (4u64 - (size % 4u64)) % 4u64
+                let .Some(size_plus_dpad) = checked_add_u64(size, data_pad) else { return .Ok(false) }
                 if !fd_read_exact(in_fd, mut name_buf, namesize)? { return .Ok(false) }
                 fd_skip(in_fd, name_pad)?
                 let nb = name_buf.view_of()
                 let trimmed = strip_single_dot_slash(utf8_lossy(nb[0..(namesize - 1u64)]))
                 let is_other_vendor = (trimmed == amd_member || trimmed == intel_member) && trimmed != want_member
                 if is_other_vendor {
-                    fd_skip(in_fd, size + data_pad)?
+                    fd_skip(in_fd, size_plus_dpad)?
                 } else {
                     let wh = UpdSys.ru_write_fd(out_fd, hdr, 110u64)
                     if wh < 0i64 { return .Err(err_io("writing $dst", (-wh).to_i32())) }
@@ -1439,7 +1484,8 @@ pub fn boot_install(b: Boot, folder: str, m: Manifest, allow_without_unlock: boo
                 let src = path_join(files_dir, nm)
                 let dst = path_join(dir, nm)
                 if nm == INITRD_FILE {
-                    let tailored = path_join(dir, ".$INITRD_FILE.tailored")
+                    let tsuf = match random_hex8() { .Ok(s) => s, .Err(_) => "0".clone() }
+                    let tailored = path_join(dir, ".$INITRD_FILE.tailored-${UpdSys.ru_getpid()}-$tsuf")
                     match tailor_initramfs_for_host(src, tailored, .Some(keymap.clone())) {
                         .Ok(true) => {
                             if rename_durable(tailored, dst) is .Err(re) {

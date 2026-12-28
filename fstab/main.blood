@@ -11,8 +11,12 @@ const O_RDONLY: i32 = 0i32
 const O_WRONLY: i32 = 1i32
 const O_CREAT: i32 = 64i32
 const O_EXCL: i32 = 128i32
+const O_DIRECTORY: i32 = 65536i32
+const O_NOFOLLOW: i32 = 131072i32
+const O_CLOEXEC: i32 = 524288i32
 const ENOENT: i32 = 2i32
 const EINTR: i32 = 4i32
+const EEXIST: i32 = 17i32
 const EINVAL: i32 = 22i32
 
 extern service FsLibc {
@@ -23,7 +27,7 @@ extern service FsLibc {
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
-    fn getpid() -> i32 = "getpid"
+    fn getrandom(mut buf: [u8], flags: u32) -> i64 fails { std.os.Errno } = "getrandom"
 }
 
 @derive(Copy, Eq)
@@ -113,11 +117,24 @@ struct ExistingEntry {
     conflicts: bool,
 }
 
+fn escape_comment(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 10u8 { out.push_str("\\012") }
+        else if b == 13u8 { out.push_str("\\015") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() catch { _ => text.clone() }
+}
+
 fn Entry.to_text(e: Entry) -> str {
+    let esc_origin = escape_comment(e.origin)
     let esc_spec = escape_fstab(e.spec)
     let esc_file = escape_fstab(e.file)
+    let esc_fstype = escape_fstab(e.fstype)
     let esc_opts = escape_fstab(e.options)
-    "# ${e.origin}\n$esc_spec\t$esc_file\t${e.fstype}\t$esc_opts\t0\t${e.pass}\n"
+    "# $esc_origin\n$esc_spec\t$esc_file\t$esc_fstype\t$esc_opts\t0\t${e.pass}\n"
 }
 
 fn Mount.device(m: Mount) -> Option<str> {
@@ -446,7 +463,7 @@ fn list_swaps() -> Vec<Swap> needs { std.sys.Process } fails { FstabErr } {
 }
 
 fn disks_of(device: str) -> Vec<str> needs { std.sys.Process } fails { FstabErr } {
-    let rows = run_util_linux("lsblk", ["-nrs", "-o", "NAME,TYPE", device.clone()])?
+    let rows = run_util_linux("lsblk", ["-nrs", "-o", "NAME,TYPE", "--", device.clone()])?
     let out: Vec<str> = []
     for row in rows {
         if row.len() >= 2u64 && (row[1] == "disk" || row[1] == "loop") {
@@ -587,6 +604,7 @@ fn blkid_tag(device: str, tag: str) -> Option<str> needs { std.sys.Process } fai
     std.sys.arg(mut cmd, tag)
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, "value")
+    std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, device)
     let out = std.sys.Process.run_status(cmd) catch { e => {
         fail FstabErr { code: 27u8, message: "cannot read $tag of '$device' (run as root, or choose another identifier type)", remediation: .Some("running 'blkid': ${e.kind}") }
@@ -891,27 +909,60 @@ fn write_all_fd(fd: i32, data: [u8]) needs { FsLibc } fails { std.os.Errno } {
     }
 }
 
+fn random_hex_suffix() -> str needs { FsLibc } fails { FstabErr } {
+    let buf = [0u8; 8]
+    loop (filled: u64 = 0u64) {
+        if filled >= 8u64 { break }
+        let n = FsLibc.getrandom(mut buf[filled..8u64], 0u32) catch { e => {
+            if e.code == EINTR { continue(filled) }
+            fail FstabErr { code: 19u8, message: "getrandom failed: ${e.message()}" }
+        } }
+        if n <= 0i64 {
+            fail FstabErr { code: 19u8, message: "getrandom returned $n" }
+        }
+        continue(filled + n.to_u64())
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..8u64 {
+        let b = buf[i]
+        out.push_byte(hex.byte(((b >> 4u8) & 15u8).to_u64()))
+        out.push_byte(hex.byte((b & 15u8).to_u64()))
+    }
+    out.to_str() catch { _ => "0000000000000000" }
+}
+
 fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, FsLibc, std.mem.Arena } fails { FstabErr } {
     let parent = parent_dir(path)
     std.sys.Fs.make_dir_all(parent) catch { e => {
         fail FstabErr { code: 19u8, message: "failed to create '$parent': ${e.kind}" }
     } }
     let name = basename(path)
-    let pid = FsLibc.getpid()
-    let tmp = if parent == "/" { "/.$name.tmp-$pid" } else { "$parent/.$name.tmp-$pid" }
-    let c_tmp = std.ffi.CStr.from_str(tmp) catch { _ => fail FstabErr { code: 19u8, message: "failed to create '$tmp'" } }
     let c_dst = std.ffi.CStr.from_str(path) catch { _ => fail FstabErr { code: 19u8, message: "failed to create '$path'" } }
     let c_parent = std.ffi.CStr.from_str(parent) catch { _ => fail FstabErr { code: 19u8, message: "failed to create '$parent'" } }
 
-    let _ = FsLibc.unlink(c_tmp) catch { e => {
-        if e.code != ENOENT {
-            fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
+    let tmp = ""
+    let fd = -1i32
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 {
+            fail FstabErr { code: 19u8, message: "failed to create unique temp file for '$path'" }
         }
-        0i32
+        let suffix = random_hex_suffix()?
+        let cand = if parent == "/" { "/.$name.tmp-$suffix" } else { "$parent/.$name.tmp-$suffix" }
+        let c_cand = std.ffi.CStr.from_str(cand) catch { _ => fail FstabErr { code: 19u8, message: "failed to create '$cand'" } }
+        let opened = FsLibc.open(c_cand, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode) catch { e => {
+            if e.code == EEXIST { continue(attempt + 1u64) }
+            fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
+        } }
+        tmp = cand
+        fd = opened
+        break
+    }
+    let c_tmp = std.ffi.CStr.from_str(tmp) catch { _ => {
+        let _ = FsLibc.close(fd) catch { _ => 0i32 }
+        fail FstabErr { code: 19u8, message: "failed to create '$tmp'" }
     } }
-    let fd = FsLibc.open(c_tmp, O_WRONLY | O_CREAT | O_EXCL, mode) catch { e => {
-        fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
-    } }
+
     let bytes = std.bytes.of_str(content)
     write_all_fd(fd, bytes.view_of()) catch { e => {
         let _ = FsLibc.close(fd) catch { _ => 0i32 }
@@ -936,7 +987,7 @@ fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, FsLibc,
         let _ = FsLibc.unlink(c_tmp) catch { _ => 0i32 }
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
     } }
-    let rfd = FsLibc.open(c_dst, O_RDONLY, 0u32) catch { e => {
+    let rfd = FsLibc.open(c_dst, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0u32) catch { e => {
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
     } }
     let _ = FsLibc.fsync(rfd) catch { e => {
@@ -944,7 +995,7 @@ fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, FsLibc,
         fail FstabErr { code: 19u8, message: "failed to create '$path': ${e.message()}" }
     } }
     let _ = FsLibc.close(rfd) catch { _ => 0i32 }
-    let dfd = FsLibc.open(c_parent, O_RDONLY, 0u32) catch { e => {
+    let dfd = FsLibc.open(c_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0u32) catch { e => {
         if e.code != EINVAL {
             fail FstabErr { code: 19u8, message: "failed to create '$parent': ${e.message()}" }
         }
@@ -963,7 +1014,23 @@ fn write_durable(path: str, content: str, mode: u32) needs { std.sys.Fs, FsLibc,
 }
 
 fn write_fstab(path: str, dropped: Vec<u64>, entries: Vec<Entry>) needs { std.sys.Fs, FsLibc, std.mem.Arena } fails { FstabErr } {
-    let current = read_optional_text(path)? ?? ""
+    let mode = 420u32 // 0644
+    let exists_meta = true
+    let st = std.sys.Fs.stat(path) catch { e => {
+        if e.kind is .NotFound {
+            exists_meta = false
+            std.sys.Stat { kind: .Other, len: 0u64, modified: std.time.Timestamp { ns: 0i64 }, inode: 0u64 }
+        } else {
+            fail FstabErr { code: 18u8, message: "'$path': ${e.kind}" }
+        }
+    } }
+    if exists_meta {
+        if st.kind is .Symlink {
+            fail FstabErr { code: 19u8, message: "failed to create '$path': refusing to overwrite symlink" }
+        }
+        mode = (st.mode & 4095u16).to_u32()
+    }
+    let current = if exists_meta { read_optional_text(path)? ?? "" } else { "" }
     let lines = current.lines()
     let kept: Vec<str> = []
     for i in 0..lines.len() {
@@ -983,16 +1050,7 @@ fn write_fstab(path: str, dropped: Vec<u64>, entries: Vec<Entry>) needs { std.sy
     for e in entries {
         text.push(e.to_text())
     }
-    let mode = 420u32 // 0644
-    let st_opt = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => {
-        if e.kind is .NotFound {
-            write_durable(path, text, mode)?
-            return
-        }
-        fail FstabErr { code: 18u8, message: "'$path': ${e.kind}" }
-    } }
-    let existing_mode = (st_opt.mode & 4095u16).to_u32()
-    write_durable(path, text, existing_mode)?
+    write_durable(path, text, mode)?
 }
 
 struct ReportResult {

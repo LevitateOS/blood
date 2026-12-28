@@ -14,6 +14,7 @@ const MAX_TAR_META: u64 = 16777216u64 // 16 MiB bound for PAX/GNU header records
 const STREAM_CHUNK: u64 = 262144u64  // 256 KiB streaming chunk size
 const ZSTD_FALLBACK_MAX_WINDOW: u64 = 134217728u64 // 128 MiB
 const ZSTD_FALLBACK_MAX_OUT: u64 = 17179869184u64  // 16 GiB safety cap for Blood fallback
+const MAX_PART_DECOMPRESSED: u64 = 17179869184u64  // 16 GiB decompressed cap for part streams
 
 pub struct PartsArgs {
     json: bool,
@@ -141,6 +142,17 @@ fn worker_fetch_and_unpack(
             if !st.is_file() || st.size != part.size {
                 let _ = remove_dir_all(stage_dir)
                 return .Err(err_msg("$path is ${st.size} bytes, the signed manifest says ${part.size}"))
+            }
+            let pre_sha = match sha256_file(path) {
+                .Ok(h) => h,
+                .Err(e) => {
+                    let _ = remove_dir_all(stage_dir)
+                    return .Err(e)
+                },
+            }
+            if pre_sha != want {
+                let _ = remove_dir_all(stage_dir)
+                return .Err(err_msg("$path has SHA-256 $pre_sha, the signed manifest says $want"))
             }
             let pfd = if json_mode { pipe_fd } else { -1i32 }
             unpack_tar_zst_stream_file(path, stage_dir, .Some(part.size), want, pfd, part.size)
@@ -1002,9 +1014,36 @@ pub fn tar_is_zero_block(blk: [u8]) -> bool {
     true
 }
 
-pub fn tar_parse_pax_kv(data: [u8], path_in: Option<str>, link_in: Option<str>) -> (Option<str>, Option<str>) {
+/// Verify POSIX/ustar tar header checksum (bytes 148..156), accepting both unsigned
+/// and legacy signed byte sums.
+pub fn tar_verify_checksum(hdr: [u8]) -> bool {
+    if hdr.len() < 512u64 { return false }
+    let .Some(expected) = tar_parse_octal(hdr[148..156]) else { return false }
+    let usum = 0u64
+    let ssum = 0i64
+    for i in 0..512u64 {
+        if i >= 148u64 && i < 156u64 {
+            usum += 32u64
+            ssum += 32i64
+        } else {
+            let b = hdr[i]
+            usum += b.to_u64()
+            let sb: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+            ssum += sb
+        }
+    }
+    usum == expected || (ssum >= 0i64 && ssum.to_u64() == expected)
+}
+
+pub fn tar_parse_pax_kv(
+    data: [u8],
+    path_in: Option<str>,
+    link_in: Option<str>,
+    size_in: Option<u64>,
+) -> (Option<str>, Option<str>, Option<u64>) {
     let path_out = path_in.clone()
     let link_out = link_in.clone()
+    let size_out = size_in
     let pos = 0u64
     let n = data.len()
     while pos < n {
@@ -1020,10 +1059,13 @@ pub fn tar_parse_pax_kv(data: [u8], path_in: Option<str>, link_in: Option<str>) 
         if split_once(rec_s, 61u8) is .Some((k, v)) {
             if k == "path" { path_out = .Some(v) }
             else if k == "linkpath" { link_out = .Some(v) }
+            else if k == "size" {
+                if parse_u64_strict(v) is .Some(sv) { size_out = .Some(sv) }
+            }
         }
         pos += rec_len
     }
-    (path_out, link_out)
+    (path_out, link_out, size_out)
 }
 
 pub fn clean_relative(raw: str) -> Option<str> {
@@ -1094,7 +1136,7 @@ fn unpack_tar_zst_stream_file(
     if in_fd < 0i32 {
         return .Err(err_io("opening $archive_path", -in_fd))
     }
-    let dec = match tee_dec_open_zstd(in_fd, archive_path, true, expected_size, .None, prog_pipe_fd, prog_total) {
+    let dec = match tee_dec_open_zstd(in_fd, archive_path, true, expected_size, .Some(MAX_PART_DECOMPRESSED), prog_pipe_fd, prog_total) {
         .Ok(d) => d,
         .Err(e) => {
             let _ = UpdSys.ru_close(in_fd)
@@ -1119,6 +1161,7 @@ fn unpack_tar_stream_inner(
     let known: std.Set<str> = std.Set.new()
     let pax_path: Option<str> = .None
     let pax_link: Option<str> = .None
+    let pax_size: Option<u64> = .None
     let gnu_path: Option<str> = .None
     let gnu_link: Option<str> = .None
 
@@ -1126,15 +1169,30 @@ fn unpack_tar_stream_inner(
         if !tee_dec_read_exact(mut dec, mut hdr_buf, 512u64)? { break }
         let hdr = hdr_buf.view_of()
         if tar_is_zero_block(hdr) { break }
+        if !tar_verify_checksum(hdr) {
+            return .Err(err_msg("$archive_path has an invalid tar header checksum"))
+        }
         let .Some(mode_u64) = tar_parse_octal(hdr[100..108]) else {
             return .Err(err_msg("$archive_path has an invalid tar mode"))
         }
-        let .Some(size) = tar_parse_octal(hdr[124..136]) else {
+        let .Some(hdr_size) = tar_parse_octal(hdr[124..136]) else {
             return .Err(err_msg("$archive_path has an invalid tar entry size"))
         }
         let typeflag = hdr[156]
+        let is_meta = typeflag == 120u8 || typeflag == 103u8 || typeflag == 76u8 || typeflag == 75u8
+        let size = if is_meta {
+            hdr_size
+        } else {
+            match pax_size {
+                .Some(ps) => ps,
+                .None => hdr_size,
+            }
+        }
         let rem = size % 512u64
         let pad = if rem == 0u64 { 0u64 } else { 512u64 - rem }
+        let .Some(size_plus_pad) = checked_add_u64(size, pad) else {
+            return .Err(err_msg("$archive_path has an overflowing tar entry size"))
+        }
 
         // PAX extended header
         if typeflag == 120u8 { // 'x'
@@ -1145,14 +1203,15 @@ fn unpack_tar_stream_inner(
                 return .Err(err_msg("$archive_path ends inside a PAX header"))
             }
             tee_dec_skip(mut dec, pad)?
-            let parsed = tar_parse_pax_kv(meta_buf.view_of(), pax_path, pax_link)
+            let parsed = tar_parse_pax_kv(meta_buf.view_of(), pax_path, pax_link, pax_size)
             pax_path = parsed.0
             pax_link = parsed.1
+            pax_size = parsed.2
             continue
         }
         // PAX global header (ignored)
         if typeflag == 103u8 { // 'g'
-            tee_dec_skip(mut dec, size + pad)?
+            tee_dec_skip(mut dec, size_plus_pad)?
             continue
         }
         // GNU long name / long link
@@ -1197,6 +1256,7 @@ fn unpack_tar_stream_inner(
         }
         pax_path = .None
         pax_link = .None
+        pax_size = .None
         gnu_path = .None
         gnu_link = .None
 
@@ -1210,7 +1270,7 @@ fn unpack_tar_stream_inner(
                 if is_dir && !raw_path.starts_with("/") {
                     let check_root = clean_relative(path_join(raw_path, "x"))
                     if check_root is .Some(_) {
-                        tee_dec_skip(mut dec, size + pad)?
+                        tee_dec_skip(mut dec, size_plus_pad)?
                         continue
                     }
                 }
@@ -1219,7 +1279,7 @@ fn unpack_tar_stream_inner(
         }
         if is_dir {
             let _ = make_dirs_nosym(dest, rel, mut known)?
-            tee_dec_skip(mut dec, size + pad)?
+            tee_dec_skip(mut dec, size_plus_pad)?
             continue
         }
         let parent_rel = match path_parent(rel) {
@@ -1253,7 +1313,7 @@ fn unpack_tar_stream_inner(
             let .Some(tcs) = cstr_of(target) else { return .Err(err_msg("invalid symlink path")) }
             let rc = UpdSys.ru_symlink(lcs, tcs)
             if rc < 0i32 { return .Err(err_io("creating $target", -rc)) }
-            tee_dec_skip(mut dec, size + pad)?
+            tee_dec_skip(mut dec, size_plus_pad)?
         } else {
             return .Err(err_msg("$archive_path holds $rel of a kind part archives do not carry (files, folders and links only)"))
         }

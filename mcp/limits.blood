@@ -560,7 +560,54 @@ fn limits_is_openrc_path_byte(b: u8) -> bool {
     is_ascii_alnum(b) || b == 47u8 || b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8 || b == 64u8
 }
 
-fn limits_names_no_persons(line: str, homes: Vec<str>) -> Result<(), str> needs { McpSys } {
+fn limits_is_goes_on_byte(b: u8) -> bool {
+    b == 36u8 || b == 96u8 || b == 123u8 || b == 42u8 || b == 63u8 || b == 91u8 || b == 92u8
+}
+
+fn limits_is_quote_byte(b: u8) -> bool {
+    b == 34u8 || b == 39u8
+}
+
+fn limits_any_below(start: str) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    let (folder_raw, begins) = match rsplit_once(start, 47u8) {
+        .Some(pair) => pair,
+        .None => ("", start.clone()),
+    }
+    if folder_raw.is_empty() && begins.is_empty() {
+        return .Ok(())
+    }
+    let folder = "$folder_raw/"
+    limits_not_a_persons(path_join(folder, ".recmcp"), .None)?
+    let .Ok(names) = list_dir_names(folder) else {
+        return .Ok(())
+    }
+    let peoples: Vec<str> = ["/home", "/run/user", "/media", "/run/media"]
+    for nm in names {
+        if !nm.starts_with(begins) { continue }
+        let p = if folder == "/" { "/$nm" } else { "$folder_raw/$nm" }
+        if !begins.is_empty() {
+            for home in peoples {
+                if home == p || home.starts_with("$p/") {
+                    return .Err("$start… can become $p")
+                }
+            }
+        }
+        if lstat_path(p) is .Ok(st) {
+            if stat_is_file(st) || stat_is_dir(st) || stat_is_symlink(st) {
+                let shared = match limits_written_by_a_person(p, st, .None) {
+                    .Ok(s) => s,
+                    .Err(why) => return .Err("$start… can become one that a person has a say in: $why"),
+                }
+                if shared && !begins.is_empty() {
+                    return .Err("$start… can become $p, where anybody can make files")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn limits_names_no_persons(line: str, homes: Vec<str>) -> Result<(), str> needs { McpSys, std.sys.Fs } {
     for home in homes {
         let hlen = home.len()
         if hlen == 0u64 { continue }
@@ -608,14 +655,25 @@ fn limits_names_no_persons(line: str, homes: Vec<str>) -> Result<(), str> needs 
             }
         }
         if starts {
-            limits_not_a_persons(line[from..end], .None)?
+            let seg = line[from..end]
+            limits_not_a_persons(seg, .None)?
+            let has_next = end < line.len()
+            let has_after = end + 1u64 < line.len()
+            let next_b = if has_next { line.byte(end) } else { 0u8 }
+            let after_b = if has_after { line.byte(end + 1u64) } else { 0u8 }
+            let continues = (has_next && limits_is_goes_on_byte(next_b))
+                || (has_next && limits_is_quote_byte(next_b) && has_after
+                    && (limits_is_goes_on_byte(after_b) || limits_is_quote_byte(after_b) || limits_is_openrc_path_byte(after_b)))
+            if continues {
+                limits_any_below(seg)?
+            }
         }
         from = if end > from { end } else { from + 1u64 }
     }
     .Ok(())
 }
 
-fn limits_each_nobody_elses(name: str, files: Vec<str>) -> Result<(), str> needs { McpSys } {
+fn limits_each_nobody_elses(name: str, files: Vec<str>) -> Result<(), str> needs { McpSys, std.sys.Fs } {
     let homes = limits_homes()
     for file in files {
         root_alone(file)?
@@ -748,9 +806,9 @@ fn limits_renew_ties(recorded: std.Map<str, str>) -> Result<(), str> needs { Mcp
 fn limits_kept_openrc_ties(name: str, ties: Option<OpenrcTies>) -> Option<str> needs { McpSys, std.sys.Fs } {
     if limits_kept_openrc(name) is .Some(w) { return .Some(w) }
     if ties is .Some(t) {
-        for prov in openrc_ties_provides(t, name).items_view() {
-            if prov == "logger" { return .Some("it keeps the log") }
-            if prov == "net" || prov == "firewall" { return .Some("without it the network or firewall may fail") }
+        let stands_in = std.Set.contains_str(openrc_ties_provides(t, name), "firewall")
+        if stands_in && !firewalld_keeps(name) {
+            return .Some("it throws away the rules of the firewall")
         }
     }
     .None
@@ -954,6 +1012,38 @@ fn limits_open_etc(parts: Vec<str>) -> bool {
     false
 }
 
+fn limits_setting_look(base: str, parts: Vec<str>, term: str) -> Result<Option<FileStat>, Failure> needs { McpSys } {
+    let at = base.clone()
+    for idx in 0..parts.len() {
+        at = path_join(at, parts[idx])
+        let st = match lstat_path(at) {
+            .Ok(s) => s,
+            .Err(e) if e == ENOENT || e == ENOTDIR => return .Ok(.None),
+            .Err(e) => return .Err(ops_failed("Nothing was changed: $at cannot be read (${errno_text(e)}).")),
+        }
+        let last = idx + 1u64 == parts.len()
+        if stat_is_chr(st) && st.rdev == 0u64 {
+            if last { return .Ok(.Some(st)) }
+            return .Err(failure_new(.Refused, "Nothing was changed: the folder it is in was deleted on this computer. $term"))
+        }
+        if stat_is_symlink(st) && !last {
+            return .Err(failure_new(.Refused, "Nothing was changed: the way to it leads through a link, $at. $term"))
+        }
+        let is_dir = stat_is_dir(st)
+        let everybody: u64 = if is_dir { 0o005u64 } else { 0o004u64 }
+        if !stat_is_symlink(st) && (st.mode & everybody) != everybody {
+            return .Err(failure_new(.Refused, "Nothing was changed: $at is kept from other accounts, so what is in it is the person's to undo. $term"))
+        }
+        if last {
+            if is_dir {
+                return .Err(failure_new(.Refused, "Nothing was changed: that is a folder, and a grant covers one file at a time. $term"))
+            }
+            return .Ok(.Some(st))
+        }
+    }
+    .Ok(.None)
+}
+
 pub fn limits_setting(path: str) -> Result<(), Failure> needs { McpSys } {
     let shown = chars_take(path, 200u64)
     let term = "The person can do it in a terminal: `${as_admin("recab settings reset $shown")}`."
@@ -970,30 +1060,29 @@ pub fn limits_setting(path: str) -> Result<(), Failure> needs { McpSys } {
         }
     }
     if !limits_open_etc(parts) {
-        return .Err(failure_new(.Refused, "Nothing was changed: a grant sets back the looks, language, keyboard, sound and time of this system, and not $shown. $term"))
+        return .Err(failure_new(.Refused, "Nothing was changed: a grant sets back the looks, language, keyboard, sound and time of this system, and not $shown. Such a file can decide who gets in, what root runs or who reaches this computer, and what the system ships there can be looser than what was made of it. $term"))
     }
     let is_root = euid() == 0u32
+    let _ = limits_setting_look("/etc", parts.clone(), term)?
     if !path_is_dir(LIMITS_SHIPPED) {
         if is_root {
             return .Err(failure_new(.Refused, "Nothing was changed: $LIMITS_SHIPPED is not there, so it cannot be seen what the system ships. $term"))
         }
         return .Ok(())
     }
-    let shipped_p = path_join(LIMITS_SHIPPED, rest)
-    match lstat_path(shipped_p) {
-        .Ok(st) => {
+    match limits_setting_look(LIMITS_SHIPPED, parts.clone(), term)? {
+        .Some(st) => {
             if stat_is_chr(st) {
                 return .Err(failure_new(.Refused, "Nothing was changed: the system ships no such file, so going back would delete it. $term"))
             }
         },
-        _ => return .Err(failure_new(.Refused, "Nothing was changed: the system ships no such file, so going back would delete it. $term")),
+        .None => return .Err(failure_new(.Refused, "Nothing was changed: the system ships no such file, so going back would delete it. $term")),
     }
-    let changed_p = path_join(LIMITS_CHANGED, rest)
-    match lstat_path(changed_p) {
-        .Ok(_) => .Ok(()),
-        .Err(e) if e == ENOENT => .Err(failure_new(.Refused, "Nothing was changed: $shown is as the system ships it, so there is nothing to undo.")),
+    match limits_setting_look(LIMITS_CHANGED, parts, term) {
+        .Ok(.Some(_)) => .Ok(()),
+        .Ok(.None) => .Err(failure_new(.Refused, "Nothing was changed: $shown is as the system ships it, so there is nothing to undo.")),
         .Err(_) if !is_root => .Ok(()),
-        .Err(e) => .Err(ops_failed("Nothing was changed: $changed_p cannot be read (${errno_text(e)}).")),
+        .Err(f) => .Err(f),
     }
 }
 
@@ -1121,11 +1210,28 @@ pub fn limits_all_rests() -> Result<Vec<i32>, Failure> needs { McpSys } {
     let held: Vec<i32> = []
     let ru_fd = provide { std.mem.Arena } {
         match cstr_of(LIMITS_RECUPDATE_LOCK) {
-            .Some(cs) => McpSys.rm_open(cs, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o644u32),
+            .Some(cs) => McpSys.rm_open(cs, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600u32),
             .None => -1i32,
         }
     }
     if ru_fd < 0i32 { return .Err(ops_failed("Nothing was changed: $LIMITS_RECUPDATE_LOCK: ${errno_text(McpSys.rm_errno())}.")) }
+    match fstat_fd(ru_fd) {
+        .Ok(st) => {
+            if !stat_is_file(st) {
+                let _ = McpSys.rm_close(ru_fd)
+                return .Err(ops_failed("Nothing was changed: $LIMITS_RECUPDATE_LOCK: it is no ordinary file."))
+            }
+        },
+        _ => {
+            let _ = McpSys.rm_close(ru_fd)
+            return .Err(ops_failed("Nothing was changed: $LIMITS_RECUPDATE_LOCK: it is no ordinary file."))
+        },
+    }
+    if McpSys.rm_fchmod(ru_fd, 0o600u32) < 0i32 {
+        let e = McpSys.rm_errno()
+        let _ = McpSys.rm_close(ru_fd)
+        return .Err(ops_failed("Nothing was changed: $LIMITS_RECUPDATE_LOCK: ${errno_text(e)}."))
+    }
     if McpSys.rm_flock_ex_nb(ru_fd) != 0i32 {
         let _ = McpSys.rm_close(ru_fd)
         return .Err(failure_new(.Refused, "Nothing was changed: `recupdate apply` is installing a release. Ask again when it has ended."))

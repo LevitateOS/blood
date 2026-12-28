@@ -23,7 +23,7 @@
 _Static_assert(sizeof(struct termios) <= 128, "saved termios buffer too small");
 
 static int g_winch_read_fd = -1;
-static int g_winch_write_fd = -1;
+static volatile sig_atomic_t g_winch_write_fd = -1;
 static struct sigaction g_prev_winch;
 static int g_winch_installed = 0;
 
@@ -40,10 +40,11 @@ static void is_exit_handler(int sig) {
 
 static void is_winch_handler(int sig) {
     (void)sig;
-    if (g_winch_write_fd >= 0) {
+    int fd = (int)g_winch_write_fd;
+    if (fd >= 0) {
         int saved = errno;
         uint8_t b = 1;
-        ssize_t n = write(g_winch_write_fd, &b, 1);
+        ssize_t n = write(fd, &b, 1);
         (void)n;
         errno = saved;
     }
@@ -177,12 +178,24 @@ int32_t is_spawn_pty(
     int32_t master_fd,
     int32_t slave_fd
 ) {
+    char **argv = is_unpack_argv(args_buf, args_len, args_n);
+    if (!argv || !argv[0]) {
+        free(argv);
+        errno = EINVAL;
+        return -1;
+    }
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        int e = errno;
+        free(argv);
+        errno = e;
+        return -1;
+    }
     if (pid == 0) {
         if (master_fd >= 0) close(master_fd);
         if (g_winch_read_fd >= 0) close(g_winch_read_fd);
-        if (g_winch_write_fd >= 0) close(g_winch_write_fd);
+        int wfd = (int)g_winch_write_fd;
+        if (wfd >= 0) close(wfd);
         if (setsid() < 0) _exit(126);
         if (ioctl(slave_fd, TIOCSCTTY, 0) < 0) _exit(126);
         if (slave_fd != 0 && dup2(slave_fd, 0) < 0) _exit(126);
@@ -206,11 +219,10 @@ int32_t is_spawn_pty(
         if (term_val && term_val[0] != '\0') {
             (void)setenv("TERM", term_val, 1);
         }
-        char **argv = is_unpack_argv(args_buf, args_len, args_n);
-        if (!argv || !argv[0]) _exit(126);
         execvp(argv[0], argv);
         _exit(errno == ENOENT ? 127 : 126);
     }
+    free(argv);
     return (int32_t)pid;
 }
 
@@ -243,10 +255,10 @@ int32_t is_install_sigwinch(void) {
     sa.sa_flags = SA_RESTART;
     if (sigaction(SIGWINCH, &sa, &g_prev_winch) < 0) {
         int e = errno;
+        g_winch_write_fd = -1;
+        g_winch_read_fd = -1;
         close(p[0]);
         close(p[1]);
-        g_winch_read_fd = -1;
-        g_winch_write_fd = -1;
         errno = e;
         return -1;
     }
@@ -263,11 +275,12 @@ void is_drain_sigwinch(int32_t fd) {
 
 void is_close_sigwinch(void) {
     if (!g_winch_installed) return;
+    int wfd = (int)g_winch_write_fd;
+    g_winch_write_fd = -1;
     (void)sigaction(SIGWINCH, &g_prev_winch, NULL);
     if (g_winch_read_fd >= 0) close(g_winch_read_fd);
-    if (g_winch_write_fd >= 0) close(g_winch_write_fd);
+    if (wfd >= 0) close(wfd);
     g_winch_read_fd = -1;
-    g_winch_write_fd = -1;
     g_winch_installed = 0;
 }
 
@@ -372,18 +385,32 @@ int32_t is_write_all(int32_t fd, const uint8_t *buf, size_t len) {
     while (off < len) {
         ssize_t n = write(fd, buf + off, len - off);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (g_exit_sig != 0) {
+                    errno = EINTR;
+                    return -1;
+                }
+                continue;
+            }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (g_exit_sig != 0) {
+                    errno = EINTR;
+                    return -1;
+                }
                 struct pollfd pfd;
                 pfd.fd = fd;
                 pfd.events = POLLOUT;
                 pfd.revents = 0;
-                int pr = poll(&pfd, 1, -1);
+                int pr = poll(&pfd, 1, 100);
+                if (g_exit_sig != 0) {
+                    errno = EINTR;
+                    return -1;
+                }
                 if (pr < 0) {
                     if (errno == EINTR) continue;
                     return -1;
                 }
-                if (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL))) {
+                if (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL | POLLHUP))) {
                     errno = EIO;
                     return -1;
                 }

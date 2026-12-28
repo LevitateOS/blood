@@ -12,10 +12,12 @@
 #include <netinet/in.h>
 #include <linux/audit.h>
 #include <linux/bpf.h>
+#include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/landlock.h>
 #include <linux/mount.h>
 #include <linux/seccomp.h>
+#include <linux/securebits.h>
 #include <poll.h>
 #include <pwd.h>
 #include <sched.h>
@@ -111,6 +113,13 @@ int32_t ra_fstat_is_file(int32_t fd) {
     if (fstat(fd, &st) < 0) return -1;
     return S_ISREG(st.st_mode) ? 1 : 0;
 }
+int32_t ra_flock_ex(int32_t fd) {
+    int rc;
+    do {
+        rc = flock(fd, LOCK_EX);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
 int32_t ra_flock_ex_nb(int32_t fd) {
     return flock(fd, LOCK_EX | LOCK_NB);
 }
@@ -127,15 +136,24 @@ int32_t ra_trylock_fd(int32_t fd) {
 int32_t ra_dup2(int32_t oldfd, int32_t newfd) { return dup2(oldfd, newfd); }
 int32_t ra_errno(void) { return errno; }
 
-int32_t ra_stat_uid(const char *path) {
+int32_t ra_stat_uid(const char *path, uint32_t *out_uid) {
     struct stat st;
     if (lstat(path, &st) < 0) return -1;
-    return (int32_t)st.st_uid;
+    if (out_uid) *out_uid = (uint32_t)st.st_uid;
+    return 0;
 }
-int32_t ra_stat_gid(const char *path) {
+int32_t ra_stat_gid(const char *path, uint32_t *out_gid) {
     struct stat st;
     if (lstat(path, &st) < 0) return -1;
-    return (int32_t)st.st_gid;
+    if (out_gid) *out_gid = (uint32_t)st.st_gid;
+    return 0;
+}
+int32_t ra_stat_dir_uid_mode(const char *path, uint32_t *out_uid, uint32_t *out_mode) {
+    struct stat st;
+    if (lstat(path, &st) < 0 || !S_ISDIR(st.st_mode)) return -1;
+    if (out_uid) *out_uid = (uint32_t)st.st_uid;
+    if (out_mode) *out_mode = (uint32_t)st.st_mode;
+    return 0;
 }
 int32_t ra_stat_is_file(const char *path) {
     struct stat st;
@@ -174,16 +192,18 @@ int32_t ra_set_mtime_now(int32_t fd) {
     return futimens(fd, ts);
 }
 
-int32_t ra_getgrnam_gid(const char *name) {
+int32_t ra_getgrnam_gid(const char *name, uint32_t *out_gid) {
     struct group *g = getgrnam(name);
     if (!g) return -1;
-    return (int32_t)g->gr_gid;
+    if (out_gid) *out_gid = (uint32_t)g->gr_gid;
+    return 0;
 }
 
-int32_t ra_getpwnam_uid(const char *name) {
+int32_t ra_getpwnam_uid(const char *name, uint32_t *out_uid) {
     struct passwd *p = getpwnam(name);
     if (!p) return -1;
-    return (int32_t)p->pw_uid;
+    if (out_uid) *out_uid = (uint32_t)p->pw_uid;
+    return 0;
 }
 
 /* Writes "name\0gid\0home\0shell\0" (as "gid" decimal) into buf. Returns length or -1. */
@@ -518,17 +538,23 @@ int64_t ra_sendmsg_fds(int32_t fd, const uint8_t *bytes, size_t len, const int32
     iov.iov_len = len;
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    char control[64];
-    memset(control, 0, sizeof(control));
+    union {
+        struct cmsghdr align;
+        char buf[64];
+    } control;
+    memset(&control, 0, sizeof(control));
     size_t data_sz = nfds * sizeof(int);
-    msg.msg_control = control;
+    msg.msg_control = control.buf;
     msg.msg_controllen = CMSG_SPACE((unsigned)data_sz);
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = SOL_SOCKET;
     cmsg->cmsg_type = SCM_RIGHTS;
     cmsg->cmsg_len = CMSG_LEN((unsigned)data_sz);
     memcpy(CMSG_DATA(cmsg), fds, data_sz);
-    ssize_t sent = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    ssize_t sent;
+    do {
+        sent = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
     if (sent < 0) return -1;
     size_t off = (size_t)sent;
     while (off < len) {
@@ -551,12 +577,17 @@ int32_t ra_recvmsg_fds(int32_t fd, uint8_t *buf, size_t len, int32_t *out_fds, i
     iov.iov_len = len;
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    char control[64];
-    memset(control, 0, sizeof(control));
-    msg.msg_control = control;
+    union {
+        struct cmsghdr align;
+        char buf[64];
+    } control;
+    memset(&control, 0, sizeof(control));
+    msg.msg_control = control.buf;
     msg.msg_controllen = CMSG_SPACE(3 * sizeof(int));
     ssize_t r;
     do {
+        msg.msg_controllen = CMSG_SPACE(3 * sizeof(int));
+        msg.msg_flags = 0;
         r = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
     } while (r < 0 && errno == EINTR);
     if (r < 0) return -1;
@@ -804,6 +835,7 @@ static char **unpack_cstr_array(const uint8_t *buf, size_t len, size_t count) {
         if (pos >= len) { free(arr); return NULL; }
         arr[i] = (char *)(buf + pos);
         size_t slen = strnlen(arr[i], len - pos);
+        if (slen >= len - pos) { free(arr); return NULL; }
         pos += slen + 1;
     }
     arr[count] = NULL;
@@ -837,6 +869,8 @@ static int32_t move_fd_away_if_low(int32_t fd, int32_t target) {
 
 int32_t ra_mount_private_root(void);
 int32_t ra_mount_setattr_ro_root(void);
+int32_t ra_drop_bounding_capabilities(void);
+int32_t ra_clear_capabilities(void);
 int32_t ra_drop_capabilities(void);
 
 /* Spawn child with explicit std fds, optional inherited extra fd (kept open across exec),
@@ -851,7 +885,7 @@ int32_t ra_spawn_packed(
     int32_t parent_pid,
     int32_t pdeath_sig,
     uint32_t alarm_secs,
-    int32_t drop_uid, int32_t drop_gid,
+    int32_t do_drop_uid, uint32_t drop_uid, uint32_t drop_gid,
     const uint32_t *drop_groups, size_t drop_ngroups,
     int32_t no_new_privs,
     int32_t reset_sigmask,
@@ -862,9 +896,6 @@ int32_t ra_spawn_packed(
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
-        if (cwd && cwd[0]) {
-            if (chdir(cwd) < 0) _exit(126);
-        }
         int s0 = move_fd_away_if_low(stdin_fd, 0);
         int s1 = move_fd_away_if_low(stdout_fd, 1);
         int s2 = move_fd_away_if_low(stderr_fd, 2);
@@ -900,9 +931,9 @@ int32_t ra_spawn_packed(
             if (ra_mount_setattr_ro_root() < 0) _exit(125);
         }
         if (drop_caps) {
-            if (ra_drop_capabilities() < 0) _exit(125);
+            if (ra_drop_bounding_capabilities() < 0) _exit(125);
         }
-        if (drop_uid >= 0) {
+        if (do_drop_uid) {
             if (drop_ngroups > 0 && drop_groups) {
                 gid_t *gs = malloc(drop_ngroups * sizeof(gid_t));
                 if (!gs) _exit(125);
@@ -913,6 +944,12 @@ int32_t ra_spawn_packed(
             }
             if (setresgid((gid_t)drop_gid, (gid_t)drop_gid, (gid_t)drop_gid) < 0) _exit(125);
             if (setresuid((uid_t)drop_uid, (uid_t)drop_uid, (uid_t)drop_uid) < 0) _exit(125);
+        }
+        if (drop_caps || do_drop_uid) {
+            if (ra_clear_capabilities() < 0) _exit(125);
+        }
+        if (cwd && cwd[0]) {
+            if (chdir(cwd) < 0) _exit(126);
         }
         if (no_new_privs) {
             if (prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0, 0, 0) < 0) _exit(125);
@@ -955,7 +992,14 @@ int32_t ra_mount_setattr_ro_root(void) {
     attr.attr_set = MOUNT_ATTR_RDONLY;
     return (int32_t)syscall(SYS_mount_setattr, AT_FDCWD, "/", AT_RECURSIVE, &attr, sizeof(attr));
 }
-int32_t ra_drop_capabilities(void) {
+int32_t ra_drop_bounding_capabilities(void) {
+    int cur = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    if (cur >= 0) {
+        unsigned long want = (unsigned long)cur | SECBIT_NOROOT | SECBIT_NOROOT_LOCKED;
+        if (prctl(PR_SET_SECUREBITS, want, 0, 0, 0) < 0 && errno != EPERM) {
+            return -1;
+        }
+    }
     for (unsigned long cap = 0; cap < 64; cap++) {
         if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) {
             if (errno == EINVAL && cap > 0) break;
@@ -963,6 +1007,19 @@ int32_t ra_drop_capabilities(void) {
         }
     }
     return prctl(PR_CAP_AMBIENT, (unsigned long)PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+}
+int32_t ra_clear_capabilities(void) {
+    struct __user_cap_header_struct hdr;
+    struct __user_cap_data_struct data[2];
+    memset(&hdr, 0, sizeof(hdr));
+    memset(data, 0, sizeof(data));
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+    return (int32_t)syscall(SYS_capset, &hdr, data);
+}
+int32_t ra_drop_capabilities(void) {
+    if (ra_drop_bounding_capabilities() < 0) return -1;
+    return ra_clear_capabilities();
 }
 int32_t ra_keyctl_join_session(void) {
     return (int32_t)syscall(SYS_keyctl, 1 /* KEYCTL_JOIN_SESSION_KEYRING */, 0, 0, 0, 0);
@@ -1062,6 +1119,11 @@ int32_t ra_install_look_seccomp(void) {
     filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AF_NETLINK);
     filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EAFNOSUPPORT);
     filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 0, 4, (uint32_t)SYS_personality);
+    filter[i++] = ra_bpf(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16);
+    filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 0xffffffffU);
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | EPERM);
+    filter[i++] = ra_bpf(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
     i = ra_append_ways_out(filter, i);
     for (size_t k = 0; k < n_ref; k++) {
         filter[i++] = ra_bpf(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, (uint32_t)refused[k]);
@@ -1089,19 +1151,47 @@ int32_t ra_close_loopback(const char *cgroup_dir) {
         uint32_t attach_type;
         uint32_t attach_flags;
     } attach;
-    const uint64_t insns[5] = {
-        0x0000000000281261ULL, /* r2 = *(u32*)(r1 + 40) */
-        0x00000001000000b7ULL, /* r0 = 1 */
-        0x0000000100010255ULL, /* if r2 != 1 goto +1 */
-        0x00000000000000b7ULL, /* r0 = 0 */
-        0x0000000000000095ULL, /* exit */
+    /* Drop loopback (ifindex == 1), IPv4 multicast (224.0.0.0/4), and IPv6 multicast (ff00::/8). */
+    const uint64_t insns[32] = {
+        0x00000000000016bfULL, /*  0: r6 = r1 */
+        0x0000000000286261ULL, /*  1: r2 = *(u32*)(r6 + 40) (ifindex) */
+        0x00000001001b0215ULL, /*  2: if r2 == 1 goto +27 (drop) */
+        0x00000000fffc0a62ULL, /*  3: *(u32*)(r10 - 4) = 0 */
+        0x0000000000106261ULL, /*  4: r2 = *(u32*)(r6 + 16) (protocol) */
+        0x0000000800020215ULL, /*  5: if r2 == htons(ETH_P_IP) goto +2 (ipv4) */
+        0x0000dd86000c0215ULL, /*  6: if r2 == htons(ETH_P_IPV6) goto +12 (ipv6) */
+        0x0000000000140005ULL, /*  7: goto +20 (allow) */
+        0x00000000000061bfULL, /*  8: r1 = r6 (ipv4) */
+        0x00000010000002b7ULL, /*  9: r2 = 16 (IPv4 dst first octet) */
+        0x000000000000a3bfULL, /* 10: r3 = r10 */
+        0xfffffffc00000307ULL, /* 11: r3 += -4 */
+        0x00000001000004b7ULL, /* 12: r4 = 1 */
+        0x0000001a00000085ULL, /* 13: call bpf_skb_load_bytes (26) */
+        0x00000000000d0055ULL, /* 14: if r0 != 0 goto +13 (allow) */
+        0x00000000fffca271ULL, /* 15: r2 = *(u8*)(r10 - 4) */
+        0x000000f000000257ULL, /* 16: r2 &= 0xf0 */
+        0x000000e0000c0215ULL, /* 17: if r2 == 0xe0 goto +12 (drop) */
+        0x0000000000090005ULL, /* 18: goto +9 (allow) */
+        0x00000000000061bfULL, /* 19: r1 = r6 (ipv6) */
+        0x00000018000002b7ULL, /* 20: r2 = 24 (IPv6 dst first octet) */
+        0x000000000000a3bfULL, /* 21: r3 = r10 */
+        0xfffffffc00000307ULL, /* 22: r3 += -4 */
+        0x00000001000004b7ULL, /* 23: r4 = 1 */
+        0x0000001a00000085ULL, /* 24: call bpf_skb_load_bytes (26) */
+        0x0000000000020055ULL, /* 25: if r0 != 0 goto +2 (allow) */
+        0x00000000fffca271ULL, /* 26: r2 = *(u8*)(r10 - 4) */
+        0x000000ff00020215ULL, /* 27: if r2 == 0xff goto +2 (drop) */
+        0x00000001000000b7ULL, /* 28: r0 = 1 (allow) */
+        0x0000000000000095ULL, /* 29: exit */
+        0x00000000000000b7ULL, /* 30: r0 = 0 (drop) */
+        0x0000000000000095ULL, /* 31: exit */
     };
     int dfd = open(cgroup_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) return -1;
     for (uint32_t dir = 0; dir < 2; dir++) {
         memset(&load, 0, sizeof(load));
         load.prog_type = 8; /* BPF_PROG_TYPE_CGROUP_SKB */
-        load.insn_cnt = 5;
+        load.insn_cnt = 32;
         load.insns = (uint64_t)(uintptr_t)insns;
         load.license = (uint64_t)(uintptr_t)"GPL";
         load.expected_attach_type = dir;

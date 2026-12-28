@@ -1412,6 +1412,12 @@ int32_t rab_fstatvfs_info(int32_t fd, uint64_t *out7) {
     return 0;
 }
 
+int32_t rab_statvfs_readonly(const char *path) {
+    struct statvfs s;
+    if (statvfs(path, &s) != 0) return -errno;
+    return (s.f_flag & ST_RDONLY) ? 1 : 0;
+}
+
 int32_t rab_statfs_type(const char *path, uint64_t *out_type) {
     struct statfs s;
     if (statfs(path, &s) != 0) return -errno;
@@ -2186,12 +2192,16 @@ int32_t rab_read_stdin_line_dyn(uint64_t *out_len) {
 
 int32_t rab_write_efivar(const char *path, const uint8_t *data, uint64_t len) {
     (void)rab_clear_immutable(path);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return -errno;
     int64_t w = rab_write_fd(fd, data, len);
     int e = (w < 0) ? (int)(-w) : 0;
     if (close(fd) != 0 && e == 0) e = errno;
     return e == 0 ? 0 : -e;
+}
+
+void rab_explicit_bzero(uint8_t *buf, uint64_t len) {
+    if (buf && len > 0) explicit_bzero(buf, (size_t)len);
 }
 
 int32_t rab_remove_efivar(const char *path) {
@@ -2268,7 +2278,6 @@ int32_t rab_read_file_dyn(const char *path, uint64_t max_bytes, uint64_t *out_le
 int32_t rab_fchmod_path_nofollow(const char *path, uint32_t mode) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
-        if (errno == ELOOP) return 0;
         return -errno;
     }
     struct stat st;
@@ -2279,7 +2288,7 @@ int32_t rab_fchmod_path_nofollow(const char *path, uint32_t mode) {
     }
     if (S_ISLNK(st.st_mode)) {
         close(fd);
-        return 0;
+        return -ELOOP;
     }
     int rc = fchmod(fd, (mode_t)mode);
     int e = errno;
@@ -2797,18 +2806,25 @@ void rab_zstd_dec_close(int32_t slot) {
 /* ---- Parallel file open helpers (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) ---- */
 
 static int rab_open_beneath_walk(int root_fd, const char *rel, int leaf_flags, mode_t leaf_mode) {
+    if (!rel || rel[0] == '\0' || rel[0] == '/') return -EXDEV;
     int dir_fd = fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
     if (dir_fd < 0) return -errno;
     const char *p = rel;
     for (;;) {
         const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 ||
+            (len == 1 && p[0] == '.') ||
+            (len == 2 && p[0] == '.' && p[1] == '.')) {
+            close(dir_fd);
+            return -EXDEV;
+        }
         if (!slash) {
             int fd = openat(dir_fd, p, leaf_flags | O_NOFOLLOW | O_CLOEXEC, leaf_mode);
             int e = errno;
             close(dir_fd);
             return fd < 0 ? -e : fd;
         }
-        size_t len = (size_t)(slash - p);
         char stack[256];
         char *comp = (len < sizeof(stack)) ? stack : (char *)malloc(len + 1);
         if (!comp) { close(dir_fd); return -ENOMEM; }
@@ -2824,20 +2840,24 @@ static int rab_open_beneath_walk(int root_fd, const char *rel, int leaf_flags, m
     }
 }
 
-static int rab_open_beneath_ro(int root_fd, const char *rel) {
+static int rab_open_beneath(int root_fd, const char *rel, int flags) {
     struct open_how how;
     memset(&how, 0, sizeof(how));
-    how.flags = (uint64_t)(O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    how.flags = (uint64_t)(flags | O_CLOEXEC);
     how.mode = 0;
     how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
     for (int attempt = 0; attempt < 16; attempt++) {
         long fd = syscall(SYS_openat2, root_fd, rel, &how, sizeof(how));
         if (fd >= 0) return (int)fd;
-        if (errno == ENOSYS) return rab_open_beneath_walk(root_fd, rel, O_RDONLY | O_NONBLOCK, 0);
+        if (errno == ENOSYS) return rab_open_beneath_walk(root_fd, rel, flags, 0);
         if (errno != EAGAIN) return -errno;
         if (attempt < 15) sched_yield();
     }
     return -EAGAIN;
+}
+
+static int rab_open_beneath_ro(int root_fd, const char *rel) {
+    return rab_open_beneath(root_fd, rel, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 }
 
 static int rab_open_beneath_parent_dir(int root_fd, const char *rel, const char **out_leaf) {
@@ -2968,8 +2988,8 @@ static void *rab_hash_worker_fn(void *arg) {
             rab_hash_set_err(j, fd, msg);
             break;
         }
-        struct stat st;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        struct stat before;
+        if (fstat(fd, &before) != 0 || !S_ISREG(before.st_mode)) {
             int e = errno;
             close(fd);
             char msg[512];
@@ -3053,7 +3073,12 @@ static void *rab_hash_worker_fn(void *arg) {
         close(fd);
 
         struct stat after;
-        if (fstatat(j->root_fd, rel, &after, AT_SYMLINK_NOFOLLOW) != 0 ||
+        int pfd = rab_open_beneath(j->root_fd, rel, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        int after_ok = (pfd >= 0 && fstat(pfd, &after) == 0);
+        if (pfd >= 0) close(pfd);
+        if (!after_ok ||
+            after.st_dev != before.st_dev ||
+            after.st_ino != before.st_ino ||
             (uint64_t)after.st_ino != j->inos[idx] ||
             (int64_t)after.st_ctim.tv_sec != j->ctimes[idx] ||
             (int64_t)after.st_ctim.tv_nsec != j->ctime_nsecs[idx]) {

@@ -8,6 +8,7 @@ namespace ab
 const UPDATE_STEPS: u32 = 5u32
 const RECUPDATE_CACHE: str = "/var/cache/recupdate"
 const BOOT_FILES_DIR: str = "/run/recab/boot-files"
+const MAX_BOOT_DECOMPRESSED: u64 = 536870912u64 // 512 MiB
 
 pub fn update_find_on_path(name: str) -> Result<str, str> needs { AbSys, std.mem.Arena } {
     let searched = get_env("PATH") ?? "".clone()
@@ -320,7 +321,17 @@ fn tar_write_file(dest: str, data: [u8], on_tmpfs: bool) -> Result<(), AbErr> ne
     .Ok(())
 }
 
-fn tar_stream_read_exact(zslot: i32, mut dst: Vec<u8>, len: u64) -> Result<bool, AbErr> needs { AbSys } {
+fn tar_strip_dot_slashes(s: str) -> str {
+    let cur = s.clone()
+    loop {
+        match strip_prefix(cur, "./") {
+            .Some(rest) => { cur = rest },
+            .None => return cur,
+        }
+    }
+}
+
+fn tar_stream_read_exact(zslot: i32, mut dst: Vec<u8>, len: u64, mut total_out: [u64]) -> Result<bool, AbErr> needs { AbSys } {
     let off = 0u64
     let tmp = std.Vec.filled(min_u64(len, 65536u64), 0u8)
     while off < len {
@@ -332,6 +343,10 @@ fn tar_stream_read_exact(zslot: i32, mut dst: Vec<u8>, len: u64) -> Result<bool,
             return .Err(err_refuse("truncated tar stream".clone()))
         }
         let got = n.to_u64()
+        if got > sat_sub_u64(MAX_BOOT_DECOMPRESSED, total_out[0]) {
+            return .Err(err_refuse("boot archive exceeds 512 MiB decompressed limit".clone()))
+        }
+        total_out[0] += got
         let tv = tmp.view_of()
         for i in 0..got { dst[off + i] = tv[i] }
         off += got
@@ -339,52 +354,95 @@ fn tar_stream_read_exact(zslot: i32, mut dst: Vec<u8>, len: u64) -> Result<bool,
     .Ok(true)
 }
 
-fn tar_stream_copy_to_file(zslot: i32, dest: str, size: u64, on_tmpfs: bool, mut buf: Vec<u8>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
-    if !on_tmpfs {
-        let data = std.Vec.filled(size, 0u8)
-        if size > 0u64 {
-            if !(tar_stream_read_exact(zslot, mut data, size)?) {
-                return .Err(err_refuse("truncated tar entry".clone()))
-            }
-        }
-        return tr_write_durable_bytes(dest, data.view_of(), .Some(0o644u32))
+fn tar_stream_copy_to_file(zslot: i32, dest: str, size: u64, on_tmpfs: bool, mut buf: Vec<u8>, mut total_out: [u64]) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+    if size > sat_sub_u64(MAX_BOOT_DECOMPRESSED, total_out[0]) {
+        return .Err(err_refuse("boot archive exceeds 512 MiB decompressed limit".clone()))
     }
-    let .Some(c_dst) = cstr_of(dest) else { return .Err(err_generic("invalid path '$dest'")) }
-    let fd = AbSys.rab_open_write_create_new(c_dst, 0o644u32)
-    if fd < 0i32 { return .Err(err_io("creating '$dest'", -fd)) }
+    let write_path = if on_tmpfs {
+        dest.clone()
+    } else {
+        let parent = path_parent(dest)
+        let name = path_file_name(dest)
+        path_join(parent, ".$name.tmp-${AbSys.rab_getpid()}")
+    }
+    let .Some(c_w) = cstr_of(write_path) else { return .Err(err_generic("invalid path '$write_path'")) }
+    if !on_tmpfs {
+        let _ = AbSys.rab_remove_file(c_w)
+    }
+    let fd = AbSys.rab_open_write_create_new(c_w, 0o644u32)
+    if fd < 0i32 { return .Err(err_io("creating '$write_path'", -fd)) }
     let rem = size
-    let cap = buf.len()
+    let cap = min_u64(buf.len(), 65536u64)
     while rem > 0u64 {
         let ask = min_u64(rem, cap)
         let n = AbSys.rab_zstd_dec_read(zslot, mut buf, ask)
         if n <= 0i64 {
             let _ = AbSys.rab_close(fd)
+            if !on_tmpfs { let _ = AbSys.rab_remove_file(c_w) }
             if n < 0i64 { return .Err(err_refuse("invalid zstd stream: ${errno_text((-n).to_i32())}")) }
             return .Err(err_refuse("truncated tar entry".clone()))
         }
         let got = n.to_u64()
+        if got > sat_sub_u64(MAX_BOOT_DECOMPRESSED, total_out[0]) {
+            let _ = AbSys.rab_close(fd)
+            if !on_tmpfs { let _ = AbSys.rab_remove_file(c_w) }
+            return .Err(err_refuse("boot archive exceeds 512 MiB decompressed limit".clone()))
+        }
+        total_out[0] += got
         let w = AbSys.rab_write_fd(fd, buf.view_of()[0..got], got)
         if w < 0i64 {
             let _ = AbSys.rab_close(fd)
-            return .Err(err_io("writing '$dest'", (-w).to_i32()))
+            if !on_tmpfs { let _ = AbSys.rab_remove_file(c_w) }
+            return .Err(err_io("writing '$write_path'", (-w).to_i32()))
         }
         rem -= got
     }
+    if !on_tmpfs {
+        let sr = AbSys.rab_fsync(fd)
+        if sr < 0i32 {
+            let _ = AbSys.rab_close(fd)
+            let _ = AbSys.rab_remove_file(c_w)
+            return .Err(err_io("syncing '$write_path'", -sr))
+        }
+    }
     let rc = AbSys.rab_close(fd)
-    if rc < 0i32 { return .Err(err_io("closing '$dest'", -rc)) }
+    if rc < 0i32 {
+        if !on_tmpfs { let _ = AbSys.rab_remove_file(c_w) }
+        return .Err(err_io("closing '$write_path'", -rc))
+    }
+    if !on_tmpfs {
+        let .Some(c_dst) = cstr_of(dest) else {
+            let _ = AbSys.rab_remove_file(c_w)
+            return .Err(err_generic("invalid path '$dest'"))
+        }
+        let rr = AbSys.rab_rename(c_w, c_dst)
+        if rr < 0i32 {
+            let _ = AbSys.rab_remove_file(c_w)
+            return .Err(err_io("renaming '$write_path'", -rr))
+        }
+        tr_sync_dir(path_parent(dest))?
+    }
     .Ok(())
 }
 
-fn tar_stream_skip(zslot: i32, n: u64, mut buf: Vec<u8>) -> Result<(), AbErr> needs { AbSys } {
+fn tar_stream_skip(zslot: i32, n: u64, mut buf: Vec<u8>, mut total_out: [u64]) -> Result<(), AbErr> needs { AbSys } {
+    if n > sat_sub_u64(MAX_BOOT_DECOMPRESSED, total_out[0]) {
+        return .Err(err_refuse("boot archive exceeds 512 MiB decompressed limit".clone()))
+    }
     let left = n
-    let cap = buf.len()
+    let cap = min_u64(buf.len(), 65536u64)
     while left > 0u64 {
         let ask = min_u64(left, cap)
         let r = AbSys.rab_zstd_dec_read(zslot, mut buf, ask)
         if r <= 0i64 {
             return .Err(err_refuse("truncated tar padding".clone()))
         }
-        left -= r.to_u64()
+        let got = r.to_u64()
+        if got > sat_sub_u64(MAX_BOOT_DECOMPRESSED, total_out[0]) {
+            return .Err(err_refuse("boot archive exceeds 512 MiB decompressed limit".clone()))
+        }
+        total_out[0] += got
+        left -= got
     }
     .Ok(())
 }
@@ -446,9 +504,10 @@ fn unpack_boot(fetched: FetchedRelease) -> Result<(str, str, str), AbErr> needs 
         if zslot >= 0i32 {
             used_stream = true
             let hdr = std.Vec.filled(512u64, 0u8)
-            let sbuf = std.Vec.filled(262144u64, 0u8)
+            let sbuf = std.Vec.filled(65536u64, 0u8)
+            let total_out: [u64; 1] = [0u64]
             loop {
-                let hr = tar_stream_read_exact(zslot, mut hdr, 512u64)
+                let hr = tar_stream_read_exact(zslot, mut hdr, 512u64, mut total_out)
                 let .Ok(got_hdr) = hr else {
                     AbSys.rab_zstd_dec_close(zslot)
                     let _ = AbSys.rab_close(in_fd)
@@ -474,19 +533,25 @@ fn unpack_boot(fetched: FetchedRelease) -> Result<(str, str, str), AbErr> needs 
                     return .Err(err_refuse("'$archive' has invalid tar entry size"))
                 }
                 let typeflag = hv[156]
-                let padded = div_ceil_u64(size, 512u64) * 512u64
-                let pad_rem = padded - size
-                let clean = strip_prefix(full_path, "./") ?? full_path.clone()
-                clean = trim_end_char(clean, 47u8)
+                let rem_pad = size % 512u64
+                let pad_rem = if rem_pad == 0u64 { 0u64 } else { 512u64 - rem_pad }
+                if size > MAX_BOOT_DECOMPRESSED || pad_rem > sat_sub_u64(MAX_BOOT_DECOMPRESSED, size) {
+                    AbSys.rab_zstd_dec_close(zslot)
+                    let _ = AbSys.rab_close(in_fd)
+                    cleanup_boot_files()
+                    return .Err(err_refuse("'$archive' exceeds 512 MiB decompressed limit"))
+                }
+                let padded = size + pad_rem
+                let clean = trim_end_char(tar_strip_dot_slashes(full_path), 47u8)
                 let is_dir = typeflag == 53u8 // '5'
                 let is_file = typeflag == 0u8 || typeflag == 48u8 // '\0' or '0'
                 if (clean.is_empty() || clean == ".") && is_dir {
                     if padded > 0u64 {
-                        if tar_stream_skip(zslot, padded, mut sbuf) is .Err(_) {
+                        if tar_stream_skip(zslot, padded, mut sbuf, mut total_out) is .Err(e) {
                             AbSys.rab_zstd_dec_close(zslot)
                             let _ = AbSys.rab_close(in_fd)
                             cleanup_boot_files()
-                            return .Err(err_refuse("'$archive' is truncated"))
+                            return .Err(e)
                         }
                     }
                     continue
@@ -498,18 +563,18 @@ fn unpack_boot(fetched: FetchedRelease) -> Result<(str, str, str), AbErr> needs 
                     return .Err(err_refuse("'$archive' holds '$full_path'; it must hold exactly the two files $KERNEL_FILE and $INITRD_FILE"))
                 }
                 let dest = path_join(BOOT_FILES_DIR, clean)
-                if tar_stream_copy_to_file(zslot, dest, size, on_tmpfs, mut sbuf) is .Err(e) {
+                if tar_stream_copy_to_file(zslot, dest, size, on_tmpfs, mut sbuf, mut total_out) is .Err(e) {
                     AbSys.rab_zstd_dec_close(zslot)
                     let _ = AbSys.rab_close(in_fd)
                     cleanup_boot_files()
                     return .Err(err_context(e, "unpacking '$clean' from '$archive'"))
                 }
                 if pad_rem > 0u64 {
-                    if tar_stream_skip(zslot, pad_rem, mut sbuf) is .Err(_) {
+                    if tar_stream_skip(zslot, pad_rem, mut sbuf, mut total_out) is .Err(e) {
                         AbSys.rab_zstd_dec_close(zslot)
                         let _ = AbSys.rab_close(in_fd)
                         cleanup_boot_files()
-                        return .Err(err_refuse("'$archive' is truncated"))
+                        return .Err(e)
                     }
                 }
                 found.push(clean)
@@ -569,8 +634,7 @@ fn unpack_boot(fetched: FetchedRelease) -> Result<(str, str, str), AbErr> needs 
                 cleanup_boot_files()
                 return .Err(err_refuse("'$archive' is truncated"))
             }
-            let clean = strip_prefix(full_path, "./") ?? full_path.clone()
-            clean = trim_end_char(clean, 47u8)
+            let clean = trim_end_char(tar_strip_dot_slashes(full_path), 47u8)
             let is_dir = typeflag == 53u8 // '5'
             let is_file = typeflag == 0u8 || typeflag == 48u8 // '\0' or '0'
             if (clean.is_empty() || clean == ".") && is_dir {

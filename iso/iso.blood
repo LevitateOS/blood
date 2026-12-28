@@ -15,6 +15,51 @@ const INITRAMFS_LIVE_ISO_PATH: str = "boot/initramfs.img"
 const ROOTFS_ISO_PATH: str = "live/filesystem.erofs"
 const LIVE_OVERLAYFS_ISO_PATH: str = "live/overlayfs.erofs"
 
+const O_WRONLY: i32 = 1i32
+const O_CREAT: i32 = 64i32
+const O_EXCL: i32 = 128i32
+const O_NOFOLLOW: i32 = 131072i32
+const O_CLOEXEC: i32 = 524288i32
+const EINTR: i32 = 4i32
+const EEXIST: i32 = 17i32
+
+/// Prefix relative paths starting with `-` with `./` so external tools never treat them as options.
+pub fn safe_path(path: str) -> str {
+    if path.starts_with("-") { "./$path" } else { path.clone() }
+}
+
+fn random_hex16() -> str needs { IsoLibc } fails { IsoErr } {
+    let buf = [0u8; 8]
+    loop (filled: u64 = 0u64) {
+        if filled >= 8u64 { break }
+        let n = IsoLibc.getrandom(mut buf[filled..8u64], 0u32) catch { e => {
+            if e.code == EINTR { continue(filled) }
+            fail IsoErr { msg: "getrandom: ${e.message()}" }
+        } }
+        if n <= 0i64 {
+            fail IsoErr { msg: "getrandom returned $n" }
+        }
+        continue(filled + n.to_u64())
+    }
+    let out = ""
+    std.enc.push_hex_in(mut out, buf, 8u64, .Lower)
+    out
+}
+
+fn write_all_iso_fd(fd: i32, data: [u8]) needs { IsoLibc } fails { IsoErr } {
+    loop (off: u64 = 0u64) {
+        if off >= data.len() { break }
+        let n = IsoLibc.write(fd, data[off..data.len()]) catch { e => {
+            if e.code == EINTR { continue(off) }
+            fail IsoErr { msg: "write failed: ${e.message()}" }
+        } }
+        if n <= 0i64 {
+            fail IsoErr { msg: "short write" }
+        }
+        continue(off + n.to_u64())
+    }
+}
+
 fn run_tool(program: str, args: [str], what: str) -> str needs { std.sys.Process } fails { IsoErr } {
     let cmd = std.sys.command(program)
     for a in args {
@@ -62,8 +107,8 @@ fn checksum_path(iso_path: str) -> str {
     with_extension(iso_path, "sha512")
 }
 
-pub fn write_checksum(iso_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { IsoErr } {
-    let stdout = run_tool("sha512sum", [iso_path.clone()], "checksumming the ISO")?
+pub fn write_checksum(iso_path: str) -> str needs { std.sys.Fs, std.sys.Process, IsoLibc, std.mem.Arena } fails { IsoErr } {
+    let stdout = run_tool("sha512sum", ["--", iso_path.clone()], "checksumming the ISO")?
     let trimmed = stdout.trim()
     let hash_end = loop (i: u64 = 0u64) {
         if i >= trimmed.len() { break i }
@@ -80,11 +125,54 @@ pub fn write_checksum(iso_path: str) -> str needs { std.sys.Fs, std.sys.Process 
         fail IsoErr { msg: "ISO path has no file name" }
     }
     let dst = checksum_path(iso_path)
-    let partial = with_extension(dst, "sha512.partial")
-    std.sys.write_text(partial, "$hash  $filename\n") catch { e => {
-        fail IsoErr { msg: "writing $partial: ${e.kind}" }
+    let dst_name = basename(dst)
+    let dst_dir = parent_dir(dst)
+    let content = std.bytes.of_str("$hash  $filename\n")
+
+    let partial = ""
+    let fd: i32 = -1i32
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 {
+            fail IsoErr { msg: "creating temporary checksum for $dst" }
+        }
+        let suffix = random_hex16()?
+        let candidate = if dst_dir == "/" {
+            "/.$dst_name.$suffix.partial"
+        } else if dst_dir == "." {
+            ".$dst_name.$suffix.partial"
+        } else {
+            "$dst_dir/.$dst_name.$suffix.partial"
+        }
+        let c_cand = std.ffi.CStr.from_str(candidate) catch { _ => fail IsoErr { msg: "invalid temp checksum path: $candidate" } }
+        let opened = IsoLibc.open(c_cand, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 420u32) catch { e => {
+            if e.code == EEXIST { continue(attempt + 1u64) }
+            fail IsoErr { msg: "creating $candidate: ${e.message()}" }
+        } }
+        partial = candidate
+        fd = opened
+        break
+    }
+
+    let c_partial = std.ffi.CStr.from_str(partial) catch { _ => {
+        let _ = IsoLibc.close(fd) catch { _ => 0i32 }
+        fail IsoErr { msg: "invalid temp checksum path: $partial" }
+    } }
+    write_all_iso_fd(fd, content.view_of()) catch { IsoErr { msg } => {
+        let _ = IsoLibc.close(fd) catch { _ => 0i32 }
+        let _ = IsoLibc.unlink(c_partial) catch { _ => 0i32 }
+        fail IsoErr { msg: "writing $partial: $msg" }
+    } }
+    let _ = IsoLibc.fsync(fd) catch { e => {
+        let _ = IsoLibc.close(fd) catch { _ => 0i32 }
+        let _ = IsoLibc.unlink(c_partial) catch { _ => 0i32 }
+        fail IsoErr { msg: "syncing $partial: ${e.message()}" }
+    } }
+    let _ = IsoLibc.close(fd) catch { e => {
+        let _ = IsoLibc.unlink(c_partial) catch { _ => 0i32 }
+        fail IsoErr { msg: "closing $partial: ${e.message()}" }
     } }
     std.sys.Fs.rename(partial, dst) catch { e => {
+        let _ = IsoLibc.unlink(c_partial) catch { _ => 0i32 }
         fail IsoErr { msg: "moving the checksum to $dst: ${e.kind}" }
     } }
     dst
@@ -109,15 +197,15 @@ pub fn create_fat16_image(output: str, size_mib: u64) needs { std.sys.Fs, std.sy
         fail IsoErr { msg: "sizing EFI image $output: ${e.kind}" }
     } }
     std.sys.Fs.close(move fd) catch { _ => () }
-    let _ = run_tool("mkfs.fat", ["-F", "16", output.clone()], "formatting the EFI image")?
+    let _ = run_tool("mkfs.fat", ["-F", "16", "--", safe_path(output)], "formatting the EFI image")?
 }
 
 pub fn mmd(fat_image: str, dir: str) needs { std.sys.Process } fails { IsoErr } {
-    let _ = run_tool("mmd", ["-i", fat_image.clone(), dir.clone()], "creating $dir in the EFI image")?
+    let _ = run_tool("mmd", ["-i", safe_path(fat_image), "--", dir.clone()], "creating $dir in the EFI image")?
 }
 
 pub fn mcopy(fat_image: str, src: str, dst: str) needs { std.sys.Process } fails { IsoErr } {
-    let _ = run_tool("mcopy", ["-i", fat_image.clone(), src.clone(), dst.clone()], "copying $src into the EFI image")?
+    let _ = run_tool("mcopy", ["-i", safe_path(fat_image), "--", safe_path(src), dst.clone()], "copying $src into the EFI image")?
 }
 
 pub fn run_xorriso(iso_root: str, output: str, label: str, efiboot: str) needs { std.sys.Process } fails { IsoErr } {
@@ -125,7 +213,7 @@ pub fn run_xorriso(iso_root: str, output: str, label: str, efiboot: str) needs {
         "xorriso",
         [
             "-as", "mkisofs",
-            "-o", output.clone(),
+            "-o", safe_path(output),
             "-V", label.clone(),
             "-partition_offset", "16",
             "-iso-level", "3",
@@ -135,7 +223,7 @@ pub fn run_xorriso(iso_root: str, output: str, label: str, efiboot: str) needs {
             "-e", efiboot.clone(),
             "-no-emul-boot",
             "-isohybrid-gpt-basdat",
-            iso_root.clone(),
+            safe_path(iso_root),
         ],
         "building the ISO",
     )?

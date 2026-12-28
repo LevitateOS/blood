@@ -40,8 +40,12 @@ pub extern service BootSys {
     fn rb_statfs_type(path: std.ffi.CStr, @ptr mut out_type: [u64]) -> i32 = "rb_statfs_type"
     fn rb_clear_immutable(path: std.ffi.CStr) -> i32 = "rb_clear_immutable"
     fn rb_write_efivar(path: std.ffi.CStr, @ptr data: [u8], len: u64) -> i32 = "rb_write_efivar"
+    fn rb_write_file_nofollow(path: std.ffi.CStr, @ptr data: [u8], len: u64) -> i32 = "rb_write_file_nofollow"
+    fn rb_write_new_account_file(dst: std.ffi.CStr, @ptr data: [u8], len: u64, mode: u32, uid: u32, gid: u32) -> i32 = "rb_write_new_account_file"
+    fn rb_getrandom(@ptr mut buf: [u8], len: u64) -> i32 = "rb_getrandom"
     fn rb_write_durable_file(tmp: std.ffi.CStr, @ptr data: [u8], len: u64, mode: i32) -> i32 = "rb_write_durable_file"
     fn rb_sync_path(path: std.ffi.CStr) -> i32 = "rb_sync_path"
+    fn rb_sync_dir(dir: std.ffi.CStr) -> i32 = "rb_sync_dir"
     fn rb_read_exact_head(path: std.ffi.CStr, @ptr mut buf: [u8], len: u64) -> i32 = "rb_read_exact_head"
     fn rb_blk_set_ro(dev: std.ffi.CStr, ro: i32) -> i32 = "rb_blk_set_ro"
     fn rb_finit_module(path: std.ffi.CStr) -> i32 = "rb_finit_module"
@@ -129,10 +133,12 @@ pub const MS_STRICTATIME: u64 = 16777216u64
 pub const MNT_DETACH: i32 = 2i32
 
 // Open flags
+pub const O_RDONLY: i32 = 0i32
 pub const O_WRONLY: i32 = 1i32
 pub const O_RDWR: i32 = 2i32
 pub const O_CREAT: i32 = 64i32
 pub const O_APPEND: i32 = 1024i32
+pub const O_NOFOLLOW: i32 = 131072i32
 pub const O_CLOEXEC: i32 = 524288i32
 
 // Stat kinds from rb_lstat_kind / rb_stat_kind
@@ -809,22 +815,105 @@ pub fn dir_names(dir: str) -> Result<Vec<str>, BootErr> needs { std.sys.Fs } {
     .Ok(names)
 }
 
-pub fn os_release(root: str) -> Result<Option<str>, BootErr> needs { std.sys.Fs } {
+fn resolve_inside_root(root: str, rel: str) -> Result<(i32, str), BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
+    // Returns (1, resolved_path) if found, (0, "") if missing, (-1, "") if >8 hops or loop.
+    let pending: Vec<str> = []
+    for p in split_by(rel, 47u8) {
+        if !p.is_empty() && p != "." {
+            pending.push(p.clone())
+        }
+    }
+    let resolved: Vec<str> = []
+    let hops = 0u64
+    let idx = 0u64
+    while idx < pending.len() {
+        let part = pending[idx].clone()
+        idx += 1u64
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !resolved.is_empty() {
+                let _ = resolved.pop() catch { _ => "" }
+            }
+            continue
+        }
+        let cand = if resolved.is_empty() {
+            path_join(root, part)
+        } else {
+            path_join(path_join(root, join_strs(resolved, "/")), part)
+        }
+        let k = lstat_kind(cand)
+        if k == KIND_NONE {
+            return .Ok((0i32, ""))
+        }
+        if k == KIND_SYMLINK {
+            if hops >= 8u64 {
+                return .Ok((-1i32, ""))
+            }
+            hops += 1u64
+            let link = std.sys.Fs.read_link(cand) catch { e => {
+                if e.kind is .NotFound { return .Ok((0i32, "")) }
+                if e.kind is .Denied { return .Err(err_denied("'$cand': permission denied")) }
+                return .Err(err_other("'$cand': read_link failed"))
+            } }
+            if link.starts_with("/") {
+                resolved = []
+            }
+            let next_pending: Vec<str> = []
+            for lp in split_by(link, 47u8) {
+                if !lp.is_empty() && lp != "." {
+                    next_pending.push(lp.clone())
+                }
+            }
+            for j in idx..pending.len() {
+                next_pending.push(pending[j].clone())
+            }
+            pending = move next_pending
+            idx = 0u64
+        } else {
+            resolved.push(part)
+        }
+    }
+    let final_path = if resolved.is_empty() {
+        root.clone()
+    } else {
+        path_join(root, join_strs(resolved, "/"))
+    }
+    .Ok((1i32, final_path))
+}
+
+fn read_file_nofollow(path: str) -> Result<Option<str>, BootErr> needs { BootSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else { return .Err(err_other("invalid path '$path'")) }
+    let fd = BootSys.rb_open(cs, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0u32)
+    if fd < 0i32 {
+        let code = BootSys.rb_errno()
+        if code == ENOENT || code == 40i32 { return .Ok(.None) } // ENOENT or ELOOP
+        return .Err(err_from_errno("'$path'", code))
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let buf: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = BootSys.rb_read(fd, mut buf, 4096u64)
+        if n < 0i64 {
+            let code = BootSys.rb_errno()
+            if code == EINTR { continue }
+            let _ = BootSys.rb_close(fd)
+            return .Err(err_from_errno("'$path'", code))
+        }
+        if n == 0i64 { break }
+        out.push_bytes(buf[0..n.to_u64()])
+    }
+    let _ = BootSys.rb_close(fd)
+    let text = out.to_str() catch { _ => return .Err(err_other("'$path': stream did not contain valid UTF-8")) }
+    .Ok(.Some(text))
+}
+
+pub fn os_release(root: str) -> Result<Option<str>, BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
     let rels: Vec<str> = ["etc/os-release", "usr/lib/os-release"]
     for rel in rels {
-        let path = path_join(root, rel)
-        loop (hops: u64 = 0u64) {
-            if hops >= 8u64 { break }
-            let link = std.sys.Fs.read_link(path) catch { _ => break }
-            if link.starts_with("/") {
-                let stripped = strip_prefix(link, "/") ?? link
-                path = path_join(root, stripped)
-            } else {
-                path = path_join(path_parent(path), link)
-            }
-            continue(hops + 1u64)
-        }
-        if read_optional(path)? is .Some(text) {
+        let (status, path) = resolve_inside_root(root, rel)?
+        if status < 0i32 { return .Ok(.None) }
+        if status == 0i32 { continue }
+        if read_file_nofollow(path)? is .Some(text) {
             return .Ok(.Some(text))
         }
     }
@@ -869,7 +958,7 @@ pub fn run_cmd(exe: str, args: Vec<str>, timeout_ms: u64) -> Result<CmdOutput, B
 }
 
 pub fn blkid_tag(device: str, tag: str) -> Result<Option<str>, BootErr> needs { BootSys, std.mem.Arena } {
-    let out = run_cmd("blkid", ["-s", tag.clone(), "-o", "value", device.clone()], 15000u64)?
+    let out = run_cmd("blkid", ["-s", tag.clone(), "-o", "value", "--", device.clone()], 15000u64)?
     if out.code == 2i32 { return .Ok(.None) }
     if out.code != 0i32 {
         return .Err(err_other("'blkid' failed (exit ${out.code}): ${out.stderr.trim()}"))
@@ -879,7 +968,7 @@ pub fn blkid_tag(device: str, tag: str) -> Result<Option<str>, BootErr> needs { 
 }
 
 pub fn blkid_probe_tag(device: str, tag: str) -> Result<Option<str>, BootErr> needs { BootSys, std.mem.Arena } {
-    let out = run_cmd("blkid", ["-p", "-s", tag.clone(), "-o", "value", device.clone()], 15000u64)?
+    let out = run_cmd("blkid", ["-p", "-s", tag.clone(), "-o", "value", "--", device.clone()], 15000u64)?
     if out.code == 2i32 { return .Ok(.None) }
     if out.code != 0i32 {
         return .Err(err_other("'blkid' failed (exit ${out.code}): ${out.stderr.trim()}"))
@@ -993,7 +1082,7 @@ pub fn mount_table() -> Result<Vec<Mount>, BootErr> needs { std.sys.Fs } {
 
 pub fn sync_dir(dir: str) -> Result<(), BootErr> needs { BootSys, std.mem.Arena } {
     let .Some(cs) = cstr_of(dir) else { return .Err(err_other("invalid path '$dir'")) }
-    let rc = BootSys.rb_sync_path(cs)
+    let rc = BootSys.rb_sync_dir(cs)
     if rc < 0i32 && (-rc) != EINVAL {
         return .Err(err_from_errno("'$dir'", -rc))
     }
@@ -1014,6 +1103,20 @@ pub fn rename_durable(tmp: str, path: str) -> Result<(), BootErr> needs { BootSy
     sync_dir(path_parent(path))
 }
 
+fn random_hex_suffix() -> Result<str, BootErr> needs { BootSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    let rc = BootSys.rb_getrandom(mut buf, 8u64)
+    if rc < 0i32 {
+        return .Err(err_from_errno("getrandom", -rc))
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..8u64 {
+        out.push_str(hex_lower_byte(buf[i]))
+    }
+    let s = out.to_str() catch { _ => return .Err(err_other("hex format failed")) }
+    .Ok(s)
+}
+
 pub fn write_durable(path: str, content: [u8], mode: i32) -> Result<(), BootErr> needs { BootSys, std.sys.Fs, std.mem.Arena } {
     let parent = path_parent(path)
     if parent.is_empty() {
@@ -1024,17 +1127,27 @@ pub fn write_durable(path: str, content: [u8], mode: i32) -> Result<(), BootErr>
         return .Err(err_other("creating '$parent' failed"))
     } }
     let fname = path_file_name(path) ?? ""
-    let pid = BootSys.rb_getpid()
-    let tmp = path_with_file_name(path, ".$fname.tmp-$pid")
-    let .Some(c_tmp) = cstr_of(tmp) else { return .Err(err_other("invalid path '$tmp'")) }
-    let rc = BootSys.rb_write_durable_file(c_tmp, content, content.len(), mode)
-    if rc < 0i32 {
-        return .Err(err_from_errno("'$tmp'", -rc))
+    let tmp = ""
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 16u64 {
+            return .Err(err_other("'$path': failed to allocate unique temp file"))
+        }
+        let suffix = random_hex_suffix()?
+        let cand = path_with_file_name(path, ".$fname.tmp-$suffix")
+        let .Some(c_cand) = cstr_of(cand) else { return .Err(err_other("invalid path '$cand'")) }
+        let rc = BootSys.rb_write_durable_file(c_cand, content, content.len(), mode)
+        if rc < 0i32 {
+            if -rc == EEXIST { continue(attempt + 1u64) }
+            return .Err(err_from_errno("'$cand'", -rc))
+        }
+        tmp = cand
+        break
     }
+    let .Some(c_tmp) = cstr_of(tmp) else { return .Err(err_other("invalid path '$tmp'")) }
     match rename_durable(tmp, path) {
         .Ok(()) => .Ok(()),
         .Err(err) => {
-            if path_exists(tmp) {
+            if l_exists(tmp) {
                 let _ = BootSys.rb_unlink(c_tmp)
             }
             .Err(err)

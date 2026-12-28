@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mount.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -56,6 +57,27 @@ static void rs_stop_handler(int sig) {
 uint32_t rs_geteuid(void) { return (uint32_t)geteuid(); }
 int32_t rs_getpid(void) { return (int32_t)getpid(); }
 int32_t rs_errno(void) { return errno; }
+
+int32_t rs_getrandom(uint8_t *buf, uint64_t len) {
+    if (!buf && len > 0) return -EINVAL;
+    size_t off = 0;
+    while (off < (size_t)len) {
+        ssize_t n = getrandom(buf + off, (size_t)len - off, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n == 0) return -EIO;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+void rs_zeroize(uint8_t *buf, uint64_t len) {
+    if (buf && len > 0) {
+        explicit_bzero(buf, (size_t)len);
+    }
+}
 
 int32_t rs_errno_msg(int32_t code, uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0) return 0;
@@ -196,6 +218,15 @@ int32_t rs_chmod(const char *path, uint32_t mode) {
     return 0;
 }
 
+int32_t rs_fchmod_dir_nofollow(const char *path, uint32_t mode) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int rc = fchmod(fd, (mode_t)mode);
+    int e = rc != 0 ? errno : 0;
+    close(fd);
+    return rc != 0 ? -e : 0;
+}
+
 int32_t rs_remove_file(const char *path) {
     if (unlink(path) != 0) return -errno;
     return 0;
@@ -257,13 +288,23 @@ int32_t rs_open_ro(const char *path) {
     return fd < 0 ? -errno : fd;
 }
 
+int32_t rs_open_ro_nofollow(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t rs_open_dir_ro(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
 int32_t rs_open_ro_nofollow_nonblock(const char *path) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     return fd < 0 ? -errno : fd;
 }
 
 int32_t rs_open_write_create_new(const char *path, uint32_t mode) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (mode_t)mode);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)mode);
     return fd < 0 ? -errno : fd;
 }
 
@@ -395,7 +436,13 @@ int32_t rs_umount_detach(const char *target) {
 
 /* ---- Subprocess helpers ---- */
 
+static void set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
 static char **unpack_strings(const uint8_t *buf, uint64_t len, uint64_t count) {
+    if (count >= SIZE_MAX / sizeof(char *)) return NULL;
     char **arr = (char **)calloc((size_t)count + 1, sizeof(char *));
     if (!arr) return NULL;
     uint64_t off = 0;
@@ -406,7 +453,7 @@ static char **unpack_strings(const uint8_t *buf, uint64_t len, uint64_t count) {
         }
         arr[i] = (char *)(buf + off);
         while (off < len && buf[off] != 0) off++;
-        off++;
+        if (off < len) off++;
     }
     arr[count] = NULL;
     return arr;
@@ -418,7 +465,11 @@ static char **build_child_env(const uint8_t *env_buf, uint64_t env_len, uint64_t
     if (environ) {
         while (environ[base_n] != NULL) base_n++;
     }
+    if (env_n >= SIZE_MAX / sizeof(char *) || base_n >= SIZE_MAX / sizeof(char *) - (size_t)env_n) {
+        return NULL;
+    }
     char **extra = env_n > 0 ? unpack_strings(env_buf, env_len, env_n) : NULL;
+    if (env_n > 0 && !extra) return NULL;
     char **out = (char **)calloc(base_n + (size_t)env_n + 1, sizeof(char *));
     if (!out) { free(extra); return NULL; }
     size_t pos = 0;
@@ -504,7 +555,16 @@ void rs_buf_free(int32_t slot) {
     memset(&g_dyn_bufs[slot], 0, sizeof(g_dyn_bufs[slot]));
 }
 
-int32_t rs_read_stdin_dyn(uint64_t *out_len) {
+void rs_buf_free_zero(int32_t slot) {
+    if (slot < 0 || slot >= RS_MAX_DYN_BUFS || !g_dyn_bufs[slot].active) return;
+    if (g_dyn_bufs[slot].data && g_dyn_bufs[slot].cap > 0) {
+        explicit_bzero(g_dyn_bufs[slot].data, (size_t)g_dyn_bufs[slot].cap);
+    }
+    free(g_dyn_bufs[slot].data);
+    memset(&g_dyn_bufs[slot], 0, sizeof(g_dyn_bufs[slot]));
+}
+
+int32_t rs_read_stdin_dyn_capped(uint64_t max_bytes, uint64_t *out_len) {
     *out_len = 0;
     int slot = dyn_buf_alloc_slot();
     if (slot < 0) return -EAGAIN;
@@ -512,7 +572,56 @@ int32_t rs_read_stdin_dyn(uint64_t *out_len) {
     for (;;) {
         ssize_t n = read(STDIN_FILENO, tmp, sizeof(tmp));
         if (n > 0) {
+            if (g_dyn_bufs[slot].len > max_bytes || (uint64_t)n > max_bytes - g_dyn_bufs[slot].len) {
+                explicit_bzero(tmp, sizeof(tmp));
+                rs_buf_free_zero(slot);
+                return -EFBIG;
+            }
             if (dyn_buf_append(&g_dyn_bufs[slot], tmp, (uint64_t)n) != 0) {
+                explicit_bzero(tmp, sizeof(tmp));
+                rs_buf_free_zero(slot);
+                return -ENOMEM;
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            int e = errno;
+            explicit_bzero(tmp, sizeof(tmp));
+            rs_buf_free_zero(slot);
+            return -e;
+        }
+    }
+    explicit_bzero(tmp, sizeof(tmp));
+    *out_len = g_dyn_bufs[slot].len;
+    return slot;
+}
+
+int32_t rs_read_stdin_dyn(uint64_t *out_len) {
+    return rs_read_stdin_dyn_capped(16ULL * 1024ULL * 1024ULL, out_len);
+}
+
+int32_t rs_read_file_capped(const char *path, uint64_t max_bytes, uint64_t *out_len) {
+    *out_len = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int slot = dyn_buf_alloc_slot();
+    if (slot < 0) {
+        close(fd);
+        return -EAGAIN;
+    }
+    uint8_t tmp[8192];
+    for (;;) {
+        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            if (g_dyn_bufs[slot].len > max_bytes || (uint64_t)n > max_bytes - g_dyn_bufs[slot].len) {
+                close(fd);
+                rs_buf_free(slot);
+                return -EFBIG;
+            }
+            if (dyn_buf_append(&g_dyn_bufs[slot], tmp, (uint64_t)n) != 0) {
+                close(fd);
                 rs_buf_free(slot);
                 return -ENOMEM;
             }
@@ -522,10 +631,12 @@ int32_t rs_read_stdin_dyn(uint64_t *out_len) {
             continue;
         } else {
             int e = errno;
+            close(fd);
             rs_buf_free(slot);
             return -e;
         }
     }
+    close(fd);
     *out_len = g_dyn_bufs[slot].len;
     return slot;
 }
@@ -573,25 +684,32 @@ static int32_t exec_status_impl(const char *chroot_root,
                                 const uint8_t *env_buf, uint64_t env_len, uint64_t env_n,
                                 int32_t reset_sigs) {
     extern char **environ;
+    char **argv = unpack_strings(args_buf, args_len, args_n);
+    char **envp = build_child_env(env_buf, env_len, env_n);
+    if (!argv || !envp) {
+        free(argv);
+        free(envp);
+        return -ENOMEM;
+    }
     int errpipe[2];
-    if (pipe2(errpipe, O_CLOEXEC) != 0) return -errno;
+    if (pipe2(errpipe, O_CLOEXEC) != 0) {
+        int e = errno;
+        free(argv);
+        free(envp);
+        return -e;
+    }
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
         close(errpipe[0]); close(errpipe[1]);
+        free(argv);
+        free(envp);
         return -e;
     }
     if (pid == 0) {
         close(errpipe[0]);
         if (reset_sigs) {
             for (int i = 0; i < 4; i++) signal(HANDLED_SIGNALS[i], SIG_DFL);
-        }
-        char **argv = unpack_strings(args_buf, args_len, args_n);
-        char **envp = build_child_env(env_buf, env_len, env_n);
-        if (!argv || !envp) {
-            int e = ENOMEM;
-            (void)write(errpipe[1], &e, sizeof(e));
-            _exit(127);
         }
         if (chroot_root != NULL) {
             if (chroot(chroot_root) != 0 || chdir("/") != 0) {
@@ -609,6 +727,8 @@ static int32_t exec_status_impl(const char *chroot_root,
         (void)write(errpipe[1], &e, sizeof(e));
         _exit(127);
     }
+    free(argv);
+    free(envp);
     close(errpipe[1]);
     int exec_err = 0;
     ssize_t got;
@@ -664,10 +784,22 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
     out_meta5[3] = (uint64_t)(int64_t)-1;
     out_meta5[4] = (uint64_t)(int64_t)-1;
 
+    char **argv = unpack_strings(args_buf, args_len, args_n);
+    char **envp = build_child_env(env_buf, env_len, env_n);
+    if (!argv || !envp) {
+        free(argv);
+        free(envp);
+        return -ENOMEM;
+    }
+
     int out_slot = dyn_buf_alloc_slot();
-    if (out_slot < 0) return -EAGAIN;
+    if (out_slot < 0) {
+        free(argv); free(envp);
+        return -EAGAIN;
+    }
     int err_slot = dyn_buf_alloc_slot();
     if (err_slot < 0) {
+        free(argv); free(envp);
         rs_buf_free(out_slot);
         return -EAGAIN;
     }
@@ -675,12 +807,14 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
     int pin[2] = { -1, -1 }, pout[2], perr[2], pexec[2];
     if (has_stdin && pipe2(pin, O_CLOEXEC) != 0) {
         int e = errno;
+        free(argv); free(envp);
         rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
     if (pipe2(pout, O_CLOEXEC) != 0) {
         int e = errno;
         if (has_stdin) { close(pin[0]); close(pin[1]); }
+        free(argv); free(envp);
         rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
@@ -688,6 +822,7 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
         int e = errno;
         if (has_stdin) { close(pin[0]); close(pin[1]); }
         close(pout[0]); close(pout[1]);
+        free(argv); free(envp);
         rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
@@ -696,6 +831,7 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
         if (has_stdin) { close(pin[0]); close(pin[1]); }
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
+        free(argv); free(envp);
         rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
@@ -707,6 +843,7 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
         close(pexec[0]); close(pexec[1]);
+        free(argv); free(envp);
         rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -e;
     }
@@ -726,13 +863,6 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
         if (reset_sigs) {
             for (int i = 0; i < 4; i++) signal(HANDLED_SIGNALS[i], SIG_DFL);
         }
-        char **argv = unpack_strings(args_buf, args_len, args_n);
-        char **envp = build_child_env(env_buf, env_len, env_n);
-        if (!argv || !envp) {
-            int e = ENOMEM;
-            (void)write(pexec[1], &e, sizeof(e));
-            _exit(127);
-        }
         if (chroot_root != NULL) {
             if (chroot(chroot_root) != 0 || chdir("/") != 0) {
                 int e = errno;
@@ -750,6 +880,8 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
         _exit(127);
     }
 
+    free(argv);
+    free(envp);
     close(pexec[1]);
     if (has_stdin) close(pin[0]);
     close(pout[1]);
@@ -758,14 +890,15 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
     int in_w = has_stdin ? pin[1] : -1;
     int out_r = pout[0];
     int err_r = perr[0];
-    if (in_w >= 0) fcntl(in_w, F_SETFL, O_NONBLOCK);
-    fcntl(out_r, F_SETFL, O_NONBLOCK);
-    fcntl(err_r, F_SETFL, O_NONBLOCK);
+    if (in_w >= 0) set_nonblock(in_w);
+    set_nonblock(out_r);
+    set_nonblock(err_r);
 
     uint64_t in_off = 0;
     uint64_t stdin_err = 0;
     int last_err_nl = 1;
     uint64_t err_seen = 0;
+    int io_oom = 0;
     if (has_stdin && stdin_len == 0) { close(in_w); in_w = -1; }
 
     while (in_w >= 0 || out_r >= 0 || err_r >= 0) {
@@ -796,7 +929,9 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
             for (;;) {
                 ssize_t n = read(out_r, tmp, sizeof(tmp));
                 if (n > 0) {
-                    (void)dyn_buf_append(&g_dyn_bufs[out_slot], tmp, (uint64_t)n);
+                    if (!io_oom && dyn_buf_append(&g_dyn_bufs[out_slot], tmp, (uint64_t)n) != 0) {
+                        io_oom = 1;
+                    }
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -816,7 +951,9 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
                     }
                     last_err_nl = (tmp[n - 1] == '\n');
                     err_seen += (uint64_t)n;
-                    (void)dyn_buf_append(&g_dyn_bufs[err_slot], tmp, (uint64_t)n);
+                    if (!io_oom && dyn_buf_append(&g_dyn_bufs[err_slot], tmp, (uint64_t)n) != 0) {
+                        io_oom = 1;
+                    }
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -849,6 +986,10 @@ static int32_t exec_capture_dyn_impl(const char *chroot_root,
     if (got == (ssize_t)sizeof(exec_err) && exec_err != 0) {
         rs_buf_free(out_slot); rs_buf_free(err_slot);
         return -exec_err;
+    }
+    if (io_oom) {
+        rs_buf_free(out_slot); rs_buf_free(err_slot);
+        return -ENOMEM;
     }
     out_meta5[0] = g_dyn_bufs[out_slot].len;
     out_meta5[1] = g_dyn_bufs[err_slot].len;
@@ -1103,22 +1244,32 @@ static int apply_dir_meta(rs_erofs_job_t *job, const char *src, const char *dst,
                           char **val_buf, size_t *val_cap,
                           char *err_out, size_t err_cap) {
     (void)job;
-    if (lchown(dst, dir->uid, dir->gid) != 0) {
-        snprintf(err_out, err_cap, "lchown %s: %s", dst, strerror(errno));
+    int dfd = open(dst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        snprintf(err_out, err_cap, "opening directory %s: %s", dst, strerror(errno));
         return -1;
     }
-    if (chmod(dst, (mode_t)(dir->mode & 07777)) != 0) {
-        snprintf(err_out, err_cap, "chmod %s: %s", dst, strerror(errno));
+    if (fchown(dfd, dir->uid, dir->gid) != 0) {
+        snprintf(err_out, err_cap, "fchown %s: %s", dst, strerror(errno));
+        close(dfd);
         return -1;
     }
-    if (copy_xattrs(src, -1, dst, names_buf, names_cap, val_buf, val_cap, err_out, err_cap) != 0) {
+    if (fchmod(dfd, (mode_t)(dir->mode & 07777)) != 0) {
+        snprintf(err_out, err_cap, "fchmod %s: %s", dst, strerror(errno));
+        close(dfd);
+        return -1;
+    }
+    if (copy_xattrs(src, dfd, dst, names_buf, names_cap, val_buf, val_cap, err_out, err_cap) != 0) {
+        close(dfd);
         return -1;
     }
     struct timespec ts[2] = { dir->atime, dir->mtime };
-    if (utimensat(AT_FDCWD, dst, ts, AT_SYMLINK_NOFOLLOW) != 0) {
-        snprintf(err_out, err_cap, "utimensat %s: %s", dst, strerror(errno));
+    if (futimens(dfd, ts) != 0) {
+        snprintf(err_out, err_cap, "futimens %s: %s", dst, strerror(errno));
+        close(dfd);
         return -1;
     }
+    close(dfd);
     return 0;
 }
 
@@ -1394,22 +1545,61 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
                 }
                 free(abs);
             } else if (S_ISLNK(st.st_mode)) {
-                char lbuf[4096];
-                ssize_t lsz = readlink(abs, lbuf, sizeof(lbuf) - 1);
-                if (lsz < 0) {
-                    snprintf((char *)err_buf, (size_t)err_cap, "cannot resolve '%s': %s", abs, strerror(errno));
+                size_t lcap = 4096;
+                char *lbuf = (char *)malloc(lcap);
+                if (!lbuf) {
+                    snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
                     free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
                     for (size_t i = 0; i < p_len; i++) free(pending[i]);
                     free(pending); free(hl_map);
                     job_free(job);
                     return -1;
                 }
-                lbuf[lsz] = '\0';
+                ssize_t lsz = -1;
+                for (;;) {
+                    lsz = readlink(abs, lbuf, lcap - 1);
+                    if (lsz < 0) {
+                        snprintf((char *)err_buf, (size_t)err_cap, "cannot resolve '%s': %s", abs, strerror(errno));
+                        free(lbuf);
+                        free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                        for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                        free(pending); free(hl_map);
+                        job_free(job);
+                        return -1;
+                    }
+                    if ((size_t)lsz < lcap - 1) {
+                        lbuf[lsz] = '\0';
+                        break;
+                    }
+                    if (lcap >= 1024 * 1024) {
+                        snprintf((char *)err_buf, (size_t)err_cap, "symlink target too long at '%s'", abs);
+                        free(lbuf);
+                        free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                        for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                        free(pending); free(hl_map);
+                        job_free(job);
+                        return -1;
+                    }
+                    size_t next_cap = lcap * 2;
+                    char *nl = (char *)realloc(lbuf, next_cap);
+                    if (!nl) {
+                        snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                        free(lbuf);
+                        free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
+                        for (size_t i = 0; i < p_len; i++) free(pending[i]);
+                        free(pending); free(hl_map);
+                        job_free(job);
+                        return -1;
+                    }
+                    lbuf = nl;
+                    lcap = next_cap;
+                }
                 if (job->syms_len == job->syms_cap) {
                     size_t ncap = job->syms_cap ? job->syms_cap * 2 : 256;
                     rs_sym_work_t *ns = (rs_sym_work_t *)realloc(job->syms, ncap * sizeof(rs_sym_work_t));
                     if (!ns) {
                         snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
+                        free(lbuf);
                         free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
                         for (size_t i = 0; i < p_len; i++) free(pending[i]);
                         free(pending); free(hl_map);
@@ -1419,18 +1609,9 @@ int32_t rs_erofs_walk(const char *src_root, uint64_t *out_totals2, uint8_t *err_
                     job->syms = ns;
                     job->syms_cap = ncap;
                 }
-                char *tdup = strdup(lbuf);
-                if (!tdup) {
-                    snprintf((char *)err_buf, (size_t)err_cap, "out of memory walking '%s'", abs);
-                    free(abs); free(rel); closedir(d); free(abs_dir); free(rel_dir);
-                    for (size_t i = 0; i < p_len; i++) free(pending[i]);
-                    free(pending); free(hl_map);
-                    job_free(job);
-                    return -1;
-                }
                 rs_sym_work_t *sw = &job->syms[job->syms_len++];
                 sw->rel = rel;
-                sw->target = tdup;
+                sw->target = lbuf;
                 sw->uid = st.st_uid;
                 sw->gid = st.st_gid;
                 sw->atime = st.st_atim;
@@ -1671,6 +1852,10 @@ int32_t rs_erofs_start(int32_t job_id, const char *dst_root, uint8_t *err_buf, u
     }
     rs_erofs_job_t *job = &g_jobs[job_id];
     job->dst_root = strdup(dst_root);
+    if (!job->dst_root) {
+        snprintf((char *)err_buf, (size_t)err_cap, "out of memory starting extraction");
+        return -1;
+    }
 
     for (size_t i = 0; i < job->dirs_len; i++) {
         if (atomic_load_explicit(&g_stop, memory_order_relaxed)) {
@@ -1678,6 +1863,10 @@ int32_t rs_erofs_start(int32_t job_id, const char *dst_root, uint8_t *err_buf, u
             return -1;
         }
         char *dst = join_rel(dst_root, job->dirs[i].rel);
+        if (!dst) {
+            snprintf((char *)err_buf, (size_t)err_cap, "out of memory creating directory");
+            return -1;
+        }
         char rm_err[512];
         if (remove_if_symlink(dst, rm_err, sizeof(rm_err)) != 0) {
             snprintf((char *)err_buf, (size_t)err_cap, "%s", rm_err);
@@ -1699,6 +1888,10 @@ int32_t rs_erofs_start(int32_t job_id, const char *dst_root, uint8_t *err_buf, u
         }
         const rs_sym_work_t *sw = &job->syms[i];
         char *dst = join_rel(dst_root, sw->rel);
+        if (!dst) {
+            snprintf((char *)err_buf, (size_t)err_cap, "out of memory creating symlink");
+            return -1;
+        }
         struct stat st;
         if (lstat(dst, &st) == 0) (void)unlink(dst);
         if (symlink(sw->target, dst) != 0) {
@@ -1723,6 +1916,11 @@ int32_t rs_erofs_start(int32_t job_id, const char *dst_root, uint8_t *err_buf, u
     size_t sp_ncap = 4096, sp_vcap = 4096;
     char *sp_nbuf = (char *)malloc(sp_ncap);
     char *sp_vbuf = (char *)malloc(sp_vcap);
+    if (!sp_nbuf || !sp_vbuf) {
+        free(sp_nbuf); free(sp_vbuf);
+        snprintf((char *)err_buf, (size_t)err_cap, "out of memory allocating xattr buffers");
+        return -1;
+    }
     for (size_t i = 0; i < job->specs_len; i++) {
         if (atomic_load_explicit(&g_stop, memory_order_relaxed)) {
             free(sp_nbuf); free(sp_vbuf);
@@ -1732,6 +1930,11 @@ int32_t rs_erofs_start(int32_t job_id, const char *dst_root, uint8_t *err_buf, u
         const rs_special_work_t *sp = &job->specs[i];
         char *src = join_rel(job->src_root, sp->rel);
         char *dst = join_rel(dst_root, sp->rel);
+        if (!src || !dst) {
+            free(src); free(dst); free(sp_nbuf); free(sp_vbuf);
+            snprintf((char *)err_buf, (size_t)err_cap, "out of memory creating special file");
+            return -1;
+        }
         struct stat st;
         if (lstat(dst, &st) == 0) (void)unlink(dst);
         if (mknod(dst, (mode_t)sp->mode, (dev_t)sp->rdev) != 0) {
@@ -1823,10 +2026,22 @@ int32_t rs_erofs_finish(int32_t job_id, uint64_t *out2, uint8_t *err_buf, uint64
         size_t names_cap = 4096, val_cap = 4096;
         char *names_buf = (char *)malloc(names_cap);
         char *val_buf = (char *)malloc(val_cap);
+        if (!names_buf || !val_buf) {
+            snprintf((char *)err_buf, (size_t)err_cap, "out of memory allocating xattr buffers");
+            free(names_buf); free(val_buf);
+            job_free(job);
+            return -1;
+        }
         for (size_t i = job->dirs_len; i > 0; i--) {
             const rs_dir_meta_t *dm = &job->dirs[i - 1];
             char *src = join_rel(job->src_root, dm->rel);
             char *dst = join_rel(job->dst_root, dm->rel);
+            if (!src || !dst) {
+                snprintf((char *)err_buf, (size_t)err_cap, "out of memory finalizing directory metadata");
+                free(src); free(dst); free(names_buf); free(val_buf);
+                job_free(job);
+                return -1;
+            }
             int fat = rs_statfs_is_fat(dst);
             if (fat < 0) {
                 snprintf((char *)err_buf, (size_t)err_cap, "statfs %s: %s", dst, strerror(-fat));

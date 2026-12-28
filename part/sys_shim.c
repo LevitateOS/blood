@@ -150,11 +150,113 @@ int32_t rp_unlink(const char *path) {
     return unlink(path);
 }
 
+void rp_zeroize(uint8_t *buf, uint64_t len) {
+    if (buf && len > 0) {
+        explicit_bzero(buf, (size_t)len);
+    }
+}
+
+int32_t rp_ensure_run_dir_0700(const char *path) {
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    struct stat lst;
+    if (lstat(path, &lst) != 0) return -1;
+    if (!S_ISDIR(lst.st_mode) || lst.st_uid != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat fst;
+    if (fstat(fd, &fst) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    if (!S_ISDIR(fst.st_mode) || fst.st_uid != 0) {
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    if (fchmod(fd, 0700) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+int32_t rp_create_swapfile_0600(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (fchmod(fd, 0600) != 0) {
+        int saved = errno;
+        close(fd);
+        unlink(path);
+        errno = saved;
+        return -1;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+        unlink(path);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+int64_t rp_read_file_capped(const char *path, uint8_t *buf, uint64_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint64_t total = 0;
+    while (total < cap) {
+        ssize_t n = read(fd, buf + total, (size_t)(cap - total));
+        if (n > 0) {
+            total += (uint64_t)n;
+        } else if (n == 0) {
+            close(fd);
+            return (int64_t)total;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            int saved = errno;
+            explicit_bzero(buf, (size_t)cap);
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+    }
+    /* Probe 1 more byte to detect files exceeding cap. */
+    uint8_t extra = 0;
+    for (;;) {
+        ssize_t n = read(fd, &extra, 1);
+        if (n < 0 && errno == EINTR) continue;
+        close(fd);
+        if (n > 0) {
+            explicit_bzero(&extra, sizeof(extra));
+            explicit_bzero(buf, (size_t)cap);
+            errno = EFBIG;
+            return -2;
+        }
+        if (n < 0) {
+            int saved = errno;
+            explicit_bzero(buf, (size_t)cap);
+            errno = saved;
+            return -1;
+        }
+        return (int64_t)total;
+    }
+}
+
 int32_t rp_write_new_0600(const char *path, const uint8_t *data, uint64_t len) {
     if (unlink(path) != 0 && errno != ENOENT) {
         return -1;
     }
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     uint64_t off = 0;
     while (off < len) {
@@ -204,8 +306,10 @@ int32_t rp_isatty_stdin(void) {
 static uint8_t *g_stdin_buf = NULL;
 static uint64_t g_stdin_len = 0;
 
+#define RP_MAX_STDIN_BYTES (16ULL * 1024ULL * 1024ULL)
+
 /*
- * Read all bytes from STDIN_FILENO into a dynamically grown heap buffer.
+ * Read all bytes from STDIN_FILENO into a dynamically grown heap buffer (capped at 16 MiB).
  * Returns >= 0 total byte count on success, or -1 on error (errno set).
  */
 int64_t rp_read_stdin_all(void) {
@@ -220,13 +324,20 @@ int64_t rp_read_stdin_all(void) {
     }
     uint64_t len = 0;
     for (;;) {
+        if (len == RP_MAX_STDIN_BYTES) {
+            uint8_t extra = 0;
+            ssize_t probe;
+            do {
+                probe = read(STDIN_FILENO, &extra, 1);
+            } while (probe < 0 && errno == EINTR);
+            if (probe == 0) break;
+            int saved = (probe > 0) ? EFBIG : errno;
+            free(buf);
+            errno = saved;
+            return -1;
+        }
         if (len == cap) {
-            if (cap > UINT64_MAX / 2) {
-                free(buf);
-                errno = ENOMEM;
-                return -1;
-            }
-            uint64_t ncap = cap * 2;
+            uint64_t ncap = (cap > RP_MAX_STDIN_BYTES / 2) ? RP_MAX_STDIN_BYTES : (cap * 2);
             uint8_t *nb = (uint8_t *)realloc(buf, (size_t)ncap);
             if (!nb) {
                 free(buf);
@@ -324,22 +435,33 @@ int32_t rp_read_secret(const char *prompt, uint8_t *buf, uint64_t cap) {
     g_ending_signal = 0;
     set_ending_signals(note_signal_handler, 0);
 
+    uint8_t local[4096];
+    uint64_t max_len = cap < sizeof(local) ? cap : (uint64_t)sizeof(local);
     uint64_t len = 0;
     int err = 0;
     for (;;) {
         uint8_t ch = 0;
         ssize_t n = read(fd, &ch, 1);
-        if (n == 0) break;
+        if (n == 0) {
+            explicit_bzero(&ch, sizeof(ch));
+            break;
+        }
         if (n < 0) {
+            explicit_bzero(&ch, sizeof(ch));
             err = (errno == 0) ? EIO : errno;
             break;
         }
-        if (ch == '\n') break;
-        if (len >= cap) {
+        if (ch == '\n') {
+            explicit_bzero(&ch, sizeof(ch));
+            break;
+        }
+        if (len >= max_len) {
+            explicit_bzero(&ch, sizeof(ch));
             err = -4;
             break;
         }
-        buf[len++] = ch;
+        local[len++] = ch;
+        explicit_bzero(&ch, sizeof(ch));
     }
 
     tcsetattr(fd, TCSANOW, &saved);
@@ -353,17 +475,27 @@ int32_t rp_read_secret(const char *prompt, uint8_t *buf, uint64_t cap) {
     if (g_ending_signal != 0) {
         int sig = (int)g_ending_signal;
         g_ending_signal = 0;
+        explicit_bzero(local, sizeof(local));
+        if (buf && cap > 0) explicit_bzero(buf, (size_t)cap);
         raise(sig);
     }
 
-    if (err == -4) return -4;
+    if (err == -4) {
+        explicit_bzero(local, sizeof(local));
+        if (buf && cap > 0) explicit_bzero(buf, (size_t)cap);
+        return -4;
+    }
     if (err != 0) {
+        explicit_bzero(local, sizeof(local));
+        if (buf && cap > 0) explicit_bzero(buf, (size_t)cap);
         errno = err;
         return -3;
     }
-    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+    while (len > 0 && (local[len - 1] == '\n' || local[len - 1] == '\r')) {
         len--;
     }
+    if (len > 0) memcpy(buf, local, (size_t)len);
+    explicit_bzero(local, sizeof(local));
     return (int32_t)len;
 }
 
@@ -375,6 +507,7 @@ typedef struct {
     int active;
     int exited;
     int exec_errno;
+    int io_oom;
     int status;
     pid_t pid;
     int in_w;
@@ -394,23 +527,65 @@ typedef struct {
 
 static RpProc g_procs[RP_MAX_PROCS];
 
-static void buf_append(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, uint64_t n) {
-    if (n == 0) return;
-    if (*len + n > *cap) {
-        uint64_t ncap = (*cap == 0) ? 4096 : (*cap * 2);
-        while (ncap < *len + n) ncap *= 2;
+static int buf_append(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, uint64_t n) {
+    if (n == 0) return 0;
+    if (*len > UINT64_MAX - n) return -1;
+    uint64_t need = *len + n;
+    if (need > SIZE_MAX) return -1;
+    if (need > *cap) {
+        uint64_t ncap = (*cap == 0) ? 4096 : *cap;
+        while (ncap < need) {
+            if (ncap > UINT64_MAX / 2 || ncap > SIZE_MAX / 2) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2;
+        }
         uint8_t *nb = (uint8_t *)realloc(*buf, (size_t)ncap);
-        if (!nb) return;
+        if (!nb) return -1;
         *buf = nb;
         *cap = ncap;
     }
     memcpy(*buf + *len, src, (size_t)n);
-    *len += n;
+    *len = need;
+    return 0;
+}
+
+static char **rp_unpack_argv(const uint8_t *args_buf, uint64_t args_len, uint64_t args_n) {
+    if (args_n >= SIZE_MAX / sizeof(char *)) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    char **argv = (char **)calloc((size_t)args_n + 1, sizeof(char *));
+    if (!argv) return NULL;
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < args_n; i++) {
+        if (off >= args_len) {
+            free(argv);
+            errno = EINVAL;
+            return NULL;
+        }
+        argv[i] = (char *)(args_buf + off);
+        while (off < args_len && args_buf[off] != 0) off++;
+        if (off >= args_len) {
+            free(argv);
+            errno = EINVAL;
+            return NULL;
+        }
+        off++;
+    }
+    argv[args_n] = NULL;
+    return argv;
+}
+
+static void rp_set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
 /*
  * Start a subprocess with packed NUL-separated argv.
- * Returns slot handle 0..63 on success, -1 on fork/pipe/slot error.
+ * Returns slot handle 0..63 on success, -1 on fork/pipe/slot/alloc error.
  * If execvp fails, the child writes errno over a CLOEXEC pipe, reported by
  * rp_cmd_finish as -(1000 + errno).
  */
@@ -424,12 +599,51 @@ int32_t rp_cmd_start(const char *exe,
     }
     if (slot < 0) { errno = EAGAIN; return -1; }
 
+    char **argv = rp_unpack_argv(args_buf, args_len, args_n);
+    if (!argv) return -1;
+
+    uint8_t *stdin_copy = NULL;
+    if (stdin_len > 0 && stdin_buf != NULL) {
+        if (stdin_len > SIZE_MAX) {
+            free(argv);
+            errno = ENOMEM;
+            return -1;
+        }
+        stdin_copy = (uint8_t *)malloc((size_t)stdin_len);
+        if (!stdin_copy) {
+            free(argv);
+            errno = ENOMEM;
+            return -1;
+        }
+        memcpy(stdin_copy, stdin_buf, (size_t)stdin_len);
+    }
+
     int pin[2] = {-1, -1}, pout[2] = {-1, -1}, perr[2] = {-1, -1}, pexec[2] = {-1, -1};
-    if (pipe2(pin, O_CLOEXEC) != 0) return -1;
-    if (pipe2(pout, O_CLOEXEC) != 0) { close(pin[0]); close(pin[1]); return -1; }
-    if (pipe2(perr, O_CLOEXEC) != 0) { close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); return -1; }
+    if (pipe2(pin, O_CLOEXEC) != 0) {
+        int saved = errno;
+        free(stdin_copy); free(argv);
+        errno = saved;
+        return -1;
+    }
+    if (pipe2(pout, O_CLOEXEC) != 0) {
+        int saved = errno;
+        close(pin[0]); close(pin[1]);
+        free(stdin_copy); free(argv);
+        errno = saved;
+        return -1;
+    }
+    if (pipe2(perr, O_CLOEXEC) != 0) {
+        int saved = errno;
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
+        free(stdin_copy); free(argv);
+        errno = saved;
+        return -1;
+    }
     if (pipe2(pexec, O_CLOEXEC) != 0) {
+        int saved = errno;
         close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        free(stdin_copy); free(argv);
+        errno = saved;
         return -1;
     }
 
@@ -438,6 +652,7 @@ int32_t rp_cmd_start(const char *exe,
         int saved = errno;
         close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]); close(pexec[0]); close(pexec[1]);
+        free(stdin_copy); free(argv);
         errno = saved;
         return -1;
     }
@@ -451,20 +666,6 @@ int32_t rp_cmd_start(const char *exe,
         close(pexec[0]);
         /* pexec[1] stays CLOEXEC so execvp success closes it */
 
-        char **argv = (char **)calloc((size_t)args_n + 1, sizeof(char *));
-        if (!argv) {
-            int e = ENOMEM;
-            ssize_t ignored = write(pexec[1], &e, sizeof(e));
-            (void)ignored;
-            _exit(127);
-        }
-        uint64_t off = 0;
-        for (uint64_t i = 0; i < args_n; i++) {
-            argv[i] = (char *)(args_buf + off);
-            while (off < args_len && args_buf[off] != 0) off++;
-            off++;
-        }
-        argv[args_n] = NULL;
         if (lc_all_c) {
             setenv("LC_ALL", "C", 1);
         }
@@ -475,6 +676,7 @@ int32_t rp_cmd_start(const char *exe,
         _exit(127);
     }
 
+    free(argv);
     close(pin[0]);
     close(pout[1]);
     close(perr[1]);
@@ -489,16 +691,13 @@ int32_t rp_cmd_start(const char *exe,
     p->err_r = perr[0];
     p->exec_err_r = pexec[0];
 
-    fcntl(p->in_w, F_SETFL, O_NONBLOCK);
-    fcntl(p->out_r, F_SETFL, O_NONBLOCK);
-    fcntl(p->err_r, F_SETFL, O_NONBLOCK);
+    rp_set_nonblock(p->in_w);
+    rp_set_nonblock(p->out_r);
+    rp_set_nonblock(p->err_r);
 
-    if (stdin_len > 0 && stdin_buf != NULL) {
-        p->stdin_buf = (uint8_t *)malloc((size_t)stdin_len);
-        if (p->stdin_buf) {
-            memcpy(p->stdin_buf, stdin_buf, (size_t)stdin_len);
-            p->stdin_len = stdin_len;
-        }
+    if (stdin_copy != NULL) {
+        p->stdin_buf = stdin_copy;
+        p->stdin_len = stdin_len;
     } else {
         close(p->in_w);
         p->in_w = -1;
@@ -547,7 +746,9 @@ static void pump_proc(RpProc *p) {
         for (;;) {
             ssize_t n = read(p->out_r, tmp, sizeof(tmp));
             if (n > 0) {
-                buf_append(&p->out_buf, &p->out_len, &p->out_cap, tmp, (uint64_t)n);
+                if (!p->io_oom && buf_append(&p->out_buf, &p->out_len, &p->out_cap, tmp, (uint64_t)n) != 0) {
+                    p->io_oom = 1;
+                }
             } else if (n < 0 && errno == EINTR) {
                 continue;
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -565,7 +766,9 @@ static void pump_proc(RpProc *p) {
         for (;;) {
             ssize_t n = read(p->err_r, tmp, sizeof(tmp));
             if (n > 0) {
-                buf_append(&p->err_buf, &p->err_len, &p->err_cap, tmp, (uint64_t)n);
+                if (!p->io_oom && buf_append(&p->err_buf, &p->err_len, &p->err_cap, tmp, (uint64_t)n) != 0) {
+                    p->io_oom = 1;
+                }
             } else if (n < 0 && errno == EINTR) {
                 continue;
             } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -706,6 +909,8 @@ int32_t rp_cmd_finish(int32_t handle) {
     int rc;
     if (p->exec_errno != 0) {
         rc = -(1000 + p->exec_errno);
+    } else if (p->io_oom) {
+        rc = -(1000 + ENOMEM);
     } else if (WIFEXITED(p->status)) {
         rc = WEXITSTATUS(p->status);
     } else {
@@ -752,6 +957,8 @@ int32_t rp_cmd_wait_collect(int32_t handle,
     int rc;
     if (p->exec_errno != 0) {
         rc = -(1000 + p->exec_errno);
+    } else if (p->io_oom) {
+        rc = -(1000 + ENOMEM);
     } else if (WIFEXITED(p->status)) {
         rc = WEXITSTATUS(p->status);
     } else {

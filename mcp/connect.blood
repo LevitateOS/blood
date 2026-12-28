@@ -281,6 +281,119 @@ fn connect_read_entry(id: str, home: str, srv: str) -> Result<CEntry, str> needs
     }
 }
 
+enum CReplace {
+    Changed,
+    Failed(str),
+}
+
+fn connect_read_text(path: str) -> Result<Option<str>, str> needs { McpSys } {
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(path) else { return .Err("invalid path") }
+        let h = [0u64; 1]
+        let n = [0u64; 1]
+        if McpSys.rm_read_file_dyn(cs, CONNECT_LARGEST + 1u64, mut h, mut n) < 0i32 {
+            let e = McpSys.rm_errno()
+            if e == ENOENT { return .Ok(.None) }
+            return .Err("$path could not be read (${errno_text(e)})")
+        }
+        let bs = take_dyn_bytes(h[0], n[0])
+        if bs.len() > CONNECT_LARGEST {
+            return .Err("$path is too large")
+        }
+        let text = std.text.from_utf8_slice(bs.view_of()) catch { _ => return .Err("$path is not UTF-8") }
+        .Ok(.Some(text))
+    }
+}
+
+fn connect_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn connect_replace(path: str, old: Option<str>, new_text: str) -> Result<(), CReplace> needs { McpSys } {
+    let target = path.clone()
+    if lstat_path(path) is .Ok(lst) {
+        if stat_is_symlink(lst) {
+            let .Some(rp) = realpath_str(path) else {
+                return .Err(.Failed("$path could not be written: the link leads nowhere"))
+            }
+            let meta = match stat_path(rp) {
+                .Ok(m) => m,
+                .Err(e) => return .Err(.Failed("$path could not be written: its target (${errno_text(e)})")),
+            }
+            if !stat_is_file(meta) || meta.uid != euid() {
+                return .Err(.Failed("$path is a link to $rp, which is not a file of this account"))
+            }
+            target = rp
+        }
+    }
+    let folder = path_parent(target)
+    if old.is_none() {
+        if make_dir_all_mode(folder, 0o700u32) is .Err(why) {
+            return .Err(.Failed("$path could not be written: $why"))
+        }
+    }
+    let folder_meta = match stat_path(folder) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(.Failed("$path could not be written: its folder (${errno_text(e)})")),
+    }
+    if (folder_meta.mode & 0o002u64) != 0u64 && (folder_meta.mode & 0o1000u64) == 0u64 {
+        return .Err(.Failed("$target is in a folder that everyone may write to"))
+    }
+    let mode: u32 = match stat_path(target) {
+        .Ok(m) => (m.mode & 0o7777u64).to_u32(),
+        .Err(_) => 0o600u32,
+    }
+    let leaf = path_file_name(target)
+    let tmp_base = path_join(folder, ".${if leaf.is_empty() { "settings" } else { leaf }}.mcp")
+    let bs = std.bytes.of_str(new_text)
+    let tmp_path = match mkostemp_write(tmp_base, bs.view_of(), mode) {
+        .Ok(p) => p,
+        .Err(why) => return .Err(.Failed("$path could not be written: the new file ($why)")),
+    }
+    let now = match connect_read_text(target) {
+        .Ok(n) => n,
+        .Err(why) => {
+            let _ = remove_file_path(tmp_path)
+            return .Err(.Failed(why))
+        },
+    }
+    if !connect_opt_str_eq(now, old.clone()) {
+        let _ = remove_file_path(tmp_path)
+        return .Err(.Changed)
+    }
+    if old.is_none() {
+        match link_path(tmp_path, target) {
+            .Ok(()) => {
+                let _ = remove_file_path(tmp_path)
+                let _ = sync_dir_of_path(target)
+                return .Ok(())
+            },
+            .Err(e) if e == EEXIST => {
+                let _ = remove_file_path(tmp_path)
+                return .Err(.Changed)
+            },
+            .Err(e) => {
+                let _ = remove_file_path(tmp_path)
+                return .Err(.Failed("$path could not be written: the replacement (${errno_text(e)})"))
+            },
+        }
+    }
+    match rename_path(tmp_path, target) {
+        .Ok(()) => {
+            let _ = sync_dir_of_path(target)
+            .Ok(())
+        },
+        .Err(why) => {
+            let _ = remove_file_path(tmp_path)
+            .Err(.Failed("$path could not be written: the replacement ($why)"))
+        },
+    }
+}
+
 fn connect_add_one(id: str, binary: str, home: str, srv: str, exe_path: str) -> Result<(), str> needs { McpSys } {
     if id == "claude" {
         let env_v: Vec<str> = ["CLAUDE_CODE_CONFIG_LOCK_WAIT_MS=60000"]
@@ -296,14 +409,20 @@ fn connect_add_one(id: str, binary: str, home: str, srv: str, exe_path: str) -> 
         return .Err(res.stderr_lossy().trim())
     }
     let path = connect_agent_path(id, home)
-    let parent = path_parent(path)
-    make_dir_all_mode(parent, 0o700u32)?
-    let existing = read_file_text(path, CONNECT_LARGEST) ?? "{}\n"
-    let doc = cj_parse(existing)?
     let tbl = connect_agent_table(id)
-    let updated = cj_with_member(doc, [tbl, srv.clone()], connect_agent_entry(id, exe_path))?
-    let bs = std.bytes.of_str(updated)
-    write_atomic_mode(path, bs.view_of(), 0o600u32)
+    for _ in 0..5u64 {
+        let old = connect_read_text(path)?
+        let existing = match old { .Some(s) => s, .None => "{}\n" }
+        let doc = cj_parse(existing)?
+        let updated = cj_with_member(doc, [tbl.clone(), srv.clone()], connect_agent_entry(id, exe_path))?
+        if connect_opt_str_eq(old.clone(), .Some(updated.clone())) { return .Ok(()) }
+        match connect_replace(path, old, updated) {
+            .Ok(()) => return .Ok(()),
+            .Err(.Changed) => McpSys.rm_sleep_ms(200u32),
+            .Err(.Failed(why)) => return .Err(why),
+        }
+    }
+    .Err("$path kept changing while this tried to write it; nothing was changed")
 }
 
 fn connect_switch_codex_on(home: str, srv: str) -> Result<(), str> needs { McpSys } {
@@ -317,20 +436,28 @@ fn connect_switch_codex_on(home: str, srv: str) -> Result<(), str> needs { McpSy
     }
     if !sys_has { return .Ok(()) }
     let user_p = path_join(home, ".codex/config.toml")
-    let .Some(old) = read_file_text(user_p, CONNECT_LARGEST) else { return .Ok(()) }
-    let .Ok(tbl) = toml_parse_table(old) else { return .Ok(()) }
-    let only_off = match jval_get_path(tbl, ["mcp_servers", srv.clone()]) {
-        .Some(.Obj(fs)) => fs.len() == 1u64 && jval_get_bool(.Obj(fs), "enabled") == .Some(false),
-        _ => false,
-    }
-    if !only_off { return .Ok(()) }
     let written = "[mcp_servers.$srv]\nenabled = false\n"
-    let updated = match split_once_str(old, written) {
-        .Some((before, after)) => "$before$after",
-        .None => return .Ok(()),
+    for _ in 0..5u64 {
+        let old_opt = connect_read_text(user_p)?
+        let .Some(old) = old_opt else { return .Ok(()) }
+        let .Ok(tbl) = toml_parse_table(old) else { return .Ok(()) }
+        let only_off = match jval_get_path(tbl, ["mcp_servers", srv.clone()]) {
+            .Some(.Obj(fs)) => fs.len() == 1u64 && jval_get_bool(.Obj(fs), "enabled") == .Some(false),
+            _ => false,
+        }
+        if !only_off { return .Ok(()) }
+        let updated = match split_once_str(old, written) {
+            .Some((before, after)) => "$before$after",
+            .None => return .Ok(()),
+        }
+        if updated == old { return .Ok(()) }
+        match connect_replace(user_p, .Some(old), updated) {
+            .Ok(()) => return .Ok(()),
+            .Err(.Changed) => McpSys.rm_sleep_ms(200u32),
+            .Err(.Failed(why)) => return .Err(why),
+        }
     }
-    let bs = std.bytes.of_str(updated)
-    write_atomic_mode(user_p, bs.view_of(), 0o600u32)
+    .Err("$user_p kept changing while this tried to write it; nothing was changed")
 }
 
 fn connect_remove_one(id: str, binary: str, home: str, srv: str, by_system: bool) -> Result<(), str> needs { McpSys } {
@@ -344,12 +471,18 @@ fn connect_remove_one(id: str, binary: str, home: str, srv: str, by_system: bool
     if id == "codex" {
         if by_system {
             let user_p = path_join(home, ".codex/config.toml")
-            make_dir_all_mode(path_parent(user_p), 0o700u32)?
-            let old = read_file_text(user_p, CONNECT_LARGEST) ?? ""
-            let sep = if old.is_empty() || old.ends_with("\n") { "" } else { "\n" }
-            let updated = "$old$sep[mcp_servers.$srv]\nenabled = false\n"
-            let bs = std.bytes.of_str(updated)
-            return write_atomic_mode(user_p, bs.view_of(), 0o600u32)
+            for _ in 0..5u64 {
+                let old_opt = connect_read_text(user_p)?
+                let old = match old_opt { .Some(s) => s, .None => "" }
+                let sep = if old.is_empty() || old.ends_with("\n") { "" } else { "\n" }
+                let updated = "$old$sep[mcp_servers.$srv]\nenabled = false\n"
+                match connect_replace(user_p, old_opt, updated) {
+                    .Ok(()) => return .Ok(()),
+                    .Err(.Changed) => McpSys.rm_sleep_ms(200u32),
+                    .Err(.Failed(why)) => return .Err(why),
+                }
+            }
+            return .Err("$user_p kept changing while this tried to write it; nothing was changed")
         }
         let empty_in: Vec<u8> = []
         let res = run_cmd_full(binary, ["mcp", "remove", srv.clone()], [], false, home, empty_in.view_of(), CONNECT_PATIENCE_MS, false)
@@ -357,19 +490,30 @@ fn connect_remove_one(id: str, binary: str, home: str, srv: str, by_system: bool
         return .Err(res.stderr_lossy().trim())
     }
     let path = connect_agent_path(id, home)
-    let .Some(existing) = read_file_text(path, CONNECT_LARGEST) else { return .Ok(()) }
-    let doc = cj_parse(existing)?
     let tbl = connect_agent_table(id)
-    match cj_without_member(doc, [tbl, srv.clone()])? {
-        .Some(updated) => {
-            let bs = std.bytes.of_str(updated)
-            write_atomic_mode(path, bs.view_of(), 0o600u32)
-        },
-        .None => .Ok(()),
+    for _ in 0..5u64 {
+        let old_opt = connect_read_text(path)?
+        let .Some(existing) = old_opt else { return .Ok(()) }
+        let doc = cj_parse(existing)?
+        match cj_without_member(doc, [tbl.clone(), srv.clone()])? {
+            .Some(updated) => {
+                if updated == existing { return .Ok(()) }
+                match connect_replace(path, .Some(existing), updated) {
+                    .Ok(()) => return .Ok(()),
+                    .Err(.Changed) => McpSys.rm_sleep_ms(200u32),
+                    .Err(.Failed(why)) => return .Err(why),
+                }
+            },
+            .None => return .Ok(()),
+        }
     }
+    .Err("$path kept changing while this tried to write it; nothing was changed")
 }
 
 pub fn connect_main_cli(exe_path: str, asked: ConnectArgs) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    if euid() == 0u32 {
+        return .Err("mcp connect works on the settings of one account, and not as root. Run it as that account.")
+    }
     let home = connect_home()?
     let dirs = connect_search_dirs(home)
     let srv = connect_server_name()

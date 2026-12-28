@@ -11,8 +11,10 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -142,12 +144,26 @@ int32_t ri_nproc(void) {
 }
 
 static char **ri_unpack_argv(const uint8_t *args_buf, uint64_t args_len, uint64_t args_n) {
+    if (args_n >= SIZE_MAX / sizeof(char *)) {
+        errno = ENOMEM;
+        return NULL;
+    }
     char **argv = (char **)calloc((size_t)args_n + 1, sizeof(char *));
     if (!argv) return NULL;
     uint64_t off = 0;
     for (uint64_t i = 0; i < args_n; i++) {
+        if (off >= args_len) {
+            free(argv);
+            errno = EINVAL;
+            return NULL;
+        }
         argv[i] = (char *)(args_buf + off);
         while (off < args_len && args_buf[off] != 0) off++;
+        if (off >= args_len) {
+            free(argv);
+            errno = EINVAL;
+            return NULL;
+        }
         off++;
     }
     argv[args_n] = NULL;
@@ -162,11 +178,19 @@ static char **ri_unpack_argv(const uint8_t *args_buf, uint64_t args_len, uint64_
 int32_t ri_spawn_capture(const char *exe,
                          const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
                          int32_t *out_fds) {
+    char **argv = ri_unpack_argv(args_buf, args_len, args_n);
+    if (!argv) return -1;
     int pout[2], perr[2], epipe[2];
-    if (pipe2(pout, O_CLOEXEC) != 0) return -1;
+    if (pipe2(pout, O_CLOEXEC) != 0) {
+        int saved = errno;
+        free(argv);
+        errno = saved;
+        return -1;
+    }
     if (pipe2(perr, O_CLOEXEC) != 0) {
         int saved = errno;
         close(pout[0]); close(pout[1]);
+        free(argv);
         errno = saved;
         return -1;
     }
@@ -174,6 +198,7 @@ int32_t ri_spawn_capture(const char *exe,
         int saved = errno;
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
+        free(argv);
         errno = saved;
         return -1;
     }
@@ -183,6 +208,7 @@ int32_t ri_spawn_capture(const char *exe,
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
         close(epipe[0]); close(epipe[1]);
+        free(argv);
         errno = saved;
         return -1;
     }
@@ -199,19 +225,13 @@ int32_t ri_spawn_capture(const char *exe,
         dup2(perr[1], 2);
         if (pout[1] > 2) close(pout[1]);
         if (perr[1] > 2) close(perr[1]);
-        char **argv = ri_unpack_argv(args_buf, args_len, args_n);
-        if (!argv) {
-            int e = ENOMEM;
-            ssize_t ignored = write(epipe[1], &e, sizeof(e));
-            (void)ignored;
-            _exit(127);
-        }
         execv(exe, argv);
         int e = errno;
         ssize_t ignored = write(epipe[1], &e, sizeof(e));
         (void)ignored;
         _exit(127);
     }
+    free(argv);
     close(pout[1]);
     close(perr[1]);
     close(epipe[1]);
@@ -229,8 +249,10 @@ int32_t ri_spawn_capture(const char *exe,
         errno = child_err;
         return -1;
     }
-    fcntl(pout[0], F_SETFL, O_NONBLOCK);
-    fcntl(perr[0], F_SETFL, O_NONBLOCK);
+    int fl = fcntl(pout[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pout[0], F_SETFL, fl | O_NONBLOCK);
+    fl = fcntl(perr[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(perr[0], F_SETFL, fl | O_NONBLOCK);
     out_fds[0] = pout[0];
     out_fds[1] = perr[0];
     return (int32_t)pid;
@@ -393,6 +415,72 @@ int32_t ri_open_ro(const char *path) {
 
 int32_t ri_open_write_trunc(const char *path, uint32_t mode) {
     return open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, (mode_t)(mode & 07777U));
+}
+
+int32_t ri_open_temp_nofollow(uint8_t *out_path, uint64_t out_cap,
+                              const char *dir, const char *name,
+                              uint32_t mode, int32_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!out_path || out_cap == 0 || !dir || !name) { errno = EINVAL; return -1; }
+    static const char HEX[] = "0123456789abcdef";
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint8_t rnd[8];
+        size_t got = 0;
+        while (got < sizeof(rnd)) {
+            ssize_t n = getrandom(rnd + got, sizeof(rnd) - got, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (n == 0) { errno = EIO; return -1; }
+            got += (size_t)n;
+        }
+        char hex[17];
+        for (size_t i = 0; i < 8; i++) {
+            hex[i * 2] = HEX[(rnd[i] >> 4) & 0xf];
+            hex[i * 2 + 1] = HEX[rnd[i] & 0xf];
+        }
+        hex[16] = '\0';
+        int written;
+        if (strcmp(dir, "/") == 0) {
+            written = snprintf((char *)out_path, (size_t)out_cap, "/.%s.tmp-%s", name, hex);
+        } else {
+            written = snprintf((char *)out_path, (size_t)out_cap, "%s/.%s.tmp-%s", dir, name, hex);
+        }
+        if (written < 0 || (uint64_t)written >= out_cap) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        int fd = open((const char *)out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                      (mode_t)(mode & 07777U));
+        if (fd >= 0) {
+            if (out_len) *out_len = written;
+            return fd;
+        }
+        if (errno != EEXIST) return -1;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+int32_t ri_sync_path_nofollow(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    int saved = errno;
+    close(fd);
+    if (rc != 0) { errno = saved; return -1; }
+    return 0;
+}
+
+int32_t ri_sync_dir(const char *dir) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return (errno == EINVAL) ? 0 : -1;
+    int rc = fsync(fd);
+    int saved = errno;
+    close(fd);
+    if (rc != 0 && saved != EINVAL) { errno = saved; return -1; }
+    return 0;
 }
 
 int64_t ri_fd_read(int32_t fd, uint8_t *buf, uint64_t cap) {

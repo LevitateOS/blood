@@ -16,6 +16,8 @@ const SMOKE_POLL_MS: i32 = 50i32
 const DRAIN_MAX_READS: u64 = 8u64
 const DRAIN_MAX_BYTES: u64 = 65536u64
 const EXIT_REAP_WAIT_MS: i32 = 100i32
+const PENDING_OUT_MAX: u64 = 1048576u64
+const PASTE_MAX_BYTES: u64 = 1048576u64
 
 const KEY_SWITCH: u8 = 0x1du8 // Ctrl-]
 const KEY_QUIT: u8 = 0x11u8   // Ctrl-q
@@ -295,10 +297,18 @@ fn pane_stop(mut p: Pane) -> Result<(), str> needs { SplitSys } {
             p.child_pid = -1i32
             return .Err("wait failed: ${errno_text(SplitSys.is_errno())}")
         }
-        let kr = SplitSys.is_kill(pid, SIGKILL)
+        let kr = SplitSys.is_kill(-pid, SIGKILL)
         if kr < 0i32 {
             let ke = SplitSys.is_errno()
-            if ke != ESRCH {
+            if ke == ESRCH {
+                let kr2 = SplitSys.is_kill(pid, SIGKILL)
+                if kr2 < 0i32 {
+                    let ke2 = SplitSys.is_errno()
+                    if ke2 != ESRCH {
+                        err = "kill failed: ${errno_text(ke2)}"
+                    }
+                }
+            } else {
                 err = "kill failed: ${errno_text(ke)}"
             }
         }
@@ -356,7 +366,9 @@ fn pane_start(mut p: Pane) needs { SplitSys, std.mem.Arena } {
     if SplitSys.is_set_nonblock(mfd, 1i32) < 0i32 {
         let e = errno_text(SplitSys.is_errno())
         let _ = SplitSys.is_close(mfd)
-        let _ = SplitSys.is_kill(pid, SIGKILL)
+        if SplitSys.is_kill(-pid, SIGKILL) < 0i32 && SplitSys.is_errno() == ESRCH {
+            let _ = SplitSys.is_kill(pid, SIGKILL)
+        }
         let st: [i32; 1] = [0i32]
         let _ = SplitSys.is_waitpid_block(pid, mut st)
         p.ended = "configure PTY non-blocking: $e"
@@ -388,7 +400,7 @@ fn pane_close_reason(mut p: Pane, read_err: str) -> str needs { SplitSys } {
     "exited"
 }
 
-fn pane_drain_output(mut p: Pane) -> (bool, bool, bool) needs { SplitSys } {
+fn pane_drain_output(mut p: Pane, collect_osc: bool) -> (bool, bool, bool) needs { SplitSys } {
     // Returns (got_output, changed_state, may_have_more)
     if p.master_fd < 0i32 { return (false, false, false) }
     let got_output = false
@@ -407,7 +419,9 @@ fn pane_drain_output(mut p: Pane) -> (bool, bool, bool) needs { SplitSys } {
         if n > 0i64 {
             let nu = n.to_u64()
             let slice = buf[0..nu]
-            osc_scan_feed(mut p.osc, slice)
+            if collect_osc {
+                osc_scan_feed(mut p.osc, slice)
+            }
             vt_process(mut p.vt, slice)
             total_bytes += nu
             got_output = true
@@ -437,6 +451,15 @@ fn pane_drain_output(mut p: Pane) -> (bool, bool, bool) needs { SplitSys } {
     (got_output, changed, may_have_more)
 }
 
+fn pane_push_pending_bounded(mut p: Pane, data: [u8]) {
+    if p.pending_out.len() >= PENDING_OUT_MAX { return }
+    let avail = PENDING_OUT_MAX - p.pending_out.len()
+    let take = if data.len() < avail { data.len() } else { avail }
+    if take > 0u64 {
+        p.pending_out.push_bytes(data[0..take])
+    }
+}
+
 fn pane_flush_pending(mut p: Pane) -> bool needs { SplitSys } {
     // Returns true if pane state changed (ended on write error).
     if p.master_fd < 0i32 || p.pending_out.len() == 0u64 { return false }
@@ -457,6 +480,9 @@ fn pane_flush_pending(mut p: Pane) -> bool needs { SplitSys } {
             return true
         }
     }
+    if p.pending_out.len() == 0u64 && p.pending_out.cap() > 65536u64 {
+        p.pending_out = std.bytes.Bytes.with_capacity(256u64)
+    }
     false
 }
 
@@ -464,7 +490,7 @@ fn pane_write(mut p: Pane, data: [u8]) -> bool needs { SplitSys } {
     // Returns true if pane state changed (ended on write error).
     if p.master_fd < 0i32 || data.len() == 0u64 { return false }
     if p.pending_out.len() > 0u64 {
-        p.pending_out.push_bytes(data)
+        pane_push_pending_bounded(mut p, data)
         return pane_flush_pending(mut p)
     }
     let off: u64 = 0u64
@@ -474,7 +500,7 @@ fn pane_write(mut p: Pane, data: [u8]) -> bool needs { SplitSys } {
         if n < 0i64 {
             let e = SplitSys.is_errno()
             if e == EAGAIN {
-                p.pending_out.push_bytes(data[off..total])
+                pane_push_pending_bounded(mut p, data[off..total])
                 return false
             }
             pane_end(mut p, "write error: ${errno_text(e)}")
@@ -584,7 +610,7 @@ fn run_smoke(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSy
         let _ = SplitSys.is_poll(fds, evs, mut revs, 2u64, timeout)
         more_output = false
         if revs[0] != 0i16 {
-            let res = pane_drain_output(mut left)
+            let res = pane_drain_output(mut left, false)
             if res.0 {
                 left_has_out = true
                 left_last_ms = SplitSys.is_monotonic_ms()
@@ -592,7 +618,7 @@ fn run_smoke(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSy
             if res.2 { more_output = true }
         }
         if revs[1] != 0i16 {
-            let res = pane_drain_output(mut right)
+            let res = pane_drain_output(mut right, false)
             if res.0 {
                 right_has_out = true
                 right_last_ms = SplitSys.is_monotonic_ms()
@@ -658,18 +684,20 @@ fn smoke_check_one(mut p: Pane) -> (bool, str) needs { SplitSys } {
     }
 }
 
-fn restore_terminal(saved_tty: [u8], has_raw: bool) needs { std.sys.Stdio, SplitSys } {
+fn restore_terminal(saved_tty: [u8], has_raw: bool, leave_alt: bool) needs { std.sys.Stdio, SplitSys } {
     SplitSys.is_close_sigwinch()
-    SplitSys.is_restore_signals()
     if has_raw {
         if SplitSys.is_tty_restore(STDIN_FD, saved_tty) < 0i32 {
             eprintln_err("install-split: leaving raw mode failed: ${errno_text(SplitSys.is_errno())}")
         }
     }
-    let leave = std.bytes.of_str("\x1b[?1049l\x1b[?25h")
-    if SplitSys.is_write_all(STDOUT_FD, leave.view_of(), leave.len()) < 0i32 {
-        eprintln_err("install-split: leaving the alternate screen failed: ${errno_text(SplitSys.is_errno())}")
+    if leave_alt {
+        let leave = std.bytes.of_str("\x1b[?1049l\x1b[?25h")
+        if SplitSys.is_write_all(STDOUT_FD, leave.view_of(), leave.len()) < 0i32 {
+            eprintln_err("install-split: leaving the alternate screen failed: ${errno_text(SplitSys.is_errno())}")
+        }
     }
+    SplitSys.is_restore_signals()
 }
 
 fn flush_osc52(mut p: Pane) -> Result<(), str> needs { SplitSys } {
@@ -718,33 +746,33 @@ fn is_esc_seq_prefix(buf: [u8]) -> bool {
 }
 
 fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, std.mem.Arena } {
+    if SplitSys.is_install_signals() < 0i32 {
+        return .Err("install signal handlers: ${errno_text(SplitSys.is_errno())}")
+    }
     let saved_tty: [u8; 128] = [0u8; 128]
     if SplitSys.is_tty_take_raw(STDIN_FD, mut saved_tty) < 0i32 {
-        return .Err("enable raw mode: ${errno_text(SplitSys.is_errno())}")
-    }
-    if SplitSys.is_install_signals() < 0i32 {
         let e = errno_text(SplitSys.is_errno())
-        restore_terminal(saved_tty, true)
-        return .Err("install signal handlers: $e")
+        restore_terminal(saved_tty, false, false)
+        return .Err("enable raw mode: $e")
     }
     let winch_fd = SplitSys.is_install_sigwinch()
     if winch_fd < 0i32 {
         let e = errno_text(SplitSys.is_errno())
-        restore_terminal(saved_tty, true)
+        restore_terminal(saved_tty, true, false)
         return .Err("install SIGWINCH handler: $e")
     }
     let enter = std.bytes.of_str("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
     match write_all_stdout(enter.view_of()) {
         .Ok(()) => (),
         .Err(e) => {
-            restore_terminal(saved_tty, true)
+            restore_terminal(saved_tty, true, true)
             return .Err("enter alternate screen: $e")
         },
     }
     let dims = match read_terminal_size() {
         .Ok(d) => d,
         .Err(e) => {
-            restore_terminal(saved_tty, true)
+            restore_terminal(saved_tty, true, true)
             return .Err(e)
         },
     }
@@ -767,6 +795,7 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
     let prev_esc = false
     let in_paste = false
     let paste_match: u64 = 0u64
+    let paste_bytes: u64 = 0u64
     let esc_buf = std.bytes.Bytes.with_capacity(16u64)
     let kbuf: [u8; 4096] = [0u8; 4096]
 
@@ -833,7 +862,7 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
         }
 
         if (revs[2] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
-            let r = pane_drain_output(mut left)
+            let r = pane_drain_output(mut left, true)
             if r.1 {
                 match flush_osc52(mut left) {
                     .Ok(()) => (),
@@ -850,7 +879,7 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
         }
 
         if (revs[3] & (POLLIN | POLLHUP | POLLERR)) != 0i16 {
-            let r = pane_drain_output(mut right)
+            let r = pane_drain_output(mut right, true)
             if r.1 {
                 match flush_osc52(mut right) {
                     .Ok(()) => (),
@@ -888,16 +917,23 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
                     let b = kbuf[i]
                     if in_paste {
                         fwd.push_byte(b)
+                        paste_bytes += 1u64
                         if b == paste_end.byte(paste_match) {
                             paste_match += 1u64
                             if paste_match == paste_end.len() {
                                 in_paste = false
                                 paste_match = 0u64
+                                paste_bytes = 0u64
                             }
                         } else if b == 0x1bu8 {
                             paste_match = 1u64
                         } else {
                             paste_match = 0u64
+                        }
+                        if paste_bytes >= PASTE_MAX_BYTES {
+                            in_paste = false
+                            paste_match = 0u64
+                            paste_bytes = 0u64
                         }
                         prev_esc = false
                         i += 1u64
@@ -911,6 +947,7 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
                             esc_buf.clear()
                             in_paste = true
                             paste_match = 0u64
+                            paste_bytes = 0u64
                             prev_esc = false
                             i += 1u64
                             continue
@@ -1029,7 +1066,7 @@ fn run_ui(args: ParsedArgs) -> Result<(), str> needs { std.sys.Stdio, SplitSys, 
 
     let l_stop = pane_stop(mut left)
     let r_stop = pane_stop(mut right)
-    restore_terminal(saved_tty, true)
+    restore_terminal(saved_tty, true, true)
 
     if !ui_err.is_empty() {
         return .Err(ui_err)

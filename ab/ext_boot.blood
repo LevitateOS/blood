@@ -75,34 +75,22 @@ pub fn efi_can_write(efi: Efi) -> Result<(), str> needs { AbSys, std.mem.Arena }
         .Ok(s) if s.is_dir() => (),
         _ => return .Err("efivarfs is not mounted at ${efi.efivars}"),
     }
-    let out_flags: [u64; 6] = [0u64; 6]
     let .Some(cs) = cstr_of(efi.efivars) else { return .Err("invalid efivars path".clone()) }
-    if AbSys.rab_statvfs_info(cs, mut out_flags) < 0i32 {
-        return .Err("cannot inspect ${efi.efivars}")
-    }
     let fs_type: [u64; 1] = [0u64]
-    if AbSys.rab_statfs_type(cs, mut fs_type) < 0i32 {
-        return .Err("cannot inspect filesystem type of ${efi.efivars}")
+    let fst_rc = AbSys.rab_statfs_type(cs, mut fs_type)
+    if fst_rc < 0i32 {
+        return .Err("cannot inspect filesystem type of ${efi.efivars}: ${errno_text(-fst_rc)}")
     }
     // EFIVARFS_MAGIC = 0xde5e81e4
     if fs_type[0] != 0xde5e81e4u64 {
         return .Err("${efi.efivars} is not efivarfs")
     }
-    // Check writable via efivarfs read-only check: try opening directory not reliable, check mountinfo
-    let table = tr_mount_table()
-    if table is .Ok(mounts) {
-        let i = mounts.len()
-        while i > 0u64 {
-            i -= 1u64
-            if mounts[i].mount_point == efi.efivars {
-                for opt in split_by(mounts[i].options, 44u8) {
-                    if opt == "ro" {
-                        return .Err("${efi.efivars} is mounted read-only")
-                    }
-                }
-                break
-            }
-        }
+    let ro = AbSys.rab_statvfs_readonly(cs)
+    if ro < 0i32 {
+        return .Err("cannot inspect ${efi.efivars}: ${errno_text(-ro)}")
+    }
+    if ro != 0i32 {
+        return .Err("${efi.efivars} is mounted read-only")
     }
     .Ok(())
 }
@@ -193,8 +181,8 @@ pub fn efi_read(efi: Efi, name: str, guid: str) -> Result<Option<Vec<u8>>, AbErr
 }
 
 pub fn efi_write_var(efi: Efi, name: str, guid: str, data: Option<Vec<u8>>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    if efi.efivars.is_empty() {
-        return .Err(err_unavailable("EFI variables are not available"))
+    if efi_can_write(efi.clone()) is .Err(why) {
+        return .Err(err_unavailable(why))
     }
     let p = efi_var_path(efi, name, guid)
     let .Some(cs) = cstr_of(p) else { return .Err(err_unavailable("invalid EFI variable path")) }
@@ -378,6 +366,77 @@ pub fn boot_layout_fallback_rel(l: BootLayout) -> str {
     "EFI/BOOT/${l.arch_efi}"
 }
 
+fn pe_u16_le(bs: [u8], at: u64) -> Option<u64> {
+    if at > bs.len() || bs.len() - at < 2u64 { return .None }
+    .Some(bs[at].to_u64() | (bs[at + 1u64].to_u64() << 8u64))
+}
+
+fn pe_u32_le(bs: [u8], at: u64) -> Option<u64> {
+    if at > bs.len() || bs.len() - at < 4u64 { return .None }
+    .Some(
+        bs[at].to_u64()
+            | (bs[at + 1u64].to_u64() << 8u64)
+            | (bs[at + 2u64].to_u64() << 16u64)
+            | (bs[at + 3u64].to_u64() << 24u64)
+    )
+}
+
+fn pe_is_systemd_boot(bs: [u8]) -> bool {
+    if bs.len() < 0x40u64 || bs[0u64] != 77u8 || bs[1u64] != 90u8 { return false }
+    let .Some(pe) = pe_u32_le(bs, 0x3cu64) else { return false }
+    if pe > bs.len() || bs.len() - pe < 24u64 { return false }
+    if bs[pe] != 80u8 || bs[pe + 1u64] != 69u8 || bs[pe + 2u64] != 0u8 || bs[pe + 3u64] != 0u8 {
+        return false
+    }
+    let coff = pe + 4u64
+    let .Some(count) = pe_u16_le(bs, coff + 2u64) else { return false }
+    let .Some(optional) = pe_u16_le(bs, coff + 16u64) else { return false }
+    if optional > bs.len() || coff + 20u64 > bs.len() - optional { return false }
+    let table = coff + 20u64 + optional
+    for index in 0..count {
+        if index > (bs.len() - table) / 40u64 { return false }
+        let header = table + index * 40u64
+        if bs.len() - header < 40u64 { return false }
+        let raw_name = bs[header..(header + 8u64)]
+        let end = 0u64
+        while end < 8u64 && raw_name[end] != 0u8 { end += 1u64 }
+        if !bytes_eq_str(raw_name[0..end], ".sdmagic") { continue }
+        let .Some(vsize) = pe_u32_le(bs, header + 8u64) else { return false }
+        let .Some(rsize) = pe_u32_le(bs, header + 16u64) else { return false }
+        let .Some(off) = pe_u32_le(bs, header + 20u64) else { return false }
+        let sz = if vsize == 0u64 { rsize } else { min_u64(vsize, rsize) }
+        if off > bs.len() || sz > bs.len() - off { return false }
+        let text = utf8_lossy(bs[off..(off + sz)])
+        let needle = "LoaderInfo: systemd-boot "
+        let nl = needle.len()
+        let found_at: Option<u64> = .None
+        let pos = 0u64
+        while pos + nl <= text.len() {
+            if text[pos..(pos + nl)] == needle {
+                found_at = .Some(pos + nl)
+                break
+            }
+            pos += 1u64
+        }
+        let .Some(vstart) = found_at else { return false }
+        let rest = text[vstart..text.len()]
+        let end_marker = " ####"
+        let el = end_marker.len()
+        let vend = rest.len()
+        let epos = 0u64
+        while epos + el <= rest.len() {
+            if rest[epos..(epos + el)] == end_marker {
+                vend = epos
+                break
+            }
+            epos += 1u64
+        }
+        let ver = trim_end_char(rest[0..vend].trim(), 0u8)
+        return !ver.is_empty()
+    }
+    false
+}
+
 pub fn boot_layout_owner(l: BootLayout, rel: str) -> Result<Owner, AbErr> needs { AbSys, std.mem.Arena } {
     let full = path_join(l.esp, rel)
     let bytes = match read_file_bytes(full) {
@@ -385,18 +444,11 @@ pub fn boot_layout_owner(l: BootLayout, rel: str) -> Result<Owner, AbErr> needs 
         .Err(e) if e == ENOENT => return .Ok(.Missing),
         .Err(e) => return .Err(err_io("reading '$full'", e)),
     }
-    // Check if the binary contains "systemd-boot" marker string
-    let view = bytes.view_of()
-    let needle = "systemd-boot"
-    let nl = needle.len()
-    let i = 0u64
-    while i + nl <= view.len() {
-        if bytes_eq_str(view[i..(i + nl)], needle) {
-            return .Ok(.Ours)
-        }
-        i += 1u64
+    if pe_is_systemd_boot(bytes.view_of()) {
+        .Ok(.Ours)
+    } else {
+        .Ok(.Foreign)
     }
-    .Ok(.Foreign)
 }
 
 pub fn boot_layout_install(

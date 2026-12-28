@@ -19,6 +19,8 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -342,6 +344,46 @@ int32_t ru_open_append_create(const char *path, uint32_t mode) {
 int32_t ru_open_write_nocreate(const char *path) {
     return open_retry(path, O_WRONLY | O_CREAT, 0644);
 }
+int32_t ru_open_lock_0600(const char *path) {
+    int fd = open_retry(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd < 0) return fd;
+    if (fchmod(fd, 0600) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    return fd;
+}
+int32_t ru_random_bytes(uint8_t *buf, uint64_t len) {
+    if (!buf && len > 0) return -EINVAL;
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = getrandom(buf + done, (size_t)(len - done), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int ufd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            if (ufd < 0) return -errno;
+            while (done < len) {
+                ssize_t r = read(ufd, buf + done, (size_t)(len - done));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    int e = errno;
+                    close(ufd);
+                    return -e;
+                }
+                if (r == 0) {
+                    close(ufd);
+                    return -EIO;
+                }
+                done += (uint64_t)r;
+            }
+            close(ufd);
+            return 0;
+        }
+        done += (uint64_t)n;
+    }
+    return 0;
+}
 int32_t ru_open_mkstemp(uint8_t *tmpl_buf, uint64_t tmpl_len) {
     if (!tmpl_buf || tmpl_len == 0) return -EINVAL;
     char *p = (char *)malloc((size_t)tmpl_len + 1);
@@ -459,11 +501,13 @@ int32_t ru_fork_pipe(int32_t *out_pair2) {
         return -e;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         close(p[0]);
         out_pair2[0] = -1;
         out_pair2[1] = p[1];
         return 0;
     }
+    (void)setpgid(pid, pid);
     close(p[1]);
     out_pair2[0] = p[0];
     out_pair2[1] = -1;
@@ -499,7 +543,9 @@ int32_t ru_poll_fds(const int32_t *fds, int32_t n, int32_t timeout_ms) {
 int32_t ru_waitpid_kill(int32_t pid, int32_t do_kill) {
     if (pid <= 0) return -EINVAL;
     if (do_kill) {
-        (void)kill((pid_t)pid, SIGTERM);
+        if (kill(-(pid_t)pid, SIGTERM) != 0 && errno == ESRCH) {
+            (void)kill((pid_t)pid, SIGTERM);
+        }
     }
     int st = 0;
     while (waitpid((pid_t)pid, &st, 0) < 0) {
@@ -617,7 +663,7 @@ static void clear_immutable_fd(int fd) {
 
 static int open_efivar_retry(const char *path, int flags, mode_t mode) {
     for (;;) {
-        int fd = open(path, flags | O_CLOEXEC, mode);
+        int fd = open(path, flags | O_NOFOLLOW | O_CLOEXEC, mode);
         if (fd >= 0) return fd;
         if (errno == EINTR) continue;
         return -1;
@@ -954,6 +1000,7 @@ int32_t ru_spawn_stream_hdr(
         }
     }
 
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
@@ -964,6 +1011,8 @@ int32_t ru_spawn_stream_hdr(
         return -e;
     }
     if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) _exit(127);
         int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);

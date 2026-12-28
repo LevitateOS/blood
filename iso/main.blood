@@ -9,6 +9,12 @@ const DEFAULT_UKI_STUB: str = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 extern service IsoLibc {
     fn link(oldpath: std.ffi.CStr, newpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link"
     fn mkdtemp(@ptr mut template: [u8]) -> u64 = "mkdtemp"
+    fn getrandom(mut buf: [u8], flags: u32) -> i64 fails { std.os.Errno } = "getrandom"
+    fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
 }
 
 struct UkiSpec {
@@ -152,7 +158,34 @@ fn make_temp_dir(out_dir: str) -> str needs { IsoLibc } fails { IsoErr } {
     } }
 }
 
+fn has_line_break_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 || b == 0u8 { return true }
+    }
+    false
+}
+
+fn is_valid_uki_filename(filename: str) -> bool {
+    if filename.is_empty() || filename == "." { return false }
+    let prev_dot = false
+    for i in 0..filename.len() {
+        let b = filename.byte(i)
+        if b == 47u8 || b < 32u8 || b == 127u8 { return false }
+        if b == 46u8 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
 fn validate_inputs(config: IsoConfig) needs { std.sys.Fs } fails { IsoErr } {
+    if has_line_break_or_nul(config.label) {
+        fail IsoErr { msg: "ISO label must not contain newline, carriage return, or NUL characters" }
+    }
     if !is_regular_file(config.kernel) {
         fail IsoErr { msg: "the kernel ${config.kernel} is not a file" }
     }
@@ -177,6 +210,20 @@ fn validate_inputs(config: IsoConfig) needs { std.sys.Fs } fails { IsoErr } {
     }
     if config.ukis.is_empty() {
         fail IsoErr { msg: "the ISO needs at least one UKI to boot" }
+    }
+    for uki in config.ukis {
+        if !is_valid_uki_filename(uki.filename) {
+            fail IsoErr { msg: "invalid UKI filename '${uki.filename}': must be a plain filename without '/', '..', or control characters" }
+        }
+        if has_line_break_or_nul(uki.name) {
+            fail IsoErr { msg: "UKI name '${uki.name}' must not contain newline, carriage return, or NUL characters" }
+        }
+        if has_line_break_or_nul(uki.extra_cmdline) {
+            fail IsoErr { msg: "UKI extra cmdline for '${uki.filename}' must not contain newline, carriage return, or NUL characters" }
+        }
+    }
+    if config.os_release is .Some(os) {
+        let _ = os.to_content()?
     }
     if !is_regular_file(config.systemd_boot) {
         fail IsoErr { msg: "systemd-boot not found at ${config.systemd_boot} (pass --systemd-boot)" }
@@ -502,7 +549,9 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
     let sb_cert: Option<str> = .None
     let no_checksum = false
     let systemd_boot = DEFAULT_SYSTEMD_BOOT_EFI
+    let has_systemd_boot = false
     let uki_stub = DEFAULT_UKI_STUB
+    let has_uki_stub = false
     let quiet = false
 
     loop (i: u64 = 0u64) {
@@ -515,9 +564,17 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
             print_out("iso $VERSION")
             return 0u8
         } else if arg == "--no-checksum" {
+            if no_checksum {
+                std.sys.Stdio.eprintln("error: the argument '--no-checksum' cannot be used multiple times")
+                return 2u8
+            }
             no_checksum = true
             continue(i + 1u64)
         } else if arg == "--quiet" {
+            if quiet {
+                std.sys.Stdio.eprintln("error: the argument '--quiet' cannot be used multiple times")
+                return 2u8
+            }
             quiet = true
             continue(i + 1u64)
         } else if arg.starts_with("--") {
@@ -554,35 +611,89 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
                 .None => next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } },
             }
             if flag == "--kernel" {
+                if kernel_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--kernel <KERNEL>' cannot be used multiple times")
+                    return 2u8
+                }
                 kernel_opt = .Some(move get_v)
             } else if flag == "--initrd" {
+                if initrd_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--initrd <INITRD>' cannot be used multiple times")
+                    return 2u8
+                }
                 initrd_opt = .Some(move get_v)
             } else if flag == "--rootfs" {
+                if rootfs_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--rootfs <ROOTFS>' cannot be used multiple times")
+                    return 2u8
+                }
                 rootfs_opt = .Some(move get_v)
             } else if flag == "--label" {
+                if label_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--label <LABEL>' cannot be used multiple times")
+                    return 2u8
+                }
                 label_opt = .Some(move get_v)
             } else if flag == "--output" {
+                if output_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--output <OUTPUT>' cannot be used multiple times")
+                    return 2u8
+                }
                 output_opt = .Some(move get_v)
             } else if flag == "--build-uki" {
                 uki_specs.push(move get_v)
             } else if flag == "--extra-file" {
                 extra_specs.push(move get_v)
             } else if flag == "--overlay-image" {
+                if overlay_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--overlay-image <OVERLAY_IMAGE>' cannot be used multiple times")
+                    return 2u8
+                }
                 overlay_opt = .Some(move get_v)
             } else if flag == "--os-name" {
+                if os_name is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--os-name <OS_NAME>' cannot be used multiple times")
+                    return 2u8
+                }
                 os_name = .Some(move get_v)
             } else if flag == "--os-id" {
+                if os_id is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--os-id <OS_ID>' cannot be used multiple times")
+                    return 2u8
+                }
                 os_id = .Some(move get_v)
             } else if flag == "--os-version" {
+                if os_ver is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--os-version <OS_VERSION>' cannot be used multiple times")
+                    return 2u8
+                }
                 os_ver = .Some(move get_v)
             } else if flag == "--secureboot-private-key" {
+                if sb_key is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--secureboot-private-key <KEY>' cannot be used multiple times")
+                    return 2u8
+                }
                 sb_key = .Some(move get_v)
             } else if flag == "--secureboot-certificate" {
+                if sb_cert is .Some(_) {
+                    std.sys.Stdio.eprintln("error: the argument '--secureboot-certificate <CERT>' cannot be used multiple times")
+                    return 2u8
+                }
                 sb_cert = .Some(move get_v)
             } else if flag == "--systemd-boot" {
+                if has_systemd_boot {
+                    std.sys.Stdio.eprintln("error: the argument '--systemd-boot <SYSTEMD_BOOT>' cannot be used multiple times")
+                    return 2u8
+                }
                 systemd_boot = move get_v
+                has_systemd_boot = true
             } else {
+                if has_uki_stub {
+                    std.sys.Stdio.eprintln("error: the argument '--uki-stub <UKI_STUB>' cannot be used multiple times")
+                    return 2u8
+                }
                 uki_stub = move get_v
+                has_uki_stub = true
             }
             continue(i + step)
         } else if arg.starts_with("-") && arg.len() > 1u64 {
@@ -597,6 +708,10 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
                     print_out("iso $VERSION")
                     return 0u8
                 } else if ch == 113u8 { // 'q'
+                    if quiet {
+                        std.sys.Stdio.eprintln("error: the argument '--quiet' cannot be used multiple times")
+                        return 2u8
+                    }
                     quiet = true
                     continue(j + 1u64)
                 } else if ch == 107u8 || ch == 105u8 || ch == 114u8 || ch == 108u8 || ch == 111u8 { // k, i, r, l, o
@@ -606,11 +721,37 @@ fn run_main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
                         next_i = i + 2u64
                         next_val(args, i, arg) catch { IsoErr { msg } => { std.sys.Stdio.eprintln("error: $msg"); return 2u8 } }
                     }
-                    if ch == 107u8 { kernel_opt = .Some(move v) }
-                    else if ch == 105u8 { initrd_opt = .Some(move v) }
-                    else if ch == 114u8 { rootfs_opt = .Some(move v) }
-                    else if ch == 108u8 { label_opt = .Some(move v) }
-                    else { output_opt = .Some(move v) }
+                    if ch == 107u8 {
+                        if kernel_opt is .Some(_) {
+                            std.sys.Stdio.eprintln("error: the argument '--kernel <KERNEL>' cannot be used multiple times")
+                            return 2u8
+                        }
+                        kernel_opt = .Some(move v)
+                    } else if ch == 105u8 {
+                        if initrd_opt is .Some(_) {
+                            std.sys.Stdio.eprintln("error: the argument '--initrd <INITRD>' cannot be used multiple times")
+                            return 2u8
+                        }
+                        initrd_opt = .Some(move v)
+                    } else if ch == 114u8 {
+                        if rootfs_opt is .Some(_) {
+                            std.sys.Stdio.eprintln("error: the argument '--rootfs <ROOTFS>' cannot be used multiple times")
+                            return 2u8
+                        }
+                        rootfs_opt = .Some(move v)
+                    } else if ch == 108u8 {
+                        if label_opt is .Some(_) {
+                            std.sys.Stdio.eprintln("error: the argument '--label <LABEL>' cannot be used multiple times")
+                            return 2u8
+                        }
+                        label_opt = .Some(move v)
+                    } else {
+                        if output_opt is .Some(_) {
+                            std.sys.Stdio.eprintln("error: the argument '--output <OUTPUT>' cannot be used multiple times")
+                            return 2u8
+                        }
+                        output_opt = .Some(move v)
+                    }
                     break
                 } else {
                     std.sys.Stdio.eprintln("error: unexpected argument '$arg' found")

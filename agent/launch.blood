@@ -39,7 +39,7 @@ fn next_number() -> Result<u64, str> needs { AgentSys, std.mem.Arena } {
     let .Some(cs) = cstr_of(COUNTER_PATH) else { return .Err("invalid counter path") }
     let fd = AgentSys.ra_open(cs, O_RDWR | O_CREAT | O_CLOEXEC, 0o600u32)
     if fd < 0i32 { return .Err(errno_text(AgentSys.ra_errno())) }
-    if AgentSys.ra_lock_fd(fd) < 0i32 {
+    if AgentSys.ra_flock_ex(fd) < 0i32 {
         let err = errno_text(AgentSys.ra_errno())
         let _ = AgentSys.ra_close(fd)
         return .Err(err)
@@ -280,7 +280,10 @@ pub fn build_start_command(
                         args.push(p.clone())
                     }
                 },
-                .Err(e) => return .Err(e),
+                .Err(e) => {
+                    if cstr_of(end_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+                    return .Err(e)
+                },
             }
             args.push("--slice=$LOOK_SLICE")
             args.push("--")
@@ -299,7 +302,9 @@ pub fn build_start_command(
         }
         let log_fd = AgentSys.ra_dup_cloexec(2i32)
         if log_fd < 0i32 {
-            return .Err(launch_because_msg("The launcher could not keep its log open", errno_text(AgentSys.ra_errno())))
+            let err = errno_text(AgentSys.ra_errno())
+            if cstr_of(end_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+            return .Err(launch_because_msg("The launcher could not keep its log open", err))
         }
         let may_s = if may is .Fix { "fix" } else { "look" }
         let args: Vec<str> = ["--unit", unit.clone(), "$uid", may_s, end_path.clone(), lim, "$log_fd", sbin]
@@ -329,16 +334,63 @@ pub struct LaunchPrepared {
     pub number: u64,
 }
 
-pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs { std.sys.Fs, std.sys.Stdio, AgentSys, std.mem.Arena } {
+fn launch_cleanup(
+    log_fd: i32,
+    pipe_fd: i32,
+    stdio: Vec<i32>,
+    streams: Vec<i32>,
+    si: u64,
+    term: Option<TerminalPair>,
+    pipe_path: str,
+    pipe_created: bool,
+    end_path: str,
+    end_created: bool,
+) needs { AgentSys, std.mem.Arena } {
+    if log_fd >= 0i32 { let _ = AgentSys.ra_close(log_fd) }
+    if pipe_fd >= 0i32 { let _ = AgentSys.ra_close(pipe_fd) }
+    for fd in stdio { if fd >= 0i32 { let _ = AgentSys.ra_close(fd) } }
+    for idx in si..streams.len() {
+        if streams[idx] >= 0i32 { let _ = AgentSys.ra_close(streams[idx]) }
+    }
+    if term is .Some(tp) {
+        if tp.master >= 0i32 { let _ = AgentSys.ra_close(tp.master) }
+        if tp.slave >= 0i32 { let _ = AgentSys.ra_close(tp.slave) }
+    }
+    if pipe_created && !pipe_path.is_empty() {
+        if cstr_of(pipe_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+    }
+    if end_created && !end_path.is_empty() {
+        if cstr_of(end_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+    }
+}
+
+pub fn launch_prepare(move order: LaunchOrder) -> Result<LaunchPrepared, str> needs { std.sys.Fs, std.sys.Stdio, AgentSys, std.mem.Arena } {
+    let streams: Vec<i32> = []
+    for fd in order.streams { streams.push(fd) }
+    let term: Option<TerminalPair> = .None
+    let pipe_fd = -1i32
+    let log_fd = -1i32
+    let stdio: Vec<i32> = []
+    let si = 0u64
+    let pipe_path = ""
+    let end_path = ""
+    let pipe_created = false
+    let end_created = false
+
     let .Some(mark_group) = group_id(MARK_GROUP) else {
+        launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
         return .Err("The group agentmark does not exist. An administrator can make it with: ${group_again()}")
     }
     if is_container() && !can_have_groups() {
+        launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
         return .Err("$NEEDS.")
     }
     let number = match next_number() {
         .Ok(n) => n,
-        .Err(e) => return .Err(launch_because_msg("The launcher could not number the mark", e)),
+        .Err(e) => {
+            launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
+            return .Err(launch_because_msg("The launcher could not number the mark", e))
+        },
     }
     let prefix = if order.may is .Fix { "agent" } else { "look" }
     let unit = "$prefix-${order.uid}-$number.service"
@@ -348,22 +400,24 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
     let has_slash = given.contains("/")
     let path_str = if has_slash { beginning_chars(given, 1024u64) } else { "" }
     let arguments = if order.request.args.len() > 0u64 { order.request.args.len() - 1u64 } else { 0u64 }
+    let folder = beginning_chars(order.request.folder, 1024u64)
     let .Some(boot) = record_boot() else {
+        launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
         return .Err(launch_because_msg("The launcher could not read the boot id", "missing"))
     }
-    let term: Option<TerminalPair> = if order.header.has_term() {
+    if order.header.has_term() {
         match new_terminal(order.header, order.uid) {
-            .Ok(t) => .Some(t),
-            .Err(e) => return .Err(launch_because_msg("The launcher could not make a terminal", e)),
+            .Ok(t) => { term = .Some(t) },
+            .Err(e) => {
+                launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
+                return .Err(launch_because_msg("The launcher could not make a terminal", e))
+            },
         }
-    } else {
-        .None
     }
-    let pipe_path = "$HANDOVER/$unit"
-    let end_path = "$HANDOVER/$unit.end"
-    let streams: Vec<i32> = []
-    for fd in order.streams { streams.push(fd) }
-    let (pipe_fd, rest_len) = if order.may is .Fix {
+    pipe_path = "$HANDOVER/$unit"
+    end_path = "$HANDOVER/$unit.end"
+    let rest_len = 0u64
+    if order.may is .Fix {
         if order.input is .Some(inp) {
             let parts: Vec<Vec<u8>> = [inp.clone()]
             match filled_pipe(parts) {
@@ -372,57 +426,78 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
                     for fd in streams { ns.push(fd) }
                     streams = move ns
                 },
-                .Err(e) => return .Err(launch_because_msg("The launcher could not hand the request over", e)),
+                .Err(e) => {
+                    launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
+                    return .Err(launch_because_msg("The launcher could not hand the request over", e))
+                },
             }
         }
         match handover_fill(pipe_path, order.message.view_of(), mark_group) {
-            .Ok(pfd) => (pfd, 0u64),
-            .Err(e) => return .Err(launch_because_msg("The launcher could not hand the request over", e)),
+            .Ok(pfd) => {
+                pipe_fd = pfd
+                pipe_created = true
+            },
+            .Err(e) => {
+                launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
+                return .Err(launch_because_msg("The launcher could not hand the request over", e))
+            },
         }
     } else {
         let inp: Vec<u8> = match order.input { .Some(v) => v.clone(), .None => [] }
-        let rlen = inp.len()
+        rest_len = inp.len()
         let parts: Vec<Vec<u8>> = [order.message.clone(), move inp]
         let pfd = match filled_pipe(parts) {
             .Ok(p) => p,
-            .Err(e) => return .Err(launch_because_msg("The launcher could not hand the request over", e)),
+            .Err(e) => {
+                launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
+                return .Err(launch_because_msg("The launcher could not hand the request over", e))
+            },
         }
+        pipe_fd = pfd
         let dup0 = AgentSys.ra_dup_cloexec(pfd)
-        if dup0 < 0i32 { return .Err(launch_because_msg("The launcher could not hand the request over", errno_text(AgentSys.ra_errno()))) }
+        if dup0 < 0i32 {
+            let err = errno_text(AgentSys.ra_errno())
+            launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
+            return .Err(launch_because_msg("The launcher could not hand the request over", err))
+        }
         let ns: Vec<i32> = [dup0]
         for fd in streams { ns.push(fd) }
         streams = move ns
-        (pfd, rlen)
     }
+    // Clear secrets before launching/waiting for the mark's lifetime.
+    for mi in 0..order.message.len() { order.message[mi] = 0u8 }
+    order.message.clear()
+    order.request.args.clear()
+    order.request.env.clear()
+    order.request.folder = ""
     let known = match find_agent(program) {
         .Some(a) => a.name.clone(),
         .None => "".clone(),
     }
-    let (cmd_exe, cmd_args, log_fd) = match build_start_command(order.uid, order.may, unit, order.own_unit, order.longest_secs, end_path, known) {
+    let (cmd_exe, cmd_args, lfd) = match build_start_command(order.uid, order.may, unit, order.own_unit, order.longest_secs, end_path, known) {
         .Ok(triple) => triple,
         .Err(e) => {
-            let _ = AgentSys.ra_close(pipe_fd)
+            launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
             return .Err(e)
         },
     }
-    let stdio: Vec<i32> = []
-    let si = 0u64
+    log_fd = lfd
+    end_created = true
     for sidx in 0..3u64 {
         let use_term = order.header.term(sidx)
         let fd = match term {
             .Some(tp) if use_term => {
                 let d = AgentSys.ra_dup_cloexec(tp.slave)
                 if d < 0i32 {
-                    if log_fd >= 0i32 { let _ = AgentSys.ra_close(log_fd) }
-                    let _ = AgentSys.ra_close(pipe_fd)
-                    return .Err(launch_because_msg("The launcher could not use the terminal", errno_text(AgentSys.ra_errno())))
+                    let err = errno_text(AgentSys.ra_errno())
+                    launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
+                    return .Err(launch_because_msg("The launcher could not use the terminal", err))
                 }
                 d
             },
             _ => {
                 if si >= streams.len() {
-                    if log_fd >= 0i32 { let _ = AgentSys.ra_close(log_fd) }
-                    let _ = AgentSys.ra_close(pipe_fd)
+                    launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
                     return .Err("The program would have no standard streams.")
                 }
                 let f = streams[si]
@@ -432,6 +507,10 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
         }
         stdio.push(fd)
     }
+    for idx in si..streams.len() {
+        if streams[idx] >= 0i32 { let _ = AgentSys.ra_close(streams[idx]) }
+    }
+    si = streams.len()
     if order.may is .Fix {
         settings_save_before(unit)
     }
@@ -444,14 +523,10 @@ pub fn launch_prepare(order: LaunchOrder) -> Result<LaunchPrepared, str> needs {
     }
     changed_json.push_byte(93u8)
     let path_field = if has_slash { ",\"path\":${json_quote_str(path_str)}" } else { "" }
-    let folder = beginning_chars(order.request.folder, 1024u64)
     let now = AgentSys.ra_now_secs()
     let rec_line = "{\"time\":$now,\"boot\":${json_quote_str(boot)},\"uid\":${order.uid},\"n\":$number,\"unit\":${json_quote_str(unit)},\"program\":${json_quote_str(program)}$path_field,\"arguments\":$arguments,\"folder\":${json_quote_str(folder)},\"changed\":${changed_json.to_str() catch { _ => "[]" }},${order.by_json_fields}}"
     if record_write_line(rec_line) is .Err(e) {
-        if log_fd >= 0i32 { let _ = AgentSys.ra_close(log_fd) }
-        let _ = AgentSys.ra_close(pipe_fd)
-        if cstr_of(pipe_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
-        if cstr_of(end_path) is .Some(cs) { let _ = AgentSys.ra_unlink(cs) }
+        launch_cleanup(log_fd, pipe_fd, stdio, streams, si, term, pipe_path, pipe_created, end_path, end_created)
         return .Err(launch_because_msg("The start could not be written to /var/lib/recagent/marks, so nothing was started. An administrator can make room, or make the folder again with `${folders_again()}`", e))
     }
     std.sys.Stdio.eprintln("$unit: uid ${order.uid} starts ${json_quote_str(program)} with $arguments arguments: {${order.by_json_fields}}")

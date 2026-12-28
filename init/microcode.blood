@@ -250,7 +250,8 @@ pub fn configured_keymap(root: str) -> str needs { std.sys.Fs } {
     }
 }
 
-fn dec_read_exact_or_eof(dec: i32, mut buf: [u8], n: u64) -> i32 needs { InitSys } {
+fn dec_read_exact_or_eof_capped(dec: i32, mut buf: [u8], n: u64, mut total: u64) -> i32 needs { InitSys } {
+    if n > MAX_INSPECT_OUT - total { return -1i32 }
     let off = 0u64
     while off < n {
         let got = InitSys.ri_stream_dec_read(dec, mut buf[off..n], n - off)
@@ -259,28 +260,31 @@ fn dec_read_exact_or_eof(dec: i32, mut buf: [u8], n: u64) -> i32 needs { InitSys
             if off == 0u64 { return 0i32 }
             return -1i32
         }
-        off += got.to_u64()
+        let g = got.to_u64()
+        if g > MAX_INSPECT_OUT - total { return -1i32 }
+        total += g
+        off += g
     }
     1i32
 }
 
-fn dec_skip_bytes(dec: i32, n: u64) -> bool needs { InitSys } {
+fn dec_skip_bytes_capped(dec: i32, n: u64, mut total: u64) -> bool needs { InitSys } {
     let chunk: [u8; 65536] = [0u8; 65536]
     let rem = n
     while rem > 0u64 {
         let take = if rem < 65536u64 { rem } else { 65536u64 }
-        if dec_read_exact_or_eof(dec, mut chunk, take) != 1i32 { return false }
+        if dec_read_exact_or_eof_capped(dec, mut chunk, take, mut total) != 1i32 { return false }
         rem -= take
     }
     true
 }
 
-fn dec_copy_to_zstd(dec: i32, enc: i32, n: u64) -> bool needs { InitSys } {
+fn dec_copy_to_zstd_capped(dec: i32, enc: i32, n: u64, mut total: u64) -> bool needs { InitSys } {
     let chunk: [u8; 65536] = [0u8; 65536]
     let rem = n
     while rem > 0u64 {
         let take = if rem < 65536u64 { rem } else { 65536u64 }
-        if dec_read_exact_or_eof(dec, mut chunk, take) != 1i32 { return false }
+        if dec_read_exact_or_eof_capped(dec, mut chunk, take, mut total) != 1i32 { return false }
         if InitSys.ri_zstd_enc_write(enc, chunk[0..take], take) != 0i32 { return false }
         rem -= take
     }
@@ -299,16 +303,58 @@ fn write_raw_cpio_fd_stream(in_fd: i32, out_fd: i32, hdr: [u8], name_bytes: [u8]
     true
 }
 
-fn write_raw_cpio_dec_to_enc(dec: i32, enc: i32, hdr: [u8], name_bytes: [u8], size: u64) -> bool needs { InitSys } {
+fn write_raw_cpio_dec_to_enc_capped(dec: i32, enc: i32, hdr: [u8], name_bytes: [u8], size: u64, mut total: u64) -> bool needs { InitSys } {
     if InitSys.ri_zstd_enc_write(enc, hdr, 110u64) != 0i32 { return false }
     if InitSys.ri_zstd_enc_write(enc, name_bytes, name_bytes.len) != 0i32 { return false }
     let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     let name_pad = (4u64 - ((110u64 + name_bytes.len) % 4u64)) % 4u64
     if name_pad > 0u64 && InitSys.ri_zstd_enc_write(enc, zeros[0..name_pad], name_pad) != 0i32 { return false }
-    if size > 0u64 && !dec_copy_to_zstd(dec, enc, size) { return false }
+    if size > 0u64 && !dec_copy_to_zstd_capped(dec, enc, size, mut total) { return false }
     let data_pad = (4u64 - (size % 4u64)) % 4u64
     if data_pad > 0u64 && InitSys.ri_zstd_enc_write(enc, zeros[0..data_pad], data_pad) != 0i32 { return false }
     true
+}
+
+fn open_tailor_temp(dst: str) -> (i32, str) needs { InitSys, std.mem.Arena } fails { InitErr } {
+    let dir = path_parent_or_dot(dst)
+    let name = path_file_name(dst)
+    let .Some(c_dir) = cstr_of(dir) else { fail err("NUL byte in path '$dir'") }
+    let .Some(c_name) = cstr_of(name) else { fail err("NUL byte in path '$name'") }
+    let pbuf: [u8; 4096] = [0u8; 4096]
+    let plen: [i32; 1] = [0i32]
+    let fd = InitSys.ri_open_temp_nofollow(mut pbuf, 4096u64, c_dir, c_name, 0o644u32, mut plen)
+    if fd < 0i32 {
+        fail err("creating tailored initramfs temp for $dst: ${errno_text(InitSys.ri_errno())}")
+    }
+    let tmp = std.text.from_utf8_slice(pbuf[0..plen[0].to_u64()]) catch { _ => {
+        let _ = InitSys.ri_close(fd)
+        fail err("temporary path for $dst is not valid UTF-8")
+    } }
+    (fd, tmp)
+}
+
+fn commit_tailor_temp(tmp: str, dst: str) needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
+    std.sys.Fs.rename(tmp, dst) catch { e => {
+        remove_quiet(tmp)
+        fail err("renaming '$tmp' to '$dst': ${io_err_msg(e)}")
+    } }
+    let .Some(c_dst) = cstr_of(dst) else { fail err("NUL byte in path '$dst'") }
+    if InitSys.ri_sync_path_nofollow(c_dst) != 0i32 {
+        fail err("syncing tailored initramfs $dst: ${errno_text(InitSys.ri_errno())}")
+    }
+    let dir = path_parent_or_dot(dst)
+    if cstr_of(dir) is .Some(c_dir) {
+        if InitSys.ri_sync_dir(c_dir) != 0i32 {
+            fail err("syncing directory $dir: ${errno_text(InitSys.ri_errno())}")
+        }
+    }
+}
+
+fn prefix_member_vendor(trimmed: str) -> Option<str> {
+    for v in microcode_vendors() {
+        if microcode_member(v) == trimmed { return .Some(v.clone()) }
+    }
+    .None
 }
 
 fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
@@ -326,6 +372,7 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
         let prefix_end = scan_start
         let scan_pos = scan_start
         let total_len = c.data.len()
+        let prefix_data_total = 0u64
         loop {
             if total_len - scan_pos < 110u64 { parse_ok = false; break }
             let hdr = c.data[scan_pos..scan_pos + 110u64]
@@ -339,23 +386,31 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
             let data_pad = (4u64 - (size % 4u64)) % 4u64
             let name_bytes = c.data[scan_pos..scan_pos + namesize]
             if name_bytes[namesize - 1u64] != 0u8 { parse_ok = false; break }
-            let name_str = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch { _ => "" }
+            let name_str = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch { _ => { parse_ok = false; break } }
             let trimmed = trim_start_dot_slash(name_str)
             scan_pos += namesize
+            if size > MAX_MICROCODE_BYTES || name_pad + data_pad > U64_MAX - size { parse_ok = false; break }
             let skip = name_pad + size + data_pad
             if total_len - scan_pos < skip { parse_ok = false; break }
             scan_pos += skip
             prefix_end = scan_pos
-            if trimmed == "TRAILER!!!" { saw_trailer = true; break }
-            match host_vendor {
+            if trimmed == "TRAILER!!!" {
+                if size != 0u64 { parse_ok = false; break }
+                saw_trailer = true
+                break
+            }
+            match prefix_member_vendor(trimmed) {
                 .Some(v) => {
-                    if trimmed == microcode_member(v) { found_host = true }
+                    if size > MAX_MICROCODE_BYTES - prefix_data_total { parse_ok = false; break }
+                    prefix_data_total += size
+                    if host_vendor is .Some(hv) && hv == v { found_host = true }
                 },
-                .None => (),
+                .None => {
+                    if !is_microcode_dir(trimmed) || size != 0u64 { parse_ok = false; break }
+                },
             }
         }
         if !(parse_ok && saw_trailer) {
-            remove_quiet(dst)
             return false
         }
         if host_vendor is .Some(vendor) && found_host {
@@ -369,8 +424,16 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
                 let data_pad = (4u64 - (size % 4u64)) % 4u64
                 let name_bytes = cursor_read_exact(mut c, namesize)?
                 cursor_skip(mut c, name_pad)?
-                let name_str = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch { _ => "" }
+                let name_str = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch { _ => return false }
                 let trimmed = trim_start_dot_slash(name_str)
+                if trimmed == "TRAILER!!!" {
+                    if size != 0u64 { return false }
+                    let empty_slice: [u8; 0] = []
+                    write_raw_cpio_entry(mut out_buf, hdr.view_of(), name_bytes.view_of(), empty_slice[0..0])
+                    break
+                }
+                let is_allowed = (prefix_member_vendor(trimmed) is .Some(_)) || (is_microcode_dir(trimmed) && size == 0u64)
+                if !is_allowed { return false }
                 let is_other_vendor = false
                 for v in all_vendors {
                     let m = microcode_member(v)
@@ -386,7 +449,6 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
                     cursor_skip(mut c, data_pad)?
                     write_raw_cpio_entry(mut out_buf, hdr.view_of(), name_bytes.view_of(), mdata.view_of())
                 }
-                if trimmed == "TRAILER!!!" { break }
             }
         } else {
             push_bytes_slice(mut out_buf, c.data[scan_start..prefix_end])
@@ -398,10 +460,7 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
     let is_gzip = rest.len >= 2u64 && rest[0] == 0x1fu8 && rest[1] == 0x8bu8
     let is_zstd = rest.len >= 4u64 && rest[0] == 0x28u8 && rest[1] == 0xb5u8 && rest[2] == 0x2fu8 && rest[3] == 0xfdu8
     if is_gzip || is_zstd {
-        let dec_res = open_compressed_bytes(rest) catch { _ => {
-            remove_quiet(dst)
-            return false
-        } }
+        let dec_res = open_compressed_bytes(rest) catch { _ => return false }
         let is_cpio = dec_res.len() >= 6u64 && bytes_eq_str(dec_res[0..6], "070701")
         if !is_cpio {
             push_bytes_slice(mut out_buf, rest)
@@ -429,6 +488,14 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
                 let name_str = std.text.from_utf8_slice(name_bytes[0..namesize - 1u64]) catch { _ => "" }
                 let trimmed = trim_start_dot_slash(name_str)
 
+                if trimmed == "TRAILER!!!" {
+                    if size != 0u64 { ok = false; break }
+                    let empty_slice: [u8; 0] = []
+                    write_raw_cpio_entry(mut filtered, hdr.view_of(), name_bytes.view_of(), empty_slice[0..0])
+                    saw_trailer = true
+                    break
+                }
+
                 let skip_bmap = false
                 match strip_prefix(trimmed, "usr/share/recinit/kmaps/") {
                     .Some(f) => {
@@ -450,10 +517,12 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
                     cursor_skip(mut dc, size) catch { _ => { ok = false; break } }
                 }
                 cursor_skip(mut dc, data_pad) catch { _ => { ok = false; break } }
-                if trimmed == "TRAILER!!!" { saw_trailer = true; break }
+            }
+            while ok && saw_trailer && !cursor_is_empty(dc) {
+                if dc.data[dc.pos] != 0u8 { ok = false; break }
+                dc.pos += 1u64
             }
             if !(ok && saw_trailer) {
-                remove_quiet(dst)
                 return false
             }
             let handle = [0u64; 1]
@@ -462,15 +531,32 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
             if rc == 0i32 {
                 let compressed = take_dyn_bytes(handle[0], out_len[0])
                 push_bytes_slice(mut out_buf, compressed.view_of())
-            } else {
+            } else if rc == -2i32 {
                 let compressed = std.compress.zstd.compress(filtered.view_of())
                 push_bytes_slice(mut out_buf, compressed.view_of())
+            } else {
+                fail err("compressing tailored initramfs $dst: ${errno_text(InitSys.ri_errno())}")
             }
         }
     } else {
         push_bytes_slice(mut out_buf, rest)
     }
-    write_file_mode_sync(dst, out_buf.view_of(), 0o644u32)?
+
+    let (out_fd, tmp) = open_tailor_temp(dst)?
+    if InitSys.ri_fd_write_all(out_fd, out_buf.view_of(), out_buf.len()) != 0i32 {
+        let code = InitSys.ri_errno()
+        let _ = InitSys.ri_close(out_fd)
+        remove_quiet(tmp)
+        fail err("writing tailored initramfs $dst: ${errno_text(code)}")
+    }
+    let sync_rc = InitSys.ri_fd_fsync(out_fd)
+    let close_rc = InitSys.ri_close(out_fd)
+    if sync_rc != 0i32 || close_rc != 0i32 {
+        let code = InitSys.ri_errno()
+        remove_quiet(tmp)
+        fail err("syncing tailored initramfs $dst: ${errno_text(code)}")
+    }
+    commit_tailor_temp(tmp, dst)?
     true
 }
 
@@ -478,27 +564,26 @@ fn tailor_initramfs_fallback(src: str, dst: str, keymap: Option<str>) -> bool ne
 /// 1. Strip the non-matching CPU vendor's early microcode blob.
 /// 2. Filter `usr/share/recinit/kmaps/*.bmap` to keep only `us.bmap` and `<keymap>.bmap`.
 /// 3. Re-compress the trailing stream with ZSTD level 3.
+/// Writes via an `O_CREAT | O_EXCL | O_NOFOLLOW` sibling temp file + atomic rename
+/// (vfat-safe: no `fchmod` on the ESP).
 /// Falls back to in-memory `std.compress.zstd` when `libzstd.so.1`/`libz.so.1` is unavailable.
 /// Returns `true` if tailored output was written to `dst`, or `false` if layout was unexpected.
 pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> bool needs { std.sys.Fs, InitSys, std.mem.Arena } fails { InitErr } {
     let .Some(c_src) = cstr_of(src) else { fail err("NUL byte in path '$src'") }
-    let .Some(c_dst) = cstr_of(dst) else { fail err("NUL byte in path '$dst'") }
     let in_fd = InitSys.ri_open_ro(c_src)
     if in_fd < 0i32 {
         fail err("reading $src: ${errno_text(InitSys.ri_errno())}")
     }
-    let out_fd = InitSys.ri_open_write_trunc(c_dst, 0o644u32)
-    if out_fd < 0i32 {
-        let code = InitSys.ri_errno()
+    let (out_fd, tmp) = open_tailor_temp(dst) catch { e => {
         let _ = InitSys.ri_close(in_fd)
-        fail err("creating tailored initramfs $dst: ${errno_text(code)}")
-    }
+        fail e
+    } }
     let host_vendor = host_cpu_vendor()
     let magic: [u8; 6] = [0u8; 6]
     let has_prefix = InitSys.ri_fd_read_exact(in_fd, mut magic, 6u64) == 1i32 && bytes_eq_str(magic[0..6], "070701")
     if InitSys.ri_fd_lseek_set(in_fd, 0u64) != 0i32 {
         let code = InitSys.ri_errno()
-        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
         fail err("seeking $src: ${errno_text(code)}")
     }
 
@@ -507,6 +592,7 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
         let found_host = false
         let parse_ok = true
         let saw_trailer = false
+        let prefix_data_total = 0u64
         let hdr: [u8; 110] = [0u8; 110]
         loop {
             if InitSys.ri_fd_read_exact(in_fd, mut hdr, 110u64) != 1i32 || !bytes_eq_str(hdr[0..6], "070701") {
@@ -522,26 +608,39 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
             if InitSys.ri_fd_read_exact(in_fd, mut name_buf, namesize) != 1i32 || name_buf[namesize - 1u64] != 0u8 {
                 parse_ok = false; break
             }
-            let name_str = std.text.from_utf8_slice(name_buf[0..namesize - 1u64]) catch { _ => "" }
+            let name_str = std.text.from_utf8_slice(name_buf[0..namesize - 1u64]) catch { _ => { parse_ok = false; break } }
             let trimmed = trim_start_dot_slash(name_str)
+            if size > MAX_MICROCODE_BYTES || name_pad + data_pad > U64_MAX - size { parse_ok = false; break }
             let skip = name_pad + size + data_pad
+            if trimmed == "TRAILER!!!" {
+                if size != 0u64 { parse_ok = false; break }
+                if InitSys.ri_fd_lseek_cur(in_fd, skip.to_i64()) < 0i64 { parse_ok = false; break }
+                prefix_len += 110u64 + namesize + skip
+                saw_trailer = true
+                break
+            }
+            match prefix_member_vendor(trimmed) {
+                .Some(v) => {
+                    if size > MAX_MICROCODE_BYTES - prefix_data_total { parse_ok = false; break }
+                    prefix_data_total += size
+                    if host_vendor is .Some(hv) && hv == v { found_host = true }
+                },
+                .None => {
+                    if !is_microcode_dir(trimmed) || size != 0u64 { parse_ok = false; break }
+                },
+            }
             if InitSys.ri_fd_lseek_cur(in_fd, skip.to_i64()) < 0i64 {
                 parse_ok = false; break
             }
             prefix_len += 110u64 + namesize + skip
-            if trimmed == "TRAILER!!!" { saw_trailer = true; break }
-            match host_vendor {
-                .Some(v) => { if trimmed == microcode_member(v) { found_host = true } },
-                .None => (),
-            }
         }
         if !(parse_ok && saw_trailer) {
-            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
             return false
         }
         if InitSys.ri_fd_lseek_set(in_fd, 0u64) != 0i32 {
             let code = InitSys.ri_errno()
-            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
             fail err("seeking $src: ${errno_text(code)}")
         }
         if host_vendor is .Some(vendor) && found_host {
@@ -550,15 +649,15 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
             let hdr: [u8; 110] = [0u8; 110]
             loop {
                 if InitSys.ri_fd_read_exact(in_fd, mut hdr, 110u64) != 1i32 {
-                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                     fail err("reading microcode header from $src")
                 }
                 let .Some(size) = parse_hex_u64_bytes(hdr[54..62]) else {
-                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                     fail err("bad microcode header")
                 }
                 let .Some(namesize) = parse_hex_u64_bytes(hdr[94..102]) else {
-                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                     fail err("bad microcode header")
                 }
                 let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
@@ -566,15 +665,34 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
                 let name_buf: Vec<u8> = []
                 for _ in 0..namesize { name_buf.push(0u8) }
                 if InitSys.ri_fd_read_exact(in_fd, mut name_buf, namesize) != 1i32 {
-                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                     fail err("reading microcode name from $src")
                 }
                 if InitSys.ri_fd_lseek_cur(in_fd, name_pad.to_i64()) < 0i64 {
-                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                     fail err("seeking microcode padding in $src")
                 }
-                let name_str = std.text.from_utf8_slice(name_buf[0..namesize - 1u64]) catch { _ => "" }
+                let name_str = std.text.from_utf8_slice(name_buf[0..namesize - 1u64]) catch { _ => {
+                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
+                    return false
+                } }
                 let trimmed = trim_start_dot_slash(name_str)
+                if trimmed == "TRAILER!!!" {
+                    if size != 0u64 {
+                        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
+                        return false
+                    }
+                    if !write_raw_cpio_fd_stream(in_fd, out_fd, hdr[0..110], name_buf.view_of(), 0u64) {
+                        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
+                        fail err("writing microcode trailer to $dst")
+                    }
+                    break
+                }
+                let is_allowed = (prefix_member_vendor(trimmed) is .Some(_)) || (is_microcode_dir(trimmed) && size == 0u64)
+                if !is_allowed {
+                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
+                    return false
+                }
                 let is_other_vendor = false
                 for v in all_vendors {
                     let m = microcode_member(v)
@@ -582,24 +700,23 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
                 }
                 if is_other_vendor {
                     if InitSys.ri_fd_lseek_cur(in_fd, (size + data_pad).to_i64()) < 0i64 {
-                        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                         fail err("skipping microcode blob in $src")
                     }
                 } else {
                     if !write_raw_cpio_fd_stream(in_fd, out_fd, hdr[0..110], name_buf.view_of(), size) {
-                        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                         fail err("writing microcode entry to $dst")
                     }
                     if InitSys.ri_fd_lseek_cur(in_fd, data_pad.to_i64()) < 0i64 {
-                        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                         fail err("seeking microcode data padding in $src")
                     }
                 }
-                if trimmed == "TRAILER!!!" { break }
             }
         } else if InitSys.ri_fd_copy_bytes(in_fd, out_fd, prefix_len) != 0i32 {
             let code = InitSys.ri_errno()
-            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
             fail err("copying microcode prefix to $dst: ${errno_text(code)}")
         }
     }
@@ -607,7 +724,7 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
     let stream_pos = InitSys.ri_fd_lseek_cur(in_fd, 0i64)
     if stream_pos < 0i64 {
         let code = InitSys.ri_errno()
-        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
         fail err("checking position in $src: ${errno_text(code)}")
     }
     let head: [u8; 4] = [0u8; 4]
@@ -616,38 +733,39 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
     let is_zstd = head_got >= 4i64 && head[0] == 0x28u8 && head[1] == 0xb5u8 && head[2] == 0x2fu8 && head[3] == 0xfdu8
     if InitSys.ri_fd_lseek_set(in_fd, stream_pos.to_u64()) != 0i32 {
         let code = InitSys.ri_errno()
-        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
         fail err("seeking $src: ${errno_text(code)}")
     }
 
     if is_gzip || is_zstd {
         let dec = if is_zstd { InitSys.ri_stream_dec_open_zstd_fd(in_fd) } else { InitSys.ri_stream_dec_open_gzip_fd(in_fd) }
         if dec == -2i32 {
-            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
             return tailor_initramfs_fallback(src, dst, keymap)?
         }
         if dec < 0i32 {
-            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+            let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
             return false
         }
+        let dec_total = 0u64
         let first_hdr: [u8; 110] = [0u8; 110]
-        let is_cpio = dec_read_exact_or_eof(dec, mut first_hdr, 110u64) == 1i32 && bytes_eq_str(first_hdr[0..6], "070701")
+        let is_cpio = dec_read_exact_or_eof_capped(dec, mut first_hdr, 110u64, mut dec_total) == 1i32 && bytes_eq_str(first_hdr[0..6], "070701")
         if !is_cpio {
             InitSys.ri_stream_dec_close(dec)
             if InitSys.ri_fd_lseek_set(in_fd, stream_pos.to_u64()) != 0i32 || InitSys.ri_fd_copy_bytes(in_fd, out_fd, U64_MAX) != 0i32 {
-                let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                 fail err("copying trailing stream to $dst")
             }
         } else {
             let enc = InitSys.ri_zstd_enc_open_fd(out_fd, 3i32)
             if enc == -2i32 {
                 InitSys.ri_stream_dec_close(dec)
-                let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                 return tailor_initramfs_fallback(src, dst, keymap)?
             }
             if enc < 0i32 {
                 InitSys.ri_stream_dec_close(dec)
-                let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                 fail err("initializing zstd encoder for $dst")
             }
             let want_bmap: Option<str> = match keymap {
@@ -662,7 +780,7 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
                 if has_pending {
                     for i in 0..110u64 { hdr[i] = first_hdr[i] }
                     has_pending = false
-                } else if dec_read_exact_or_eof(dec, mut hdr, 110u64) != 1i32 {
+                } else if dec_read_exact_or_eof_capped(dec, mut hdr, 110u64, mut dec_total) != 1i32 {
                     ok = false; break
                 }
                 if !bytes_eq_str(hdr[0..6], "070701") { ok = false; break }
@@ -673,12 +791,21 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
                 let data_pad = (4u64 - (size % 4u64)) % 4u64
                 let name_buf: Vec<u8> = []
                 for _ in 0..namesize { name_buf.push(0u8) }
-                if dec_read_exact_or_eof(dec, mut name_buf, namesize) != 1i32 || name_buf[namesize - 1u64] != 0u8 {
+                if dec_read_exact_or_eof_capped(dec, mut name_buf, namesize, mut dec_total) != 1i32 || name_buf[namesize - 1u64] != 0u8 {
                     ok = false; break
                 }
-                if !dec_skip_bytes(dec, name_pad) { ok = false; break }
+                if !dec_skip_bytes_capped(dec, name_pad, mut dec_total) { ok = false; break }
                 let name_str = std.text.from_utf8_slice(name_buf[0..namesize - 1u64]) catch { _ => "" }
                 let trimmed = trim_start_dot_slash(name_str)
+
+                if trimmed == "TRAILER!!!" {
+                    if size != 0u64 { ok = false; break }
+                    if !write_raw_cpio_dec_to_enc_capped(dec, enc, hdr[0..110], name_buf.view_of(), 0u64, mut dec_total) {
+                        ok = false; break
+                    }
+                    saw_trailer = true
+                    break
+                }
 
                 let skip_bmap = false
                 match strip_prefix(trimmed, "usr/share/recinit/kmaps/") {
@@ -695,46 +822,55 @@ pub fn tailor_initramfs_for_host(src: str, dst: str, keymap: Option<str>) -> boo
                     .None => (),
                 }
                 if !skip_bmap {
-                    if !write_raw_cpio_dec_to_enc(dec, enc, hdr[0..110], name_buf.view_of(), size) { ok = false; break }
-                } else if !dec_skip_bytes(dec, size) {
+                    if !write_raw_cpio_dec_to_enc_capped(dec, enc, hdr[0..110], name_buf.view_of(), size, mut dec_total) { ok = false; break }
+                } else if !dec_skip_bytes_capped(dec, size, mut dec_total) {
                     ok = false; break
                 }
-                if !dec_skip_bytes(dec, data_pad) { ok = false; break }
-                if trimmed == "TRAILER!!!" { saw_trailer = true; break }
+                if !dec_skip_bytes_capped(dec, data_pad, mut dec_total) { ok = false; break }
             }
-            // Drain to EOF so source checksum/footer is verified.
+            // Drain to EOF so source checksum/footer is verified within 512 MiB cap,
+            // rejecting non-NUL trailing decompressed bytes and trailing input garbage.
             let drain: [u8; 65536] = [0u8; 65536]
             let whole = true
-            loop {
-                let dn = InitSys.ri_stream_dec_read(dec, mut drain, 65536u64)
-                if dn == 0i64 { break }
-                if dn < 0i64 { whole = false; break }
+            if ok && saw_trailer {
+                loop {
+                    let dn = InitSys.ri_stream_dec_read(dec, mut drain, 65536u64)
+                    if dn == 0i64 { break }
+                    if dn < 0i64 { whole = false; break }
+                    let g = dn.to_u64()
+                    if g > MAX_INSPECT_OUT - dec_total { whole = false; break }
+                    dec_total += g
+                    for i in 0..g {
+                        if drain[i] != 0u8 { whole = false; break }
+                    }
+                    if !whole { break }
+                }
             }
             InitSys.ri_stream_dec_close(dec)
             if ok && saw_trailer && whole {
                 if InitSys.ri_zstd_enc_finish(enc, 0i32) != 0i32 {
-                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                    let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                     fail err("finishing tailored initramfs $dst")
                 }
             } else {
                 InitSys.ri_zstd_enc_abort(enc)
-                let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+                let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
                 return false
             }
         }
     } else if InitSys.ri_fd_copy_bytes(in_fd, out_fd, U64_MAX) != 0i32 {
         let code = InitSys.ri_errno()
-        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(dst)
+        let _ = InitSys.ri_close(in_fd); let _ = InitSys.ri_close(out_fd); remove_quiet(tmp)
         fail err("copying $src to $dst: ${errno_text(code)}")
     }
     let _ = InitSys.ri_close(in_fd)
-    let _ = InitSys.ri_fd_fchmod(out_fd, 0o644u32)
     let sync_rc = InitSys.ri_fd_fsync(out_fd)
     let close_rc = InitSys.ri_close(out_fd)
     if sync_rc != 0i32 || close_rc != 0i32 {
         let code = InitSys.ri_errno()
-        remove_quiet(dst)
+        remove_quiet(tmp)
         fail err("syncing tailored initramfs $dst: ${errno_text(code)}")
     }
+    commit_tailor_temp(tmp, dst)?
     true
 }

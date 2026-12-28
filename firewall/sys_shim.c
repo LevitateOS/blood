@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -71,6 +72,7 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
+uint64_t rf_now_mono_ms(void) { return now_ms(); }
 int32_t rf_umask(uint32_t mask) { return (int32_t)umask((mode_t)mask); }
 void rf_ignore_sigpipe(void) { signal(SIGPIPE, SIG_IGN); }
 uint32_t rf_geteuid(void) { return (uint32_t)geteuid(); }
@@ -114,6 +116,26 @@ int32_t rf_stat_dev_ino(const char *path, uint64_t *out2) {
     return 0;
 }
 
+static int fill_random_hex(char hex[17]) {
+    static const char digits[16] = "0123456789abcdef";
+    uint8_t raw[8];
+    size_t off = 0;
+    while (off < sizeof(raw)) {
+        ssize_t n = getrandom(raw + off, sizeof(raw) - off, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    for (size_t i = 0; i < sizeof(raw); i++) {
+        hex[i * 2] = digits[raw[i] >> 4];
+        hex[i * 2 + 1] = digits[raw[i] & 0x0f];
+    }
+    hex[16] = '\0';
+    return 0;
+}
+
 int32_t rf_write_atomic_preserve(const char *path, const uint8_t *data, uint64_t len) {
     char *resolved = realpath(path, NULL);
     const char *target = resolved ? resolved : path;
@@ -133,27 +155,37 @@ int32_t rf_write_atomic_preserve(const char *path, const uint8_t *data, uint64_t
         strcpy(dir, ".");
     }
 
-    size_t tmp_alloc = strlen(dir) + 2 + strlen(base) + 5;
+    /* "<dir>/.<base>.<16hex>.tmp\0" */
+    size_t tmp_alloc = strlen(dir) + 2 + strlen(base) + 1 + 16 + 4 + 1;
     char *tmp = (char *)malloc(tmp_alloc);
     if (!tmp) { free(dir); free(resolved); errno = ENOMEM; return -1; }
-    if (strcmp(dir, "/") == 0) {
-        snprintf(tmp, tmp_alloc, "/.%s.new", base);
-    } else {
-        snprintf(tmp, tmp_alloc, "%s/.%s.new", dir, base);
-    }
 
-    if (unlink(tmp) != 0 && errno != ENOENT) {
-        int saved = errno;
-        free(tmp); free(dir); free(resolved);
-        errno = saved;
-        return -1;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        char rhex[17];
+        if (fill_random_hex(rhex) != 0) {
+            int saved = errno;
+            free(tmp); free(dir); free(resolved);
+            errno = saved;
+            return -1;
+        }
+        if (strcmp(dir, "/") == 0) {
+            snprintf(tmp, tmp_alloc, "/.%s.%s.tmp", base, rhex);
+        } else {
+            snprintf(tmp, tmp_alloc, "%s/.%s.%s.tmp", dir, base, rhex);
+        }
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) {
+            int saved = errno;
+            free(tmp); free(dir); free(resolved);
+            errno = saved;
+            return -1;
+        }
     }
-
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
-        int saved = errno;
         free(tmp); free(dir); free(resolved);
-        errno = saved;
+        errno = EEXIST;
         return -1;
     }
 
@@ -174,7 +206,7 @@ int32_t rf_write_atomic_preserve(const char *path, const uint8_t *data, uint64_t
         if (old_st.st_uid != new_st.st_uid || old_st.st_gid != new_st.st_gid) {
             if (fchown(fd, old_st.st_uid, old_st.st_gid) != 0) goto fail;
         }
-        mode = old_st.st_mode & 07777;
+        mode = old_st.st_mode & 0666;
     }
     if (fchmod(fd, mode) != 0) goto fail;
     if (fsync(fd) != 0) goto fail;
@@ -201,7 +233,7 @@ fail: {
 }
 
 int32_t rf_fcntl_getlk_pid(const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0;
     struct flock fl;
     memset(&fl, 0, sizeof(fl));
@@ -215,8 +247,26 @@ int32_t rf_fcntl_getlk_pid(const char *path) {
     return 0;
 }
 
+static int open_lock_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (fchmod(fd, 0600) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    if (geteuid() == 0 && fchown(fd, 0, 0) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
 int32_t rf_fcntl_setlk_open(const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    int fd = open_lock_file(path);
     if (fd < 0) return -1;
     struct flock fl;
     memset(&fl, 0, sizeof(fl));
@@ -232,7 +282,7 @@ int32_t rf_fcntl_setlk_open(const char *path) {
 }
 
 int32_t rf_flock_open_try(const char *path) {
-    return open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    return open_lock_file(path);
 }
 
 int32_t rf_flock_ex_nb(int32_t fd) {
@@ -311,6 +361,10 @@ static size_t append_nlmsg(uint8_t *buf, uint16_t type, uint16_t flags,
 }
 
 int32_t rf_netlink_lock_table(const char *table_name) {
+    if (!table_name) return -EINVAL;
+    size_t name_len = strlen(table_name);
+    if (name_len == 0) return -EINVAL;
+    if (name_len >= 200) return -ENAMETOOLONG;
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
     if (fd < 0) return -errno;
     struct timeval tv;
@@ -324,7 +378,7 @@ int32_t rf_netlink_lock_table(const char *table_name) {
 
     uint8_t attr[256];
     size_t alen = 0;
-    alen += append_nlattr(attr + alen, NFTA_TABLE_NAME, table_name, strlen(table_name) + 1);
+    alen += append_nlattr(attr + alen, NFTA_TABLE_NAME, table_name, name_len + 1);
     uint32_t tflags = htonl(NFT_TABLE_F_OWNER | NFT_TABLE_F_PERSIST);
     alen += append_nlattr(attr + alen, NFTA_TABLE_FLAGS, &tflags, 4);
 
@@ -405,6 +459,66 @@ void rf_buf_copy_free(uint64_t handle, uint8_t *dst, uint64_t len) {
     uint8_t *src = (uint8_t *)(uintptr_t)handle;
     if (dst && len > 0) memcpy(dst, src, (size_t)len);
     free(src);
+}
+
+/* Reads up to max_bytes from a file. Returns 0 on ok, -2 on ENOENT, -3 if larger than max_bytes, -1 on other error. */
+int32_t rf_read_file_capped_dyn(const uint8_t *path_bytes, uint64_t path_len,
+                                uint64_t max_bytes,
+                                uint64_t *out_handle, uint64_t *out_len) {
+    *out_handle = 0;
+    *out_len = 0;
+    if (!path_bytes || path_len == 0 || path_len > 4096 ||
+        memchr(path_bytes, 0, (size_t)path_len) != NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[4097];
+    memcpy(path, path_bytes, (size_t)path_len);
+    path[path_len] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return (errno == ENOENT) ? -2 : -1;
+    }
+    rf_buf_t out = { NULL, 0, 0 };
+    uint8_t tmp[8192];
+    for (;;) {
+        uint64_t room = (out.len <= max_bytes) ? (max_bytes - out.len) + 1ULL : 0ULL;
+        if (room == 0) {
+            free(out.data);
+            close(fd);
+            return -3;
+        }
+        size_t want = sizeof(tmp);
+        if (want > room) want = (size_t)room;
+        ssize_t n = read(fd, tmp, want);
+        if (n > 0) {
+            if (rf_buf_append(&out, tmp, (size_t)n) != 0) {
+                free(out.data);
+                close(fd);
+                errno = ENOMEM;
+                return -1;
+            }
+            if ((uint64_t)out.len > max_bytes) {
+                free(out.data);
+                close(fd);
+                return -3;
+            }
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            int saved = errno;
+            free(out.data);
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+    }
+    close(fd);
+    *out_len = (uint64_t)out.len;
+    *out_handle = rf_buf_pack_handle(&out);
+    return 0;
 }
 
 int32_t rf_netlink_v6only_dyn(uint64_t *out_handle, uint64_t *out_count) {
@@ -559,7 +673,7 @@ int32_t rf_if_nameindex_dyn(uint64_t *out_handle, uint64_t *out_len) {
 
 static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
                         const uint8_t *stdin_buf, uint64_t stdin_len,
-                        uint64_t timeout_ms,
+                        uint64_t timeout_ms, int kill_pgroup,
                         rf_buf_t *out_b, rf_buf_t *err_b) {
     fcntl(in_w, F_SETFL, O_NONBLOCK);
     fcntl(out_r, F_SETFL, O_NONBLOCK);
@@ -584,6 +698,9 @@ static int run_child_io(pid_t pid, int in_w, int out_r, int err_r,
         if (!timed_out && now >= deadline) {
             timed_out = 1;
             if (!exited) {
+                if (kill_pgroup) {
+                    kill(-pid, SIGKILL);
+                }
                 kill(pid, SIGKILL);
                 while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
                 exited = 1;
@@ -675,12 +792,16 @@ static int32_t run_cmd_buf(const char *exe,
         close(pin[0]); close(pin[1]);
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
+        if (args_n > args_len || (args_n > 0 && !args_buf)) _exit(127);
         char **argv = (char **)calloc((size_t)args_n + 1, sizeof(char *));
         if (!argv) _exit(127);
         uint64_t off = 0;
         for (uint64_t i = 0; i < args_n; i++) {
-            argv[i] = (char *)(args_buf + off);
+            if (off >= args_len) _exit(127);
+            uint64_t start = off;
             while (off < args_len && args_buf[off] != 0) off++;
+            if (off >= args_len) _exit(127);
+            argv[i] = (char *)(args_buf + start);
             off++;
         }
         argv[args_n] = NULL;
@@ -696,7 +817,7 @@ static int32_t run_cmd_buf(const char *exe,
     close(pout[1]);
     close(perr[1]);
     return run_child_io(pid, pin[1], pout[0], perr[0],
-                        stdin_buf, stdin_len, timeout_ms,
+                        stdin_buf, stdin_len, timeout_ms, 0,
                         out_b, err_b);
 }
 
@@ -752,6 +873,7 @@ int32_t rf_unshare_nft_expected_dyn(const char *nft_exe,
         return -1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         close(pin[1]); close(pout[0]); close(perr[0]); close(pun[0]);
         if (unshare(CLONE_NEWNET) != 0) {
             int e = errno;
@@ -815,6 +937,7 @@ int32_t rf_unshare_nft_expected_dyn(const char *nft_exe,
         execve(nft_exe, argv, envp);
         _exit(127);
     }
+    (void)setpgid(pid, pid);
     close(pin[0]); close(pout[1]); close(perr[1]); close(pun[1]);
     int unshare_err = 0;
     ssize_t ug;
@@ -830,7 +953,7 @@ int32_t rf_unshare_nft_expected_dyn(const char *nft_exe,
     rf_buf_t out_b = { NULL, 0, 0 };
     rf_buf_t err_b = { NULL, 0, 0 };
     int32_t rc = run_child_io(pid, pin[1], pout[0], perr[0],
-                              rules_buf, rules_len, timeout_ms,
+                              rules_buf, rules_len, timeout_ms, 1,
                               &out_b, &err_b);
     *out_len = (uint64_t)out_b.len;
     *out_handle = rf_buf_pack_handle(&out_b);

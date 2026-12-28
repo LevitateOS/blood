@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/random.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -225,18 +227,46 @@ int32_t rb_statfs_type(const char *path, uint64_t *out_type) {
     return 0;
 }
 
+#define RB_EFIVARFS_MAGIC 0xde5e81e4LL
+
+int32_t rb_getrandom(uint8_t *buf, uint64_t len) {
+    size_t got = 0;
+    while (got < (size_t)len) {
+        ssize_t n = getrandom(buf + got, (size_t)len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n == 0) return -EIO;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
 int32_t rb_clear_immutable(const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -errno;
+    struct statfs sfs;
+    if (fstatfs(fd, &sfs) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    if ((int64_t)sfs.f_type != RB_EFIVARFS_MAGIC) {
+        close(fd);
+        return -EINVAL;
+    }
     int flags = 0;
-    if (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0) {
+    while (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0) {
+        if (errno == EINTR) continue;
         int e = errno;
         close(fd);
         return -e;
     }
     if ((flags & FS_IMMUTABLE_FL) != 0) {
         flags &= ~FS_IMMUTABLE_FL;
-        if (ioctl(fd, FS_IOC_SETFLAGS, &flags) != 0) {
+        while (ioctl(fd, FS_IOC_SETFLAGS, &flags) != 0) {
+            if (errno == EINTR) continue;
             int e = errno;
             close(fd);
             return -e;
@@ -248,9 +278,22 @@ int32_t rb_clear_immutable(const char *path) {
 
 int32_t rb_write_efivar(const char *path, const uint8_t *data, uint64_t len) {
     /* efivarfs replaces a variable with each complete write; never truncate. */
-    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return -errno;
-    ssize_t n = write(fd, data, (size_t)len);
+    struct statfs sfs;
+    if (fstatfs(fd, &sfs) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    if ((int64_t)sfs.f_type != RB_EFIVARFS_MAGIC) {
+        close(fd);
+        return -EINVAL;
+    }
+    ssize_t n;
+    do {
+        n = write(fd, data, (size_t)len);
+    } while (n < 0 && errno == EINTR);
     int e = errno;
     close(fd);
     if (n < 0) return -e;
@@ -258,10 +301,76 @@ int32_t rb_write_efivar(const char *path, const uint8_t *data, uint64_t len) {
     return 0;
 }
 
+int32_t rb_write_file_nofollow(const char *path, const uint8_t *data, uint64_t len) {
+    struct stat lst;
+    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        return -ELOOP;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return -errno;
+    size_t off = 0;
+    while (off < (size_t)len) {
+        ssize_t n = write(fd, data + off, (size_t)len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        if (n == 0) {
+            close(fd);
+            return -EIO;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) != 0) return -errno;
+    return 0;
+}
+
+int32_t rb_write_new_account_file(const char *dst, const uint8_t *data, uint64_t len,
+                                  uint32_t mode, uint32_t uid, uint32_t gid) {
+    int fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    size_t off = 0;
+    while (off < (size_t)len) {
+        ssize_t n = write(fd, data + off, (size_t)len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            unlink(dst);
+            return -e;
+        }
+        if (n == 0) {
+            close(fd);
+            unlink(dst);
+            return -EIO;
+        }
+        off += (size_t)n;
+    }
+    if (fchown(fd, (uid_t)uid, (gid_t)gid) != 0) {
+        int e = errno;
+        close(fd);
+        unlink(dst);
+        return -e;
+    }
+    if (fchmod(fd, (mode_t)(mode & 07777U)) != 0) {
+        int e = errno;
+        close(fd);
+        unlink(dst);
+        return -e;
+    }
+    if (close(fd) != 0) {
+        int e = errno;
+        unlink(dst);
+        return -e;
+    }
+    return 0;
+}
+
 int32_t rb_write_durable_file(const char *tmp, const uint8_t *data, uint64_t len, int32_t mode) {
-    if (unlink(tmp) != 0 && errno != ENOENT) return -errno;
     mode_t create_mode = mode >= 0 ? (mode_t)mode : 0666;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, create_mode);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, create_mode);
     if (fd < 0) return -errno;
     size_t off = 0;
     while (off < (size_t)len) {
@@ -296,7 +405,16 @@ int32_t rb_write_durable_file(const char *tmp, const uint8_t *data, uint64_t len
 }
 
 int32_t rb_sync_path(const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int rc = fsync(fd);
+    int e = errno;
+    close(fd);
+    return rc == 0 ? 0 : -e;
+}
+
+int32_t rb_sync_dir(const char *dir) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return -errno;
     int rc = fsync(fd);
     int e = errno;
@@ -451,14 +569,15 @@ int32_t rb_copy_xattrs(const char *src, const char *dst) {
 
 /* Signal self-pipe + optional inotify watch for `boot refresh --after-boot`. */
 static int g_wake_r = -1;
-static int g_wake_w = -1;
+static _Atomic int g_wake_w = -1;
 static int g_wake_inotify = -1;
 
 static void rb_on_shutdown_signal(int sig) {
     (void)sig;
-    if (g_wake_w >= 0) {
+    int fd = atomic_load_explicit(&g_wake_w, memory_order_acquire);
+    if (fd >= 0) {
         uint8_t b = 1;
-        (void)write(g_wake_w, &b, 1);
+        (void)write(fd, &b, 1);
     }
 }
 
@@ -466,7 +585,7 @@ int32_t rb_wake_init(void) {
     int fds[2];
     if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return -1;
     g_wake_r = fds[0];
-    g_wake_w = fds[1];
+    atomic_store_explicit(&g_wake_w, fds[1], memory_order_release);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = rb_on_shutdown_signal;
@@ -511,18 +630,39 @@ int32_t rb_wake_wait(uint32_t timeout_ms) {
 }
 
 void rb_wake_close(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    int wfd = atomic_exchange_explicit(&g_wake_w, -1, memory_order_acq_rel);
+    if (wfd >= 0) close(wfd);
     if (g_wake_r >= 0) { close(g_wake_r); g_wake_r = -1; }
-    if (g_wake_w >= 0) { close(g_wake_w); g_wake_w = -1; }
     if (g_wake_inotify >= 0) { close(g_wake_inotify); g_wake_inotify = -1; }
 }
 
 static char **rb_unpack_argv(const uint8_t *args_buf, uint64_t args_len, uint64_t args_n) {
+    if (args_n >= SIZE_MAX / sizeof(char *)) {
+        errno = ENOMEM;
+        return NULL;
+    }
     char **argv = (char **)calloc((size_t)args_n + 1, sizeof(char *));
     if (!argv) return NULL;
     uint64_t off = 0;
     for (uint64_t i = 0; i < args_n; i++) {
+        if (off >= args_len) {
+            free(argv);
+            errno = EINVAL;
+            return NULL;
+        }
         argv[i] = (char *)(args_buf + off);
         while (off < args_len && args_buf[off] != 0) off++;
+        if (off >= args_len) {
+            free(argv);
+            errno = EINVAL;
+            return NULL;
+        }
         off++;
     }
     argv[args_n] = NULL;
@@ -599,18 +739,33 @@ static int rb_recv_exec_err(int fd, int *out_err) {
     return 0;
 }
 
-static void rb_buf_append(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, size_t n) {
-    if (n == 0) return;
-    if (*len + n > *cap) {
-        uint64_t new_cap = *cap == 0 ? 4096ULL : *cap * 2ULL;
-        while (new_cap < *len + n) new_cap *= 2ULL;
+static int rb_buf_append(uint8_t **buf, uint64_t *len, uint64_t *cap, const uint8_t *src, size_t n) {
+    if (n == 0) return 0;
+    if (*len > UINT64_MAX - (uint64_t)n) return -1;
+    uint64_t need = *len + (uint64_t)n;
+    if (need > SIZE_MAX) return -1;
+    if (need > *cap) {
+        uint64_t new_cap = *cap == 0 ? 4096ULL : *cap;
+        while (new_cap < need) {
+            if (new_cap > UINT64_MAX / 2ULL || new_cap > SIZE_MAX / 2U) {
+                new_cap = need;
+                break;
+            }
+            new_cap *= 2ULL;
+        }
         uint8_t *nb = (uint8_t *)realloc(*buf, (size_t)new_cap);
-        if (!nb) return;
+        if (!nb) return -1;
         *buf = nb;
         *cap = new_cap;
     }
     memcpy(*buf + *len, src, n);
-    *len += n;
+    *len = need;
+    return 0;
+}
+
+static void rb_set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
 struct rb_cmd_capture {
@@ -622,7 +777,7 @@ struct rb_cmd_capture {
 
 /*
  * Captures stdout/stderr using execvp into dynamically grown heap buffers.
- * Returns exit code (128+sig if signaled), -1 spawn/exec err, -2 timeout.
+ * Returns exit code (128+sig if signaled), -1 spawn/exec/OOM err, -2 timeout.
  */
 int32_t rb_run_cmd(const char *exe,
                    const uint8_t *args_buf, uint64_t args_len, uint64_t args_n,
@@ -632,12 +787,15 @@ int32_t rb_run_cmd(const char *exe,
     out_handle[0] = 0;
     out_lens2[0] = 0;
     out_lens2[1] = 0;
+    char **argv = rb_unpack_argv(args_buf, args_len, args_n);
+    if (!argv) return -1;
     int pout[2], perr[2], epipe[2];
-    if (pipe2(pout, O_CLOEXEC) != 0) return -1;
-    if (pipe2(perr, O_CLOEXEC) != 0) { close(pout[0]); close(pout[1]); return -1; }
+    if (pipe2(pout, O_CLOEXEC) != 0) { free(argv); return -1; }
+    if (pipe2(perr, O_CLOEXEC) != 0) { close(pout[0]); close(pout[1]); free(argv); return -1; }
     if (pipe2(epipe, O_CLOEXEC) != 0) {
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
+        free(argv);
         return -1;
     }
     pid_t pid = fork();
@@ -645,6 +803,7 @@ int32_t rb_run_cmd(const char *exe,
         close(pout[0]); close(pout[1]);
         close(perr[0]); close(perr[1]);
         close(epipe[0]); close(epipe[1]);
+        free(argv);
         return -1;
     }
     if (pid == 0) {
@@ -657,15 +816,11 @@ int32_t rb_run_cmd(const char *exe,
         dup2(perr[1], 2);
         if (pout[1] > 2) close(pout[1]);
         if (perr[1] > 2) close(perr[1]);
-        char **argv = rb_unpack_argv(args_buf, args_len, args_n);
-        if (!argv) {
-            rb_send_exec_err(epipe[1], ENOMEM);
-            _exit(127);
-        }
         execvp(exe, argv);
         rb_send_exec_err(epipe[1], errno);
         _exit(127);
     }
+    free(argv);
     close(pout[1]);
     close(perr[1]);
     close(epipe[1]);
@@ -681,12 +836,12 @@ int32_t rb_run_cmd(const char *exe,
         return -1;
     }
     int out_r = pout[0], err_r = perr[0];
-    fcntl(out_r, F_SETFL, O_NONBLOCK);
-    fcntl(err_r, F_SETFL, O_NONBLOCK);
+    rb_set_nonblock(out_r);
+    rb_set_nonblock(err_r);
     uint8_t *o_buf = NULL, *e_buf = NULL;
     uint64_t o_len = 0, o_cap = 0, e_len = 0, e_cap = 0;
     uint64_t deadline = rb_mono_ms() + timeout_ms;
-    int timed_out = 0, exited = 0, status = 0;
+    int timed_out = 0, exited = 0, status = 0, oom = 0;
     while (out_r >= 0 || err_r >= 0 || !exited) {
         if (!exited) {
             pid_t r = waitpid(pid, &status, WNOHANG);
@@ -718,7 +873,9 @@ int32_t rb_run_cmd(const char *exe,
             for (;;) {
                 ssize_t n = read(out_r, tmp, sizeof(tmp));
                 if (n > 0) {
-                    rb_buf_append(&o_buf, &o_len, &o_cap, tmp, (size_t)n);
+                    if (!oom && rb_buf_append(&o_buf, &o_len, &o_cap, tmp, (size_t)n) != 0) {
+                        oom = 1;
+                    }
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -732,7 +889,9 @@ int32_t rb_run_cmd(const char *exe,
             for (;;) {
                 ssize_t n = read(err_r, tmp, sizeof(tmp));
                 if (n > 0) {
-                    rb_buf_append(&e_buf, &e_len, &e_cap, tmp, (size_t)n);
+                    if (!oom && rb_buf_append(&e_buf, &e_len, &e_cap, tmp, (size_t)n) != 0) {
+                        oom = 1;
+                    }
                 } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
                     break;
                 } else {
@@ -751,6 +910,12 @@ int32_t rb_run_cmd(const char *exe,
         free(o_buf);
         free(e_buf);
         return -2;
+    }
+    if (oom) {
+        free(o_buf);
+        free(e_buf);
+        errno = ENOMEM;
+        return -1;
     }
     struct rb_cmd_capture *cap = (struct rb_cmd_capture *)malloc(sizeof(struct rb_cmd_capture));
     if (!cap) {
@@ -799,12 +964,15 @@ int32_t rb_run_status(const char *exe,
                       int32_t null_out,
                       int32_t disable_udev,
                       uint64_t timeout_ms) {
+    char **argv = rb_unpack_argv(args_buf, args_len, args_n);
+    if (!argv) return -1;
     int epipe[2];
-    if (pipe2(epipe, O_CLOEXEC) != 0) return -1;
+    if (pipe2(epipe, O_CLOEXEC) != 0) { free(argv); return -1; }
     pid_t pid = fork();
     if (pid < 0) {
         int saved = errno;
         close(epipe[0]); close(epipe[1]);
+        free(argv);
         errno = saved;
         return -1;
     }
@@ -833,15 +1001,11 @@ int32_t rb_run_status(const char *exe,
         if (disable_udev) {
             setenv("DM_DISABLE_UDEV", "1", 1);
         }
-        char **argv = rb_unpack_argv(args_buf, args_len, args_n);
-        if (!argv) {
-            rb_send_exec_err(epipe[1], ENOMEM);
-            _exit(127);
-        }
         execv(exe, argv);
         rb_send_exec_err(epipe[1], errno);
         _exit(127);
     }
+    free(argv);
     close(epipe[1]);
     int child_err = 0;
     int exec_failed = rb_recv_exec_err(epipe[0], &child_err);
@@ -910,11 +1074,12 @@ int32_t rb_spawn_cryptsetup_tty(const char *dev, const char *name, int32_t tty_f
         dup2(tty_fd, 2);
         if (tty_fd > 2) close(tty_fd);
         setenv("DM_DISABLE_UDEV", "1", 1);
-        char *argv[7] = {
+        char *argv[8] = {
             (char *)"/usr/sbin/cryptsetup",
             (char *)"open",
             (char *)"--tries",
             (char *)"1",
+            (char *)"--",
             (char *)dev,
             (char *)name,
             NULL
@@ -970,7 +1135,7 @@ int32_t rb_spawn_e2fsck(const char *dev) {
         close(epipe[0]);
         int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (devnull >= 0) { dup2(devnull, 0); if (devnull > 2) close(devnull); }
-        char *argv[4] = { (char *)"/usr/sbin/e2fsck", (char *)"-p", (char *)dev, NULL };
+        char *argv[5] = { (char *)"/usr/sbin/e2fsck", (char *)"-p", (char *)"--", (char *)dev, NULL };
         execv("/usr/sbin/e2fsck", argv);
         rb_send_exec_err(epipe[1], errno);
         _exit(127);

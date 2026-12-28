@@ -445,7 +445,9 @@ fn watch_load_all() -> (Vec<RuleSet>, Vec<(u32, str)>) needs { std.sys.Fs, Agent
     for e in entries {
         let .Some(num_s) = strip_suffix(e.name, ".json") else { continue }
         if !is_number(num_s) { continue }
-        let uid = (std.num.parse_u64(num_s) catch { _ => continue }).to_u32()
+        let uid_u64 = std.num.parse_u64(num_s) catch { _ => continue }
+        if uid_u64 > 4294967295u64 { continue }
+        let uid = uid_u64.to_u32()
         let path = "$RULES_DIR/${e.name}"
         let .Some(cs) = cstr_of(path) else {
             bad.push((uid, "invalid path"))
@@ -514,7 +516,7 @@ fn watch_tell(account_name_s: str, text: str) -> i32 needs { std.sys.Stdio, Agen
     let pid = AgentSys.ra_spawn_packed(
         exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
         pfd[0], 1i32, 2i32, -1i32, AgentSys.ra_getpid(), pdeath, if is_sd { 0u32 } else { 20u32 },
-        -1i32, -1i32, empty_g.view_of(), 0u64, if is_sd { 0i32 } else { 1i32 }, 0i32, cwd_cs,
+        0i32, 0u32, 0u32, empty_g.view_of(), 0u64, if is_sd { 0i32 } else { 1i32 }, 0i32, cwd_cs,
         ro_ns, d_caps,
     )
     let _ = AgentSys.ra_close(pfd[0])
@@ -573,26 +575,31 @@ fn watch_emit_log(sfd: i32, name: str, raw_line: [u8]) needs { AgentSys, std.mem
     let _ = write_all_fd(2i32, fb.view_of())
 }
 
-fn watch_journal(name: str) -> i32 needs { AgentSys, std.mem.Arena } {
+fn watch_journal(name: str) -> (i32, i32) needs { AgentSys, std.mem.Arena } {
     if has_systemd() {
-        let .Some(cs) = cstr_of("/run/systemd/journal/stdout") else { return -1i32 }
+        let .Some(cs) = cstr_of("/run/systemd/journal/stdout") else { return (-1i32, -1i32) }
         let fd = AgentSys.ra_unix_connect(cs)
         if fd >= 0i32 {
             let _ = AgentSys.ra_shutdown_rd(fd)
             let _ = write_all_fd(fd, std.bytes.of_str("$name\n\n6\n0\n0\n0\n0\n").view_of())
         }
-        return fd
+        return (fd, -1i32)
     }
     let fds = [0i32; 2]
-    if AgentSys.ra_pipe_cloexec(mut fds) < 0i32 { return -1i32 }
+    if AgentSys.ra_pipe_cloexec(mut fds) < 0i32 { return (-1i32, -1i32) }
     let pid = AgentSys.ra_fork()
     if pid == 0i32 {
-        let _ = AgentSys.ra_close(fds[1])
+        if fds[0] != 0i32 {
+            if AgentSys.ra_dup2(fds[0], 0i32) < 0i32 {
+                AgentSys.ra_exit_raw(1i32)
+            }
+        }
+        let _ = AgentSys.ra_close_range_from_3()
         let sfd = if is_container() { -1i32 } else { AgentSys.ra_unix_dgram_unbound(0i32) }
         let line = std.bytes.Bytes.with_capacity(800u64)
         let b = [0u8; 1]
         loop {
-            let r = AgentSys.ra_read(fds[0], mut b, 1u64)
+            let r = AgentSys.ra_read(0i32, mut b, 1u64)
             if r < 0i64 {
                 if AgentSys.ra_errno() == EINTR { continue }
                 break
@@ -608,11 +615,15 @@ fn watch_journal(name: str) -> i32 needs { AgentSys, std.mem.Arena } {
             watch_emit_log(sfd, name, line.view_of())
         }
         if sfd >= 0i32 { let _ = AgentSys.ra_close(sfd) }
-        let _ = AgentSys.ra_close(fds[0])
+        let _ = AgentSys.ra_close(0i32)
         AgentSys.ra_exit_raw(0i32)
     }
     let _ = AgentSys.ra_close(fds[0])
-    fds[1]
+    if pid < 0i32 {
+        let _ = AgentSys.ra_close(fds[1])
+        return (-1i32, -1i32)
+    }
+    (fds[1], pid)
 }
 
 fn watch_agent_input(rule: Rule, event: Event) -> str needs { AgentSys, std.mem.Arena } {
@@ -639,10 +650,15 @@ fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { st
     let req = WireRequest { folder: acc.home.clone(), args, env: agent_environment(acc) }
     let .Some(msg) = encode_request(req, false, false, false, 0o022u32, 0u16, 0u16) else { return }
     let .Some(hdr) = parse_header(msg.view_of()[0..HEADER_LEN]) else { return }
-    let out_fd = watch_journal("recagent-${rule.name}")
+    let (out_fd, journal_pid) = watch_journal("recagent-${rule.name}")
     let err_fd = if out_fd >= 0i32 { AgentSys.ra_dup_cloexec(out_fd) } else { -1i32 }
     if out_fd < 0i32 || err_fd < 0i32 {
         if out_fd >= 0i32 { let _ = AgentSys.ra_close(out_fd) }
+        if err_fd >= 0i32 { let _ = AgentSys.ra_close(err_fd) }
+        if journal_pid > 0i32 {
+            let jst = [0i32; 1]
+            let _ = AgentSys.ra_waitpid_block(journal_pid, mut jst)
+        }
         return
     }
     let by = "\"rule\":${json_quote_str(rule.name)},\"event\":${event.json_line}"
@@ -650,17 +666,21 @@ fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { st
         uid,
         may: rule.may,
         header: hdr,
-        request: req,
-        message: msg,
+        request: move req,
+        message: move msg,
         streams: [out_fd, err_fd],
         input: .Some(std.bytes.of_str(watch_agent_input(rule, event))),
         own_unit: WATCH_UNIT,
         longest_secs: .Some(rule.longest_minutes * 60u64),
         by_json_fields: by,
     }
-    let prep = match launch_prepare(order) {
+    let prep = match launch_prepare(move order) {
         .Ok(p) => p,
         .Err(why) => {
+            if journal_pid > 0i32 {
+                let jst = [0i32; 1]
+                let _ = AgentSys.ra_waitpid_block(journal_pid, mut jst)
+            }
             let trimmed_why = std.text.trim_matches(why, ".")
             let _ = watch_tell(acc_name, "Rule ${rule.name}: $prog did not run to its end. $trimmed_why. ${next_step("What it said", log_of("recagent-${rule.name}"), uid, false)}")
             return
@@ -673,6 +693,7 @@ fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { st
     }
     let tell_pid = AgentSys.ra_fork()
     if tell_pid == 0i32 {
+        let _ = AgentSys.ra_close_range_from_3()
         let _ = watch_tell(acc_name, start_text)
         AgentSys.ra_exit_raw(0i32)
     }
@@ -680,25 +701,30 @@ fn watch_run_agent(uid: u32, acc_name: str, rule: Rule, event: Event) needs { st
     for a in prep.cmd_args { argv.push(a.clone()) }
     let (ab, an) = pack_strings(argv)
     let (eb, en) = pack_strings([])
-    let run_ok = false
+    let cpid = -1i32
     if cstr_of(prep.cmd_exe) is .Some(exe_cs) {
         if cstr_of("/") is .Some(cwd_cs) {
             let empty_g: Vec<u32> = []
             let pdeath_parent = if prep.log_fd >= 0i32 { AgentSys.ra_getpid() } else { 0i32 }
             let pdeath_sig = if prep.log_fd >= 0i32 { SIGTERM } else { 0i32 }
-            let cpid = AgentSys.ra_spawn_packed(
+            cpid = AgentSys.ra_spawn_packed(
                 exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
                 prep.stdio[0], prep.stdio[1], prep.stdio[2], prep.log_fd, pdeath_parent, pdeath_sig, 0u32,
-                -1i32, -1i32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs, 0i32, 0i32,
+                0i32, 0u32, 0u32, empty_g.view_of(), 0u64, 0i32, 0i32, cwd_cs, 0i32, 0i32,
             )
-            if prep.log_fd >= 0i32 { let _ = AgentSys.ra_close(prep.log_fd) }
-            for fd in prep.stdio { let _ = AgentSys.ra_close(fd) }
-            if cpid >= 0i32 {
-                run_ok = true
-                let st = [0i32; 1]
-                let _ = AgentSys.ra_waitpid_block(cpid, mut st)
-            }
         }
+    }
+    if prep.log_fd >= 0i32 { let _ = AgentSys.ra_close(prep.log_fd) }
+    for fd in prep.stdio { let _ = AgentSys.ra_close(fd) }
+    let run_ok = false
+    if cpid >= 0i32 {
+        run_ok = true
+        let st = [0i32; 1]
+        let _ = AgentSys.ra_waitpid_block(cpid, mut st)
+    }
+    if journal_pid > 0i32 {
+        let jst = [0i32; 1]
+        let _ = AgentSys.ra_waitpid_block(journal_pid, mut jst)
     }
     let now_end_ms = AgentSys.ra_now_mono_ms()
     let took_ms = if now_end_ms > began_ms { now_end_ms - began_ms } else { 0u64 }
@@ -750,8 +776,9 @@ fn watch_spawn_events() -> (i32, i32, i32) needs { AgentSys, std.mem.Arena } {
         let _ = AgentSys.ra_close(pfd[1])
         return (-1i32, -1i32, -1i32)
     }
-    let drop_uid = -1i32
-    let drop_gid = -1i32
+    let do_drop_uid = 0i32
+    let drop_uid = 0u32
+    let drop_gid = 0u32
     let drop_gs: Vec<u32> = []
     let exe = RECMCP_BIN
     let argv: Vec<str> = [RECMCP_BIN, "events"]
@@ -792,8 +819,9 @@ fn watch_spawn_events() -> (i32, i32, i32) needs { AgentSys, std.mem.Arena } {
             let _ = AgentSys.ra_close(in_p[1])
             return (-1i32, -1i32, -1i32)
         }
-        drop_uid = nb.to_i32()
-        drop_gid = acc.group.to_i32()
+        do_drop_uid = 1i32
+        drop_uid = nb
+        drop_gid = acc.group
         drop_gs = move gs
     }
     let (ab, an) = pack_strings(argv)
@@ -812,7 +840,7 @@ fn watch_spawn_events() -> (i32, i32, i32) needs { AgentSys, std.mem.Arena } {
     let pid = AgentSys.ra_spawn_packed(
         exe_cs, ab.view_of(), ab.len(), an, eb.view_of(), eb.len(), en,
         in_p[0], pfd[1], 2i32, -1i32, AgentSys.ra_getpid(), pdeath, 0u32,
-        drop_uid, drop_gid, drop_gs.view_of(), drop_gs.len(), if is_sd { 0i32 } else { 1i32 }, 0i32, cwd_cs,
+        do_drop_uid, drop_uid, drop_gid, drop_gs.view_of(), drop_gs.len(), if is_sd { 0i32 } else { 1i32 }, 0i32, cwd_cs,
         0i32, 0i32,
     )
     let _ = AgentSys.ra_close(in_p[0])
@@ -1160,9 +1188,20 @@ fn watch_pause_of(sets: Vec<RuleSet>, uid: u32, name: str) -> u64 {
     0u64
 }
 
-fn watch_spawn_tell(acc_name: str, text: str, mut responders: Vec<i32>) needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
+fn watch_close_inherited(listen_fd: i32, events_fd: i32, events_in: i32, clients: Vec<ClientConn>, keep_fd: i32) needs { AgentSys } {
+    if listen_fd >= 0i32 && listen_fd != keep_fd { let _ = AgentSys.ra_close(listen_fd) }
+    if events_fd >= 0i32 && events_fd != keep_fd { let _ = AgentSys.ra_close(events_fd) }
+    if events_in >= 0i32 && events_in != keep_fd { let _ = AgentSys.ra_close(events_in) }
+    for c in clients {
+        if c.fd >= 0i32 && c.fd != keep_fd { let _ = AgentSys.ra_close(c.fd) }
+    }
+}
+
+fn watch_spawn_tell(acc_name: str, text: str, listen_fd: i32, events_fd: i32, events_in: i32, clients: Vec<ClientConn>, mut responders: Vec<i32>) needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
     let pid = AgentSys.ra_fork()
     if pid == 0i32 {
+        watch_close_inherited(listen_fd, events_fd, events_in, clients, -1i32)
+        let _ = AgentSys.ra_close_range_from_3()
         let _ = watch_tell(acc_name, text)
         AgentSys.ra_exit_raw(0i32)
     }
@@ -1171,9 +1210,13 @@ fn watch_spawn_tell(acc_name: str, text: str, mut responders: Vec<i32>) needs { 
     }
 }
 
-fn watch_spawn_reply(cfd: i32, move said: RuleSaid, move tell_opt: Option<TellMsg>, mut responders: Vec<i32>) needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
+fn watch_spawn_reply(cfd: i32, move said: RuleSaid, move tell_opt: Option<TellMsg>, listen_fd: i32, events_fd: i32, events_in: i32, old_clients: Vec<ClientConn>, next_clients: Vec<ClientConn>, mut responders: Vec<i32>) needs { std.sys.Stdio, AgentSys, std.mem.Arena } {
     let pid = AgentSys.ra_fork()
     if pid == 0i32 {
+        watch_close_inherited(listen_fd, events_fd, events_in, old_clients, cfd)
+        for c in next_clients {
+            if c.fd >= 0i32 && c.fd != cfd { let _ = AgentSys.ra_close(c.fd) }
+        }
         let _ = AgentSys.ra_set_nonblock(cfd, 0i32)
         let _ = AgentSys.ra_set_timeout_ms(cfd, 1i32, WATCH_PATIENCE_MS)
         let out_said = said
@@ -1203,9 +1246,9 @@ fn watch_drop_ev_stream(mut events_fd: i32, mut events_in: i32, mut events_pid: 
     if events_fd >= 0i32 { let _ = AgentSys.ra_close(events_fd); events_fd = -1i32 }
     if events_in >= 0i32 { let _ = AgentSys.ra_close(events_in); events_in = -1i32 }
     if events_pid > 0i32 {
-        let _ = AgentSys.ra_kill(events_pid, SIGTERM)
+        let _ = AgentSys.ra_kill(events_pid, SIGKILL)
         let est = [0i32; 1]
-        let _ = AgentSys.ra_waitpid_nohang(events_pid, mut est)
+        let _ = AgentSys.ra_waitpid_block(events_pid, mut est)
         events_pid = -1i32
     }
 }
@@ -1389,7 +1432,7 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
                     set.rules[ki] = kept.clone()
                     let save_res = watch_keep(mut sets, w.uid, set)
                     if save_res is .Ok(()) || watch_first_unsaved(mut unsaved, w.uid, now) {
-                        watch_spawn_tell(set.account, "Rule ${w.name}: ${w.event.words}, and no AI was started. $why", mut responders)
+                        watch_spawn_tell(set.account, "Rule ${w.name}: ${w.event.words}, and no AI was started. $why", listen_fd, events_fd, events_in, clients, mut responders)
                     }
                 }
                 std.sys.Stdio.eprintln("${w.name} of uid ${w.uid} did not start: $why")
@@ -1413,13 +1456,15 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
             set.rules[ki] = kept.clone()
             if watch_keep(mut sets, w.uid, set) is .Err(save_err) {
                 if watch_first_unsaved(mut unsaved, w.uid, now) {
-                    watch_spawn_tell(set.account, "Rule ${w.name}: ${w.event.words}, and no AI was started. $save_err", mut responders)
+                    watch_spawn_tell(set.account, "Rule ${w.name}: ${w.event.words}, and no AI was started. $save_err", listen_fd, events_fd, events_in, clients, mut responders)
                 }
                 std.sys.Stdio.eprintln("${w.name} of uid ${w.uid} did not start: $save_err")
                 continue
             }
             let cpid = AgentSys.ra_fork()
             if cpid == 0i32 {
+                watch_close_inherited(listen_fd, events_fd, events_in, clients, -1i32)
+                let _ = AgentSys.ra_close_range_from_3()
                 watch_run_agent(w.uid, set.account, kept.rule, w.event)
                 AgentSys.ra_exit_raw(0i32)
             }
@@ -1472,6 +1517,10 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
         let n = AgentSys.ra_poll(fds.view_of(), evs.view_of(), mut revs, nfds, timeout_ms)
         if n == 0i32 && idle && responders.is_empty() { return 0u8 }
 
+        // Snapshot client count before accepting new clients so newly accepted clients
+        // do not index past `revs` (they wait for the next poll iteration).
+        let old_n = clients.len()
+
         // Accept new rule clients (bounded per-uid and total).
         if revs[0] != 0i16 {
             loop {
@@ -1502,7 +1551,7 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
         while !old_clients.is_empty() {
             let ci = old_clients.len() - 1u64
             let cc = old_clients.pop() catch { _ => break }
-            let r_ev = revs[2u64 + ci]
+            let r_ev: i16 = if ci < old_n { revs[2u64 + ci] } else { 0i16 }
             let drop_it = now_cli >= cc.until_ms
             if !drop_it && r_ev != 0i16 {
                 let pbuf = [0u8; 4096]
@@ -1548,7 +1597,7 @@ pub fn watch_main(socket_opt: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Pro
                 match line_opt {
                     .Some(line) => {
                         let (said, tell_opt) = watch_answer_client(line, cc.uid, mut sets, bad, running, mut waiting, boot)
-                        watch_spawn_reply(cc.fd, move said, move tell_opt, mut responders)
+                        watch_spawn_reply(cc.fd, move said, move tell_opt, listen_fd, events_fd, events_in, old_clients, next_clients, mut responders)
                     },
                     .None => {
                         let _ = AgentSys.ra_close(cc.fd)
