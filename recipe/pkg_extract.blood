@@ -1,0 +1,499 @@
+/// Native RPM (lead + signature/main headers + CPIO newc), DEB (ar + data.tar.*),
+/// and APK safe extractors + target tree helpers.
+/// Mirrors tools/recipe/src/helpers/rpm_package.rs and src/helpers/target.rs.
+namespace recipe
+
+const RPM_TAG_OLDFILENAMES: u32 = 1027u32
+const RPM_TAG_FILEUSERNAME: u32 = 1039u32
+const RPM_TAG_FILEGROUPNAME: u32 = 1040u32
+const RPM_TAG_DIRINDEXES: u32 = 1116u32
+const RPM_TAG_BASENAMES: u32 = 1117u32
+const RPM_TAG_DIRNAMES: u32 = 1118u32
+const RPM_TAG_PAYLOADFORMAT: u32 = 1124u32
+const RPM_TAG_PAYLOADCOMPRESSOR: u32 = 1125u32
+const RPM_TAG_FILECAPS: u32 = 5010u32
+const RPM_MAX_INDEX: u32 = 1048576u32
+const RPM_MAX_HEADER_DATA: u32 = 1073741824u32
+const TARGET_MANIFEST_NAME: str = ".recipe-target-manifest.json"
+
+pub struct RpmHeader {
+    pub files: Vec<str>,
+    pub users: Vec<str>,
+    pub groups: Vec<str>,
+    pub caps: Vec<str>,
+    pub compressor: str,
+    pub format: str,
+    pub payload_offset: u64,
+}
+
+struct RpmRawEntry {
+    tag: u32,
+    kind: u32,
+    offset: u64,
+    count: u64,
+}
+
+priv fn be32_at(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn slice_to_str(data: [u8], start: u64, end: u64) -> Result<str, str> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    for i in start..end { out.push(data[i]) }
+    match (try std.text.from_utf8(out)) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("non-UTF8 bytes in package metadata")
+    }
+}
+
+priv fn read_raw_header(data: [u8], start: u64) -> Result<(Vec<RpmRawEntry>, u64, u64, u64), str> {
+    if (start + 16u64 > data.len) {
+        return .Err("truncated RPM header")
+    }
+    if (data[start] != 0x8eu8 || data[start + 1u64] != 0xadu8 || data[start + 2u64] != 0xe8u8 || data[start + 3u64] != 0x01u8) {
+        return .Err("RPM header magic missing; the file is not a valid RPM")
+    }
+    let count = be32_at(data, start + 8u64)
+    let size = be32_at(data, start + 12u64)
+    if (count > RPM_MAX_INDEX || size > RPM_MAX_HEADER_DATA) {
+        return .Err("RPM header is implausibly large")
+    }
+    let idx_start = start + 16u64
+    let idx_bytes = count.to_u64() * 16u64
+    let data_start = idx_start + idx_bytes
+    let total_end = data_start + size.to_u64()
+    if (total_end > data.len) {
+        return .Err("truncated RPM header index or data")
+    }
+    let entries: Vec<RpmRawEntry> = []
+    for i in 0u64..count.to_u64() {
+        let eo = idx_start + i * 16u64
+        entries.push(RpmRawEntry {
+            tag: be32_at(data, eo),
+            kind: be32_at(data, eo + 4u64),
+            offset: be32_at(data, eo + 8u64).to_u64(),
+            count: be32_at(data, eo + 12u64).to_u64(),
+        })
+    }
+    .Ok((entries, data_start, total_end, 16u64 + idx_bytes + size.to_u64()))
+}
+
+priv fn raw_find_strings(data: [u8], entries: [RpmRawEntry], data_start: u64, data_end: u64, tag: u32) -> Result<Option<Vec<str>>, str> {
+    let found: Option<RpmRawEntry> = .None
+    for e in entries {
+        if (e.tag == tag) {
+            found = .Some(RpmRawEntry { tag: e.tag, kind: e.kind, offset: e.offset, count: e.count })
+            break
+        }
+    }
+    let .Some(ent) = found else { return .Ok(.None) }
+    if (ent.kind != 6u32 && ent.kind != 8u32 && ent.kind != 9u32) {
+        return .Err("RPM header tag $tag has unexpected type ${ent.kind}")
+    }
+    let out: Vec<str> = []
+    let at = data_start + ent.offset
+    for _ in 0u64..ent.count {
+        if (at >= data_end) {
+            return .Err("RPM header string out of range")
+        }
+        let end = at
+        while (end < data_end && data[end] != 0u8) {
+            end += 1u64
+        }
+        if (end >= data_end) {
+            return .Err("unterminated RPM header string")
+        }
+        out.push(slice_to_str(data, at, end)?)
+        at = end + 1u64
+    }
+    .Ok(.Some(out))
+}
+
+priv fn raw_find_int32s(data: [u8], entries: [RpmRawEntry], data_start: u64, data_end: u64, tag: u32) -> Result<Option<Vec<u32>>, str> {
+    let found: Option<RpmRawEntry> = .None
+    for e in entries {
+        if (e.tag == tag) {
+            found = .Some(RpmRawEntry { tag: e.tag, kind: e.kind, offset: e.offset, count: e.count })
+            break
+        }
+    }
+    let .Some(ent) = found else { return .Ok(.None) }
+    if (ent.kind != 4u32) {
+        return .Err("RPM header tag $tag has unexpected type ${ent.kind}")
+    }
+    let start = data_start + ent.offset
+    let end = start + ent.count * 4u64
+    if (end > data_end) {
+        return .Err("RPM header integers out of range")
+    }
+    let out: Vec<u32> = []
+    for i in 0u64..ent.count {
+        out.push(be32_at(data, start + i * 4u64))
+    }
+    .Ok(.Some(out))
+}
+
+/// Parse an RPM file's lead, signature header, and main header.
+pub fn parse_rpm_header(data: [u8]) -> Result<RpmHeader, str> {
+    if (data.len < 96u64) {
+        return .Err("truncated RPM lead")
+    }
+    if (data[0] != 0xedu8 || data[1] != 0xabu8 || data[2] != 0xeeu8 || data[3] != 0xdbu8) {
+        return .Err("not an RPM file (lead magic missing)")
+    }
+    let (_, _, sig_end, sig_used) = read_raw_header(data, 96u64)?
+    let pad = (8u64 - (sig_used % 8u64)) % 8u64
+    let main_start = sig_end + pad
+    let (entries, mdata_start, mdata_end, _) = read_raw_header(data, main_start)?
+    let ev = entries.view_of()
+
+    let files: Vec<str> = []
+    if (raw_find_strings(data, ev, mdata_start, mdata_end, RPM_TAG_BASENAMES)? is .Some(bases)) {
+        let .Some(dirs) = raw_find_strings(data, ev, mdata_start, mdata_end, RPM_TAG_DIRNAMES)? else {
+            return .Err("RPM has basenames but no dirnames")
+        }
+        let .Some(idxs) = raw_find_int32s(data, ev, mdata_start, mdata_end, RPM_TAG_DIRINDEXES)? else {
+            return .Err("RPM has basenames but no dirindexes")
+        }
+        if (idxs.len() != bases.len()) {
+            return .Err("RPM file list is inconsistent")
+        }
+        for i in 0u64..bases.len() {
+            let di = idxs[i].to_u64()
+            if (di >= dirs.len()) {
+                return .Err("RPM directory index out of range")
+            }
+            files.push("${dirs[di]}${bases[i]}")
+        }
+    } else if (raw_find_strings(data, ev, mdata_start, mdata_end, RPM_TAG_OLDFILENAMES)? is .Some(old)) {
+        for f in old { files.push(f.clone()) }
+    }
+
+    let users = match raw_find_strings(data, ev, mdata_start, mdata_end, RPM_TAG_FILEUSERNAME)? {
+        .Some(xs) => xs
+        .None => []
+    }
+    let groups = match raw_find_strings(data, ev, mdata_start, mdata_end, RPM_TAG_FILEGROUPNAME)? {
+        .Some(xs) => xs
+        .None => []
+    }
+    let caps = match raw_find_strings(data, ev, mdata_start, mdata_end, RPM_TAG_FILECAPS)? {
+        .Some(xs) => xs
+        .None => []
+    }
+    if (!users.is_empty() && users.len() != files.len()) {
+        return .Err("RPM file username metadata is inconsistent")
+    }
+    if (!groups.is_empty() && groups.len() != files.len()) {
+        return .Err("RPM file groupname metadata is inconsistent")
+    }
+    if (!caps.is_empty() && caps.len() != files.len()) {
+        return .Err("RPM file capabilities metadata is inconsistent")
+    }
+    let compressor = match raw_find_strings(data, ev, mdata_start, mdata_end, RPM_TAG_PAYLOADCOMPRESSOR)? {
+        .Some(xs) if !xs.is_empty() => xs[0].clone()
+        _ => "gzip"
+    }
+    let format = match raw_find_strings(data, ev, mdata_start, mdata_end, RPM_TAG_PAYLOADFORMAT)? {
+        .Some(xs) if !xs.is_empty() => xs[0].clone()
+        _ => "cpio"
+    }
+    .Ok(RpmHeader {
+        files: files,
+        users: users,
+        groups: groups,
+        caps: caps,
+        compressor: compressor,
+        format: format,
+        payload_offset: mdata_end,
+    })
+}
+
+priv fn parse_hex_u32(data: [u8], start: u64, len: u64) -> Result<u32, str> {
+    let val: u32 = 0u32
+    for i in 0u64..len {
+        let b = data[start + i]
+        let nib: u32 = if (b >= 48u8 && b <= 57u8) { (b - 48u8).to_u32() }
+            else if (b >= 97u8 && b <= 102u8) { (b - 97u8 + 10u8).to_u32() }
+            else if (b >= 65u8 && b <= 70u8) { (b - 65u8 + 10u8).to_u32() }
+            else { return .Err("invalid hex digit in cpio header") }
+        val = (val << 4u32) | nib
+    }
+    .Ok(val)
+}
+
+priv fn strip_leading_dot_slash(p: str) -> str {
+    let s = p.clone()
+    while (s.starts_with("./")) {
+        s = s[2u64..s.len()].clone()
+    }
+    while (s.starts_with("/")) {
+        s = s[1u64..s.len()].clone()
+    }
+    if (s == ".") { return "" }
+    s
+}
+
+/// Decompress a payload file using the matching standard decompressor.
+priv fn decompress_payload_to_file(comp_path: str, compressor: str, out_path: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (compressor.is_empty() || compressor == "identity") {
+        copy_file_bytes(comp_path, out_path, 0o644u32)?
+        return .Ok(())
+    }
+    let cmd = match compressor {
+        "gzip" => "gzip -dc -- \"$1\" > \"$2\""
+        "xz" => "xz -dc -- \"$1\" > \"$2\""
+        "lzma" => "xz --format=lzma -dc -- \"$1\" > \"$2\""
+        "bzip2" => "bzip2 -dc -- \"$1\" > \"$2\""
+        "zstd" => "zstd -dc -q -- \"$1\" > \"$2\""
+        other => return .Err("unsupported RPM payload compressor: '$other'")
+    }
+    let res = run_capture("/bin/sh", ["-eu", "-c", cmd, "sh", comp_path.clone(), out_path.clone()], ".")?
+    if (res.code != 0i32) {
+        return .Err("failed to decompress $compressor payload: ${res.stderr.trim()}")
+    }
+    .Ok(())
+}
+
+/// Extract a CPIO `newc` (`070701`/`070702`) stream into `out_root` with path
+/// traversal checks, hardlink-set deferral, and preserved mtimes (`rr_utimens`).
+pub fn extract_cpio_newc(data: [u8], out_root: str) -> Result<u64, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    mkdir_p(out_root, 0o755u32)?
+    let off: u64 = 0u64
+    let count: u64 = 0u64
+    // Deferred hardlink sets: (key, paths_and_modes)
+    let hl_keys: Vec<str> = []
+    let hl_members: Vec<Vec<(str, u32)>> = []
+
+    while (off + 110u64 <= data.len) {
+        let magic = slice_to_str(data, off, off + 6u64)?
+        if (magic == "07070X") {
+            return .Err("RPM payload uses stripped cpio format (07070X); not supported yet")
+        }
+        if (magic != "070701" && magic != "070702") {
+            return .Err("invalid cpio magic '$magic' at offset $off")
+        }
+        let ino = parse_hex_u32(data, off + 6u64, 8u64)?
+        let mode = parse_hex_u32(data, off + 14u64, 8u64)?
+        let nlink = parse_hex_u32(data, off + 38u64, 8u64)?
+        let mtime = parse_hex_u32(data, off + 46u64, 8u64)?
+        let filesize = parse_hex_u32(data, off + 54u64, 8u64)?.to_u64()
+        let devmaj = parse_hex_u32(data, off + 62u64, 8u64)?
+        let devmin = parse_hex_u32(data, off + 70u64, 8u64)?
+        let namesize = parse_hex_u32(data, off + 94u64, 8u64)?.to_u64()
+        if (namesize == 0u64 || namesize > 4098u64) {
+            return .Err("bad cpio name length: $namesize")
+        }
+        let name_start = off + 110u64
+        let name_end = name_start + namesize
+        if (name_end > data.len) {
+            return .Err("truncated cpio entry name")
+        }
+        let raw_name = slice_to_str(data, name_start, name_end - 1u64)?
+        let name_pad = (4u64 - ((110u64 + namesize) % 4u64)) % 4u64
+        let body_start = name_end + name_pad
+        let body_end = body_start + filesize
+        let body_pad = (4u64 - (filesize % 4u64)) % 4u64
+        if (body_end > data.len) {
+            return .Err("truncated cpio entry body for '$raw_name'")
+        }
+        off = body_end + body_pad
+
+        if (raw_name == "TRAILER!!!") {
+            break
+        }
+        let rel = strip_leading_dot_slash(raw_name)
+        if (rel.is_empty()) {
+            continue
+        }
+        if (!is_safe_archive_member(rel) || rel == TARGET_MANIFEST_NAME) {
+            return .Err("refused unsafe cpio member path: '$raw_name'")
+        }
+        let dest = path_join(out_root, rel)
+        let ftype = mode & 0o170000u32
+        let perm = mode & 0o7777u32
+        if (ftype == 0o040000u32) {
+            mkdir_p(dest, if (perm == 0u32) { 0o755u32 } else { perm })?
+            count += 1u64
+        } else if (ftype == 0o120000u32) {
+            if (filesize > 4096u64) {
+                return .Err("package symlink target too long: '$rel'")
+            }
+            let target = slice_to_str(data, body_start, body_end)?
+            mkdir_p(path_parent(dest), 0o755u32)?
+            if (cstr_of(dest) is .Some(dc)) { let _ = RecipeSys.rr_unlink(dc) }
+            let .Some(tc) = cstr_of(target) else { return .Err("symlink target has NUL") }
+            let .Some(dc2) = cstr_of(dest) else { return .Err("symlink path has NUL") }
+            let rc = RecipeSys.rr_symlink(tc, dc2)
+            if (rc != 0i32) {
+                return .Err("cannot create symlink '$dest': ${errno_str(rc)}")
+            }
+            count += 1u64
+        } else if (ftype == 0o100000u32) {
+            let group_key = "$devmaj:$devmin:$ino"
+            let set_members: Vec<(str, u32)> = [(dest.clone(), perm)]
+            if (nlink > 1u32) {
+                let found_idx: Option<u64> = .None
+                for i in 0u64..hl_keys.len() {
+                    if (hl_keys[i] == group_key) {
+                        found_idx = .Some(i)
+                        break
+                    }
+                }
+                if (found_idx is .Some(fi)) {
+                    hl_members[fi].push((dest.clone(), perm))
+                    if (filesize == 0u64 && hl_members[fi].len().to_u32() < nlink) {
+                        continue
+                    }
+                    set_members = []
+                    for m in hl_members[fi] { set_members.push((m.0.clone(), m.1)) }
+                    hl_keys[fi] = ""
+                    hl_members[fi] = []
+                } else if (filesize == 0u32.to_u64()) {
+                    hl_keys.push(group_key)
+                    hl_members.push([(dest.clone(), perm)])
+                    continue
+                }
+            }
+            let first = set_members[0].0.clone()
+            let first_perm = set_members[0].1
+            mkdir_p(path_parent(first), 0o755u32)?
+            let body: Vec<u8> = Vec.with_capacity<u8>(filesize)
+            for bi in body_start..body_end { body.push(data[bi]) }
+            write_file_mode_nofollow(first, body.view_of(), first_perm)?
+            if (cstr_of(first) is .Some(fc)) {
+                let _ = RecipeSys.rr_utimens(fc, mtime.to_i64())
+            }
+            count += 1u64
+            for mi in 1u64..set_members.len() {
+                let lp = set_members[mi].0.clone()
+                mkdir_p(path_parent(lp), 0o755u32)?
+                if (cstr_of(lp) is .Some(lc)) { let _ = RecipeSys.rr_unlink(lc) }
+                let .Some(fc2) = cstr_of(first) else { return .Err("invalid hardlink source") }
+                let .Some(lc2) = cstr_of(lp) else { return .Err("invalid hardlink dest") }
+                let lrc = RecipeSys.rr_link(fc2, lc2)
+                if (lrc != 0i32) {
+                    return .Err("cannot create hardlink '$lp' -> '$first': ${errno_str(lrc)}")
+                }
+                count += 1u64
+            }
+        } else {
+            return .Err("unsupported cpio inode type for '$rel'")
+        }
+    }
+    .Ok(count)
+}
+
+/// Extract an RPM archive natively (lead/headers parsed in Blood, payload CPIO
+/// newc unpacked in Blood with preserved mtimes and hardlink sets).
+pub fn extract_rpm_safe(archive_path: str, out_root: str) -> Result<RpmHeader, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let raw = read_file_bytes(archive_path)?
+    let hdr = parse_rpm_header(raw.view_of())?
+    if (hdr.format != "cpio") {
+        return .Err("RPM payload format '${hdr.format}' is not cpio")
+    }
+    let tmp_comp = "$out_root.__rpm_payload"
+    let tmp_cpio = "$out_root.__rpm_cpio"
+    remove_tree(tmp_comp)
+    remove_tree(tmp_cpio)
+    let plen = raw.len() - hdr.payload_offset
+    let payload_bytes: Vec<u8> = Vec.with_capacity<u8>(plen)
+    for i in hdr.payload_offset..raw.len() {
+        payload_bytes.push(raw[i])
+    }
+    mkdir_p(path_parent(tmp_comp), 0o755u32)?
+    write_file_bytes(tmp_comp, payload_bytes)?
+    let dec = decompress_payload_to_file(tmp_comp, hdr.compressor, tmp_cpio)
+    remove_tree(tmp_comp)
+    dec?
+    let cpio_bytes = read_file_bytes(tmp_cpio)?
+    remove_tree(tmp_cpio)
+    let _ = extract_cpio_newc(cpio_bytes.view_of(), out_root)?
+    .Ok(hdr)
+}
+
+/// Extract a DEB (`ar` archive containing `data.tar.*`) safely into `out_root`.
+pub fn extract_deb_safe(archive_path: str, out_root: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let raw = read_file_bytes(archive_path)?
+    if (raw.len() < 8u64) {
+        return .Err("truncated .deb archive")
+    }
+    let magic = slice_to_str(raw.view_of(), 0u64, 8u64)?
+    if (magic != "!<arch>\n") {
+        return .Err("not a valid .deb/ar archive (magic missing)")
+    }
+    let off: u64 = 8u64
+    let data_fmt: Option<str> = .None
+    let data_start: u64 = 0u64
+    let data_end: u64 = 0u64
+    while (off + 60u64 <= raw.len()) {
+        let name = slice_to_str(raw.view_of(), off, off + 16u64)?.trim()
+        let size_s = slice_to_str(raw.view_of(), off + 48u64, off + 58u64)?.trim()
+        let fmag = slice_to_str(raw.view_of(), off + 58u64, off + 60u64)?
+        if (fmag != "`\n") {
+            return .Err("corrupt ar header inside .deb at offset $off")
+        }
+        let sz = std.num.parse_u64(size_s) catch { _ => return .Err("invalid ar member size '$size_s'") }
+        let mstart = off + 60u64
+        let mend = mstart + sz
+        if (mend > raw.len()) {
+            return .Err("truncated ar member '$name' inside .deb")
+        }
+        let clean = if (name.ends_with("/")) { name[0u64..(name.len() - 1u64)].clone() } else { name }
+        if (clean == "data.tar.gz") { data_fmt = .Some("tar.gz"); data_start = mstart; data_end = mend; break }
+        if (clean == "data.tar.xz") { data_fmt = .Some("tar.xz"); data_start = mstart; data_end = mend; break }
+        if (clean == "data.tar.bz2") { data_fmt = .Some("tar.bz2"); data_start = mstart; data_end = mend; break }
+        if (clean == "data.tar.zst") { data_fmt = .Some("tar.zst"); data_start = mstart; data_end = mend; break }
+        if (clean == "data.tar") { data_fmt = .Some("tar"); data_start = mstart; data_end = mend; break }
+        off = mend + (sz % 2u64)
+    }
+    let .Some(fmt) = data_fmt else {
+        return .Err(".deb archive contains no data.tar.* member")
+    }
+    let tmp_tar = "$out_root.__deb_data.$fmt"
+    remove_tree(tmp_tar)
+    let mbytes: Vec<u8> = Vec.with_capacity<u8>(data_end - data_start)
+    for i in data_start..data_end { mbytes.push(raw[i]) }
+    mkdir_p(path_parent(tmp_tar), 0o755u32)?
+    write_file_bytes(tmp_tar, mbytes)?
+    let res = if (fmt == "tar") {
+        let lr = run_capture("tar", ["-tf", tmp_tar.clone()], ".")?
+        if (lr.code != 0i32) {
+            remove_tree(tmp_tar)
+            return .Err("failed to list data.tar: ${lr.stderr.trim()}")
+        }
+        for line in lr.stdout.lines() {
+            if (!is_safe_archive_member(strip_leading_dot_slash(line)) && !strip_leading_dot_slash(line).is_empty()) {
+                remove_tree(tmp_tar)
+                return .Err("refused unsafe member in data.tar: $line")
+            }
+        }
+        mkdir_p(out_root, 0o755u32)?
+        let xr = run_capture("tar", ["-xf", tmp_tar.clone(), "-C", out_root.clone(), "--no-same-owner"], ".")?
+        if (xr.code != 0i32) { .Err("failed to extract data.tar: ${xr.stderr.trim()}") } else { .Ok(()) }
+    } else {
+        extract_archive_safe(tmp_tar, fmt, out_root, false)
+    }
+    remove_tree(tmp_tar)
+    res
+}
+
+/// Extract an Alpine `.apk` (concatenated gzip streams / tar), skipping metadata
+/// entries (`.PKGINFO`, `.SIGN.*`, `.INSTALL`, `.trigger`).
+pub fn extract_apk_safe(archive_path: str, out_root: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let stage = "$out_root.__apk_extract"
+    remove_tree(stage)
+    extract_archive_safe(archive_path, "tar.gz", stage, false)?
+    mkdir_p(out_root, 0o755u32)?
+    for entry in listdir(stage) {
+        if (entry == ".PKGINFO" || entry.starts_with(".SIGN.") || entry == ".INSTALL" || entry == ".trigger" || entry == TARGET_MANIFEST_NAME) {
+            continue
+        }
+        copy_tree_recursive(path_join(stage, entry), path_join(out_root, entry))?
+    }
+    remove_tree(stage)
+    .Ok(())
+}

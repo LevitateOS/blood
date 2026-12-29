@@ -944,6 +944,22 @@ int32_t rr_exec_capture_dyn(
     return out_slot;
 }
 
+/* ---- Hardlink and mtime helpers for RPM extraction ---- */
+int32_t rr_link(const char *oldpath, const char *newpath) {
+    if (!oldpath || !newpath) return -EINVAL;
+    return link(oldpath, newpath) == 0 ? 0 : -errno;
+}
+
+int32_t rr_utimens(const char *path, int64_t mtime_sec) {
+    if (!path) return -EINVAL;
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)mtime_sec;
+    ts[0].tv_nsec = 0;
+    ts[1].tv_sec = (time_t)mtime_sec;
+    ts[1].tv_nsec = 0;
+    return utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -errno;
+}
+
 /* ---- Optional libzstd.so.1 check (dlopen) ---- */
 int32_t rr_zstd_lib_available(void) {
     static int checked = 0;
