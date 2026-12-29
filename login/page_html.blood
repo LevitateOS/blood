@@ -12,6 +12,7 @@ pub struct HtmlEl {
     pub attrs: Vec<(str, str)>,
     pub children: Vec<HtmlNode>,
     pub svg_markup: Option<str>,
+    pub uid: u64,
     pub line: u64,
     pub column: u64,
 }
@@ -52,6 +53,218 @@ pub fn doc_has_slot(doc: HtmlDoc, name: str) -> bool {
         if doc.slots[i].0 == name { return true }
     }
     false
+}
+
+pub fn el_contains_slot(el: HtmlEl) -> bool {
+    if el.tag == "ap-slot" { return true }
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(ch) {
+            if el_contains_slot(ch) { return true }
+        }
+    }
+    false
+}
+
+fn is_rtl_codepoint(cp: u32) -> bool {
+    (cp >= 1424u32 && cp <= 2303u32)
+        || (cp >= 64285u32 && cp <= 65023u32)
+        || (cp >= 65136u32 && cp <= 65279u32)
+        || (cp >= 67584u32 && cp <= 69631u32)
+        || (cp >= 124928u32 && cp <= 126975u32)
+}
+
+fn decode_utf8_cp(s: str, pos: u64) -> (u32, u64) {
+    let b0 = s.byte(pos).to_u32()
+    if b0 < 128u32 { return (b0, 1u64) }
+    if b0 >= 192u32 && b0 < 224u32 && pos + 1u64 < s.len() {
+        let b1 = s.byte(pos + 1u64).to_u32()
+        return (((b0 & 31u32) << 6u32) | (b1 & 63u32), 2u64)
+    }
+    if b0 >= 224u32 && b0 < 240u32 && pos + 2u64 < s.len() {
+        let b1 = s.byte(pos + 1u64).to_u32()
+        let b2 = s.byte(pos + 2u64).to_u32()
+        return (((b0 & 15u32) << 12u32) | ((b1 & 63u32) << 6u32) | (b2 & 63u32), 3u64)
+    }
+    if b0 >= 240u32 && pos + 3u64 < s.len() {
+        let b1 = s.byte(pos + 1u64).to_u32()
+        let b2 = s.byte(pos + 2u64).to_u32()
+        let b3 = s.byte(pos + 3u64).to_u32()
+        return (((b0 & 7u32) << 18u32) | ((b1 & 63u32) << 12u32) | ((b2 & 63u32) << 6u32) | (b3 & 63u32), 4u64)
+    }
+    (65533u32, 1u64)
+}
+
+fn text_first_strong_rtl(text: str) -> Option<bool> {
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let (cp, adv) = decode_utf8_cp(text, i)
+        i += adv
+        if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+            || (cp >= 192u32 && cp <= 687u32) || (cp >= 880u32 && cp <= 1423u32)
+            || (cp >= 2304u32 && cp <= 8191u32) || (cp >= 12352u32 && cp <= 40959u32)
+            || (cp >= 44032u32 && cp <= 55203u32)
+        {
+            return .Some(false)
+        }
+        if is_rtl_codepoint(cp) { return .Some(true) }
+    }
+    .None
+}
+
+pub fn el_first_strong_rtl(el: HtmlEl) -> Option<bool> {
+    for i in 0..el.children.len() {
+        match el.children[i] {
+            .Text(tx) => {
+                if text_first_strong_rtl(tx) is .Some(rtl) { return .Some(rtl) }
+            },
+            .El(ch) => {
+                if ch.tag != "svg" && el_attr(ch, "dir").is_none() {
+                    if el_first_strong_rtl(ch) is .Some(rtl) { return .Some(rtl) }
+                }
+            },
+        }
+    }
+    .None
+}
+
+pub enum HtmlLink {
+    Page(str),
+    Web,
+}
+
+pub fn html_read_link(href: str) -> Result<HtmlLink, str> {
+    let only = "only `https://…` and `#id` of an element on this page are allowed"
+    if strip_prefix(href, "#") is .Some(id) {
+        if id.is_empty() { return .Err("`#` needs the `id` of an element on this page") }
+        for i in 0..id.len() {
+            let b = id.byte(i)
+            if is_ascii_ws(b) || b < 32u8 || b == 127u8 {
+                return .Err("`#` needs the `id` of an element on this page")
+            }
+        }
+        return .Ok(.Page(id))
+    }
+    let .Some(rest) = strip_prefix(href, "https://") else { return .Err(only) }
+    if href.len() > MAX_LINK_BYTES { return .Err("the address is too long") }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < 33u8 || b > 126u8 || b == 92u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 96u8 {
+            return .Err("write spaces, quotes, `\\` and letters outside ASCII in an address as `%xx`")
+        }
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { end = i; break }
+    }
+    let host = rest[0u64..end].clone()
+    if host.contains("@") { return .Err("a name or password in an address is not allowed") }
+    let (hname, port_s) = match split_once_char(host, 58u8) {
+        .Some((h, p)) => (h, p),
+        .None => (host, "443"),
+    }
+    if hname.is_empty() { return .Err("the address needs a plain host name, such as `https://example.org/`") }
+    let parts = hname.split(".")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.starts_with("-") || part.ends_with("-") {
+            return .Err("the address needs a plain host name, such as `https://example.org/`")
+        }
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if !is_ascii_alnum(b) && b != 45u8 {
+                return .Err("the address needs a plain host name, such as `https://example.org/`")
+            }
+        }
+    }
+    let port_n = std.num.parse_u64(port_s) catch { _ => return .Err("the address needs a plain host name, such as `https://example.org/`") }
+    if port_n > 65535u64 { return .Err("the address needs a plain host name, such as `https://example.org/`") }
+    .Ok(.Web)
+}
+
+pub fn table_span(el: HtmlEl, name: str) -> u64 {
+    let .Some(raw) = el_attr(el, name) else { return 1u64 }
+    let n = std.num.parse_u64(raw.trim()) catch { _ => return 1u64 }
+    if n < 1u64 { 1u64 } else if n > MAX_SPAN { MAX_SPAN } else { n }
+}
+
+pub struct TableCell {
+    pub el: HtmlEl,
+    pub row: u64,
+    pub col: u64,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+pub struct TablePlan {
+    pub caption: Option<HtmlEl>,
+    pub row_count: u64,
+    pub columns: u64,
+    pub cells: Vec<TableCell>,
+}
+
+fn collect_rows_into(el: HtmlEl, mut out: Vec<HtmlEl>) {
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(ch) {
+            if ch.tag == "tr" { out.push(ch.clone()) }
+        }
+    }
+}
+
+pub fn plan_table(table: HtmlEl) -> TablePlan {
+    let caption: Option<HtmlEl> = .None
+    let rows: Vec<HtmlEl> = []
+    for i in 0..table.children.len() {
+        if table.children[i] is .El(ch) {
+            if ch.tag == "caption" && caption.is_none() { caption = .Some(ch.clone()) }
+            else if ch.tag == "thead" { collect_rows_into(ch, mut rows) }
+        }
+    }
+    for i in 0..table.children.len() {
+        if table.children[i] is .El(ch) {
+            if ch.tag == "tbody" { collect_rows_into(ch, mut rows) }
+            else if ch.tag == "tr" { rows.push(ch.clone()) }
+        }
+    }
+    for i in 0..table.children.len() {
+        if table.children[i] is .El(ch) {
+            if ch.tag == "tfoot" { collect_rows_into(ch, mut rows) }
+        }
+    }
+    let occupied: Vec<u64> = []
+    let cells: Vec<TableCell> = []
+    let max_col = 0u64
+    let rcount = rows.len()
+    for r in 0..rcount {
+        let tr = rows[r]
+        let c = 0u64
+        for j in 0..tr.children.len() {
+            let .El(cell) = tr.children[j] else { continue }
+            if cell.tag != "th" && cell.tag != "td" { continue }
+            while true {
+                let busy = false
+                for oi in 0..occupied.len() {
+                    let key = occupied[oi]
+                    if key == (r * 1000u64 + c) { busy = true; break }
+                }
+                if !busy { break }
+                c += 1u64
+            }
+            let cs = table_span(cell, "colspan")
+            let rs = table_span(cell, "rowspan")
+            if rs > rcount - r { rs = rcount - r }
+            for dr in 0..rs {
+                for dc in 0..cs {
+                    occupied.push((r + dr) * 1000u64 + (c + dc))
+                }
+            }
+            if c + cs > max_col { max_col = c + cs }
+            cells.push(TableCell { el: cell.clone(), row: r, col: c, rows: rs, cols: cs })
+            c += cs
+        }
+    }
+    TablePlan { caption, row_count: rcount, columns: max_col, cells }
 }
 
 pub fn is_safe_local_asset_url(raw: str) -> Result<(str, str), str> {
@@ -119,6 +332,10 @@ struct HtmlParserState {
     slots: Vec<(str, SlotLocation)>,
     h1_count: u64,
     last_heading: Option<u64>,
+    next_uid: u64,
+    details_count: u64,
+    ext_links: u64,
+    page_links: u64,
 }
 
 fn has_slot_name(slots: [(str, SlotLocation)], name: str) -> bool {
@@ -391,6 +608,37 @@ fn validate_html_tag(
                 problem_bag_push(mut errors, problem_new("url-not-allowed", "Image `src=\"${a.val}\"` refused: $why.", a.line, a.col))
             }
         }
+        if lower == "dir" && !is_allowed_dir(to_ascii_lower(a.val.trim())) {
+            problem_bag_push(mut errors, problem_new("attr-value-not-allowed", "`dir=\"${a.val}\"` must be `ltr`, `rtl`, or `auto`.", a.line, a.col))
+        }
+        if tag == "th" && lower == "scope" && !is_allowed_scope(to_ascii_lower(a.val.trim())) {
+            problem_bag_push(mut errors, problem_new("attr-value-not-allowed", "`scope=\"${a.val}\"` must be `row`, `col`, `rowgroup`, or `colgroup`.", a.line, a.col))
+        }
+        if (tag == "th" || tag == "td") && (lower == "colspan" || lower == "rowspan") {
+            let sp = std.num.parse_u64(a.val.trim()) catch { _ => 0u64 }
+            if sp < 1u64 || sp > MAX_SPAN {
+                problem_bag_push(mut errors, problem_new("attr-value-not-allowed", "`$lower=\"${a.val}\"` must be a whole number from 1 to $MAX_SPAN.", a.line, a.col))
+            }
+        }
+        if tag == "a" && lower == "href" {
+            match html_read_link(a.val.trim()) {
+                .Ok(.Page(_)) => {
+                    st.page_links += 1u64
+                    if st.page_links > MAX_PAGE_LINKS {
+                        problem_bag_push(mut errors, problem_new("too-many-links", "Page has more than $MAX_PAGE_LINKS in-page links.", a.line, a.col))
+                    }
+                },
+                .Ok(.Web) => {
+                    st.ext_links += 1u64
+                    if st.ext_links > MAX_EXTERNAL_LINKS {
+                        problem_bag_push(mut errors, problem_new("too-many-links", "Page has more than $MAX_EXTERNAL_LINKS website links.", a.line, a.col))
+                    }
+                },
+                .Err(why) => {
+                    problem_bag_push(mut errors, problem_new("url-not-allowed", "Link `href=\"${a.val}\"` refused: $why.", a.line, a.col))
+                },
+            }
+        }
         if tag == "ap-slot" && lower == "name" {
             let sname = a.val.trim()
             if find_slot(sname).is_none() {
@@ -404,6 +652,12 @@ fn validate_html_tag(
     }
     if tag == "ap-slot" && !has_slot_name_attr {
         problem_bag_push(mut errors, problem_new("missing-slot-name", "`<ap-slot>` requires a `name` attribute (e.g. `<ap-slot name=\"auth\"></ap-slot>`).", line, col))
+    }
+    if tag == "details" {
+        st.details_count += 1u64
+        if st.details_count > MAX_DETAILS {
+            problem_bag_push(mut errors, problem_new("too-many-details", "Page has more than $MAX_DETAILS `<details>` elements.", line, col))
+        }
     }
     if tag == "img" {
         st.image_count += 1u64
@@ -604,6 +858,10 @@ pub fn html_parse_and_validate(
         slots: [],
         h1_count: 0u64,
         last_heading: .None,
+        next_uid: 1u64,
+        details_count: 0u64,
+        ext_links: 0u64,
+        page_links: 0u64,
     }
     let roots: Vec<HtmlNode> = []
     let stack: Vec<OpenFrame> = []
@@ -720,7 +978,9 @@ pub fn html_parse_and_validate(
                 }
                 if !replaced { clean_attrs.push((kl, pt.attrs[i].val.clone())) }
             }
-            let el = HtmlEl { tag: tag_lower.clone(), attrs: clean_attrs, children: [], svg_markup: .None, line: ln, column: cl }
+            let el_uid = st.next_uid
+            st.next_uid += 1u64
+            let el = HtmlEl { tag: tag_lower.clone(), attrs: clean_attrs, children: [], svg_markup: .None, uid: el_uid, line: ln, column: cl }
             let is_void = !in_svg && is_void_element(tag_lower)
             if pt.self_closing || is_void {
                 if tag_lower == "svg" && !svg_bad {

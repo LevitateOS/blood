@@ -169,14 +169,36 @@ fn draw_all_screens(
     mut ps: PageStore,
     brand: Brand,
     state: State,
-    form: Form,
+    mut form: Form,
     osk: OskTable,
     bg_name: Option<str>,
+    mut pview: PageView,
+    mut page_fp: str,
+    mut page_start_ms: u64,
+    mut anim_playing: bool,
+    mut anim_next_ms: u64,
 ) -> Vec<HitArea> needs { LoginSys, std.mem.Arena } {
     let hits: Vec<HitArea> = []
     if scr.asleep || scr.outputs.is_empty() { return hits }
+    let t0 = LoginSys.rl_now_mono_ms()
     let active = page_store_active(mut ps, form)
     let fp = match active { .Some(pg) => pg.fingerprint.clone(), .None => "" }
+    if fp != page_fp {
+        page_fp = fp.clone()
+        page_start_ms = t0
+        if active is .Some(pg) {
+            pview = page_view_first(pg.doc, state.reduced_motion)
+        }
+    }
+    if active is .Some(_) {
+        pview.reduced_motion = state.reduced_motion
+        if !state.reduced_motion {
+            pview.moment = .At((t0 - page_start_ms).to_f64() / 1000.0)
+        } else {
+            pview.moment = .Rest
+        }
+    }
+    anim_playing = false
     let clock = clock_at(LoginSys.rl_now_secs(), state.clock_24h)
     for i in 0..scr.outputs.len() {
         let out = scr.outputs[i]
@@ -187,8 +209,16 @@ fn draw_all_screens(
         if LoginSys.rl_gfx_create(out.width.to_i32(), out.height.to_i32(), mut gfx) < 0i32 { continue }
         if is_prim {
             hits = match active {
-                .Some(pg) => page_draw(pg, gfx[0], brand, state, form, clock, out.width.to_f64(), out.height.to_f64(), osk),
-                .None => draw_builtin_screen(gfx[0], brand, state, form, clock, out.width.to_f64(), out.height.to_f64(), bg_name, osk),
+                .Some(pg) => {
+                    let dr = page_draw_ex(pg, gfx[0], brand, state, form, clock, out.width.to_f64(), out.height.to_f64(), osk, pview)
+                    let _ = form_set_page_stops(mut form, dr.stops, state)
+                    anim_playing = dr.playing && !state.reduced_motion
+                    dr.hits
+                },
+                .None => {
+                    let _ = form_set_page_stops(mut form, [], state)
+                    draw_builtin_screen(gfx[0], brand, state, form, clock, out.width.to_f64(), out.height.to_f64(), bg_name, osk)
+                },
             }
         } else {
             match active {
@@ -203,6 +233,11 @@ fn draw_all_screens(
         }
         LoginSys.rl_gfx_destroy(gfx[0])
     }
+    let dt = LoginSys.rl_now_mono_ms() - t0
+    // Enforce 30 fps cap (33ms) and <= 25% CPU draw-time budget (wait >= 4x draw time)
+    let gap = dt * 4u64
+    if gap < 33u64 { gap = 33u64 }
+    anim_next_ms = LoginSys.rl_now_mono_ms() + gap
     hits
 }
 
@@ -498,7 +533,12 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
     }
     let init_layout: Option<Layout> = if !state.layouts.is_empty() { .Some(state.layouts[0].clone()) } else { .None }
     let inp = input_open(ch.fd, init_layout)?
-    let hits = draw_all_screens(mut scr, mut ps, brand, state, form, inp.osk_table, bg_name)
+    let pview = PageView { open: [], scroll_y: 0.0, moment: .Rest, reduced_motion: state.reduced_motion, focus: .None }
+    let page_fp = ""
+    let page_start_ms = LoginSys.rl_now_mono_ms()
+    let anim_playing = false
+    let anim_next_ms = page_start_ms
+    let hits = draw_all_screens(mut scr, mut ps, brand, state, mut form, inp.osk_table, bg_name, mut pview, mut page_fp, mut page_start_ms, mut anim_playing, mut anim_next_ms)
     let _ = channel_send_raw(ch, to_daemon_encode(.Ready), [])
 
     let paused = false
@@ -519,7 +559,7 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
                 let dirty_q = handle_to_greeter(m, ch, mut form, mut state, mut ps, mut paused, mut should_quit, mut so)
                 if so is .Some(s) { scr = s.clone() }
                 if dirty_q && !paused {
-                    hits = draw_all_screens(mut scr, mut ps, brand, state, form, inp.osk_table, bg_name)
+                    hits = draw_all_screens(mut scr, mut ps, brand, state, mut form, inp.osk_table, bg_name, mut pview, mut page_fp, mut page_start_ms, mut anim_playing, mut anim_next_ms)
                 }
             }
         }
@@ -529,7 +569,8 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
         let fds: [i32; 3] = [ch.fd, infd, scr.fd]
         let evs: [i16; 3] = [POLLIN, POLLIN, POLLIN]
         let rev: [i16; 3] = [0i16, 0i16, 0i16]
-        let _ = LoginSys.rl_poll(fds, evs, mut rev, 3u64, 500i32)
+        let poll_ms = if anim_playing && !paused && !scr.asleep { 33i32 } else { 500i32 }
+        let _ = LoginSys.rl_poll(fds, evs, mut rev, 3u64, poll_ms)
         let dirty = false
         let now_ms = LoginSys.rl_now_mono_ms()
 
@@ -687,6 +728,12 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
                                     let _ = channel_send_raw(ch, to_daemon_encode(.EndGuest(att)), [])
                                     dirty = true
                                 }
+                            } else if form.focus is .Page(puid) {
+                                if page_store_active(mut ps, form) is .Some(pg) {
+                                    let pw = if !scr.outputs.is_empty() { scr.outputs[scr.primary].width.to_f64() } else { 1280.0 }
+                                    let ph = if !scr.outputs.is_empty() { scr.outputs[scr.primary].height.to_f64() } else { 800.0 }
+                                    if page_activate(pg, puid, mut pview, state, form, pw, ph) { dirty = true }
+                                }
                             } else if form.focus != .Nowhere {
                                 handle_submit(ch, mut form, state)
                                 dirty = true
@@ -770,8 +817,11 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
             }
         }
 
+        if anim_playing && !paused && !scr.asleep && now_ms >= anim_next_ms {
+            dirty = true
+        }
         if dirty && !paused && !scr.asleep {
-            hits = draw_all_screens(mut scr, mut ps, brand, state, form, inp.osk_table, bg_name)
+            hits = draw_all_screens(mut scr, mut ps, brand, state, mut form, inp.osk_table, bg_name, mut pview, mut page_fp, mut page_start_ms, mut anim_playing, mut anim_next_ms)
         }
     }
     input_destroy(mut inp)

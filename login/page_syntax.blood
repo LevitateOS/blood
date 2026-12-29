@@ -1,0 +1,536 @@
+/// CSS Syntax Level 3 tokenizer for Agent Page Standard 0.1 (`madebyagent.page/standard/0.1`).
+/// Decodes comments, strings, `url(...)`, and backslash escapes (`\75rl(` -> `url(`)
+/// before any allowlist rule runs (ported from tools/reclogin/src/page/syntax.rs).
+namespace login
+
+pub enum TokKind {
+    Ident(str),
+    /// Name directly followed by `(`, lower-cased.
+    Function(str),
+    /// `@name`, lower-cased.
+    At(str),
+    /// `#name`.
+    Hash(str),
+    Str(str),
+    /// `url(...)`, with or without quotes.
+    Url(str),
+    /// Number with unit (`12px`, `50%`, `1.5`), lower-cased.
+    Number(str),
+    /// Any other single ASCII/UTF-8 byte character.
+    Delim(u8),
+    White,
+}
+
+pub struct CssToken {
+    pub kind: TokKind,
+    pub at: u64,
+}
+
+fn tok_is_name_start(c: u8) -> bool {
+    is_ascii_alpha(c) || c == 95u8 || c >= 128u8
+}
+
+fn tok_is_name_char(c: u8) -> bool {
+    tok_is_name_start(c) || is_ascii_digit(c) || c == 45u8
+}
+
+struct CssReader {
+    src: str,
+    n: u64,
+    i: u64,
+}
+
+fn cr_peek(r: CssReader, ahead: u64) -> Option<u8> {
+    let idx = r.i + ahead
+    if idx < r.n { .Some(r.src.byte(idx)) } else { .None }
+}
+
+fn cr_escape_here(r: CssReader, ahead: u64) -> bool {
+    match cr_peek(r, ahead) {
+        .Some(92u8) => match cr_peek(r, ahead + 1u64) {
+            .None => false,
+            .Some(10u8) | .Some(13u8) | .Some(12u8) => false,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    let v = cp
+    if v == 0u32 || v > 1114111u32 || (v >= 55296u32 && v <= 57343u32) {
+        // U+FFFD replacement character
+        out.push_byte(239u8)
+        out.push_byte(191u8)
+        out.push_byte(189u8)
+        return
+    }
+    if v < 128u32 {
+        out.push_byte(v.to_u8())
+    } else if v < 2048u32 {
+        out.push_byte((192u32 | (v >> 6u32)).to_u8())
+        out.push_byte((128u32 | (v & 63u32)).to_u8())
+    } else if v < 65536u32 {
+        out.push_byte((224u32 | (v >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((v >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (v & 63u32)).to_u8())
+    } else {
+        out.push_byte((240u32 | (v >> 18u32)).to_u8())
+        out.push_byte((128u32 | ((v >> 12u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | ((v >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (v & 63u32)).to_u8())
+    }
+}
+
+/// Push one full UTF-8 character starting at r.i and advance r.i.
+fn cr_push_cur_char(mut r: CssReader, mut out: std.bytes.Bytes) {
+    let b = r.src.byte(r.i)
+    out.push_byte(b)
+    r.i += 1u64
+    if b >= 128u8 {
+        while r.i < r.n {
+            let nb = r.src.byte(r.i)
+            if (nb & 192u8) == 128u8 {
+                out.push_byte(nb)
+                r.i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// Decode a CSS escape sequence; `r.i` sits on the backslash.
+fn cr_escape(mut r: CssReader, mut out: std.bytes.Bytes) {
+    r.i += 1u64
+    let value = 0u32
+    let digits = 0u64
+    while digits < 6u64 {
+        let .Some(b) = cr_peek(r, 0u64) else { break }
+        let .Some(d) = hex_digit_val(b) else { break }
+        value = value * 16u32 + d.to_u32()
+        digits += 1u64
+        r.i += 1u64
+    }
+    if digits == 0u64 {
+        if r.i < r.n {
+            cr_push_cur_char(mut r, mut out)
+        } else {
+            push_utf8_scalar(mut out, 65533u32)
+        }
+        return
+    }
+    match cr_peek(r, 0u64) {
+        .Some(13u8) => match cr_peek(r, 1u64) {
+            .Some(10u8) => r.i += 2u64,
+            _ => r.i += 1u64,
+        },
+        .Some(b) if is_ascii_ws(b) => r.i += 1u64,
+        _ => {},
+    }
+    push_utf8_scalar(mut out, value)
+}
+
+fn cr_starts_name(r: CssReader, ahead: u64) -> bool {
+    match cr_peek(r, ahead) {
+        .Some(45u8) => {
+            match cr_peek(r, ahead + 1u64) {
+                .Some(b) if tok_is_name_start(b) || b == 45u8 => true,
+                _ => cr_escape_here(r, ahead + 1u64),
+            }
+        },
+        .Some(b) => tok_is_name_start(b) || cr_escape_here(r, ahead),
+        .None => false,
+    }
+}
+
+fn cr_name(mut r: CssReader) -> str {
+    let out = std.bytes.Bytes.new()
+    while r.i < r.n {
+        let b = r.src.byte(r.i)
+        if tok_is_name_char(b) {
+            cr_push_cur_char(mut r, mut out)
+        } else if b == 92u8 && cr_escape_here(r, 0u64) {
+            cr_escape(mut r, mut out)
+        } else {
+            break
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn cr_starts_number(r: CssReader) -> bool {
+    let d1 = match cr_peek(r, 1u64) { .Some(b) => is_ascii_digit(b), .None => false }
+    let d2 = match cr_peek(r, 2u64) { .Some(b) => is_ascii_digit(b), .None => false }
+    match cr_peek(r, 0u64) {
+        .Some(43u8) | .Some(45u8) => {
+            if d1 { return true }
+            match cr_peek(r, 1u64) { .Some(46u8) => d2, _ => false }
+        },
+        .Some(46u8) => d1,
+        .Some(b) => is_ascii_digit(b),
+        .None => false,
+    }
+}
+
+fn cr_number(mut r: CssReader) -> str {
+    let out = std.bytes.Bytes.new()
+    match cr_peek(r, 0u64) {
+        .Some(43u8) => r.i += 1u64,
+        .Some(45u8) => { out.push_byte(45u8); r.i += 1u64 },
+        _ => {},
+    }
+    let dot = false
+    while r.i < r.n {
+        let b = r.src.byte(r.i)
+        let next_digit = match cr_peek(r, 1u64) { .Some(nb) => is_ascii_digit(nb), .None => false }
+        if is_ascii_digit(b) || (b == 46u8 && !dot && next_digit) {
+            if b == 46u8 { dot = true }
+            out.push_byte(b)
+            r.i += 1u64
+        } else {
+            break
+        }
+    }
+    match cr_peek(r, 0u64) {
+        .Some(101u8) | .Some(69u8) => {
+            let d1 = match cr_peek(r, 1u64) { .Some(b) => is_ascii_digit(b), .None => false }
+            let d2 = match cr_peek(r, 2u64) { .Some(b) => is_ascii_digit(b), .None => false }
+            let sgn = match cr_peek(r, 1u64) { .Some(43u8) | .Some(45u8) => true, _ => false }
+            if d1 || (sgn && d2) {
+                out.push_byte(101u8)
+                r.i += 1u64
+                match cr_peek(r, 0u64) {
+                    .Some(43u8) => { out.push_byte(43u8); r.i += 1u64 },
+                    .Some(45u8) => { out.push_byte(45u8); r.i += 1u64 },
+                    _ => {},
+                }
+                while r.i < r.n && is_ascii_digit(r.src.byte(r.i)) {
+                    out.push_byte(r.src.byte(r.i))
+                    r.i += 1u64
+                }
+            }
+        },
+        _ => {},
+    }
+    match cr_peek(r, 0u64) {
+        .Some(37u8) => { out.push_byte(37u8); r.i += 1u64 },
+        _ => if cr_starts_name(r, 0u64) {
+            let unit = to_ascii_lower(cr_name(mut r))
+            out.push_str(unit)
+        },
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn cr_skip_white(mut r: CssReader) {
+    while r.i < r.n && is_ascii_ws(r.src.byte(r.i)) {
+        r.i += 1u64
+    }
+}
+
+fn cr_string(mut r: CssReader) -> Option<str> {
+    let .Some(quote) = cr_peek(r, 0u64) else { return .None }
+    r.i += 1u64
+    let out = std.bytes.Bytes.new()
+    while r.i < r.n {
+        let b = r.src.byte(r.i)
+        if b == quote {
+            r.i += 1u64
+            return .Some(out.to_str() catch { _ => "" })
+        }
+        if b == 10u8 || b == 13u8 || b == 12u8 {
+            return .None
+        }
+        if b == 92u8 {
+            match cr_peek(r, 1u64) {
+                .None => return .None,
+                .Some(13u8) => match cr_peek(r, 2u64) {
+                    .Some(10u8) => r.i += 3u64,
+                    _ => r.i += 2u64,
+                },
+                .Some(10u8) | .Some(12u8) => r.i += 2u64,
+                .Some(_) => cr_escape(mut r, mut out),
+            }
+        } else {
+            cr_push_cur_char(mut r, mut out)
+        }
+    }
+    .None
+}
+
+fn cr_url(mut r: CssReader) -> Option<str> {
+    cr_skip_white(mut r)
+    match cr_peek(r, 0u64) {
+        .Some(34u8) | .Some(39u8) => {
+            let text = cr_string(mut r)?
+            cr_skip_white(mut r)
+            if cr_peek(r, 0u64) != .Some(41u8) { return .None }
+            r.i += 1u64
+            return .Some(text)
+        },
+        _ => {},
+    }
+    let out = std.bytes.Bytes.new()
+    while r.i < r.n {
+        let b = r.src.byte(r.i)
+        if b == 41u8 {
+            r.i += 1u64
+            return .Some(out.to_str() catch { _ => "" })
+        }
+        if is_ascii_ws(b) {
+            cr_skip_white(mut r)
+            if cr_peek(r, 0u64) != .Some(41u8) { return .None }
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 40u8 { return .None }
+        if b == 92u8 {
+            if cr_escape_here(r, 0u64) {
+                cr_escape(mut r, mut out)
+            } else {
+                return .None
+            }
+        } else if b < 32u8 || b == 127u8 {
+            return .None
+        } else {
+            cr_push_cur_char(mut r, mut out)
+        }
+    }
+    .None
+}
+
+/// Tokenize CSS source into decoded tokens. Malformed comments/strings/URLs are reported.
+pub fn css_tokenize(src: str, mut errors: ProblemBag) -> Vec<CssToken> {
+    let r = CssReader { src: src.clone(), n: src.len(), i: 0u64 }
+    let out: Vec<CssToken> = []
+    while r.i < r.n {
+        let at = r.i
+        let b = r.src.byte(r.i)
+        if b == 47u8 && cr_peek(r, 1u64) == .Some(42u8) {
+            r.i += 2u64
+            let closed = false
+            while r.i < r.n {
+                if r.src.byte(r.i) == 42u8 && cr_peek(r, 1u64) == .Some(47u8) {
+                    r.i += 2u64
+                    closed = true
+                    break
+                }
+                r.i += 1u64
+            }
+            if !closed {
+                let (ln, cl) = line_col(src, at)
+                problem_bag_push(mut errors, problem_new("unclosed-comment", "CSS comment `/*` is missing its closing `*/`.", ln, cl))
+            }
+            continue
+        }
+        if is_ascii_ws(b) {
+            cr_skip_white(mut r)
+            out.push(CssToken { kind: .White, at })
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            match cr_string(mut r) {
+                .Some(text) => out.push(CssToken { kind: .Str(text), at }),
+                .None => {
+                    let (ln, cl) = line_col(src, at)
+                    problem_bag_push(mut errors, problem_new("unclosed-string", "CSS string is missing its closing quote on the same line.", ln, cl))
+                },
+            }
+            continue
+        }
+        if cr_starts_number(r) {
+            out.push(CssToken { kind: .Number(cr_number(mut r)), at })
+            continue
+        }
+        if cr_starts_name(r, 0u64) {
+            let name = cr_name(mut r)
+            if cr_peek(r, 0u64) == .Some(40u8) {
+                r.i += 1u64
+                let lower = to_ascii_lower(name)
+                if lower == "url" {
+                    match cr_url(mut r) {
+                        .Some(addr) => out.push(CssToken { kind: .Url(addr), at }),
+                        .None => {
+                            let (ln, cl) = line_col(src, at)
+                            problem_bag_push(mut errors, problem_new("malformed-url", "`url(` cannot be read. Write `url(\"brand/<file>\")` or `url(\"assets/<file>\")`.", ln, cl))
+                        },
+                    }
+                } else {
+                    out.push(CssToken { kind: .Function(lower), at })
+                }
+            } else {
+                out.push(CssToken { kind: .Ident(name), at })
+            }
+            continue
+        }
+        if b == 35u8 {
+            let ok_next = match cr_peek(r, 1u64) { .Some(nb) => tok_is_name_char(nb), .None => false }
+            if ok_next || cr_escape_here(r, 1u64) {
+                r.i += 1u64
+                out.push(CssToken { kind: .Hash(cr_name(mut r)), at })
+                continue
+            }
+        }
+        if b == 64u8 && cr_starts_name(r, 1u64) {
+            r.i += 1u64
+            out.push(CssToken { kind: .At(to_ascii_lower(cr_name(mut r))), at })
+            continue
+        }
+        r.i += 1u64
+        out.push(CssToken { kind: .Delim(b), at })
+    }
+    out
+}
+
+fn plain_css_name(name: str) -> bool {
+    for i in 0..name.len() {
+        if !tok_is_name_char(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// Canonicalize a slice of tokens into a validated CSS value string.
+pub fn css_value_text(tokens: [CssToken]) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Ident(name) => {
+                if !plain_css_name(name) {
+                    return .Err("`$name` is not a name any supported value has")
+                }
+                if name.starts_with("--") { out.push_str(name) } else { out.push_str(to_ascii_lower(name)) }
+            },
+            .Function(name) => {
+                if !plain_css_name(name) {
+                    return .Err("`$name` is not a name any supported value has")
+                }
+                if name.starts_with("--") { out.push_str(name) } else { out.push_str(to_ascii_lower(name)) }
+                out.push_byte(40u8)
+            },
+            .Hash(name) => {
+                if !plain_css_name(name) {
+                    return .Err("`#$name` is not a colour")
+                }
+                out.push_byte(35u8)
+                out.push_str(to_ascii_lower(name))
+            },
+            .Str(text) => {
+                for j in 0..text.len() {
+                    let c = text.byte(j)
+                    if c < 32u8 || c == 127u8 || c == 34u8 || c == 92u8 || c == 40u8 || c == 41u8 {
+                        return .Err("a string in it holds a quote, a bracket, a backslash or a control character")
+                    }
+                }
+                out.push_byte(34u8)
+                out.push_str(text)
+                out.push_byte(34u8)
+            },
+            .Url(text) => {
+                for j in 0..text.len() {
+                    let c = text.byte(j)
+                    if c < 32u8 || c == 127u8 || c == 34u8 || c == 92u8 || c == 40u8 || c == 41u8 {
+                        return .Err("a string in it holds a quote, a bracket, a backslash or a control character")
+                    }
+                }
+                out.push_str("url(\"")
+                out.push_str(text)
+                out.push_str("\")")
+            },
+            .Number(text) => {
+                for j in 0..text.len() {
+                    let c = text.byte(j)
+                    if !is_ascii_alnum(c) && c != 46u8 && c != 45u8 && c != 37u8 {
+                        return .Err("`$text` is not a number with a unit")
+                    }
+                }
+                out.push_str(text)
+            },
+            .At(name) => return .Err("`@$name` does not belong in a value"),
+            .Delim(b) => {
+                if b == 44u8 || b == 40u8 || b == 41u8 || b == 47u8 || b == 43u8 || b == 42u8 || b == 45u8 {
+                    out.push_byte(b)
+                } else {
+                    let ch = std.text.from_utf8_slice([b]) catch { _ => "?" }
+                    return .Err("`$ch` does not belong in a value")
+                }
+            },
+            .White => out.push_byte(32u8),
+        }
+    }
+    let raw = out.to_str() catch { _ => "" }
+    let parts = split_ws(raw)
+    let res = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0u64 { res.push_byte(32u8) }
+        res.push_str(parts[i])
+    }
+    .Ok(res.to_str() catch { _ => "" })
+}
+
+/// Split string at separator byte where no parens or double quotes are open.
+pub fn css_split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let depth = 0i32
+    let quoted = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            quoted = !quoted
+            cur.push_byte(b)
+        } else if !quoted && b == 40u8 {
+            depth += 1i32
+            cur.push_byte(b)
+        } else if !quoted && b == 41u8 {
+            if depth > 0i32 { depth -= 1i32 }
+            cur.push_byte(b)
+        } else if !quoted && depth == 0i32 && b == sep {
+            let p = (cur.to_str() catch { _ => "" }).trim()
+            out.push(p)
+            cur = std.bytes.Bytes.new()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    out.push((cur.to_str() catch { _ => "" }).trim())
+    out
+}
+
+/// Top-level comma-separated parts.
+pub fn css_commas(s: str) -> Vec<str> {
+    css_split_top(s, 44u8)
+}
+
+/// Top-level whitespace-separated words; `/` is returned as its own word `"/"`.
+pub fn css_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = css_split_top(s, 32u8)
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { continue }
+        let slashed = css_split_top(part, 47u8)
+        for j in 0..slashed.len() {
+            if j > 0u64 { out.push("/") }
+            if !slashed[j].is_empty() { out.push(slashed[j].clone()) }
+        }
+    }
+    out
+}
+
+/// Extract the inside of `name(...)` when `s` is that whole call.
+pub fn css_call(s: str, name: str) -> Option<str> {
+    let nlen = name.len()
+    if s.len() < nlen + 2u64 { return .None }
+    if !s.starts_with(name) { return .None }
+    if s.byte(nlen) != 40u8 || s.byte(s.len() - 1u64) != 41u8 { return .None }
+    let inner = s[(nlen + 1u64)..(s.len() - 1u64)].clone()
+    let depth = 0i32
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == 40u8 { depth += 1i32 }
+        else if b == 41u8 { depth -= 1i32 }
+        if depth < 0i32 { return .None }
+    }
+    if depth != 0i32 { return .None }
+    .Some(inner)
+}

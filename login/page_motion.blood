@@ -1,0 +1,559 @@
+/// `@keyframes` and `animation` evaluation, bounds, and safety checks
+/// for Agent Page Standard 0.1 (ported from tools/reclogin/src/page/motion.rs).
+namespace login
+
+pub const MAX_KEYFRAMES: u64 = 24u64
+pub const MAX_STOPS: u64 = 20u64
+pub const MAX_ANIMATED: u64 = 24u64
+pub const MOTION_MAX_SECONDS: f64 = 60.0
+pub const MAX_CHANGES_PER_SECOND: f64 = 6.0
+pub const LONG_SECONDS: f64 = 5.0
+
+pub const MOTION_TIMING_TEXT: str = "linear, ease, ease-in, ease-out, ease-in-out, step-start, step-end, steps(<count>, start or end), cubic-bezier(x1, y1, x2, y2) with every number from 0 to 1"
+
+pub fn is_keyframe_property(name: str) -> bool {
+    match name {
+        "opacity" | "transform" | "color" | "background-color" | "border-color" => true,
+        _ => false,
+    }
+}
+
+pub struct KeyframeStop {
+    pub at: f64,
+    pub values: Vec<(str, str)>,
+}
+
+pub struct Keyframes {
+    pub name: str,
+    pub stops: Vec<KeyframeStop>,
+    pub line: u64,
+    pub column: u64,
+}
+
+@derive(Copy)
+pub enum Timing {
+    Linear,
+    Bezier(f64, f64, f64, f64),
+    Steps(u32, bool),
+}
+
+pub fn timing_read(v: str) -> Option<Timing> {
+    match v {
+        "linear" => return .Some(.Linear),
+        "ease" => return .Some(.Bezier(0.25, 0.1, 0.25, 1.0)),
+        "ease-in" => return .Some(.Bezier(0.42, 0.0, 1.0, 1.0)),
+        "ease-out" => return .Some(.Bezier(0.0, 0.0, 0.58, 1.0)),
+        "ease-in-out" => return .Some(.Bezier(0.42, 0.0, 0.58, 1.0)),
+        "step-start" => return .Some(.Steps(1u32, true)),
+        "step-end" => return .Some(.Steps(1u32, false)),
+        _ => {},
+    }
+    if css_call(v, "steps") is .Some(inner) {
+        let p = css_commas(inner)
+        if p.is_empty() || p.len() > 2u64 { return .None }
+        let n = (std.num.parse_u64(p[0]) catch { _ => return .None }).to_u32()
+        if n < 1u32 || n > 100u32 { return .None }
+        let start = if p.len() == 1u64 {
+            false
+        } else {
+            match p[1] {
+                "end" | "jump-end" => false,
+                "start" | "jump-start" => true,
+                _ => return .None,
+            }
+        }
+        return .Some(.Steps(n, start))
+    }
+    let .Some(inner) = css_call(v, "cubic-bezier") else { return .None }
+    let p = css_commas(inner)
+    if p.len() != 4u64 { return .None }
+    let nums: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        let .Some(n) = css_num(p[i]) else { return .None }
+        if n < 0.0 || n > 1.0 { return .None }
+        nums[i] = n
+    }
+    .Some(.Bezier(nums[0], nums[1], nums[2], nums[3]))
+}
+
+fn clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn bezier_at(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+pub fn timing_ease(tm: Timing, p_in: f64) -> f64 needs { LoginSys, std.mem.Arena } {
+    let p = clamp01(p_in)
+    match tm {
+        .Linear => p,
+        .Steps(n, start) => {
+            let nf = n.to_f64()
+            let add = if start { 1.0 } else { 0.0 }
+            let r = (LoginSys.rl_floor_f64(p * nf) + add) / nf
+            if r > 1.0 { 1.0 } else { r }
+        },
+        .Bezier(x1, y1, x2, y2) => {
+            let lo = 0.0
+            let hi = 1.0
+            for _ in 0..20u64 {
+                let mid = (lo + hi) * 0.5
+                if bezier_at(x1, x2, mid) < p { lo = mid } else { hi = mid }
+            }
+            clamp01(bezier_at(y1, y2, (lo + hi) * 0.5))
+        },
+    }
+}
+
+pub fn motion_seconds(v: str) -> Option<f64> {
+    if strip_suffix(v, "ms") is .Some(ms) {
+        return match css_num(ms) { .Some(n) => .Some(n / 1000.0), .None => .None }
+    }
+    let .Some(s) = strip_suffix(v, "s") else { return .None }
+    css_num(s)
+}
+
+fn motion_count_ok(v: str) -> bool {
+    if v == "infinite" { return true }
+    match css_num(v) { .Some(n) => n >= 0.0 && n <= 1000.0, .None => false }
+}
+
+pub fn keyframes_name_ok(v: str) -> bool {
+    if v.is_empty() || is_ascii_digit(v.byte(0u64)) { return false }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if !is_ascii_alnum(c) && c != 45u8 && c != 95u8 { return false }
+    }
+    match v {
+        "normal" | "reverse" | "alternate" | "alternate-reverse"
+        | "none" | "forwards" | "backwards" | "both"
+        | "infinite" | "inherit" | "initial" | "unset" => false,
+        _ => timing_read(v).is_none(),
+    }
+}
+
+pub fn motion_name_ok(v: str) -> bool {
+    v == "none" || keyframes_name_ok(v)
+}
+
+pub fn motion_shorthand(v: str) -> Option<Vec<(str, str)>> needs { LoginSys, std.mem.Arena } {
+    let list = css_commas(v)
+    if list.is_empty() || list.len() > 4u64 { return .None }
+    let names_a: Vec<str> = []
+    let durs_a: Vec<str> = []
+    let dels_a: Vec<str> = []
+    let tms_a: Vec<str> = []
+    let cnts_a: Vec<str> = []
+    let dirs_a: Vec<str> = []
+    let fills_a: Vec<str> = []
+    for i in 0..list.len() {
+        let w = css_words(list[i])
+        let s_name: Option<str> = .None
+        let s_dur: Option<str> = .None
+        let s_del: Option<str> = .None
+        let s_tm: Option<str> = .None
+        let s_cnt: Option<str> = .None
+        let s_dir: Option<str> = .None
+        let s_fill: Option<str> = .None
+        for j in 0..w.len() {
+            let wd = w[j].clone()
+            if motion_seconds(wd).is_some() {
+                if s_dur.is_none() { s_dur = .Some(wd) }
+                else if s_del.is_none() { s_del = .Some(wd) }
+                else { return .None }
+            } else if timing_read(wd).is_some() {
+                if s_tm.is_some() { return .None }
+                s_tm = .Some(wd)
+            } else if motion_count_ok(wd) {
+                if s_cnt.is_some() { return .None }
+                s_cnt = .Some(wd)
+            } else if wd == "normal" || wd == "reverse" || wd == "alternate" || wd == "alternate-reverse" {
+                if s_dir.is_some() { return .None }
+                s_dir = .Some(wd)
+            } else if wd == "forwards" || wd == "backwards" || wd == "both" {
+                if s_fill.is_some() { return .None }
+                s_fill = .Some(wd)
+            } else if motion_name_ok(wd) {
+                if s_name.is_some() { return .None }
+                s_name = .Some(wd)
+            } else {
+                return .None
+            }
+        }
+        names_a.push(s_name ?? "none")
+        durs_a.push(s_dur ?? "0s")
+        dels_a.push(s_del ?? "0s")
+        tms_a.push(s_tm ?? "ease")
+        cnts_a.push(s_cnt ?? "1")
+        dirs_a.push(s_dir ?? "normal")
+        fills_a.push(s_fill ?? "none")
+    }
+    let res: Vec<(str, str)> = [
+        ("animation-name", join_strs(names_a.view_of(), ", ")),
+        ("animation-duration", join_strs(durs_a.view_of(), ", ")),
+        ("animation-delay", join_strs(dels_a.view_of(), ", ")),
+        ("animation-timing-function", join_strs(tms_a.view_of(), ", ")),
+        ("animation-iteration-count", join_strs(cnts_a.view_of(), ", ")),
+        ("animation-direction", join_strs(dirs_a.view_of(), ", ")),
+        ("animation-fill-mode", join_strs(fills_a.view_of(), ", ")),
+    ]
+    for i in 0..res.len() {
+        if css_read_property(res[i].0, res[i].1).is_none() { return .None }
+    }
+    .Some(res)
+}
+
+@derive(Copy)
+pub enum Moment {
+    At(f64),
+    Rest,
+}
+
+@derive(Copy)
+pub struct Distance {
+    pub px: f64,
+    pub share: f64,
+}
+
+pub fn dist_zero() -> Distance { Distance { px: 0.0, share: 0.0 } }
+pub fn dist_of(d: Distance, side: f64) -> f64 { d.px + d.share * side }
+
+fn dist_read(v: str, fs: f64, vw: f64, vh: f64) -> Option<Distance> needs { LoginSys, std.mem.Arena } {
+    if strip_suffix(v, "%") is .Some(p) {
+        let .Some(n) = css_num(p) else { return .None }
+        return .Some(Distance { px: 0.0, share: n / 100.0 })
+    }
+    let .Some(px) = parse_length_px(v, fs, vw, vh) else { return .None }
+    .Some(Distance { px, share: 0.0 })
+}
+
+pub fn motion_offset(v: str, fs: f64, vw: f64, vh: f64) -> Option<(Distance, Distance)> needs { LoginSys, std.mem.Arena } {
+    let .Some((x, y)) = val_translate(v) else { return .None }
+    let .Some(dx) = dist_read(x, fs, vw, vh) else { return .None }
+    let .Some(dy) = dist_read(y, fs, vw, vh) else { return .None }
+    .Some((dx, dy))
+}
+
+@derive(Copy)
+enum AnimVal {
+    Opacity(f64),
+    Move(Distance, Distance),
+    Ink(Rgba),
+}
+
+fn anim_val_eq(a: AnimVal, b: AnimVal) -> bool {
+    match (a, b) {
+        (.Opacity(x), .Opacity(y)) => x == y,
+        (.Move(ax, ay), .Move(bx, by)) => ax.px == bx.px && ax.share == bx.share && ay.px == by.px && ay.share == by.share,
+        (.Ink(ca), .Ink(cb)) => ca.r == cb.r && ca.g == cb.g && ca.b == cb.b && ca.a == cb.a,
+        _ => false,
+    }
+}
+
+fn anim_mix(a: AnimVal, b: AnimVal, p: f64) -> AnimVal needs { LoginSys, std.mem.Arena } {
+    match (a, b) {
+        (.Opacity(x), .Opacity(y)) => .Opacity(x + (y - x) * p),
+        (.Move(ax, ay), .Move(bx, by)) => .Move(
+            Distance { px: ax.px + (bx.px - ax.px) * p, share: ax.share + (bx.share - ax.share) * p },
+            Distance { px: ay.px + (by.px - ay.px) * p, share: ay.share + (by.share - ay.share) * p },
+        ),
+        (.Ink(ca), .Ink(cb)) => {
+            let a1 = ca.a.to_f64()
+            let a2 = cb.a.to_f64()
+            let alpha = a1 + (a2 - a1) * p
+            if alpha <= 0.0 { return .Ink(rgba_transparent()) }
+            let mr = ((ca.r.to_f64() * a1 + (cb.r.to_f64() * a2 - ca.r.to_f64() * a1) * p) / alpha)
+            let mg = ((ca.g.to_f64() * a1 + (cb.g.to_f64() * a2 - ca.g.to_f64() * a1) * p) / alpha)
+            let mb = ((ca.b.to_f64() * a1 + (cb.b.to_f64() * a2 - ca.b.to_f64() * a1) * p) / alpha)
+            .Ink(Rgba {
+                r: clamp_u8(LoginSys.rl_round_f64(mr)),
+                g: clamp_u8(LoginSys.rl_round_f64(mg)),
+                b: clamp_u8(LoginSys.rl_round_f64(mb)),
+                a: clamp_u8(LoginSys.rl_round_f64(alpha)),
+            })
+        },
+        _ => b,
+    }
+}
+
+fn clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { v.to_u8() }
+}
+
+struct AnimTrack {
+    prop: str,
+    points: Vec<(f64, AnimVal)>,
+}
+
+struct AnimRun {
+    duration: f64,
+    delay: f64,
+    count: Option<f64>,
+    timing: Timing,
+    direction: str,
+    fill: str,
+    tracks: Vec<AnimTrack>,
+}
+
+pub struct Motion {
+    runs: Vec<AnimRun>,
+    pub now: Moment,
+}
+
+pub struct MotionSample {
+    pub opacity: Option<f64>,
+    pub offset: Option<(Distance, Distance)>,
+    pub color: Option<Rgba>,
+    pub background: Option<Rgba>,
+    pub border: Option<Rgba>,
+    pub next: Option<f64>,
+}
+
+fn kf_val_for(stop: KeyframeStop, prop: str) -> Option<str> {
+    for i in 0..stop.values.len() {
+        if stop.values[i].0 == prop { return .Some(stop.values[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn motion_of(style: ComputedStyle, sheet: Stylesheet, vw: f64, vh: f64) -> Option<Motion> needs { LoginSys, std.mem.Arena } {
+    let names = css_commas(style_get_resolved(style, "animation-name") ?? "none")
+    let all_none = true
+    for i in 0..names.len() { if names[i] != "none" { all_none = false } }
+    if all_none { return .None }
+    let durs = css_commas(style_get_resolved(style, "animation-duration") ?? "0s")
+    let dels = css_commas(style_get_resolved(style, "animation-delay") ?? "0s")
+    let tms = css_commas(style_get_resolved(style, "animation-timing-function") ?? "ease")
+    let cnts = css_commas(style_get_resolved(style, "animation-iteration-count") ?? "1")
+    let dirs = css_commas(style_get_resolved(style, "animation-direction") ?? "normal")
+    let fills = css_commas(style_get_resolved(style, "animation-fill-mode") ?? "none")
+    let fs = style.font_size ?? 16.0
+    let runs: Vec<AnimRun> = []
+    let props: [str; 5] = ["opacity", "transform", "color", "background-color", "border-color"]
+    for i in 0..names.len() {
+        let nm = names[i]
+        let found: Option<u64> = .None
+        for ki in 0..sheet.keyframes.len() {
+            if sheet.keyframes[ki].name == nm { found = .Some(ki); break }
+        }
+        let .Some(kidx) = found else { continue }
+        let kf = sheet.keyframes[kidx]
+        let tracks: Vec<AnimTrack> = []
+        for pi in 0..5u64 {
+            let prop = props[pi].clone()
+            let pts: Vec<(f64, AnimVal)> = []
+            for si in 0..kf.stops.len() {
+                let st = kf.stops[si]
+                let .Some(raw_v) = kf_val_for(st, prop) else { continue }
+                let rv = resolve_vars(raw_v, style.vars.view_of(), 0u64)
+                let av_opt: Option<AnimVal> = match prop {
+                    "opacity" => match val_opacity(rv) { .Some(o) => .Some(.Opacity(o)), .None => .None },
+                    "transform" => match motion_offset(rv, fs, vw, vh) { .Some((dx, dy)) => .Some(.Move(dx, dy)), .None => .None },
+                    _ => {
+                        let col = if rv == "currentcolor" { style.color } else { parse_color(rv) }
+                        match col { .Some(c) => .Some(.Ink(c)), .None => .None }
+                    },
+                }
+                if av_opt is .Some(av) { pts.push((st.at, av)) }
+            }
+            if pts.is_empty() { continue }
+            let base: AnimVal = match prop {
+                "opacity" => .Opacity(style.opacity ?? 1.0),
+                "transform" => {
+                    let (bx, by) = style_offset(style, vw, vh)
+                    .Move(bx, by)
+                },
+                "color" => .Ink(style.color ?? rgba_rgb(255u8, 255u8, 255u8)),
+                "background-color" => .Ink(style.background_color ?? rgba_transparent()),
+                _ => .Ink(match style_get_resolved(style, "border-top-color") {
+                    .Some(bc) => parse_color(bc) ?? rgba_transparent(),
+                    .None => rgba_transparent(),
+                }),
+            }
+            let full_pts: Vec<(f64, AnimVal)> = []
+            if pts[0].0 > 0.0 { full_pts.push((0.0, base)) }
+            for q in 0..pts.len() { full_pts.push(pts[q]) }
+            if pts[pts.len() - 1u64].0 < 1.0 { full_pts.push((1.0, base)) }
+            tracks.push(AnimTrack { prop, points: full_pts })
+        }
+        if tracks.is_empty() { continue }
+        let dur = motion_seconds(durs[i % durs.len()]) ?? 0.0
+        let del = motion_seconds(dels[i % dels.len()]) ?? 0.0
+        let tm = timing_read(tms[i % tms.len()]) ?? .Linear
+        let cnt = css_num(cnts[i % cnts.len()])
+        let dir = dirs[i % dirs.len()].clone()
+        let fill = fills[i % fills.len()].clone()
+        runs.push(AnimRun { duration: dur, delay: del, count: cnt, timing: tm, direction: dir, fill, tracks })
+    }
+    if runs.is_empty() { .None } else { .Some(Motion { runs, now: .Rest }) }
+}
+
+fn run_turned(direction: str, round: f64, p: f64) -> f64 needs { LoginSys, std.mem.Arena } {
+    let rem = LoginSys.rl_fmod_f64(round, 2.0)
+    if rem < 0.0 { rem += 2.0 }
+    let odd = rem >= 1.0
+    let back = match direction {
+        "reverse" => true,
+        "alternate" => odd,
+        "alternate-reverse" => !odd,
+        _ => false,
+    }
+    if back { 1.0 - p } else { p }
+}
+
+fn run_progress(run: AnimRun, moment: Moment) -> (Option<f64>, Option<f64>) needs { LoginSys, std.mem.Arena } {
+    let endless = run.duration > 0.0 && run.count.is_none()
+    let total = match run.count { .Some(n) => n * run.duration, .None => 1000000000.0 }
+    let local = match moment {
+        .Rest => {
+            if endless { return (.None, .None) }
+            1000000000.0
+        },
+        .At(t) => t - run.delay,
+    }
+    if local < 0.0 {
+        let filled = run.fill == "backwards" || run.fill == "both"
+        let p_opt: Option<f64> = if filled { Option.Some(run_turned(run.direction, 0.0, 0.0)) } else { Option.None }
+        return (p_opt, .Some(-local))
+    }
+    if run.duration <= 0.0 || (!endless && local >= total) {
+        if run.fill != "forwards" && run.fill != "both" { return (.None, .None) }
+        let n = run.count ?? 1.0
+        let fl = LoginSys.rl_floor_f64(n)
+        let part = n - fl
+        let round: f64 = 0.0
+        let p: f64 = 0.0
+        if n <= 0.0 {
+            round = 0.0; p = 0.0
+        } else if part > 0.0 {
+            round = fl; p = part
+        } else {
+            round = n - 1.0; p = 1.0
+        }
+        return (.Some(run_turned(run.direction, round, p)), .None)
+    }
+    let rounds = local / run.duration
+    let rfl = LoginSys.rl_floor_f64(rounds)
+    (.Some(run_turned(run.direction, rfl, rounds - rfl)), .Some(0.0))
+}
+
+pub fn motion_sample(m: Motion, moment: Moment) -> MotionSample needs { LoginSys, std.mem.Arena } {
+    let opacity: Option<f64> = .None
+    let offset: Option<(Distance, Distance)> = .None
+    let color: Option<Rgba> = .None
+    let background: Option<Rgba> = .None
+    let border: Option<Rgba> = .None
+    let next: Option<f64> = .None
+    for ri in 0..m.runs.len() {
+        let run = m.runs[ri]
+        let (prog, nx) = run_progress(run, moment)
+        if nx is .Some(nv) {
+            next = match next { .Some(cur) => .Some(if nv < cur { nv } else { cur }), .None => .Some(nv) }
+        }
+        let .Some(p) = prog else { continue }
+        for ti in 0..run.tracks.len() {
+            let tr = run.tracks[ti]
+            let after: Option<u64> = .None
+            for pi in 0..tr.points.len() {
+                if tr.points[pi].0 > p { after = .Some(pi); break }
+            }
+            let val: AnimVal = match after {
+                .None => tr.points[tr.points.len() - 1u64].1,
+                .Some(0u64) => tr.points[0u64].1,
+                .Some(idx) => {
+                    let a = tr.points[idx - 1u64]
+                    let b = tr.points[idx]
+                    let span = b.0 - a.0
+                    let t = if span > 0.0 { timing_ease(run.timing, (p - a.0) / span) } else { 1.0 }
+                    anim_mix(a.1, b.1, t)
+                },
+            }
+            match (tr.prop, val) {
+                (_, .Opacity(o)) => opacity = .Some(o),
+                (_, .Move(dx, dy)) => offset = .Some((dx, dy)),
+                ("color", .Ink(c)) => color = .Some(c),
+                ("background-color", .Ink(c)) => background = .Some(c),
+                (_, .Ink(c)) => border = .Some(c),
+            }
+        }
+    }
+    MotionSample { opacity, offset, color, background, border, next }
+}
+
+pub fn motion_reach(m: Motion, base: (Distance, Distance), w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let bx = dist_of(base.0, w)
+    let by = dist_of(base.1, h)
+    let l = bx; let t = by; let r = bx; let bt = by
+    for ri in 0..m.runs.len() {
+        for ti in 0..m.runs[ri].tracks.len() {
+            let pts = m.runs[ri].tracks[ti].points
+            for pi in 0..pts.len() {
+                if pts[pi].1 is .Move(dx, dy) {
+                    let x = dist_of(dx, w)
+                    let y = dist_of(dy, h)
+                    if x < l { l = x }
+                    if y < t { t = y }
+                    if x > r { r = x }
+                    if y > bt { bt = y }
+                }
+            }
+        }
+    }
+    (l, t, r, bt)
+}
+
+pub fn motion_moves(m: Motion) -> bool {
+    for ri in 0..m.runs.len() {
+        for ti in 0..m.runs[ri].tracks.len() {
+            let pts = m.runs[ri].tracks[ti].points
+            for pi in 0..pts.len() {
+                if pts[pi].1 is .Move(_, _) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn motion_flashes(m: Motion) -> Option<f64> {
+    let worst: Option<f64> = .None
+    for ri in 0..m.runs.len() {
+        let run = m.runs[ri]
+        for ti in 0..run.tracks.len() {
+            let tr = run.tracks[ti]
+            if tr.prop == "transform" { continue }
+            let turns = 0u64
+            let n = tr.points.len()
+            for pi in 1..n {
+                if !anim_val_eq(tr.points[pi - 1u64].1, tr.points[pi].1) { turns += 1u64 }
+            }
+            let back = !run.direction.starts_with("alternate") && n > 0u64 && !anim_val_eq(tr.points[0u64].1, tr.points[n - 1u64].1)
+            let one = (turns + if back { 1u64 } else { 0u64 }).to_f64()
+            let endless = run.count.is_none()
+            let enough = endless || match run.count { .Some(c) => c * one > 6.0, .None => true }
+            if enough {
+                let d = if run.duration < 0.001 { 0.001 } else { run.duration }
+                let rate = one / d
+                if rate > MAX_CHANGES_PER_SECOND {
+                    worst = match worst { .Some(w) => .Some(if rate > w { rate } else { w }), .None => .Some(rate) }
+                }
+            }
+        }
+    }
+    worst
+}
+
+pub fn motion_lasts(m: Motion) -> f64 {
+    let mx = 0.0
+    for ri in 0..m.runs.len() {
+        let run = m.runs[ri]
+        let del = if run.delay > 0.0 { run.delay } else { 0.0 }
+        let dur = match run.count {
+            .Some(n) => del + n * run.duration,
+            .None => 1000000000.0,
+        }
+        if dur > mx { mx = dur }
+    }
+    mx
+}

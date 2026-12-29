@@ -1,6 +1,6 @@
-# `blood/login` (port of `tools/reclogin` 0.6.0)
+# `blood/login` (port of `tools/reclogin` 0.7.0)
 
-Port of `tools/reclogin` (`0.6.0`, commit `a07eaae`) to **Blood `v0.0.25`**, producing three native Linux x86_64 binaries from one package (`blood/login/package.blood`). State tables: [`../tools/reclogin/docs/states.md`](../tools/reclogin/docs/states.md).
+Port of `tools/reclogin` (`0.7.0`, commit `fc1ede5` plus `5bc4fc4` fixes) to **Blood `v0.0.25`**, producing three native Linux x86_64 binaries from one package (`blood/login/package.blood`). State tables: [`../tools/reclogin/docs/states.md`](../tools/reclogin/docs/states.md).
 
 | Blood Binary | Entry | Rust Counterpart | Role |
 |---|---|---|---|
@@ -38,7 +38,7 @@ Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed
 
 ## Architecture
 
-- `package.blood` — package manifest (`name: "login"`, `entry: "logind.main"`, `version: "0.6.0"`, `c_sources: ["sys_shim.c"]`, `symbols: ["rl_*"]`).
+- `package.blood` — package manifest (`name: "login"`, `entry: "logind.main"`, `version: "0.7.0"`, `c_sources: ["sys_shim.c"]`, `symbols: ["rl_*"]`).
 - `sys_shim.c` / `sys.blood` — thin Linux syscall/ABI + `dlopen` shim with zero business logic.
 - `json.blood`, `brand.blood`, `config.blood`, `protocol.blood`, `wire.blood` — shared protocol v3 types, `SOCK_SEQPACKET` + `SCM_RIGHTS` framing, zeroized raw secret packets, `/etc/reclogin.conf`, and `brand.json`.
 - `page_diag.blood`, `page_rules.blood`, `page_edits.blood`, `page_html.blood`, `page_css.blood`, `page_storage.blood`, `page_presets.blood`, `page_render.blood`, `page_main.blood` — Agent Page Standard `0.1` implementation (named `page_rules.blood` instead of `page_spec.blood` because Blood's build loader treats `*_spec.blood` as spec/test files).

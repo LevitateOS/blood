@@ -2363,6 +2363,16 @@ typedef struct {
     void (*pango_attr_list_unref)(void *);
     void (*pango_attr_list_insert)(void *, void *);
     void *(*pango_attr_letter_spacing_new)(int);
+    void *(*pango_attr_underline_new)(int);
+    void *(*pango_attr_foreground_new)(uint16_t, uint16_t, uint16_t);
+    void *(*pango_attr_foreground_alpha_new)(uint16_t);
+    void (*pango_layout_set_auto_dir)(void *, int);
+    void *(*pango_layout_get_context)(void *);
+    int (*pango_layout_get_baseline)(void *);
+    void (*pango_context_set_base_dir)(void *, int);
+    void (*pango_context_set_language)(void *, void *);
+    void *(*pango_language_from_string)(const char *);
+    void (*pango_cairo_update_layout)(void *, void *);
     void (*g_object_unref)(void *);
 
     int (*fc_app_font_add_file)(void *, const unsigned char *);
@@ -2453,6 +2463,16 @@ static int rl_gfx_load(void) {
         g_gfx.pango_attr_list_unref = dlsym(g_gfx.libpango, "pango_attr_list_unref");
         g_gfx.pango_attr_list_insert = dlsym(g_gfx.libpango, "pango_attr_list_insert");
         g_gfx.pango_attr_letter_spacing_new = dlsym(g_gfx.libpango, "pango_attr_letter_spacing_new");
+        g_gfx.pango_attr_underline_new = dlsym(g_gfx.libpango, "pango_attr_underline_new");
+        g_gfx.pango_attr_foreground_new = dlsym(g_gfx.libpango, "pango_attr_foreground_new");
+        g_gfx.pango_attr_foreground_alpha_new = dlsym(g_gfx.libpango, "pango_attr_foreground_alpha_new");
+        g_gfx.pango_layout_set_auto_dir = dlsym(g_gfx.libpango, "pango_layout_set_auto_dir");
+        g_gfx.pango_layout_get_context = dlsym(g_gfx.libpango, "pango_layout_get_context");
+        g_gfx.pango_layout_get_baseline = dlsym(g_gfx.libpango, "pango_layout_get_baseline");
+        g_gfx.pango_context_set_base_dir = dlsym(g_gfx.libpango, "pango_context_set_base_dir");
+        g_gfx.pango_context_set_language = dlsym(g_gfx.libpango, "pango_context_set_language");
+        g_gfx.pango_language_from_string = dlsym(g_gfx.libpango, "pango_language_from_string");
+        g_gfx.pango_cairo_update_layout = dlsym(g_gfx.libpangocairo, "pango_cairo_update_layout");
     }
     if (g_gfx.libgobj) g_gfx.g_object_unref = dlsym(g_gfx.libgobj, "g_object_unref");
     if (g_gfx.libfc) {
@@ -2719,7 +2739,7 @@ int32_t rl_gfx_image_size(const char *path, int32_t *out_w, int32_t *out_h) {
     return 0;
 }
 
-static void *rl_make_pango_layout(rl_gfx_ctx_t *ctx, const char *family, double size_px, int weight, int italic, double tracking_em, double max_w, int align, const char *text) {
+static void *rl_make_pango_layout_ex(rl_gfx_ctx_t *ctx, const char *family, double size_px, int weight, int italic, double tracking_em, double max_w, int align, int dir_mode, const char *lang, int underline, const char *text) {
     if (!g_gfx.pango_create_layout || !g_gfx.pango_font_desc_new) return NULL;
     void *layout = g_gfx.pango_create_layout(ctx->cr);
     void *desc = g_gfx.pango_font_desc_new();
@@ -2729,9 +2749,31 @@ static void *rl_make_pango_layout(rl_gfx_ctx_t *ctx, const char *family, double 
     g_gfx.pango_font_desc_set_style(desc, italic ? 2 /* PANGO_STYLE_ITALIC */ : 0);
     g_gfx.pango_layout_set_font_desc(layout, desc);
     g_gfx.pango_font_desc_free(desc);
-    if (tracking_em != 0.0 && g_gfx.pango_attr_list_new && g_gfx.pango_attr_letter_spacing_new) {
+    if (g_gfx.pango_layout_get_context) {
+        void *pctx = g_gfx.pango_layout_get_context(layout);
+        if (pctx) {
+            if (g_gfx.pango_context_set_base_dir) {
+                /* PANGO_DIRECTION_LTR = 0, RTL = 1, WEAK_LTR = 4 */
+                if (dir_mode == 1) g_gfx.pango_context_set_base_dir(pctx, 0);
+                else if (dir_mode == 2) g_gfx.pango_context_set_base_dir(pctx, 1);
+            }
+            if (lang && lang[0] && g_gfx.pango_context_set_language && g_gfx.pango_language_from_string) {
+                void *pl = g_gfx.pango_language_from_string(lang);
+                if (pl) g_gfx.pango_context_set_language(pctx, pl);
+            }
+        }
+    }
+    if (g_gfx.pango_layout_set_auto_dir) {
+        g_gfx.pango_layout_set_auto_dir(layout, dir_mode == 0 ? 1 : 0);
+    }
+    if ((tracking_em != 0.0 || underline) && g_gfx.pango_attr_list_new) {
         void *attrs = g_gfx.pango_attr_list_new();
-        g_gfx.pango_attr_list_insert(attrs, g_gfx.pango_attr_letter_spacing_new((int)(tracking_em * size_px * 1024.0)));
+        if (tracking_em != 0.0 && g_gfx.pango_attr_letter_spacing_new) {
+            g_gfx.pango_attr_list_insert(attrs, g_gfx.pango_attr_letter_spacing_new((int)(tracking_em * size_px * 1024.0)));
+        }
+        if (underline && g_gfx.pango_attr_underline_new) {
+            g_gfx.pango_attr_list_insert(attrs, g_gfx.pango_attr_underline_new(1 /* PANGO_UNDERLINE_SINGLE */));
+        }
         g_gfx.pango_layout_set_attributes(layout, attrs);
         g_gfx.pango_attr_list_unref(attrs);
     }
@@ -2741,7 +2783,54 @@ static void *rl_make_pango_layout(rl_gfx_ctx_t *ctx, const char *family, double 
     }
     if (g_gfx.pango_layout_set_alignment) g_gfx.pango_layout_set_alignment(layout, align);
     g_gfx.pango_layout_set_text(layout, text ? text : "", -1);
+    if (g_gfx.pango_cairo_update_layout) g_gfx.pango_cairo_update_layout(ctx->cr, layout);
     return layout;
+}
+
+static void *rl_make_pango_layout(rl_gfx_ctx_t *ctx, const char *family, double size_px, int weight, int italic, double tracking_em, double max_w, int align, const char *text) {
+    return rl_make_pango_layout_ex(ctx, family, size_px, weight, italic, tracking_em, max_w, align, 0, NULL, 0, text);
+}
+
+int32_t rl_gfx_measure_text_ex(uint64_t h, const char *family, double size_px, int32_t weight, int32_t italic, double tracking_em, double max_w, int32_t dir_mode, const char *lang, const char *text, double *out_w, double *out_h, double *out_baseline) {
+    rl_gfx_ctx_t *ctx = (rl_gfx_ctx_t *)(uintptr_t)h;
+    if (!ctx || !ctx->cr) {
+        double n = text ? (double)strlen(text) : 0.0;
+        *out_w = n * size_px * 0.56;
+        *out_h = size_px * 1.25;
+        if (out_baseline) *out_baseline = size_px;
+        return 0;
+    }
+    void *layout = rl_make_pango_layout_ex(ctx, family, size_px, weight, italic, tracking_em, max_w, 0, dir_mode, lang, 0, text);
+    if (!layout) {
+        double n = text ? (double)strlen(text) : 0.0;
+        *out_w = n * size_px * 0.56;
+        *out_h = size_px * 1.25;
+        if (out_baseline) *out_baseline = size_px;
+        return 0;
+    }
+    int pw = 0, ph = 0;
+    g_gfx.pango_layout_get_pixel_size(layout, &pw, &ph);
+    if (out_baseline) {
+        *out_baseline = g_gfx.pango_layout_get_baseline ? ((double)g_gfx.pango_layout_get_baseline(layout) / 1024.0) : (size_px * 0.85);
+    }
+    if (g_gfx.g_object_unref) g_gfx.g_object_unref(layout);
+    *out_w = (double)pw;
+    *out_h = (double)ph;
+    return 0;
+}
+
+int32_t rl_gfx_draw_text_ex(uint64_t h, const char *family, double size_px, int32_t weight, int32_t italic, double tracking_em, double cr_c, double cg, double cb, double ca, double x, double y, double max_w, int32_t align, int32_t dir_mode, const char *lang, int32_t underline, const char *text) {
+    rl_gfx_ctx_t *ctx = (rl_gfx_ctx_t *)(uintptr_t)h;
+    if (!ctx || !ctx->cr || !g_gfx.pango_show_layout) return -1;
+    void *layout = rl_make_pango_layout_ex(ctx, family, size_px, weight, italic, tracking_em, max_w, align, dir_mode, lang, underline, text);
+    if (!layout) return -1;
+    g_gfx.cairo_save(ctx->cr);
+    g_gfx.cairo_set_source_rgba(ctx->cr, cr_c, cg, cb, ca);
+    g_gfx.cairo_translate(ctx->cr, x, y);
+    g_gfx.pango_show_layout(ctx->cr, layout);
+    g_gfx.cairo_restore(ctx->cr);
+    if (g_gfx.g_object_unref) g_gfx.g_object_unref(layout);
+    return 0;
 }
 
 int32_t rl_gfx_measure_text(uint64_t h, const char *family, double size_px, int32_t weight, int32_t italic, double tracking_em, double max_w, const char *text, double *out_w, double *out_h) {

@@ -6,6 +6,7 @@ namespace login
 pub struct CssDecl {
     pub name: str,
     pub value: str,
+    pub important: bool,
     pub line: u64,
     pub column: u64,
 }
@@ -18,6 +19,7 @@ pub enum MediaKind {
     MaxHeight,
     MinAspectRatio,
     MaxAspectRatio,
+    PrefersReducedMotion,
 }
 
 @derive(Copy)
@@ -30,7 +32,7 @@ pub struct MediaQuery {
     pub conds: Vec<MediaCond>,
 }
 
-pub fn media_matches(mq: MediaQuery, w: f64, h: f64) -> bool {
+pub fn media_matches(mq: MediaQuery, w: f64, h: f64, reduced: bool) -> bool {
     let ar = if h > 0.0 { w / h } else { 1.0 }
     for i in 0..mq.conds.len() {
         let c = mq.conds[i]
@@ -41,6 +43,7 @@ pub fn media_matches(mq: MediaQuery, w: f64, h: f64) -> bool {
             .MaxHeight => h <= c.val,
             .MinAspectRatio => ar + 0.0001 >= c.val,
             .MaxAspectRatio => ar - 0.0001 <= c.val,
+            .PrefersReducedMotion => if c.val >= 0.5 { reduced } else { !reduced },
         }
         if !ok { return false }
     }
@@ -97,6 +100,18 @@ pub struct CssRule {
 
 pub struct Stylesheet {
     pub rules: Vec<CssRule>,
+    pub keyframes: Vec<Keyframes>,
+}
+
+pub fn sheet_asks_for_reduced_motion(sheet: Stylesheet) -> bool {
+    for i in 0..sheet.rules.len() {
+        if sheet.rules[i].media is .Some(mq) {
+            for j in 0..mq.conds.len() {
+                if mq.conds[j].kind == .PrefersReducedMotion { return true }
+            }
+        }
+    }
+    false
 }
 
 @derive(Copy, Eq)
@@ -237,7 +252,13 @@ fn parse_media_query(header: str) -> Result<MediaQuery, str> {
             "max-height" => conds.push(MediaCond { kind: .MaxHeight, val: parse_px_plain(v) ?? return .Err("Invalid max-height `$v`.") }),
             "min-aspect-ratio" => conds.push(MediaCond { kind: .MinAspectRatio, val: parse_ratio(v) ?? return .Err("Invalid min-aspect-ratio `$v`.") }),
             "max-aspect-ratio" => conds.push(MediaCond { kind: .MaxAspectRatio, val: parse_ratio(v) ?? return .Err("Invalid max-aspect-ratio `$v`.") }),
-            other => return .Err("Unsupported `@media` feature `$other`. Allowed: min-width, max-width, min-height, max-height, min-aspect-ratio, max-aspect-ratio."),
+            "prefers-reduced-motion" => {
+                let vl = to_ascii_lower(v)
+                if vl == "reduce" { conds.push(MediaCond { kind: .PrefersReducedMotion, val: 1.0 }) }
+                else if vl == "no-preference" { conds.push(MediaCond { kind: .PrefersReducedMotion, val: 0.0 }) }
+                else { return .Err("Invalid prefers-reduced-motion `$v`. Allowed: reduce, no-preference.") }
+            },
+            other => return .Err("Unsupported `@media` feature `$other`. Allowed: min-width, max-width, min-height, max-height, min-aspect-ratio, max-aspect-ratio, prefers-reduced-motion."),
         }
     }
     .Ok(MediaQuery { conds })
@@ -409,7 +430,7 @@ fn validate_css_value(prop: str, val: str, line: u64, col: u64, mut errors: Prob
     true
 }
 
-fn parse_decls(orig: str, src: str, start: u64, end: u64, mut errors: ProblemBag, mut warnings: ProblemBag) -> Vec<CssDecl> {
+fn parse_decls(orig: str, src: str, start: u64, end: u64, mut errors: ProblemBag, mut warnings: ProblemBag) -> Vec<CssDecl> needs { LoginSys, std.mem.Arena } {
     let decls: Vec<CssDecl> = []
     let p = start
     while p < end {
@@ -439,12 +460,31 @@ fn parse_decls(orig: str, src: str, start: u64, end: u64, mut errors: ProblemBag
             problem_bag_push(mut errors, problem_new("malformed-declaration", "CSS declaration `$chunk` is missing `:`. Use `property: value;`.", ln, cl))
             continue
         }
-        let name = to_ascii_lower(rn.trim())
+        let n_toks = css_tokenize(rn.trim(), mut errors)
+        let name_dec = match css_value_text(n_toks.view_of()) {
+            .Ok(t) => t,
+            .Err(why) => {
+                problem_bag_push(mut errors, problem_new("malformed-declaration", "CSS property name refused: $why.", ln, cl))
+                continue
+            },
+        }
+        let name = if name_dec.starts_with("--") { name_dec } else { to_ascii_lower(name_dec) }
         let tv = rv.trim()
-        let val = tv.clone()
-        if strip_suffix(tv, "!important") is .Some(clean_v) {
-            val = clean_v.trim()
-            problem_bag_push(mut warnings, problem_new("important-ignored", "`!important` on `$name` is stripped; use selector specificity instead.", ln, cl))
+        let important = false
+        let val_raw = tv.clone()
+        if strip_suffix(to_ascii_lower(tv), "!important") is .Some(pref) {
+            important = true
+            val_raw = tv[0u64..pref.len()].clone().trim()
+            problem_bag_push(mut warnings, problem_new("important-ignored", "`!important` on `$name` has priority warning; prefer selector specificity.", ln, cl))
+        }
+        // CSS Syntax L3 tokenizing + escape decoding prevents `\75rl(` bypasses
+        let v_toks = css_tokenize(val_raw, mut errors)
+        let val = match css_value_text(v_toks.view_of()) {
+            .Ok(t) => t,
+            .Err(why) => {
+                problem_bag_push(mut errors, problem_new("unsafe-css-value", "CSS value on `$name` refused: $why.", ln, cl))
+                continue
+            },
         }
         if name == "content" {
             problem_bag_push(mut errors, problem_new("css-content-not-allowed", "`content` is not allowed in Agent Pages (Standard H19). Put all visible text in the HTML.", ln, cl))
@@ -459,9 +499,97 @@ fn parse_decls(orig: str, src: str, start: u64, end: u64, mut errors: ProblemBag
             continue
         }
         if !validate_css_value(name, val, ln, cl, mut errors) { continue }
-        decls.push(CssDecl { name, value: val, line: ln, column: cl })
+        if name.starts_with("--reclogin-") && !val.contains("var(") {
+            if !css_hook_ok(name, val) {
+                problem_bag_push(mut warnings, problem_new("invalid-hook-value", "`$name: $val` expects ${css_hook_takes(name)}.", ln, cl))
+            }
+        } else if !name.starts_with("--") && !val.contains("var(") {
+            if css_read_property(name, val) is .Some(expanded) {
+                for ei in 0..expanded.len() {
+                    decls.push(CssDecl { name: expanded[ei].0.clone(), value: expanded[ei].1.clone(), important, line: ln, column: cl })
+                }
+                continue
+            } else {
+                problem_bag_push(mut errors, problem_new("css-value-not-allowed", "`$name: $val` is not valid (expected ${css_property_takes(name)}).", ln, cl))
+                continue
+            }
+        }
+        decls.push(CssDecl { name, value: val, important, line: ln, column: cl })
     }
     decls
+}
+
+fn parse_keyframe_stop_pos(tok: str) -> Option<f64> {
+    let t = to_ascii_lower(tok.trim())
+    if t == "from" { return .Some(0.0) }
+    if t == "to" { return .Some(1.0) }
+    let .Some(pct) = strip_suffix(t, "%") else { return .None }
+    let .Some(n) = css_num(pct) else { return .None }
+    if n >= 0.0 && n <= 100.0 { .Some(n / 100.0) } else { .None }
+}
+
+fn parse_keyframes_block(
+    orig: str,
+    src: str,
+    name: str,
+    start: u64,
+    end: u64,
+    ln: u64,
+    cl: u64,
+    mut errors: ProblemBag,
+    mut warnings: ProblemBag,
+) -> Option<Keyframes> needs { LoginSys, std.mem.Arena } {
+    if !keyframes_name_ok(name) {
+        problem_bag_push(mut errors, problem_new("invalid-keyframes-name", "`@keyframes $name` is not a valid animation name.", ln, cl))
+        return .None
+    }
+    let stops: Vec<KeyframeStop> = []
+    let p = start
+    while p < end {
+        while p < end && is_ascii_ws(src.byte(p)) { p += 1u64 }
+        if p >= end { break }
+        let .Some(open) = find_next_outside_quotes(src, p, end, 123u8) else { break }
+        let .Some(close) = find_matching_brace(src, open, end) else {
+            problem_bag_push(mut errors, problem_new("unclosed-block", "`@keyframes $name` stop is missing `}`.", ln, cl))
+            return .None
+        }
+        let sel = src[p..open].clone().trim()
+        let (sl, sc) = line_col(orig, p)
+        let decls = parse_decls(orig, src, open + 1u64, close, mut errors, mut warnings)
+        let vals: Vec<(str, str)> = []
+        for di in 0..decls.len() {
+            let d = decls[di]
+            if !is_keyframe_property(d.name) {
+                problem_bag_push(mut errors, problem_new("keyframe-property-not-allowed", "`${d.name}` cannot be animated in `@keyframes` (allowed: opacity, transform, color, background-color, border-color).", d.line, d.column))
+                continue
+            }
+            vals.push((d.name.clone(), d.value.clone()))
+        }
+        let sparts = css_commas(sel)
+        for si in 0..sparts.len() {
+            let .Some(at) = parse_keyframe_stop_pos(sparts[si]) else {
+                problem_bag_push(mut errors, problem_new("invalid-keyframe-stop", "Keyframe stop `${sparts[si]}` must be `from`, `to`, or `0%`–`100%`.", sl, sc))
+                continue
+            }
+            if stops.len() >= MAX_STOPS {
+                problem_bag_push(mut errors, problem_new("too-many-keyframe-stops", "`@keyframes $name` has more than $MAX_STOPS stops.", sl, sc))
+                break
+            }
+            stops.push(KeyframeStop { at, values: vals.clone() })
+        }
+        p = close + 1u64
+    }
+    // Sort stops by position
+    for i in 1..stops.len() {
+        let cur = stops[i].clone()
+        let j = i
+        while j > 0u64 && cur.at < stops[j - 1u64].at {
+            stops[j] = stops[j - 1u64].clone()
+            j -= 1u64
+        }
+        stops[j] = cur
+    }
+    .Some(Keyframes { name: name.clone(), stops, line: ln, column: cl })
 }
 
 fn parse_css_block(
@@ -471,10 +599,11 @@ fn parse_css_block(
     end: u64,
     media: Option<MediaQuery>,
     mut rules: Vec<CssRule>,
+    mut keyframes: Vec<Keyframes>,
     mut order: u64,
     mut errors: ProblemBag,
     mut warnings: ProblemBag,
-) {
+) needs { LoginSys, std.mem.Arena } {
     let p = start
     while p < end {
         while p < end && is_ascii_ws(src.byte(p)) { p += 1u64 }
@@ -512,14 +641,18 @@ fn parse_css_block(
                             },
                             .None => mq,
                         }
-                        parse_css_block(orig, src, q + 1u64, close, .Some(comb), mut rules, mut order, mut errors, mut warnings)
+                        parse_css_block(orig, src, q + 1u64, close, .Some(comb), mut rules, mut keyframes, mut order, mut errors, mut warnings)
                     },
                     .Err(msg) => problem_bag_push(mut errors, problem_new("unsupported-media-query", msg, ln, cl)),
                 }
             } else if at_name == "font-face" {
                 problem_bag_push(mut errors, problem_new("css-font-face-not-allowed", "`@font-face` is not allowed in `page.css`; use the installed OS brand fonts (serif, serif-display, sans, monospace).", ln, cl))
             } else if at_name == "keyframes" {
-                problem_bag_push(mut warnings, problem_new("css-keyframes-ignored", "`@keyframes` animations are not played on the static KMS login screen and will be ignored.", ln, cl))
+                if keyframes.len() >= MAX_KEYFRAMES {
+                    problem_bag_push(mut errors, problem_new("too-many-keyframes", "Page defines more than $MAX_KEYFRAMES `@keyframes` rules.", ln, cl))
+                } else if parse_keyframes_block(orig, src, header, q + 1u64, close, ln, cl, mut errors, mut warnings) is .Some(kf) {
+                    keyframes.push(kf)
+                }
             } else {
                 problem_bag_push(mut errors, problem_new("at-rule-not-allowed", "`@$at_name` is not allowed in an Agent Page stylesheet.", ln, cl))
             }
@@ -560,7 +693,7 @@ fn parse_css_block(
     }
 }
 
-pub fn css_parse_and_validate(source: str, mut errors: ProblemBag, mut warnings: ProblemBag) -> Option<Stylesheet> {
+pub fn css_parse_and_validate(source: str, mut errors: ProblemBag, mut warnings: ProblemBag) -> Option<Stylesheet> needs { LoginSys, std.mem.Arena } {
     if source.len() > MAX_CSS_BYTES {
         let p = problem_new("css-too-large", "CSS is ${source.len()} bytes; the maximum allowed is $MAX_CSS_BYTES bytes.", 0u64, 0u64)
         p = problem_with_u64(p, "bytes", source.len())
@@ -569,10 +702,11 @@ pub fn css_parse_and_validate(source: str, mut errors: ProblemBag, mut warnings:
     }
     let stripped = strip_comments(source)
     let rules: Vec<CssRule> = []
+    let keyframes: Vec<Keyframes> = []
     let order = 0u64
-    parse_css_block(source, stripped, 0u64, stripped.len(), .None, mut rules, mut order, mut errors, mut warnings)
+    parse_css_block(source, stripped, 0u64, stripped.len(), .None, mut rules, mut keyframes, mut order, mut errors, mut warnings)
     if !errors.items.is_empty() { return .None }
-    .Some(Stylesheet { rules })
+    .Some(Stylesheet { rules, keyframes })
 }
 
 // -------------------- Selector matching & style cascade --------------------
@@ -669,6 +803,16 @@ pub struct ComputedStyle {
     pub color: Option<Rgba>,
     pub background_color: Option<Rgba>,
     pub font_size: Option<f64>,
+    pub rtl: bool,
+    pub lang: str,
+}
+
+pub fn style_offset(st: ComputedStyle, vw: f64, vh: f64) -> (Distance, Distance) needs { LoginSys, std.mem.Arena } {
+    let .Some(tval) = style_get_resolved(st, "transform") else { return (dist_zero(), dist_zero()) }
+    match motion_offset(tval, st.font_size ?? 16.0, vw, vh) {
+        .Some(off) => off,
+        .None => (dist_zero(), dist_zero()),
+    }
 }
 
 pub fn style_get_resolved(st: ComputedStyle, name: str) -> Option<str> {
@@ -773,7 +917,7 @@ pub fn resolve_style(
     for i in 0..sheet.rules.len() {
         let rule = sheet.rules[i]
         if rule.media is .Some(mq) {
-            if !media_matches(mq, vw, vh) { continue }
+            if !media_matches(mq, vw, vh, false) { continue }
         }
         let has_match = false
         let bid = 0u32
@@ -846,7 +990,23 @@ pub fn resolve_style(
         .Some(v) => parse_length_px(resolve_vars(v, vars.view_of(), 0u64), pfs, vw, vh),
         .None => .None,
     }
-    ComputedStyle { raw, vars, display, visibility, opacity, pointer_events, color, background_color, font_size }
+    let rtl = match parent { .Some(p) => p.rtl, .None => false }
+    let lang = match parent { .Some(p) => p.lang.clone(), .None => "" }
+    if !chain.is_empty() {
+        let el = chain[chain.len() - 1u64]
+        if el_attr(el, "dir") is .Some(dv) {
+            let dl = to_ascii_lower(dv.trim())
+            if dl == "rtl" { rtl = true }
+            else if dl == "ltr" { rtl = false }
+            else if dl == "auto" {
+                if el_first_strong_rtl(el) is .Some(auto_rtl) { rtl = auto_rtl }
+            }
+        }
+        if el_attr(el, "lang") is .Some(lv) {
+            if !lv.trim().is_empty() { lang = lv.trim() }
+        }
+    }
+    ComputedStyle { raw, vars, display, visibility, opacity, pointer_events, color, background_color, font_size, rtl, lang }
 }
 
 fn extract_bg_color(val: str) -> Option<Rgba> needs { LoginSys, std.mem.Arena } {

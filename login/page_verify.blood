@@ -1,0 +1,296 @@
+/// Drawn-page H16 verifier, selector-work guard, fold views, animation safety
+/// checks, and H20 hidden-text warnings for Agent Page Standard 0.1
+/// (ported from tools/reclogin/src/page/verify.rs).
+namespace login
+
+pub struct PageView {
+    pub open: Vec<u64>,
+    pub scroll_y: f64,
+    pub moment: Moment,
+    pub reduced_motion: bool,
+    pub focus: Option<u64>,
+}
+
+fn collect_default_open(el: HtmlEl, mut out: Vec<u64>) {
+    if el.tag == "details" && el_attr(el, "open").is_some() {
+        out.push(el.uid)
+    }
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(ch) { collect_default_open(ch, mut out) }
+    }
+}
+
+pub fn page_view_first(doc: HtmlDoc, reduced_motion: bool) -> PageView {
+    let open: Vec<u64> = []
+    for i in 0..doc.roots.len() {
+        if doc.roots[i] is .El(el) { collect_default_open(el, mut open) }
+    }
+    PageView { open, scroll_y: 0.0, moment: .Rest, reduced_motion, focus: .None }
+}
+
+pub fn page_view_is_open(pv: PageView, uid: u64) -> bool {
+    for i in 0..pv.open.len() {
+        if pv.open[i] == uid { return true }
+    }
+    false
+}
+
+pub fn page_view_toggle(mut pv: PageView, uid: u64) {
+    for i in 0..pv.open.len() {
+        if pv.open[i] == uid {
+            let last = pv.open.len() - 1u64
+            pv.open[i] = pv.open[last]
+            let _ = try { pv.open.pop()? } catch { _ => return }
+            return
+        }
+    }
+    pv.open.push(uid)
+}
+
+fn collect_all_details(el: HtmlEl, mut out: Vec<u64>) {
+    if el.tag == "details" { out.push(el.uid) }
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(ch) { collect_all_details(ch, mut out) }
+    }
+}
+
+pub fn page_view_open_all(mut pv: PageView, doc: HtmlDoc) {
+    let all: Vec<u64> = []
+    for i in 0..doc.roots.len() {
+        if doc.roots[i] is .El(el) { collect_all_details(el, mut all) }
+    }
+    pv.open = all
+}
+
+fn count_elements(el: HtmlEl) -> u64 {
+    let n = 1u64
+    for i in 0..el.children.len() {
+        if el.children[i] is .El(ch) { n += count_elements(ch) }
+    }
+    n
+}
+
+pub fn page_too_heavy(doc: HtmlDoc, sheet: Stylesheet, mut errors: ProblemBag) -> bool {
+    let els = 0u64
+    for i in 0..doc.roots.len() {
+        if doc.roots[i] is .El(el) { els += count_elements(el) }
+    }
+    let parts = 0u64
+    for ri in 0..sheet.rules.len() {
+        for si in 0..sheet.rules[ri].selectors.len() {
+            parts += sheet.rules[ri].selectors[si].parts.len()
+        }
+    }
+    let work = els * parts
+    if work > MAX_SELECTOR_WORK {
+        problem_bag_push(mut errors, problem_new(
+            "page-too-heavy",
+            "Page selector work is $work ($els elements × $parts selector parts); maximum is $MAX_SELECTOR_WORK.",
+            0u64, 0u64,
+        ))
+        return true
+    }
+    false
+}
+
+pub fn fold_views(doc: HtmlDoc, sheet: Stylesheet) -> Vec<PageView> {
+    let base = page_view_first(doc, false)
+    let all_det: Vec<u64> = []
+    for i in 0..doc.roots.len() {
+        if doc.roots[i] is .El(el) { collect_all_details(el, mut all_det) }
+    }
+    let raw: Vec<PageView> = [base.clone()]
+    if !all_det.is_empty() {
+        raw.push(PageView { open: [], scroll_y: 0.0, moment: .Rest, reduced_motion: false, focus: .None })
+        for i in 0..all_det.len() {
+            raw.push(PageView { open: [all_det[i]], scroll_y: 0.0, moment: .Rest, reduced_motion: false, focus: .None })
+        }
+        raw.push(PageView { open: all_det, scroll_y: 0.0, moment: .Rest, reduced_motion: false, focus: .None })
+    }
+    if sheet_asks_for_reduced_motion(sheet) {
+        let n = raw.len()
+        for i in 0..n {
+            let v = raw[i].clone()
+            v.reduced_motion = true
+            raw.push(v)
+        }
+    }
+    raw
+}
+
+pub fn slot_faults(
+    doc: HtmlDoc,
+    sheet: Stylesheet,
+    pv: PageView,
+    vw: f64,
+    vh: f64,
+    state_attrs: [(str, str)],
+    state: Option<State>,
+) -> u64 needs { LoginSys, std.mem.Arena } {
+    let boxes = build_layout_ex(doc, sheet, vw, vh, state_attrs, state, 0u64, pv)
+    let flat: Vec<LayoutBox> = []
+    flatten_boxes(boxes.view_of(), mut flat)
+    let faults = 0u64
+    for i in 0..flat.len() {
+        let b = flat[i]
+        if b.el.tag != "ap-slot" { continue }
+        let sname = el_attr(b.el, "name") ?? continue
+        let .Some(sdef) = find_slot(sname) else { continue }
+        if b.hidden || b.opacity < 0.85 { faults += 1u64; continue }
+        if b.rect.x < -1.0 || b.rect.y < -1.0 || b.rect.x + b.rect.w > vw + 1.0 || b.rect.y + b.rect.h > vh + 1.0 { faults += 1u64; continue }
+        if b.rect.w + 1.0 < sdef.min_w || b.rect.h + 1.0 < sdef.min_h { faults += 1u64; continue }
+        let slot_area = b.rect.w * b.rect.h
+        if slot_area > 0.0 {
+            for j in 0..flat.len() {
+                if i == j { continue }
+                let o = flat[j]
+                if o.hidden || o.el.tag == "ap-slot" { continue }
+                let above = o.z_index > b.z_index || (o.z_index == b.z_index && o.dom_order > b.dom_order)
+                if !above { continue }
+                if o.style.background_color is .Some(bg) { if bg.a < 180u8 { continue } } else { continue }
+                if o.dom_order < b.dom_order && b.dom_order < o.dom_end { continue }
+                if overlap_area(b.rect, o.rect) > slot_area * 0.15 { faults += 1u64 }
+            }
+        }
+    }
+    faults
+}
+
+pub fn verify_drawn(doc: HtmlDoc, sheet: Stylesheet, mut errors: ProblemBag, mut warnings: ProblemBag) needs { LoginSys, std.mem.Arena } {
+    let vps: [(f64, f64); 3] = [(1920.0, 1080.0), (1280.0, 800.0), (1024.0, 768.0)]
+    let presets = verify_presets()
+    let views = fold_views(doc, sheet)
+    let seen_codes: Vec<str> = []
+    for vi in 0..3u64 {
+        let (vw, vh) = vps[vi]
+        for pi in 0..presets.len() {
+            let (st, fm, sec) = preset_build(presets[pi], "LevitateOS", 1766926800i64)
+            let attrs = build_state_attrs(st, fm, sec)
+            for wi in 0..views.len() {
+                let pv = views[wi]
+                let boxes = build_layout_ex(doc, sheet, vw, vh, attrs.view_of(), .Some(st.clone()), 0u64, pv)
+                let flat: Vec<LayoutBox> = []
+                flatten_boxes(boxes.view_of(), mut flat)
+                let animated_cnt = 0u64
+                for i in 0..flat.len() {
+                    let b = flat[i]
+                    if !b.hidden {
+                        if motion_of(b.style, sheet, vw, vh) is .Some(m) {
+                            animated_cnt += 1u64
+                            if motion_flashes(m) is .Some(rate) {
+                                let k = "flash:${b.el.uid}"
+                                if !str_vec_has(seen_codes.view_of(), k) {
+                                    seen_codes.push(k)
+                                    problem_bag_push(mut errors, problem_new("animation-flashes", "Animation on `<${b.el.tag}>` changes light more than 6 times/s (WCAG 2.3.1).", b.el.line, b.el.column))
+                                }
+                            }
+                            if motion_lasts(m) > LONG_SECONDS {
+                                let k = "long:${b.el.uid}"
+                                if !str_vec_has(seen_codes.view_of(), k) {
+                                    seen_codes.push(k)
+                                    problem_bag_push(mut warnings, problem_new("animation-long", "Animation on `<${b.el.tag}>` lasts longer than 5s (WCAG 2.2.2).", b.el.line, b.el.column))
+                                }
+                            }
+                            // Check if motion can reach over any protected slot
+                            if b.el.tag != "ap-slot" && motion_moves(m) {
+                                let base_off = style_offset(b.style, vw, vh)
+                                let (rl, rt, rr, rb) = motion_reach(m, base_off, b.rect.w, b.rect.h)
+                                let sweep = Rect { x: b.rect.x + rl, y: b.rect.y + rt, w: b.rect.w + (rr - rl), h: b.rect.h + (rb - rt) }
+                                for j in 0..flat.len() {
+                                    let sl = flat[j]
+                                    if sl.el.tag != "ap-slot" || sl.hidden { continue }
+                                    if sl.dom_order > b.dom_order && sl.dom_order < b.dom_end { continue }
+                                    if b.dom_order < sl.dom_order && sl.dom_order < b.dom_end { continue }
+                                    if b.z_index >= sl.z_index && overlap_area(sweep, sl.rect) > (sl.rect.w * sl.rect.h * 0.05) {
+                                        let k = "aos:${b.el.uid}:${el_attr(sl.el, "name") ?? ""}"
+                                        if !str_vec_has(seen_codes.view_of(), k) {
+                                            seen_codes.push(k)
+                                            problem_bag_push(mut errors, problem_new("animation-over-slot", "Moving `<${b.el.tag}>` can pass over protected slot `<ap-slot name=\"${el_attr(sl.el, "name") ?? ""}\">`.", b.el.line, b.el.column))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if b.el.tag != "ap-slot" { continue }
+                    let sname = el_attr(b.el, "name") ?? continue
+                    let .Some(sdef) = find_slot(sname) else { continue }
+                    let dedup = "$sname@${vw.to_u64()}x${vh.to_u64()}"
+                    if b.hidden {
+                        let k = "hid:$dedup"
+                        if !str_vec_has(seen_codes.view_of(), k) {
+                            seen_codes.push(k)
+                            problem_bag_push(mut errors, problem_new("slot-hidden", "Protected slot `<ap-slot name=\"$sname\">` is hidden at ${vw.to_u64()}×${vh.to_u64()}.", b.el.line, b.el.column))
+                        }
+                        continue
+                    }
+                    if b.opacity < 0.85 {
+                        let k = "opa:$dedup"
+                        if !str_vec_has(seen_codes.view_of(), k) {
+                            seen_codes.push(k)
+                            problem_bag_push(mut errors, problem_new("slot-faded", "Protected slot `<ap-slot name=\"$sname\">` has opacity ${b.opacity} (< 0.85).", b.el.line, b.el.column))
+                        }
+                    }
+                    if b.rect.x < -1.0 || b.rect.y < -1.0 || b.rect.x + b.rect.w > vw + 1.0 || b.rect.y + b.rect.h > vh + 1.0 {
+                        let k = "off:$dedup"
+                        if !str_vec_has(seen_codes.view_of(), k) {
+                            seen_codes.push(k)
+                            problem_bag_push(mut errors, problem_new("slot-offscreen", "Protected slot `<ap-slot name=\"$sname\">` extends outside the ${vw.to_u64()}×${vh.to_u64()} viewport.", b.el.line, b.el.column))
+                        }
+                    }
+                    if b.rect.w + 1.0 < sdef.min_w || b.rect.h + 1.0 < sdef.min_h {
+                        let k = "sm:$dedup"
+                        if !str_vec_has(seen_codes.view_of(), k) {
+                            seen_codes.push(k)
+                            problem_bag_push(mut errors, problem_new("slot-too-small", "Protected slot `<ap-slot name=\"$sname\">` is ${b.rect.w.to_u64()}×${b.rect.h.to_u64()}px at ${vw.to_u64()}×${vh.to_u64()} (minimum ${sdef.min_w.to_u64()}×${sdef.min_h.to_u64()}px).", b.el.line, b.el.column))
+                        }
+                    }
+                    let slot_area = b.rect.w * b.rect.h
+                    if slot_area > 0.0 {
+                        for j in 0..flat.len() {
+                            if i == j { continue }
+                            let o = flat[j]
+                            if o.hidden || o.el.tag == "ap-slot" { continue }
+                            let above = o.z_index > b.z_index || (o.z_index == b.z_index && o.dom_order > b.dom_order)
+                            if !above { continue }
+                            if o.style.background_color is .Some(bg) { if bg.a < 180u8 { continue } } else { continue }
+                            if o.dom_order < b.dom_order && b.dom_order < o.dom_end { continue }
+                            if overlap_area(b.rect, o.rect) > slot_area * 0.15 {
+                                let k = "occ:$dedup"
+                                if !str_vec_has(seen_codes.view_of(), k) {
+                                    seen_codes.push(k)
+                                    problem_bag_push(mut errors, problem_new("slot-occluded", "Protected slot `<ap-slot name=\"$sname\">` is covered by `<${o.el.tag}>` at ${vw.to_u64()}×${vh.to_u64()}.", b.el.line, b.el.column))
+                                }
+                            }
+                        }
+                    }
+                }
+                if animated_cnt > MAX_ANIMATED {
+                    let k = "toomanyanim"
+                    if !str_vec_has(seen_codes.view_of(), k) {
+                        seen_codes.push(k)
+                        problem_bag_push(mut errors, problem_new("too-many-animations", "Page animates $animated_cnt elements; maximum allowed is $MAX_ANIMATED.", 0u64, 0u64))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn page_hidden_text_warnings(doc: HtmlDoc, sheet: Stylesheet, mut warnings: ProblemBag) needs { LoginSys, std.mem.Arena } {
+    let pv = page_view_first(doc, false)
+    let boxes = build_layout_ex(doc, sheet, 1280.0, 800.0, [], .None, 0u64, pv)
+    let flat: Vec<LayoutBox> = []
+    flatten_boxes(boxes.view_of(), mut flat)
+    for i in 0..flat.len() {
+        let b = flat[i]
+        if b.hidden || b.text.trim().is_empty() { continue }
+        if b.opacity < 0.05 {
+            problem_bag_push(mut warnings, problem_new("hidden-text", "Text in `<${b.el.tag}>` is nearly invisible (opacity ${b.opacity}).", b.el.line, b.el.column))
+        } else if b.style.color is .Some(fg) && b.style.background_color is .Some(bg) {
+            if fg.a >= 200u8 && bg.a >= 200u8 && rgba_contrast(fg, bg) < 1.15 {
+                problem_bag_push(mut warnings, problem_new("hidden-text", "Text in `<${b.el.tag}>` blends into its own background (H20).", b.el.line, b.el.column))
+            }
+        }
+    }
+}
