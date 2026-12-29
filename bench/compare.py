@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parity verification + Rust vs Blood performance comparison for the BloodLoss tools."""
+"""Parity verification + Rust vs Blood performance comparison for the BLOODLOSS tools."""
 
 import argparse
 import base64

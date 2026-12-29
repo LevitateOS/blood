@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build all (or selected) BloodLoss binaries in release mode and check --version.
+# Build all (or selected) BLOODLOSS binaries in release mode and check --version.
 # Usage:
 #   ./scripts/build.sh              # builds all 27 binaries into .artifacts/blood
 #   ./scripts/build.sh fstab web    # builds matching package or binary names

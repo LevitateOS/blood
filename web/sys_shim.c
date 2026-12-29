@@ -1906,7 +1906,7 @@ int32_t rw_set_winsize(int32_t master_fd, uint16_t rows, uint16_t cols) {
 
 /* -------------------- static assets -------------------- */
 
-/* The shared assets, then those of the BloodLoss look. */
+/* The shared assets, then those of the BLOODLOSS look. */
 static const rw_asset_t *rw_asset_at(int32_t idx) {
     if (idx < 0) return NULL;
     if ((size_t)idx < RW_ASSET_COUNT) return &RW_ASSETS[idx];

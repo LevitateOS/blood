@@ -1,6 +1,6 @@
-# BloodLoss: Tool Rewrites & Rust vs Blood Performance Comparison
+# BLOODLOSS: Tool Rewrites & Rust vs Blood Performance Comparison
 
-This repository holds **18 BloodLoss tool packages (27 binaries)** ported from `tools/` and `distro/builder/` in **Blood `v0.0.25`**. Sections 1–6 cover the initial **15 standalone tool packages (21 binaries, 230/230 automated parity checks)** against the existing Rust release builds (`target/release/`). Section 7 adds installed-LevitateOS measurements for all 21 initial binaries plus `recipe`, `login`, and `web` (6 more binaries).
+This repository holds **18 BLOODLOSS tool packages (27 binaries)** ported from `tools/` and `distro/builder/` in **Blood `v0.0.25`**. Sections 1–6 cover the initial **15 standalone tool packages (21 binaries, 230/230 automated parity checks)** against the existing Rust release builds (`target/release/`). Section 7 adds installed-LevitateOS measurements for all 21 initial binaries plus `recipe`, `login`, and `web` (6 more binaries).
 
 > **Important caveat (Blood v0.0.25 pre-alpha):** Blood's maintainers mark the compiler as early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These Blood binaries (compiled to `.artifacts/blood/`) are for evaluation and benchmarking only — they do not replace the Rust tools shipped in LevitateOS/EmberOS/AcornOS releases.
 >

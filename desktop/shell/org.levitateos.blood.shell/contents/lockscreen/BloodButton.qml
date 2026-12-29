@@ -5,7 +5,7 @@
 import QtQuick
 import QtQuick.Templates as T
 
-// A square button of BloodLoss: text, an optional small picture before it.
+// A square button of BLOODLOSS: text, an optional small picture before it.
 // "main" is the red one, "line" has a thin border, "quiet" has none.
 T.Button {
     id: button

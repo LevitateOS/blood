@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-2.0-or-later
 */
 
-// Plasma's LockScreenUi.qml in the BloodLoss look. What it does with the
+// Plasma's LockScreenUi.qml in the BLOODLOSS look. What it does with the
 // authenticator, the focus and the timers is Plasma's; only the look differs.
 
 import QtQml

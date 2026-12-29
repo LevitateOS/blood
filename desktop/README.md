@@ -1,6 +1,6 @@
-# The look of BloodLoss
+# The look of BLOODLOSS
 
-Black, bone, and one red line that beats. This folder is the look of BloodLoss,
+Black, bone, and one red line that beats. This folder is the look of BLOODLOSS,
 for Plasma 6, and any Plasma 6 desktop can wear it.
 
 ## What is here
@@ -73,7 +73,7 @@ the battery, sleep, hibernate and switching users. The clock always shows 24
 hours. The wallpaper chosen for the lock screen is not used.
 
 Plasma 6 reads the lock screen and the screen for leaving from the shell
-package named in `plasmashellrc`, not from the Global Theme. So BloodLoss has a
+package named in `plasmashellrc`, not from the Global Theme. So BLOODLOSS has a
 shell package of its own, which hands everything else to Plasma's desktop, and
 no file of the system is replaced. Plasma keeps a panel layout for each shell
 package: with this one named, your panels are the ones set up for it.

@@ -2,7 +2,7 @@
 
 This document describes the layout, FFI boundary, runtime library loading,
 canonical runtime contracts, security caveats, and publishing pipeline for
-the BloodLoss tools in this repository.
+the BLOODLOSS tools in this repository.
 
 ## Workspace layout
 
@@ -13,7 +13,7 @@ workspace.blood         # lists all 18 Blood packages (27 binaries)
   *.blood               # Blood source modules
   sys_shim.c            # optional thin Linux syscall/ABI + dlopen shim
   README.md             # package-specific details (recipe/, login/, web/)
-desktop/                # BloodLoss KDE Plasma 6 look, icons, shell, wallpapers
+desktop/                # BLOODLOSS KDE Plasma 6 look, icons, shell, wallpapers
 bench/                  # parity & Rust-vs-Blood benchmark harnesses
 docs/                   # how-it-works.md and perf-comparison.md
 scripts/                # check.sh and build.sh entry points
@@ -133,5 +133,5 @@ A Blood port replaces its Rust counterpart only after it passes four stages:
 4. Flipping `backend` from `Backend::Rust` to `Backend::Blood` in
    `distro/builder/src/recipe/tools.rs`, which publishes it under the
    canonical `tools/<rec*>` prebuilt for LevitateOS, EmberOS, AcornOS (once
-   static musl is supported), and BloodLoss, and retires its `blood/<name>`
+   static musl is supported), and BLOODLOSS, and retires its `blood/<name>`
    entry.

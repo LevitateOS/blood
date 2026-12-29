@@ -1,6 +1,6 @@
 # Security policy
 
-This repository holds the BloodLoss system tools and desktop theme
+This repository holds the BLOODLOSS system tools and desktop theme
 ([https://github.com/LevitateOS/bloodloss](https://github.com/LevitateOS/bloodloss)),
 written in Blood `v0.0.25` for evaluation, parity verification, and
 benchmarking alongside the Rust tools in
@@ -59,7 +59,7 @@ reporting for `LevitateOS/LevitateOS`: open the **Security** tab of
 and choose **Report a vulnerability**
 ([https://github.com/LevitateOS/LevitateOS/security/advisories/new](https://github.com/LevitateOS/LevitateOS/security/advisories/new)).
 This requires a GitHub account. State clearly that the report is about
-`LevitateOS/bloodloss` (BloodLoss) and name the tool package or binary.
+`LevitateOS/bloodloss` (BLOODLOSS) and name the tool package or binary.
 
 Please do not open a public issue or discussion for a security problem; report
 it privately first.

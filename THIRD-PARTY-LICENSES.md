@@ -15,7 +15,7 @@ attribution notices.
 
 ## 1. KDE Plasma 6 shell derivatives (`desktop/shell/org.levitateos.blood.shell/`)
 
-The BloodLoss lock screen and leave (logout/restart/shutdown) screen are
+The BLOODLOSS lock screen and leave (logout/restart/shutdown) screen are
 adapted from KDE Plasma 6 shell components and retain their upstream licences,
 as recorded in each file's `SPDX-License-Identifier` header:
 
@@ -27,7 +27,7 @@ as recorded in each file's `SPDX-License-Identifier` header:
 
 ---
 
-## 2. BloodLoss fonts
+## 2. BLOODLOSS fonts
 
 Shipped in `login/assets/bloodloss/fonts/`, `web/bloodloss/fonts/`, and
 `desktop/shell/org.levitateos.blood.shell/contents/fonts/`. All are licensed

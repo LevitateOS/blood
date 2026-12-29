@@ -66,9 +66,9 @@ Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed
 - Live VT7 boot, real PAM login, real systemd-logind/elogind D-Bus switching, real guest mount/cleanup, and multi-monitor hotplug have **not** been tested (no VM/OS build run in this port).
 - All non-root CLI, validation, preview PNG rendering, storage/publish/versioning/remove, and MCP checks were run against `tools/reclogin/assets/`.
 
-## The BloodLoss login screen
+## The BLOODLOSS login screen
 
-`assets/bloodloss/` is the login screen of BloodLoss: a black ground, bone text,
+`assets/bloodloss/` is the login screen of BLOODLOSS: a black ground, bone text,
 a large clock, the account and password at the bottom left, and a closed eye
 drawn in dots whose one red thread leaves the screen.
 

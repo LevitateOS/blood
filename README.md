@@ -1,27 +1,27 @@
-# BloodLoss tools
+# BLOODLOSS tools
 
-The system tools and desktop look of [BloodLoss](https://levitateos.org/bloodloss/),
+The system tools and desktop look of [BLOODLOSS](https://levitateos.org/bloodloss/),
 a Linux distribution based on [LevitateOS](https://github.com/LevitateOS/LevitateOS)
 where your own AI agent looks after the system, and a change that breaks it has
 a way back. All of them are written in [Blood](https://blood-lang.org) `v0.0.25`.
 
-**[Get BloodLoss](https://levitateos.org/bloodloss/)** · [Download LevitateOS](https://levitateos.org/download/), the system it is based on · [See the desktop](https://levitateos.org/bloodloss/desktop/) · [All the tools](https://levitateos.org/bloodloss/tools/) · [Watch the teaser](https://levitateos.org/bloodloss/#teaser)
+**[Get BLOODLOSS](https://levitateos.org/bloodloss/)** · [Download LevitateOS](https://levitateos.org/download/), the system it is based on · [See the desktop](https://levitateos.org/bloodloss/desktop/) · [All the tools](https://levitateos.org/bloodloss/tools/) · [Watch the teaser](https://levitateos.org/bloodloss/#teaser)
 
-[![The BloodLoss desktop: a pair of lungs drawn in dots, and a panel with a red pulse line](docs/images/desktop.webp)](https://levitateos.org/bloodloss/desktop/)
+[![The BLOODLOSS desktop: a pair of lungs drawn in dots, and a panel with a red pulse line](docs/images/desktop.webp)](https://levitateos.org/bloodloss/desktop/)
 
 - **Your agent is the maintainer.** It writes a short recipe, you read it, and [`recipe`](recipe/README.md) installs the program. A download that does not match its checksum is refused. Apps you install for yourself live in your own store in your home folder and need neither the other root nor a restart.
 - **Break one, boot the other.** Only the root filesystem exists twice, as A and B. Your agent changes the one that is not running while you use the other, and [`ab`](ab/) (`recab`) takes you back to the one that worked. `/etc` and home folders are shared, so going back does not undo a mistake there.
 - **Your agent asks, you answer.** [`mcp`](mcp/) connects the agent you already use, such as Claude Code, Codex, or OpenCode, and shows you what it would do first.
 - **Keep the off switch.** [`agent`](agent/) starts your agent with root after one password prompt, records every start, and stops them all with one command.
 
-This repository holds 18 Blood tool packages (27 binaries) plus the BloodLoss
+This repository holds 18 Blood tool packages (27 binaries) plus the BLOODLOSS
 Plasma 6 desktop look, ported from
 [LevitateOS](https://github.com/LevitateOS/LevitateOS) and
 [compared with the Rust versions](docs/perf-comparison.md). A tool replaces
 its Rust counterpart only when it matches behavior, measures better, and
 survives real use. To try one tool, [build it yourself](#get-and-build-it).
 
-*BloodLoss is not made by, or affiliated with, the makers of Blood.*
+*BLOODLOSS is not made by, or affiliated with, the makers of Blood.*
 
 ## Before you rely on these tools
 
@@ -41,7 +41,7 @@ audit and Blood's ownership checker reaches audited stability. Use the Rust
 
 ## What is in this repository
 
-18 Blood tool packages (27 binaries), plus the BloodLoss Plasma 6 desktop look:
+18 Blood tool packages (27 binaries), plus the BLOODLOSS Plasma 6 desktop look:
 
 | Path | Binaries | Version | Rust counterpart | What it does |
 | --- | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ audit and Blood's ownership checker reaches audited stability. Use the Rust
 | `init/` | `init` | `0.3.1` | `recinit` | Rootless initramfs builder (`build-tiny`, `build-install`) |
 | `install-split/` | `install-split` | `0.1.0` | `install-split-pane` | Live-ISO split-pane terminal host |
 | `iso/` | `iso` | `0.3.0` | `reciso`, `recuki` | Multi-UKI UEFI ISO builder |
-| [`login/`](login/README.md) | `logind`, `login-greeter`, `login-page` | `0.5.0` | `reclogin` (`0.5.0`) | KMS/DRM display manager, Agent Page Standard `0.1` validator/renderer/MCP, and BloodLoss login screen (`assets/bloodloss/`) |
+| [`login/`](login/README.md) | `logind`, `login-greeter`, `login-page` | `0.5.0` | `reclogin` (`0.5.0`) | KMS/DRM display manager, Agent Page Standard `0.1` validator/renderer/MCP, and BLOODLOSS login screen (`assets/bloodloss/`) |
 | `mcp/` | `mcp` | `0.9.0` | `recmcp` (`0.9.0`) | Stdio JSON-RPC 2.0 MCP server (26 base + conditional `login_page_*` and `kde_*` tools) |
 | `part/` | `part` | `0.3.2` | `recpart` | Disk inspection, A/B layout planning, LUKS, and parallel `mkfs` |
 | `power/` | `power` | `0.3.3` | `rec-power` | OpenRC fast `poweroff`/`reboot`/`halt`/`shutdown` helper |
@@ -63,7 +63,7 @@ audit and Blood's ownership checker reaches audited stability. Use the Rust
 | `strap/` | `strap`, `chroot`, `setup` | `0.3.3` | `recstrap` | EROFS rootfs extractor, bind-mounted `chroot`, and system configurator |
 | `update/` | `update` | `0.4.0` | `recupdate` (`0.4.0`) | Signed release checker, downloader, `fetch-parts`, and single-root updater |
 | [`web/`](web/README.md) | `web` | `0.6.0` | `recweb` (`0.6.0`) | HTMX-native server-rendered web console with TLS, SSE runs, and WebSocket terminal |
-| [`desktop/`](desktop/README.md) | — | — | — | The BloodLoss look for KDE Plasma 6 (theme, lock screen, welcome/leave screens, icons, wallpapers, Konsole, fontconfig) |
+| [`desktop/`](desktop/README.md) | — | — | — | The BLOODLOSS look for KDE Plasma 6 (theme, lock screen, welcome/leave screens, icons, wallpapers, Konsole, fontconfig) |
 
 Also at the root:
 

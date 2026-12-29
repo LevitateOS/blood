@@ -4,7 +4,7 @@
     SPDX-License-Identifier: GPL-2.0-or-later
 */
 
-// Plasma's LogoutControls.qml in the BloodLoss look: the same actions, words
+// Plasma's LogoutControls.qml in the BLOODLOSS look: the same actions, words
 // and countdown.
 
 import QtQuick

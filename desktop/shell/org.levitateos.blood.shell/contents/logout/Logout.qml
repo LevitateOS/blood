@@ -4,7 +4,7 @@
     SPDX-License-Identifier: GPL-2.0-or-later
 */
 
-// Plasma's Logout.qml with the BloodLoss ground. What it asks for, and when,
+// Plasma's Logout.qml with the BLOODLOSS ground. What it asks for, and when,
 // is Plasma's.
 
 import QtQuick

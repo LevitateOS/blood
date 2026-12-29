@@ -4,7 +4,7 @@
     SPDX-License-Identifier: LGPL-2.0-or-later
 */
 
-// Plasma's MainBlock.qml and NoPasswordUnlock.qml in the BloodLoss look.
+// Plasma's MainBlock.qml and NoPasswordUnlock.qml in the BLOODLOSS look.
 
 import QtQuick
 import QtQuick.Layouts

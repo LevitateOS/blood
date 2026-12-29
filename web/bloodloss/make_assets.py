@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the bytes of the BloodLoss look from its editable files.
+"""Make the bytes of the BLOODLOSS look from its editable files.
 
 Writes fonts/ (the letters the pages need, as WOFF2, with their licences),
 web/assets_bloodloss.h (what the console serves) and mcp/web_bloodloss.blood

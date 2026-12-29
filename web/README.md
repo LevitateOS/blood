@@ -1,7 +1,7 @@
 # `blood/web` (port of `tools/recweb` 0.6.0)
 
 Blood `v0.0.25` port of `tools/recweb` (`0.6.0`, commit `5188b96`): an
-HTMX-native server-rendered web console for BloodLoss (managing software with
+HTMX-native server-rendered web console for BLOODLOSS (managing software with
 Recipe, two-root A/B updates with `ab`/`recab`, single-root updates with
 `update`/`recupdate`, services, logs, disks, network, firewall, and a browser
 terminal).
@@ -43,9 +43,9 @@ as root.
 - `html.blood`, `ui_*.blood` — XSS-safe HTML escaping and server-rendered pages/fragments.
 - `assets_data.h`, `assets_bloodloss.h`, `bloodloss/` — embedded static assets with `FNV-1a` ETags and `304 Not Modified` support.
 
-## BloodLoss theme assets
+## BLOODLOSS theme assets
 
-The editable BloodLoss console theme files live in `bloodloss/` (`bloodloss.css`,
+The editable BLOODLOSS console theme files live in `bloodloss/` (`bloodloss.css`,
 `drop.webp`, `fonts/`). After editing them — or the art/fonts in
 `../login/assets/bloodloss/` or `../desktop/color-schemes/Blood.colors` —
 regenerate `assets_bloodloss.h`, `bloodloss/fonts/`, and
