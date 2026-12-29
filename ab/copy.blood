@@ -22,10 +22,28 @@ struct SavedFile {
     program: Option<str>,
 }
 
+const IMAGE_TIME_SEC: i64 = 1767225600i64
+const IMAGE_TIME_NSEC: i64 = 0i64
+
 struct GivenUp {
     program: str,
     path: str,
     folder: Option<Node>,
+    in_place: bool,
+    as_delivered: bool,
+}
+
+fn is_as_delivered(checked: Checked, now: Node, wanted: Recorded) -> bool {
+    if !checked.based { return false }
+    if now.modified != IMAGE_TIME_SEC || now.modified_ns != IMAGE_TIME_NSEC { return false }
+    if !recorded_matches_but_contents(wanted, now.clone()) { return false }
+    for f in checked.booted_own.files {
+        if f.path == now.path_str { return false }
+    }
+    for f in checked.alike.files {
+        if f.path == now.path_str { return false }
+    }
+    true
 }
 
 fn given_up_covers(g: GivenUp, path: str) -> bool {
@@ -127,6 +145,7 @@ fn saved_copy_to_json(s: SavedCopy) -> JVal {
             ("program", .Str(g.program.clone())),
             ("path", .Str(g.path.clone())),
             ("folder", match g.folder.clone() { .Some(nd) => node_to_json(nd), .None => .Null }),
+            ("in_place", .Bool(g.in_place)),
         ]))
     }
     .Obj([
@@ -187,7 +206,11 @@ fn saved_copy_from_json(v: JVal) -> Option<SavedCopy> {
                 .Some(fv) if !jval_is_null(fv.clone()) => node_from_json(fv),
                 _ => Option.None,
             }
-            gus.push(GivenUp { program, path, folder })
+            let in_place = match jval_get(x, "in_place") {
+                .Some(iv) => jval_as_bool(iv) ?? false,
+                .None => false,
+            }
+            gus.push(GivenUp { program, path, folder, in_place, as_delivered: false })
         }
     }
     let copied = jval_as_bool(jval_get(v.clone(), "copied")?)?
@@ -262,11 +285,15 @@ fn in_the_way(checked: Checked, booted_map: std.Map<str, Node>, pkg: PackageChan
             (.None, .None) => true,
         }
         if !keeps {
-            let folder: Option<Node> = match (held, now) {
+            let folder: Option<Node> = match (held.clone(), now.clone()) {
                 (.Some(h), .Some(n)) if recorded_is_folder(h.clone()) && n.kind == "dir" => .Some(recorded_restored(h, n)),
                 _ => .None,
             }
-            found.push(GivenUp { program: pkg.name.clone(), path: p.clone(), folder })
+            let delivered = (held is .None) && match (now, wanted) {
+                (.Some(n), .Some(w)) => is_as_delivered(checked.clone(), n, w),
+                _ => false,
+            }
+            found.push(GivenUp { program: pkg.name.clone(), path: p.clone(), folder, in_place: false, as_delivered: delivered })
         }
     }
     found
@@ -276,6 +303,7 @@ struct Sorted {
     checked: Checked,
     packages: Vec<PackageChange>,
     files: Vec<FileChange>,
+    delivered: Vec<GivenUp>,
     package_clashes: Vec<PackageClash>,
     file_clashes: Vec<FileChange>,
 }
@@ -299,6 +327,7 @@ fn sort_checked(checked: Checked) -> Sorted {
         std.Map.insert(mut booted_map, n.path_str.clone(), n.clone())
     }
     let packages: Vec<PackageChange> = []
+    let delivered: Vec<GivenUp> = []
     let pkg_clashes: Vec<PackageClash> = []
     for pkg in checked.other_own.packages {
         let in_both = false
@@ -306,15 +335,20 @@ fn sort_checked(checked: Checked) -> Sorted {
             if own_p.name == pkg.name { in_both = true; break }
         }
         let gu = in_the_way(checked.clone(), booted_map.clone(), pkg.clone())
-        if !in_both && gu.is_empty() {
+        let by_hand = false
+        for g in gu {
+            if !g.as_delivered { by_hand = true; break }
+        }
+        if !in_both && !by_hand {
             packages.push(pkg.clone())
+            for g in gu { delivered.push(g.clone()) }
         } else {
             pkg_clashes.push(PackageClash { theirs: pkg.clone(), given_up: gu })
         }
     }
     let files: Vec<FileChange> = []
     let file_clashes: Vec<FileChange> = []
-    let tmp_s = Sorted { checked: checked.clone(), packages: packages.clone(), files: [], package_clashes: pkg_clashes.clone(), file_clashes: [] }
+    let tmp_s = Sorted { checked: checked.clone(), packages: packages.clone(), files: [], delivered: delivered.clone(), package_clashes: pkg_clashes.clone(), file_clashes: [] }
     for fc in own_by_hand(checked.other_own.clone()) {
         if given_up_with(tmp_s.clone(), fc.path) is .Some(_) { continue }
         let in_way = false
@@ -346,7 +380,7 @@ fn sort_checked(checked: Checked) -> Sorted {
             files.push(fc.clone())
         }
     }
-    Sorted { checked: checked.clone(), packages, files, package_clashes: pkg_clashes, file_clashes }
+    Sorted { checked: checked.clone(), packages, files, delivered, package_clashes: pkg_clashes, file_clashes }
 }
 
 fn sorted_part_own(base: Own, pkgs: Vec<PackageChange>, picked: Vec<FileChange>) -> Own {
@@ -445,7 +479,9 @@ fn package_clash_side(s: Sorted, clash: PackageClash, side: Side, own: Own) -> C
     }
     if lines.is_empty() && side.slot == s.checked.booted.slot {
         for g in clash.given_up {
-            lines.push("/${g.path}: changed by hand")
+            if !g.as_delivered {
+                lines.push("/${g.path}: changed by hand")
+            }
         }
     }
     if lines.is_empty() {
@@ -567,10 +603,49 @@ fn sorted_decide(s: Sorted, taken: std.Map<str, Slot>) -> (CopyPrograms, Vec<Sav
         }
     }
     let given_up: Vec<GivenUp> = []
+    for g in s.delivered { given_up.push(g.clone()) }
     for pc in s.package_clashes {
         if std.Map.get_cloned_str(taken, package_id(pc.theirs.name)) == .Some(into) {
             for g in pc.given_up { given_up.push(g.clone()) }
         }
+    }
+    let in_place_files: Vec<SavedFile> = []
+    let gui = 0u64
+    while gui < given_up.len() {
+        if given_up[gui].folder is .None {
+            let gname = given_up[gui].program.clone()
+            let gpath = given_up[gui].path.clone()
+            let ver = std.Map.get_cloned_str(s.checked.other.receipt.versions, gname)
+            let shared = false
+            for o in receipt_owners(s.checked.booted.receipt.clone(), gpath) {
+                if o.package != gname { shared = true; break }
+            }
+            let signed = match ver {
+                .Some(v) => pkg_version_of_signed_update(v),
+                .None => false,
+            }
+            if !shared && signed {
+                for o in receipt_owners(s.checked.other.receipt.clone(), gpath) {
+                    if o.package == gname && !recorded_is_folder(o.file.clone()) {
+                        for nd in s.checked.other.files.entries {
+                            if nd.path_str == gpath && recorded_matches(o.file.clone(), nd.clone()) {
+                                given_up[gui].in_place = true
+                                in_place_files.push(SavedFile {
+                                    node: nd.clone(),
+                                    is_there: true,
+                                    content: .None,
+                                    after_programs: false,
+                                    program: .Some(gname.clone()),
+                                })
+                                break
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        gui += 1u64
     }
     let needed: std.Set<str> = std.Set.new()
     let gone: std.Set<str> = std.Set.new()
@@ -608,6 +683,7 @@ fn sorted_decide(s: Sorted, taken: std.Map<str, Slot>) -> (CopyPrograms, Vec<Sav
             program: gu_prog,
         })
     }
+    for ipf in in_place_files { files.push(ipf.clone()) }
     // Sort files by path
     let i = 1u64
     while i < files.len() {
@@ -1062,7 +1138,7 @@ pub struct CopyMerge {
 }
 
 pub fn merge_place_all(m: CopyMerge) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    match copy_place(m.folder, OTHER_MOUNT, m.saved.files.clone(), true, false) {
+    match copy_place(m.folder, OTHER_MOUNT, m.saved.files.clone(), m.saved.given_up.clone(), true, false) {
         .Ok(()) => .Ok(()),
         .Err(e) => .Err(copy_unfinished_err(m.saved, e)),
     }
@@ -1136,6 +1212,7 @@ fn copy_clear(point: str, given_up: Vec<GivenUp>) -> Result<(), AbErr> needs { s
     let rec = match receipt_read(.Some(text.clone())) { .Ok(r) => r, .Err(e) => { root_close(root); return .Err(e) } }
     let disowned: std.Map<str, std.Set<str>> = std.Map.new()
     for g in given_up {
+        if g.in_place { continue }
         if g.folder is .Some(folder_n) {
             let e = match root_entry(root.clone(), g.path, false) { .Ok(ent) => ent, .Err(err) => { root_close(root); return .Err(err) } }
             let rep = sync_report_default()
@@ -1175,11 +1252,15 @@ fn copy_clear(point: str, given_up: Vec<GivenUp>) -> Result<(), AbErr> needs { s
     fl
 }
 
-fn copy_place(folder: str, point: str, files: Vec<SavedFile>, all: bool, only_pre_etc: bool) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+fn copy_place(folder: str, point: str, files: Vec<SavedFile>, given_up: Vec<GivenUp>, all: bool, only_pre_etc: bool) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
     let root = root_open(point)?
     let selected: Vec<SavedFile> = []
     for f in files {
-        let want = all || (only_pre_etc && !f.after_programs && f.node.path_str.starts_with("etc/"))
+        let is_in_place = false
+        for g in given_up {
+            if g.in_place && g.path == f.node.path_str { is_in_place = true; break }
+        }
+        let want = all || (only_pre_etc && ((!f.after_programs && f.node.path_str.starts_with("etc/")) || is_in_place))
         if want { selected.push(f.clone()) }
     }
     let ri = selected.len()
@@ -1306,12 +1387,13 @@ pub fn copy_fill(
     prep: CopyPrepared,
     quiet: bool,
     events: bool,
+    release: Option<NewRelease>,
 ) -> Result<(Copied, bool, Option<CopyMerge>), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     let rel_note = prep.release.clone()
     let seen = prep.seen.clone()
     let looked = prep.looked.clone()
     let .Some(saved) = prep.saved else {
-        let (copied, changed) = copy_locked(r, false, quiet, events, false, seen, looked)?
+        let (copied, changed) = copy_locked(r, false, quiet, events, false, release, seen, looked)?
         if rel_note is .Some(rn) { copied.notes.push(rn) }
         return .Ok((copied, changed, .None))
     }
@@ -1326,7 +1408,7 @@ pub fn copy_fill(
         if events { stop_step("save", "done") }
     }
     let folder = copy_dir(r.clone())
-    let pb_res = copy_put_back_step(r.clone(), lock, folder, mut saved, quiet, events, seen, looked)
+    let pb_res = copy_put_back_step(r.clone(), lock, folder, mut saved, quiet, events, release, seen, looked)
     let copied = match pb_res {
         .Ok(c) => c,
         .Err(e) => {
@@ -1373,7 +1455,7 @@ fn copy_locked_cmd(r: Running, lock: Lock, opts: CopyOptions, quiet: bool, event
         ])
     }
     if events { stop_step("check", "done") }
-    let (copied, changed, merge) = copy_fill(r.clone(), lock, prep, quiet, events)?
+    let (copied, changed, merge) = copy_fill(r.clone(), lock, prep, quiet, events, .None)?
     if events { stop_step("boot", "running") }
     let from = r.booted
     let into = r.booted.other()
@@ -1409,20 +1491,24 @@ fn copy_put_back_step(
     mut saved: SavedCopy,
     quiet: bool,
     events: bool,
+    release: Option<NewRelease>,
     seen: Option<Inventory>,
     looked: Option<Inventory>,
 ) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     let copied = copied_new(saved.from)
     if !saved.copied {
-        let (c, _) = copy_locked(r.clone(), false, quiet, events, true, seen, looked)?
+        let (c, _) = copy_locked(r.clone(), false, quiet, events, true, release, seen, looked)?
         copied = c
         saved.copied = true
         copy_store(folder, saved.clone())?
-    } else if running_other_mount(r.clone())? is .None {
-        let dev = other_device(inst_uuid(r.record.clone(), saved.into))?
-        let fsdev = luks_open_other(dev, "root ${saved.into.as_str()}")?
-        other_unlock(fsdev)?
-        other_mount(fsdev, OTHER_MOUNT)?
+    } else {
+        other_rec_go_on_overwriting(r.clone(), release)?
+        if running_other_mount(r.clone())? is .None {
+            let dev = other_device(inst_uuid(r.record.clone(), saved.into))?
+            let fsdev = luks_open_other(dev, "root ${saved.into.as_str()}")?
+            other_unlock(fsdev)?
+            other_mount(fsdev, OTHER_MOUNT)?
+        }
     }
     stop_check()?
     if !saved.programs_done {
@@ -1432,7 +1518,7 @@ fn copy_put_back_step(
             saved.cleared = true
             copy_store(folder, saved.clone())?
         }
-        copy_place(folder, OTHER_MOUNT, saved.files.clone(), false, true)?
+        copy_place(folder, OTHER_MOUNT, saved.files.clone(), saved.given_up.clone(), false, true)?
         if events { stop_step("files", "done"); stop_step("programs", "running") }
         if !copy_programs_empty(saved.programs.clone()) {
             stop_check()?

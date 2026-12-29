@@ -3623,3 +3623,10 @@ int32_t rab_copy_fresh_parallel(
     pthread_mutex_destroy(&job.err_mu);
     return rc;
 }
+
+int32_t rab_kill_zero_esrch(int32_t pid) {
+    if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+        return 1;
+    }
+    return 0;
+}

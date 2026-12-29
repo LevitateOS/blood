@@ -6,6 +6,7 @@ const STARTED_FILE: str = "/run/recab/started.json"
 const HEALTH_FILE: str = "/run/recab/other-health.json"
 const LAST_GOOD_FILE: str = "last-good.json"
 const FELL_BACK_FILE: str = "fell-back.json"
+const FELL_BACK_SINCE_FILE: str = "fell-back-since.json"
 const OTHER_FSCK_SECS: i32 = 30i32
 
 pub fn proven_boot_id(t: Target) -> str needs { AbSys, std.mem.Arena } {
@@ -139,7 +140,8 @@ pub fn proven_last_good(state_dir: str) -> Option<LastGood> needs { AbSys, std.m
     .Some(LastGood { schema_version: sv, slot, boot_id: bid, init, failed, at })
 }
 
-pub fn proven_write_last_good(r: Running, init: str, failed: Vec<str>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
+pub fn proven_write_last_good(r: Running, init: str, failed: Vec<str>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    proven_mark_started_well(r.clone())
     let fl: Vec<JVal> = []
     for f in failed { fl.push(.Str(f.clone())) }
     proven_write_json(
@@ -155,9 +157,134 @@ pub fn proven_write_last_good(r: Running, init: str, failed: Vec<str>) -> Result
     )
 }
 
+pub struct FellBack {
+    schema_version: u32,
+    root: Slot,
+    back_to: Option<Slot>,
+    how: str,
+    boot_id: str,
+    found_at: str,
+    failures: Vec<str>,
+}
+
+fn fell_back_from_json(v: JVal) -> Option<FellBack> {
+    let sv = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    let root = match slot_parse(jval_as_str(jval_get(v.clone(), "root")?)?) { .Ok(s) => s, .Err(_) => return .None }
+    let back_to: Option<Slot> = match jval_get(v.clone(), "back_to") {
+        .Some(.Null) | .None => Option.None,
+        .Some(.Str(s)) => match slot_parse(s) { .Ok(sl) => .Some(sl), .Err(_) => return .None },
+        _ => return .None,
+    }
+    let how = jval_as_str(jval_get(v.clone(), "how")?)?
+    let boot_id = jval_as_str(jval_get(v.clone(), "boot_id")?)?
+    let found_at = jval_as_str(jval_get(v.clone(), "found_at")?)?
+    let failures: Vec<str> = []
+    if jval_get(v, "failures") is .Some(.Arr(xs)) {
+        for x in xs { if jval_as_str(x) is .Some(s) { failures.push(s) } }
+    }
+    .Some(FellBack { schema_version: sv, root, back_to, how, boot_id, found_at, failures })
+}
+
+struct FellBackSince {
+    schema_version: u32,
+    boot_id: str,
+    changed: bool,
+    started_well: bool,
+    fingerprint: Option<str>,
+}
+
+fn fell_back_since_to_json(s: FellBackSince) -> JVal {
+    .Obj([
+        ("schema_version", .Num("${s.schema_version}")),
+        ("boot_id", .Str(s.boot_id.clone())),
+        ("changed", .Bool(s.changed)),
+        ("started_well", .Bool(s.started_well)),
+        ("fingerprint", jval_opt_str(s.fingerprint)),
+    ])
+}
+
+fn fell_back_since_from_json(v: JVal) -> Option<FellBackSince> {
+    let sv = jval_as_u64(jval_get(v.clone(), "schema_version")?)?.to_u32()
+    let boot_id = jval_as_str(jval_get(v.clone(), "boot_id")?)?
+    let changed = match jval_get(v.clone(), "changed") { .Some(x) => jval_as_bool(x) ?? false, .None => false }
+    let started_well = match jval_get(v.clone(), "started_well") { .Some(x) => jval_as_bool(x) ?? false, .None => false }
+    let fingerprint: Option<str> = match jval_get(v, "fingerprint") {
+        .Some(.Null) | .None => Option.None,
+        .Some(x) => jval_as_str(x),
+    }
+    .Some(FellBackSince { schema_version: sv, boot_id, changed, started_well, fingerprint })
+}
+
+fn fell_back_since_eq(a: FellBackSince, b: FellBackSince) -> bool {
+    a.schema_version == b.schema_version
+        && a.boot_id == b.boot_id
+        && a.changed == b.changed
+        && a.started_well == b.started_well
+        && a.fingerprint == b.fingerprint
+}
+
+fn proven_tried(r: Running, root: Slot) -> Option<(FellBack, FellBackSince)> needs { AbSys, std.mem.Arena } {
+    let fell_doc = proven_read_json(path_join(r.target.state_dir, FELL_BACK_FILE))?
+    let fell = fell_back_from_json(fell_doc)?
+    if fell.root != root { return .None }
+    let since: FellBackSince = match proven_read_json(path_join(r.target.state_dir, FELL_BACK_SINCE_FILE)) {
+        .Some(sd) => match fell_back_since_from_json(sd) {
+            .Some(s) if s.boot_id == fell.boot_id => s,
+            _ => FellBackSince { schema_version: 1u32, boot_id: fell.boot_id.clone(), changed: false, started_well: false, fingerprint: .None },
+        },
+        .None => FellBackSince { schema_version: 1u32, boot_id: fell.boot_id.clone(), changed: false, started_well: false, fingerprint: .None },
+    }
+    .Some((fell, since))
+}
+
+fn proven_save_since(r: Running, before: FellBackSince, after: FellBackSince) needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if fell_back_since_eq(before, after.clone()) { return }
+    if proven_write_json(path_join(r.target.state_dir, FELL_BACK_SINCE_FILE), fell_back_since_to_json(after)) is .Err(e) {
+        stop_emit("ab: warning: ${e.message}")
+    }
+}
+
+pub fn proven_note_write(r: Running) needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let .Some((_, before)) = proven_tried(r.clone(), r.booted.other()) else { return }
+    let after = before.clone()
+    after.changed = true
+    proven_save_since(r, before, after)
+}
+
+pub fn proven_look_since(r: Running, point: str) needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let .Some((_, before)) = proven_tried(r.clone(), r.booted.other()) else { return }
+    if before.changed || before.started_well { return }
+    let after = before.clone()
+    match other_fingerprint(point) {
+        .Ok(fp) => match before.fingerprint.clone() {
+            .None => { after.fingerprint = .Some(fp) },
+            .Some(prev) => { after.changed = fp != prev },
+        },
+        .Err(e) => { stop_emit("ab: warning: ${e.message}"); return },
+    }
+    proven_save_since(r, before, after)
+}
+
+pub fn proven_did_not_start(r: Running) -> Option<DidNotStart> needs { AbSys, std.mem.Arena } {
+    let .Some((fell, since)) = proven_tried(r.clone(), r.booted.other()) else { return .None }
+    if since.started_well { return .None }
+    .Some(DidNotStart {
+        found_at: fell.found_at,
+        failures: fell.failures,
+        how: fell.how,
+        back_to: fell.back_to,
+        changed_since: since.changed,
+    })
+}
+
 pub fn proven_write_fell_back(r: Running, back_to: Option<Slot>, how: str, failures: Vec<str>) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
     let fl: Vec<JVal> = []
     for f in failures { fl.push(.Str(f.clone())) }
+    let p = path_join(r.target.state_dir, FELL_BACK_SINCE_FILE)
+    if cstr_of(p) is .Some(cs) {
+        let rc = AbSys.rab_remove_file(cs)
+        if rc < 0i32 && -rc != ENOENT { return .Err(err_io("removing '$p'", -rc)) }
+    }
     proven_write_json(
         path_join(r.target.state_dir, FELL_BACK_FILE),
         .Obj([
@@ -172,7 +299,15 @@ pub fn proven_write_fell_back(r: Running, back_to: Option<Slot>, how: str, failu
     )
 }
 
-pub fn proven_forget_fell_back(r: Running) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+pub fn proven_mark_started_well(r: Running) needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let .Some((_, before)) = proven_tried(r.clone(), r.booted) else { return }
+    let after = before.clone()
+    after.started_well = true
+    proven_save_since(r, before, after)
+}
+
+pub fn proven_forget_fell_back(r: Running) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    proven_mark_started_well(r.clone())
     let p = path_join(r.target.state_dir, FELL_BACK_FILE)
     let .Some(doc) = proven_read_json(p) else { return .Ok(()) }
     let root_s: Option<str> = match jval_get(doc.clone(), "root") { .Some(v) => jval_as_str(v), .None => Option.None }
@@ -185,6 +320,11 @@ pub fn proven_forget_fell_back(r: Running) -> Result<(), AbErr> needs { AbSys, s
     if cstr_of(p) is .Some(cs) {
         let rc = AbSys.rab_remove_file(cs)
         if rc < 0i32 && -rc != ENOENT { return .Err(err_io("removing '$p'", -rc)) }
+    }
+    let sp = path_join(r.target.state_dir, FELL_BACK_SINCE_FILE)
+    if cstr_of(sp) is .Some(cs2) {
+        let rc2 = AbSys.rab_remove_file(cs2)
+        if rc2 < 0i32 && -rc2 != ENOENT { return .Err(err_io("removing '$sp'", -rc2)) }
     }
     tr_sync_dir(r.target.state_dir)
 }

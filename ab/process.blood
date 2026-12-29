@@ -1,0 +1,95 @@
+/// Identity of a running process (pid, /proc/<pid>/stat field 22, boot_id,
+/// and pid namespace inode) so status can distinguish a live write from a
+/// cut-off one without taking the lock.
+/// Ported from tools/recab/src/process.rs.
+namespace ab
+
+pub struct ProcessId {
+    pid: u32,
+    started: u64,
+    boot_id: str,
+    pid_ns: u64,
+}
+
+pub fn process_to_json(p: ProcessId) -> JVal {
+    .Obj([
+        ("pid", .Num("${p.pid}")),
+        ("started", .Num("${p.started}")),
+        ("boot_id", .Str(p.boot_id.clone())),
+        ("namespace", .Num("${p.pid_ns}")),
+    ])
+}
+
+pub fn process_from_json(v: JVal) -> Option<ProcessId> {
+    let pid = jval_as_u64(jval_get(v.clone(), "pid")?)?.to_u32()
+    let started = jval_as_u64(jval_get(v.clone(), "started")?)?
+    let boot_id = jval_as_str(jval_get(v.clone(), "boot_id")?)?
+    let pid_ns = jval_as_u64(jval_get(v, "namespace")?)?
+    .Some(ProcessId { pid, started, boot_id, pid_ns })
+}
+
+fn proc_boot_id(proc_dir: str) -> Option<str> needs { AbSys, std.mem.Arena } {
+    match read_file_text(path_join(proc_dir, "sys/kernel/random/boot_id")) {
+        .Ok(s) => .Some(s.trim().clone()),
+        .Err(_) => .None,
+    }
+}
+
+fn proc_namespace(proc_dir: str) -> Option<u64> needs { AbSys, std.mem.Arena } {
+    match sys_stat(path_join(proc_dir, "self/ns/pid")) {
+        .Ok(st) => .Some(st.ino),
+        .Err(_) => .None,
+    }
+}
+
+/// Returns (state_byte, starttime_ticks) from /proc/<pid>/stat.
+/// Err(code) if the file cannot be read; Ok(None) if unreadable/malformed.
+fn proc_stat_fields(proc_dir: str, pid: u32) -> Result<Option<(u8, u64)>, i32> needs { AbSys, std.mem.Arena } {
+    let line = match read_file_text(path_join(path_join(proc_dir, "$pid"), "stat")) {
+        .Ok(s) => s,
+        .Err(c) => return .Err(c),
+    }
+    let bs = std.bytes.of_str(line)
+    let close_idx: Option<u64> = .None
+    let i = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 41u8 { close_idx = .Some(i); break } // ')'
+    }
+    let .Some(idx) = close_idx else { return .Ok(.None) }
+    let rest = line[idx + 1u64..line.len()].clone()
+    let fields = split_ws(rest)
+    // After ')': field 0 is state (field 3), field 19 is starttime (field 22).
+    if fields.len() <= 19u64 || fields[0].is_empty() { return .Ok(.None) }
+    let state_b = fields[0].byte(0u64)
+    let started = std.num.parse_u64(fields[19]) catch { _ => return .Ok(.None) }
+    .Ok(.Some((state_b, started)))
+}
+
+pub fn process_of(proc_dir: str, pid: u32) -> Option<ProcessId> needs { AbSys, std.mem.Arena } {
+    let Ok(.Some((_, started))) = proc_stat_fields(proc_dir, pid) else { return .None }
+    let boot_id = proc_boot_id(proc_dir)?
+    let pid_ns = proc_namespace(proc_dir)?
+    .Some(ProcessId { pid, started, boot_id, pid_ns })
+}
+
+pub fn process_running(p: ProcessId, proc_dir: str) -> Option<bool> needs { AbSys, std.mem.Arena } {
+    let bid = proc_boot_id(proc_dir)?
+    if bid != p.boot_id { return .Some(false) }
+    let ns = proc_namespace(proc_dir)?
+    if ns != p.pid_ns { return .None }
+    match proc_stat_fields(proc_dir, p.pid) {
+        .Ok(.Some((state_b, started))) => {
+            // 'Z' (90) and 'X' (88): exited, waiting to be reaped.
+            .Some(started == p.started && state_b != 90u8 && state_b != 88u8)
+        },
+        .Ok(.None) => .None,
+        .Err(_) => {
+            if AbSys.rab_kill_zero_esrch(p.pid.to_i32()) != 0i32 {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+    }
+}
