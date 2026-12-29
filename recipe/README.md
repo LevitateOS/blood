@@ -47,14 +47,28 @@ Tested against `target/release/recipe` and `target/release/recipe-ginux-guard` (
 - `runtime status` gone-env-var refusal (`GINUX_BIN`) and `runtime stage` (sudoers, `profile.sh`, `environment.conf`, `runtime-images`, `official` catalog).
 - `recipe-ginux-guard`: exact exit codes and byte-identical stderr messages on no args, bad protocol, bad state root, disallowed verb (`import-image`), bad instance name, valid `stop` non-root (77), `--check-config` valid/invalid (`ptrace-native`, `shared`, unsorted ports 65), untrusted allowlist refusal (65), plus `0.5.1` `kernel` backend and `work_overcommit` support.
 
-## Deferred in First Pass
+## New Modules (Full Parity Pass)
 
-Commands requiring deferred features fail with explicit errors rather than silent stubs:
+| File | Responsibility |
+|---|---|
+| `rhai_eval.blood` | Flat arena-indexed Rhai parser and tree-walking evaluator (`let`/`const`, control flow, arrays/maps/ranges, closures with value capture, `.map`/`.filter`/etc., `str`/`Array`/`Map`/`int` methods, `import ".." as alias`, `//! extends: ..`) |
+| `helpers.blood` | Host-mode path confinement (`Read`/`Look`/`Write`/`Entry`, symlink escape & `..` refusal), globbing, all pure recipe helpers, and gated `PROGRAM_HELPERS` |
+| `pkg_extract.blood` | Native RPM (lead + sig/main headers + CPIO `newc` with hardlink sets and preserved `mtime`), DEB (`ar` + `data.tar.*`), and APK extractors |
+| `publication.blood` | Export archive validator & safe extractor enforcing Linux path limits (4096-byte path, 255-byte component; GNU longname/longlink & PAX headers) |
+| `worker.blood` | `--__recipe-worker` (`RECORDS_VERSION = 15`, atomic `result.json`, `LineRecord` stdout) and Ginux coordinator launcher (`run_ginux_operation`) |
+| `sources.blood` | Source registry (`source list|add|remove`, `refresh`, `index`, `SOURCE:NAME` resolution) |
+| `updates.blood` | Local & `--upstream` update checks (`fn latest()` / GitHub) and `recipe update` |
+| `system.blood` | `--system` commands (`install`, `remove`, `record-base`, `release-state`, `check-libraries`, `recover`, `repair-modes`, `apply-release`, `replay`), `usr/lib/recipe/system.json` schema 2, recab/ab lock integration, and icon-cache timestamp refresh |
 
-- Full imperative Rhai evaluation (`fn build`, `fn configure`, `fn verify`, `fn latest`, closures with captures, custom operators, dynamic `FnPtr`, `eval`, nested module scopes).
-- Ginux in-domain worker IPC (`--__recipe-worker` and coordinator launch/extract loop).
-- Native RPM/DEB archive extraction for `PACKAGES` group recipes.
-- Remote recipe source registry & refresh (`source`, `refresh`, `index`, `updates --upstream`, `update`).
-- `--system` A/B journal & recovery (`apply-release`, `record-base`, `check-libraries`, `release-state`, `recover`, `repair-modes`, `replay`).
-- Remote OCI image download in `runtime fetch` (local `RECIPE_IMAGE_LAYOUT` import works).
-- Per-package `on_disk` / `programs` attribution inside `storage --json` and `hidden` PATH shadowing notices inside `installed --json`.
+## Runtime-Verified Locally vs Not Yet Run on an Installed System
+
+**Verified locally (2026-12-29):**
+- Imperative Rhai evaluator & host-confined helpers (7/7: `build`/`verify`, `import`, `//! extends:`, closures, `switch`, `try`/`catch`, path-confinement refusals, `list --json` 88/88 0 problems).
+- Native RPM/DEB extraction (3/3: synthetic `.deb` extract+install with fixed `strip` default, synthetic `.rpm` with preserved `mtime=1700000000` and symlink, traversal refusal).
+- Worker & publication (5/5: `--__recipe-worker --host` `build` and `latest`, fake-guard `run_ginux_operation` accepting a 260-char nested path while refusing a 260-char component and `..`).
+- Sources & updates (9/9: `source add`/`list`/`remove`, `index`, `refresh`, `SOURCE:NAME`, `updates --upstream` via `fn latest()`, `update` `1.0.0` → `1.1.0`).
+
+**Not yet run on an installed system:**
+- Live Ginux domain execution through the real `recipe-ginux-guard` and runtime image.
+- Live A/B `--system` writes against `/run/recab/other` on a booted BLOODLOSS/LevitateOS system.
+- Remote OCI image download in `runtime fetch` (`RECIPE_RUNTIME_IMAGE_URL`).

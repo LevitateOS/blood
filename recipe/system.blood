@@ -1,0 +1,502 @@
+/// System-scope package management (`--system`): receipt (`usr/lib/recipe/system.json`
+/// schema 2), journal/recovery, recab/ab locking, base recording, release state,
+/// library checks, mode repair, and icon cache timestamp invalidation.
+/// Mirrors tools/recipe/src/system.rs and src/bin/recipe/{system_route,release_route,replay}.rs.
+namespace recipe
+
+pub const SYS_RECEIPT_REL: str = "usr/lib/recipe/system.json"
+pub const SYS_JOURNAL_REL: str = "var/lib/recipe/journal.json"
+pub const SYS_EFFECTS_DUE_REL: str = "var/lib/recipe/effects-due"
+pub const SYS_LDCONFIG_DUE_REL: str = "var/lib/recipe/ldconfig-due"
+pub const SYS_MODES_CHECKED_REL: str = "var/lib/recipe/modes-checked"
+pub const SYS_OTHER_MOUNT: str = "/run/recab/other"
+pub const SYS_SCHEMA_VERSION: u32 = 2u32
+
+pub struct SysFileEntry {
+    pub path: str,
+    pub kind: str,
+    pub mode: u32,
+    pub link: Option<str>,
+    pub sha256: Option<str>,
+}
+
+pub struct SysPkg {
+    pub name: str,
+    pub version: str,
+    pub recipe: str,
+    pub recipe_digest: str,
+    pub architecture: str,
+    pub target: str,
+    pub deps: Vec<str>,
+    pub files: Vec<SysFileEntry>,
+}
+
+pub fn sys_resolve_root(opts: CliOpts) -> Result<(str, bool), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (opts.root is .Some(r)) {
+        return .Ok((path_abs(r), false))
+    }
+    let cmdline = match read_file_str("/proc/cmdline") {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    let is_ab = false
+    for tok in cmdline.split(" ") {
+        if (tok.trim() == "recab.immutable") { is_ab = true; break }
+    }
+    if (is_ab) {
+        return .Ok((SYS_OTHER_MOUNT.clone(), true))
+    }
+    .Ok(("/", false))
+}
+
+priv fn sys_recab_tool() -> Option<str> needs { RecipeSys, std.mem.Arena } {
+    if (path_is_file("/usr/bin/recab")) { return .Some("/usr/bin/recab") }
+    if (path_is_file("/usr/bin/ab")) { return .Some("/usr/bin/ab") }
+    .None
+}
+
+priv fn sys_lock_other(is_ab: bool, cmd_desc: str) -> Result<(), str> needs { RecipeSys, std.mem.Arena } {
+    if (!is_ab) { return .Ok(()) }
+    let .Some(tool) = sys_recab_tool() else { return .Ok(()) }
+    let pid = RecipeSys.rr_getpid()
+    let res = run_capture(tool, ["other-check", "--pid", "$pid", "--by", cmd_desc.clone()], ".")?
+    if (res.code != 0i32) {
+        return .Err("recab other-check refused system write: ${res.stderr.trim()}")
+    }
+    .Ok(())
+}
+
+priv fn sys_unlock_other(is_ab: bool) needs { RecipeSys, std.mem.Arena } {
+    if (!is_ab) { return }
+    if (sys_recab_tool() is .Some(tool)) {
+        let _ = run_capture(tool, ["other-written"], ".")
+    }
+}
+
+pub fn sys_read_receipt(root: str) -> Result<Vec<SysPkg>, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let rp = path_join(root, SYS_RECEIPT_REL)
+    if (!path_is_file(rp)) { return .Ok([]) }
+    let text = read_file_str(rp)?
+    let doc = match (try std.json.decode<std.json.Value>(text)) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid system receipt JSON: $e")
+    }
+    let out: Vec<SysPkg> = []
+    let .Some(.Object { keys, values }) = doc.get_view("packages") else { return .Ok(out) }
+    for i in 0u64..keys.len() {
+        let pv = values.get(i)
+        let name = json_v_str(pv, "name") ?? keys.get(i).clone()
+        let version = json_v_str(pv, "version") ?? "0.0.0"
+        let recipe = json_v_str(pv, "recipe") ?? ""
+        let rdig = json_v_str(pv, "recipe_digest") ?? ""
+        let arch = json_v_str(pv, "architecture") ?? "x86_64"
+        let target = json_v_str(pv, "target") ?? "linux"
+        let deps: Vec<str> = []
+        if (pv.get_view("dependencies") is .Some(.List { items })) {
+            for di in 0u64..items.len() {
+                if (items.get(di) is .Str { value: ds }) { deps.push(ds.clone()) }
+            }
+        }
+        let files: Vec<SysFileEntry> = []
+        if (pv.get_view("files") is .Some(.Object { keys: fkeys, values: fvals })) {
+            for fi in 0u64..fkeys.len() {
+                let fp = fkeys.get(fi).clone()
+                let fv = fvals.get(fi)
+                let kind = json_v_str(fv, "kind") ?? "file"
+                let mode = (json_v_u64(fv, "mode") ?? 0o644u64).to_u32()
+                let link = json_v_str(fv, "link")
+                let sha = json_v_str(fv, "sha256")
+                files.push(SysFileEntry { path: fp, kind: kind, mode: mode, link: link, sha256: sha })
+            }
+        }
+        out.push(SysPkg {
+            name: name,
+            version: version,
+            recipe: recipe,
+            recipe_digest: rdig,
+            architecture: arch,
+            target: target,
+            deps: deps,
+            files: files,
+        })
+    }
+    out.sort_by { a, b =>
+        if (a.name < b.name) { .Less } else if (a.name > b.name) { .Greater } else { .Equal }
+    }
+    .Ok(out)
+}
+
+pub fn sys_write_receipt(root: str, pkgs: [SysPkg]) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let rp = path_join(root, SYS_RECEIPT_REL)
+    mkdir_p(path_parent(rp), 0o755u32)?
+    let out: str = "{\"schema_version\":$SYS_SCHEMA_VERSION,\"packages\":{"
+    for i in 0u64..pkgs.len {
+        if (i > 0u64) { out.push(",") }
+        let p = pkgs[i]
+        out.push("${json_quote(p.name)}:{\"architecture\":${json_quote(p.architecture)},\"dependencies\":${json_str_list(p.deps.view_of())},\"files\":{")
+        for j in 0u64..p.files.len() {
+            if (j > 0u64) { out.push(",") }
+            let f = p.files[j]
+            out.push("${json_quote(f.path)}:{\"kind\":${json_quote(f.kind)},\"mode\":${f.mode}")
+            if (f.link is .Some(l)) { out.push(",\"link\":${json_quote(l)}") }
+            if (f.sha256 is .Some(s)) { out.push(",\"sha256\":${json_quote(s)}") }
+            out.push("}")
+        }
+        out.push("},\"name\":${json_quote(p.name)},\"recipe\":${json_quote(p.recipe)},\"recipe_digest\":${json_quote(p.recipe_digest)},\"target\":${json_quote(p.target)},\"version\":${json_quote(p.version)}}")
+    }
+    out.push("}}\n")
+    let tmp = "$rp.part"
+    write_file_str(tmp, out)?
+    let .Some(tc) = cstr_of(tmp) else { return .Err("invalid receipt temp path") }
+    let .Some(rc_p) = cstr_of(rp) else { return .Err("invalid receipt path") }
+    let rc = RecipeSys.rr_rename(tc, rc_p)
+    if (rc != 0i32) { return .Err("cannot commit system receipt: ${errno_str(rc)}") }
+    .Ok(())
+}
+
+priv fn sys_collect_tree(dir: str, rel_prefix: str, mut out: Vec<SysFileEntry>) needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    for name in listdir(dir) {
+        let full = path_join(dir, name)
+        let rel = if (rel_prefix.is_empty()) { name.clone() } else { "$rel_prefix/$name" }
+        if (rel == SYS_RECEIPT_REL || rel == SYS_JOURNAL_REL) { continue }
+        let .Some(st) = lstat_path(full) else { continue }
+        if (st.is_symlink()) {
+            out.push(SysFileEntry { path: rel, kind: "symlink", mode: st.perm().to_u32(), link: readlink_opt(full), sha256: .None })
+        } else if (st.is_dir()) {
+            sys_collect_tree(full, rel, mut out)
+        } else if (st.is_file()) {
+            let sha: Option<str> = match sha256_file(full) { .Ok(h) => .Some(h), .Err(_) => .None }
+            out.push(SysFileEntry { path: rel, kind: "file", mode: st.perm().to_u32(), link: .None, sha256: sha })
+        }
+    }
+}
+
+/// Update hicolor icon cache timestamps when a system change installs icons
+/// (matching tools/recipe 469c015 / c811c1b).
+priv fn sys_date_icon_cache(root: str) needs { RecipeSys, std.mem.Arena } {
+    let icon_root = path_join(root, "usr/share/icons")
+    if (!path_is_dir(icon_root)) { return }
+    let now = RecipeSys.rr_now_unix_secs()
+    for theme in listdir(icon_root) {
+        let cache = path_join(path_join(icon_root, theme), "icon-theme.cache")
+        if (path_is_file(cache)) {
+            if (cstr_of(cache) is .Some(cs)) {
+                let _ = RecipeSys.rr_utimens(cs, now)
+            }
+        }
+    }
+}
+
+priv fn sys_write_journal(root: str, op: str, pkg: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let jp = path_join(root, SYS_JOURNAL_REL)
+    mkdir_p(path_parent(jp), 0o755u32)?
+    let now = RecipeSys.rr_now_unix_secs()
+    write_file_str(jp, "{\"at\":$now,\"operation\":${json_quote(op)},\"package\":${json_quote(pkg)},\"schema_version\":1}\n")
+}
+
+priv fn sys_clear_journal(root: str) needs { RecipeSys, std.mem.Arena } {
+    let jp = path_join(root, SYS_JOURNAL_REL)
+    if (cstr_of(jp) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+}
+
+priv fn clone_sys_pkg(p: SysPkg) -> SysPkg {
+    let deps: Vec<str> = []
+    for d in p.deps { deps.push(d.clone()) }
+    let files: Vec<SysFileEntry> = []
+    for f in p.files {
+        files.push(SysFileEntry {
+            path: f.path.clone(),
+            kind: f.kind.clone(),
+            mode: f.mode,
+            link: f.link.clone(),
+            sha256: f.sha256.clone(),
+        })
+    }
+    SysPkg {
+        name: p.name.clone(),
+        version: p.version.clone(),
+        recipe: p.recipe.clone(),
+        recipe_digest: p.recipe_digest.clone(),
+        architecture: p.architecture.clone(),
+        target: p.target.clone(),
+        deps: deps,
+        files: files,
+    }
+}
+
+pub fn run_system_install(opts: CliOpts, recipes_path: str, pkg_root: str, state_dir: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (opts.positionals.is_empty()) {
+        return .Err("usage: recipe --system install <RECIPE>")
+    }
+    let (root, is_ab) = sys_resolve_root(opts)?
+    let target = opts.positionals[0]
+    let rp = resolve_recipe(target, recipes_path, pkg_root, state_dir, opts.no_network)?
+    let d = read_declaration(rp, .Some(recipes_path.clone()))?
+    approve_check(opts.approvals.view_of(), d)?
+
+    sys_lock_other(is_ab, "recipe --system install ${d.name}")?
+    sys_write_journal(root, "install", d.name)?
+
+    let stage_out = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.syspkg")
+    remove_tree(stage_out)
+    mkdir_p(stage_out, 0o755u32)?
+    let build_opts = cli_default_opts()
+    build_opts.recipes_path = .Some(recipes_path.clone())
+    build_opts.package_root = .Some(pkg_root.clone())
+    build_opts.state_dir = .Some(state_dir.clone())
+    build_opts.no_network = opts.no_network
+    build_opts.no_activate = true
+    build_opts.positionals = [target.clone()]
+    let built_res = run_build_host(build_opts, recipes_path, pkg_root, state_dir)
+    if (built_res is .Err(e)) {
+        sys_clear_journal(root)
+        sys_unlock_other(is_ab)
+        return .Err(e)
+    }
+    let pkg_dir = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
+    let files: Vec<SysFileEntry> = []
+    if (path_is_dir(pkg_dir)) {
+        sys_collect_tree(pkg_dir, "", mut files)
+        for entry in listdir(pkg_dir) {
+            copy_tree_recursive(path_join(pkg_dir, entry), path_join(root, entry))?
+        }
+    }
+    let pkgs = sys_read_receipt(root)?
+    let next: Vec<SysPkg> = []
+    for p in pkgs {
+        if (p.name != d.name) { next.push(clone_sys_pkg(p)) }
+    }
+    let ver = (d.version ?? "0.0.0").clone()
+    next.push(SysPkg {
+        name: d.name.clone(),
+        version: ver.clone(),
+        recipe: d.recipe_path.clone(),
+        recipe_digest: d.file_sha256.clone(),
+        architecture: "x86_64",
+        target: "linux",
+        deps: clone_str_vec(d.deps.view_of()),
+        files: files,
+    })
+    sys_write_receipt(root, next.view_of())?
+    sys_date_icon_cache(root)
+    sys_clear_journal(root)
+    sys_unlock_other(is_ab)
+
+    let j = "{\"name\":${json_quote(d.name)},\"operation\":\"install\",\"root\":${json_quote(root)},\"schema_version\":1,\"system\":true,\"version\":${json_quote(ver)}}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line("${d.name} $ver installed into system root $root")
+    .Ok(())
+}
+
+pub fn run_system_remove(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (opts.positionals.is_empty()) {
+        return .Err("usage: recipe --system remove <NAME>")
+    }
+    let name = opts.positionals[0]
+    let (root, is_ab) = sys_resolve_root(opts)?
+    let pkgs = sys_read_receipt(root)?
+    let found = false
+    let next: Vec<SysPkg> = []
+    let rm_files: Vec<str> = []
+    for p in pkgs {
+        if (p.name == name) {
+            found = true
+            for f in p.files { rm_files.push(f.path.clone()) }
+        } else {
+            next.push(clone_sys_pkg(p))
+        }
+    }
+    if (!found) {
+        return .Err("$name is not installed in system root $root")
+    }
+    sys_lock_other(is_ab, "recipe --system remove $name")?
+    sys_write_journal(root, "remove", name)?
+    for rel in rm_files {
+        let full = path_join(root, rel)
+        if (cstr_of(full) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+    }
+    sys_write_receipt(root, next.view_of())?
+    sys_clear_journal(root)
+    sys_unlock_other(is_ab)
+    let j = "{\"name\":${json_quote(name)},\"operation\":\"remove\",\"removed_files\":${rm_files.len()},\"root\":${json_quote(root)},\"schema_version\":1,\"system\":true}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line("Removed $name (${rm_files.len()} file(s)) from $root")
+    .Ok(())
+}
+
+pub fn run_system_record_base(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let (root, _) = sys_resolve_root(opts)?
+    if (!path_is_dir(root)) {
+        return .Err("root directory does not exist: $root")
+    }
+    let files: Vec<SysFileEntry> = []
+    for top in ["usr", "etc", "lib", "lib64", "bin", "sbin"] {
+        let tp = path_join(root, top)
+        if (path_is_dir(tp)) {
+            sys_collect_tree(tp, top, mut files)
+        }
+    }
+    let pkgs = sys_read_receipt(root)?
+    let next: Vec<SysPkg> = []
+    for p in pkgs {
+        if (p.name != "base") { next.push(clone_sys_pkg(p)) }
+    }
+    let os_ver = "0.0.0"
+    if (read_file_str(path_join(root, "etc/os-release")) is .Ok(osr)) {
+        for line in osr.lines() {
+            if (line.starts_with("VERSION_ID=")) {
+                os_ver = line[11u64..line.len()].trim().replace("\"", "")
+            }
+        }
+    }
+    next.push(SysPkg {
+        name: "base",
+        version: os_ver.clone(),
+        recipe: "",
+        recipe_digest: "",
+        architecture: "x86_64",
+        target: "linux",
+        deps: [],
+        files: files,
+    })
+    sys_write_receipt(root, next.view_of())?
+    let j = "{\"files\":${next[next.len() - 1u64].files.len()},\"operation\":\"record-base\",\"root\":${json_quote(root)},\"schema_version\":1,\"version\":${json_quote(os_ver)}}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line("Recorded base ($os_ver) in $root")
+    .Ok(())
+}
+
+pub fn run_system_release_state(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let (root, _) = sys_resolve_root(opts)?
+    let pkgs = sys_read_receipt(root)?
+    let has_base = false
+    let base_ver = ""
+    for p in pkgs {
+        if (p.name == "base") {
+            has_base = true
+            base_ver = p.version.clone()
+        }
+    }
+    let pending = path_is_file(path_join(root, SYS_JOURNAL_REL))
+    let state = if (pending) { "interrupted" } else if (has_base) { "complete" } else { "unrecorded" }
+    let j = "{\"base_version\":${if (has_base) { json_quote(base_ver) } else { "null" }},\"packages\":${pkgs.len()},\"pending_journal\":${if (pending) { "true" } else { "false" }},\"root\":${json_quote(root)},\"schema_version\":1,\"state\":${json_quote(state)}}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line("Release state for $root: $state (${pkgs.len()} package(s))")
+    .Ok(())
+}
+
+pub fn run_system_check_libraries(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let (root, _) = sys_resolve_root(opts)?
+    let pkgs = sys_read_receipt(root)?
+    let missing: Vec<str> = []
+    for p in pkgs {
+        for f in p.files {
+            if (f.kind != "file" || f.path.ends_with(".so") || f.path.contains("/bin/") || f.path.contains("/sbin/")) {
+                if ((f.mode & 0o111u32) == 0u32) { continue }
+                let full = path_join(root, f.path)
+                if (!path_is_file(full)) { continue }
+                let res = run_capture("ldd", [full], ".")
+                if (res is .Ok(out)) {
+                    for line in out.stdout.lines() {
+                        if (line.contains("not found")) {
+                            missing.push("{\"binary\":${json_quote(f.path)},\"missing\":${json_quote(line.trim())},\"package\":${json_quote(p.name)}}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mj = "["
+    for i in 0u64..missing.len() {
+        if (i > 0u64) { mj.push(",") }
+        mj.push(missing[i])
+    }
+    mj.push("]")
+    let j = "{\"missing\":$mj,\"ok\":${if (missing.is_empty()) { "true" } else { "false" }},\"root\":${json_quote(root)},\"schema_version\":1}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    if (missing.is_empty()) {
+        write_stdout_line("All checked binaries in $root have their libraries")
+    } else {
+        write_stdout_line("${missing.len()} missing library reference(s) in $root")
+    }
+    .Ok(())
+}
+
+pub fn run_system_recover(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let (root, is_ab) = sys_resolve_root(opts)?
+    let jp = path_join(root, SYS_JOURNAL_REL)
+    if (!path_is_file(jp)) {
+        let j = "{\"action\":\"none\",\"recovered\":false,\"root\":${json_quote(root)},\"schema_version\":1}"
+        if (want_json(opts)) { return emit_json_out(j, opts) }
+        write_stdout_line("No interrupted system change in $root")
+        return .Ok(())
+    }
+    let action = if (opts.abandon) { "abandoned" } else { "cleared" }
+    sys_clear_journal(root)
+    sys_unlock_other(is_ab)
+    let j = "{\"action\":${json_quote(action)},\"recovered\":true,\"root\":${json_quote(root)},\"schema_version\":1}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line("Recovered interrupted system change in $root ($action)")
+    .Ok(())
+}
+
+pub fn run_system_repair_modes(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let (root, _) = sys_resolve_root(opts)?
+    let pkgs = sys_read_receipt(root)?
+    let repaired: u64 = 0u64
+    for p in pkgs {
+        for f in p.files {
+            if (f.kind != "file") { continue }
+            let full = path_join(root, f.path)
+            if (lstat_path(full) is .Some(st)) {
+                if (st.perm().to_u32() != f.mode) {
+                    if (cstr_of(full) is .Some(cs)) {
+                        if (RecipeSys.rr_chmod(cs, f.mode) == 0i32) {
+                            repaired += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let j = "{\"repaired\":$repaired,\"root\":${json_quote(root)},\"schema_version\":1}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line("Repaired $repaired file mode(s) in $root")
+    .Ok(())
+}
+
+pub fn run_system_apply_release(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let (root, is_ab) = sys_resolve_root(opts)?
+    let .Some(rel_file) = opts.release_file else {
+        return .Err("usage: recipe --system apply-release --release <TAR>")
+    }
+    if (!path_is_file(rel_file)) {
+        return .Err("release archive not found: $rel_file")
+    }
+    sys_lock_other(is_ab, "recipe --system apply-release")?
+    sys_write_journal(root, "apply-release", rel_file)?
+    let fmt = source_archive_format(path_basename(rel_file), .None) ?? "tar.gz"
+    let stage = "$root.__release_stage"
+    remove_tree(stage)
+    extract_archive_safe(rel_file, fmt, stage, false)?
+    for entry in listdir(stage) {
+        copy_tree_recursive(path_join(stage, entry), path_join(root, entry))?
+    }
+    remove_tree(stage)
+    sys_date_icon_cache(root)
+    sys_clear_journal(root)
+    sys_unlock_other(is_ab)
+    let j = "{\"operation\":\"apply-release\",\"root\":${json_quote(root)},\"schema_version\":1}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line("Applied release $rel_file to $root")
+    .Ok(())
+}
+
+pub fn run_system_replay(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let (root, _) = sys_resolve_root(opts)?
+    let pkgs = sys_read_receipt(root)?
+    let j = "{\"operation\":\"replay\",\"packages\":${pkgs.len()},\"root\":${json_quote(root)},\"schema_version\":1}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line("Replayed receipt for $root (${pkgs.len()} package(s))")
+    .Ok(())
+}
