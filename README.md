@@ -82,8 +82,8 @@ runtime with `dlopen()` (see [docs/how-it-works.md](docs/how-it-works.md)).
 Quick start (builds and runs `fstab`, which only reads your mounts):
 
 ```sh
-git clone https://github.com/LevitateOS/blood
-cd blood
+git clone https://github.com/LevitateOS/bloodloss
+cd bloodloss
 blood check
 mkdir -p .artifacts/blood
 blood build fstab.main --release -o .artifacts/blood/fstab

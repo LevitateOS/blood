@@ -1,4 +1,4 @@
-# How `LevitateOS/blood` works
+# How `LevitateOS/bloodloss` works
 
 This document describes the layout, FFI boundary, runtime library loading,
 canonical runtime contracts, security caveats, and publishing pipeline for

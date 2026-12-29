@@ -1,5 +1,5 @@
 #!/bin/sh
-# Quick checks for LevitateOS/blood:
+# Quick checks for LevitateOS/bloodloss:
 #   - runs `blood check` across all 18 packages in workspace.blood
 #   - verifies every workspace member has a package.blood manifest
 #   - syntax-checks Python helper scripts without leaving __pycache__

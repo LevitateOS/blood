@@ -1,7 +1,7 @@
 # Third-Party Licences and Notices
 
 Project-owned Blood source code, C shims, scripts, documentation, and original
-art in `LevitateOS/blood` are dual-licensed under either:
+art in `LevitateOS/bloodloss` are dual-licensed under either:
 
 - [MIT License](LICENSE-MIT), or
 - [Apache License, Version 2.0](LICENSE-APACHE),
