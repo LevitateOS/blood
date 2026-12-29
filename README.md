@@ -45,7 +45,7 @@ audit and Blood's ownership checker reaches audited stability. Use the Rust
 
 | Path | Binaries | Version | Rust counterpart | What it does |
 | --- | --- | --- | --- | --- |
-| `ab/` | `ab` | `0.4.2` | `recab` | Two-root A/B partition and update manager so an AI's root changes can be undone |
+| [`ab/`](ab/) | `ab` | `0.5.0` | `recab` (`0.5.0`) | Two-root A/B partition and update manager so an AI's root changes can be undone |
 | `agent/` | `agent`, `agent-launcher`, `agent-start`, `agent-check` | `0.6.1` | `recagent` | Run an AI agent in a mark with one password prompt, list/stop/resume it, rule watcher, and PAM check helper |
 | `boot/` | `boot`, `init-boot` | `0.3.3` | `recboot` | systemd-boot ESP manager (`boot`) and PID 1 installed initramfs runner (`init-boot`) |
 | `firewall/` | `firewall` | `0.1.0` | `recfirewall` | nftables firewall configured by one TOML file, with firewalld migration |
@@ -62,7 +62,7 @@ audit and Blood's ownership checker reaches audited stability. Use the Rust
 | `release-key/` | `levitate-release-key` | `0.3.0` | `release-key` | Offline Ed25519 + `age` key tool (**benchmarking only — do not use**) |
 | `strap/` | `strap`, `chroot`, `setup` | `0.3.3` | `recstrap` | EROFS rootfs extractor, bind-mounted `chroot`, and system configurator |
 | `update/` | `update` | `0.4.0` | `recupdate` (`0.4.0`) | Signed release checker, downloader, `fetch-parts`, and single-root updater |
-| [`web/`](web/README.md) | `web` | `0.6.0` | `recweb` (`0.6.0`) | HTMX-native server-rendered web console with TLS, SSE runs, and WebSocket terminal |
+| [`web/`](web/README.md) | `web` | `0.7.0` | `recweb` (`0.7.0`) | HTMX-native server-rendered web console with TLS, SSE runs, and WebSocket terminal |
 | [`desktop/`](desktop/README.md) | — | — | — | The BLOODLOSS look for KDE Plasma 6 (theme, lock screen, welcome/leave screens, icons, wallpapers, Konsole, fontconfig) |
 
 Also at the root:

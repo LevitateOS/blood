@@ -888,7 +888,7 @@ int64_t rw_timegm_utc(int32_t year, int32_t mon, int32_t mday, int32_t hour, int
     struct tm parts;
     memset(&parts, 0, sizeof(parts));
     parts.tm_year = year - 1900;
-    parts.tm_mon = mon;
+    parts.tm_mon = mon - 1;
     parts.tm_mday = mday;
     parts.tm_hour = hour;
     parts.tm_min = min;

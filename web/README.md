@@ -1,6 +1,6 @@
-# `blood/web` (port of `tools/recweb` 0.6.0)
+# `blood/web` (port of `tools/recweb` 0.7.0)
 
-Blood `v0.0.25` port of `tools/recweb` (`0.6.0`, commit `5188b96`): an
+Blood `v0.0.25` port of `tools/recweb` (`0.7.0`, commit `f59bf90`): an
 HTMX-native server-rendered web console for BLOODLOSS (managing software with
 Recipe, two-root A/B updates with `ab`/`recab`, single-root updates with
 `update`/`recupdate`, services, logs, disks, network, firewall, and a browser
@@ -18,7 +18,7 @@ Requires Blood `v0.0.25`, `clang` 16+, and glibc 2.27+ on Linux x86_64. No
 blood build web.main --release -o ../.artifacts/blood/web
 ```
 
-`web --version` prints `web 0.6.0`.
+`web --version` prints `web 0.7.0`.
 
 ## Running in development (`--dev`)
 
@@ -63,8 +63,8 @@ licences.
 
 ## Known gaps / unverified paths
 
-- Ported from `tools/recweb` `0.6.0` (`5188b96`); newer upstream `recweb`
-  changes after `0.6.0` (e.g. `0.7.0`) are not yet synced.
+- Ported from `tools/recweb` `0.7.0` (`f59bf90`), consuming `ab`/`recab` `0.5.0`'s
+  `booted_state` and `other_state` (see `tools/recab/docs/states.md`).
 - Live `su` / `sudo` PAM escalation and root `/var/lib/recweb` TLS certificate
   paths have **not** been tested on an installed system.
 - Local benchmarks in [../docs/perf-comparison.md](../docs/perf-comparison.md)
