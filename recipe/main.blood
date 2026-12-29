@@ -376,7 +376,10 @@ priv fn dispatch_command(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio
         return .Err("recipe update is deferred in blood/recipe first pass (depends on source refresh & full engine); use tools/recipe")
     }
     if (cmd == "build") {
-        return .Err("recipe build requires Ginux worker execution (deferred in blood/recipe first pass); use tools/recipe")
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe build <RECIPE>")
+        }
+        return run_build_host(opts, recipes_path, pkg_root, state_dir)
     }
     if (cmd == "source" || cmd == "refresh" || cmd == "index") {
         return .Err("recipe $cmd is deferred in blood/recipe first pass; use tools/recipe")
@@ -385,6 +388,101 @@ priv fn dispatch_command(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio
         return .Err("recipe --system $cmd is deferred in blood/recipe first pass; use tools/recipe")
     }
     .Err("unknown command '$cmd'; run 'recipe --help'")
+}
+
+priv fn run_host_rhai_phases(
+    d: Declaration,
+    recipes_path: str,
+    dl_dir: str,
+    stage_root: str,
+    out_pkg: str,
+    prefix: Option<str>,
+    no_network: bool,
+) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let prog = rhai_load_program(d.recipe_path, .Some(recipes_path.clone()))?
+    let has_build = false
+    let has_verify = false
+    let has_configure = false
+    let has_install = false
+    for f in prog.fns {
+        if (f.module.is_empty()) {
+            if (f.name == "build") { has_build = true }
+            if (f.name == "configure") { has_configure = true }
+            if (f.name == "verify") { has_verify = true }
+            if (f.name == "install") { has_install = true }
+        }
+    }
+    if (!has_build && !has_verify && !has_configure && !has_install) {
+        return .Ok(())
+    }
+    let host_root = path_parent(stage_root)
+    let ctx = host_ctx_confined(host_root, dl_dir, stage_root, out_pkg, path_parent(d.recipe_path), false, no_network)
+    let env = rhai_env_new(move prog, move ctx)
+    rhai_env_set_global(mut env, "WORK", .Str(stage_root.clone()))
+    rhai_env_set_global(mut env, "INPUTS", .Str(dl_dir.clone()))
+    rhai_env_set_global(mut env, "OUT", .Str(out_pkg.clone()))
+    rhai_env_set_global(mut env, "DEPS", .Arr([]))
+    rhai_env_set_global(mut env, "NAME", .Str(d.name.clone()))
+    rhai_env_set_global(mut env, "VERSION", .Str((d.version ?? "0.0.0").clone()))
+    match prefix {
+        .Some(pf) => rhai_env_set_global(mut env, "PREFIX", .Str(pf.clone()))
+        .None => rhai_env_set_global(mut env, "PREFIX", .Unit)
+    }
+    rhai_exec_toplevel(mut env)?
+    if (has_configure) {
+        let _ = rhai_call_fn(mut env, "", "configure", [.Str(stage_root.clone()), .Str(out_pkg.clone())])?
+    }
+    if (has_build) {
+        let _ = rhai_call_fn(mut env, "", "build", [.Str(stage_root.clone()), .Str(out_pkg.clone())])?
+    }
+    if (has_install) {
+        let _ = rhai_call_fn(mut env, "", "install", [.Str(stage_root.clone()), .Str(out_pkg.clone())])?
+    }
+    if (has_verify) {
+        let _ = rhai_call_fn(mut env, "", "verify", [.Str(out_pkg.clone())])?
+    }
+    .Ok(())
+}
+
+priv fn run_build_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_dir: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let target = opts.positionals[0]
+    let rp = resolve_recipe(target, recipes_path)?
+    let d = read_declaration(rp, .Some(recipes_path.clone()))?
+    approve_check(opts.approvals.view_of(), d)?
+    if (decl_runs_in(d) == "ginux") {
+        return .Err("${d.name} runs in Ginux (uses program helpers); Ginux worker execution is deferred until Milestone 3.3")
+    }
+    let dl_dir = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name)
+    mkdir_p(dl_dir, 0o755u32)?
+    let fetched = acquire_sources(d, dl_dir, opts.no_network)?
+    let stage_root = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.unpack")
+    let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
+    remove_tree(stage_root)
+    remove_tree(out_pkg)
+    mkdir_p(stage_root, 0o755u32)?
+    mkdir_p(out_pkg, 0o755u32)?
+    if (!fetched.is_empty()) {
+        let first_src = fetched[0].1
+        let first_entry = d.sources[0]
+        let fmt = source_archive_format(source_archive_filename(first_entry), first_entry.format)
+        if (fmt is .Some(f)) {
+            extract_archive_safe(first_src, f, stage_root, first_entry.strip)?
+        } else {
+            copy_file_bytes(first_src, path_join(stage_root, path_basename(first_src).clone()), 0o644u32)?
+        }
+    }
+    if (!d.files.is_empty()) {
+        place_declared_files(d, stage_root, out_pkg)?
+    }
+    let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
+    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, opts.no_network)?
+    let ver = d.version ?? "0.0.0"
+    let j = "{\"activation\":null,\"dependencies\":[],\"freed_bytes\":0,\"kept\":true,\"name\":${json_quote(d.name)},\"operation\":\"build\",\"outputs\":{\"out\":${json_quote(out_pkg)}},\"schema_version\":1,\"state\":\"built\",\"steps\":[{\"status\":\"done\",\"step\":\"build\"}],\"version\":${json_quote(ver)}}"
+    if (want_json(opts)) {
+        return emit_json_out(j, opts)
+    }
+    write_stdout_line("${d.name} $ver built at $out_pkg")
+    .Ok(())
 }
 
 priv fn run_install_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_dir: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys , std.mem.Arena} {
@@ -398,31 +496,39 @@ priv fn run_install_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_
     if (d.has_packages) {
         return .Err("${d.name} is a PACKAGES group recipe (RPM/APK extraction deferred in blood/recipe first pass); use tools/recipe")
     }
-    if (d.files.is_empty()) {
-        return .Err("${d.name} declares no FILES rule for host-mode install; use tools/recipe")
+    let has_imperative = d.has_build || d.has_configure
+    if (d.files.is_empty() && !has_imperative) {
+        return .Err("${d.name} declares no FILES rule or host build()/install() function")
     }
     let dl_dir = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name)
+    mkdir_p(dl_dir, 0o755u32)?
     let fetched = acquire_sources(d, dl_dir, opts.no_network)?
-    if (fetched.is_empty()) {
+    if (!d.sources.is_empty() && fetched.is_empty()) {
         return .Err("${d.name}: no source matched host libc")
     }
     let stage_root = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.unpack")
     let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
     remove_tree(stage_root)
     remove_tree(out_pkg)
-    let first_src = fetched[0].1
-    let first_entry = d.sources[0]
-    let fmt = source_archive_format(source_archive_filename(first_entry), first_entry.format)
-    if (fmt is .Some(f)) {
-        extract_archive_safe(first_src, f, stage_root, first_entry.strip)?
-    } else {
-        mkdir_p(stage_root, 0o755u32)?
-        copy_file_bytes(first_src, path_join(stage_root, path_basename(first_src).clone()), 0o644u32)?
+    mkdir_p(stage_root, 0o755u32)?
+    mkdir_p(out_pkg, 0o755u32)?
+    if (!fetched.is_empty()) {
+        let first_src = fetched[0].1
+        let first_entry = d.sources[0]
+        let fmt = source_archive_format(source_archive_filename(first_entry), first_entry.format)
+        if (fmt is .Some(f)) {
+            extract_archive_safe(first_src, f, stage_root, first_entry.strip)?
+        } else {
+            copy_file_bytes(first_src, path_join(stage_root, path_basename(first_src).clone()), 0o644u32)?
+        }
     }
-    place_declared_files(d, stage_root, out_pkg)?
+    if (!d.files.is_empty()) {
+        place_declared_files(d, stage_root, out_pkg)?
+    }
     let host_libc = detect_host_libc()
     let host_os = detect_host_os_id()
     let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
+    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, opts.no_network)?
     let skey = decl_state_key(d, prefix, host_libc, host_os)
     let ver = d.version ?? "0.0.0"
     let rec: Option<InstalledPkg> = if (!opts.no_activate) {

@@ -1,0 +1,980 @@
+/// Recipe helper functions and host-mode path confinement.
+/// Mirrors tools/recipe/src/helpers/mod.rs and tools/recipe/src/helpers/confine.rs.
+namespace recipe
+
+pub struct HostCtx {
+    pub programs: bool,
+    pub root_programs_only: bool,
+    pub confine: bool,
+    pub host_root: str,
+    pub inputs: str,
+    pub work: str,
+    pub out: str,
+    pub system_root: Option<str>,
+    pub network_disabled: bool,
+    pub network_max_bytes: u64,
+    pub timeout_secs: u64,
+    pub recipe_dir: str,
+    pub env_overrides: Vec<(str, str)>,
+}
+
+pub fn host_ctx_unconfined(recipe_dir: str, programs: bool, network_disabled: bool) -> HostCtx {
+    HostCtx {
+        programs: programs,
+        root_programs_only: false,
+        confine: false,
+        host_root: "",
+        inputs: "",
+        work: "",
+        out: "",
+        system_root: .None,
+        network_disabled: network_disabled,
+        network_max_bytes: 0u64,
+        timeout_secs: 600u64,
+        recipe_dir: recipe_dir.clone(),
+        env_overrides: [],
+    }
+}
+
+pub fn host_ctx_confined(host_root: str, inputs: str, work: str, out: str, recipe_dir: str, programs: bool, network_disabled: bool) -> HostCtx {
+    HostCtx {
+        programs: programs,
+        root_programs_only: false,
+        confine: true,
+        host_root: host_root.clone(),
+        inputs: inputs.clone(),
+        work: work.clone(),
+        out: out.clone(),
+        system_root: .None,
+        network_disabled: network_disabled,
+        network_max_bytes: 0u64,
+        timeout_secs: 600u64,
+        recipe_dir: recipe_dir.clone(),
+        env_overrides: [],
+    }
+}
+
+pub enum ConfineAccess {
+    Read,
+    Look,
+    Write,
+    Entry,
+}
+
+priv fn path_has_dotdot(p: str) -> bool {
+    for part in p.split("/") {
+        if (part == "..") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_is_within(path: str, root: str) -> bool {
+    if (root.is_empty()) { return false }
+    let r = strip_trailing_slashes(root)
+    if (r == "/") { return path.starts_with("/") }
+    path == r || path.starts_with("$r/")
+}
+
+/// Host-mode path confinement matching tools/recipe/src/helpers/confine.rs.
+/// Rejects relative paths, `..`, paths outside inputs/work/out/system, writes
+/// into read-only inputs/system, and symlink escapes outside allowed roots.
+pub fn confine_path(ctx: HostCtx, raw: str, access: ConfineAccess) -> Result<str, str> needs { RecipeSys, std.mem.Arena } {
+    if (!ctx.confine) {
+        return .Ok(raw.clone())
+    }
+    if (raw.is_empty() || !raw.starts_with("/")) {
+        return .Err("refused relative path in host mode: '$raw'")
+    }
+    if (has_nul(raw)) {
+        return .Err("refused path with NUL byte")
+    }
+    if (path_has_dotdot(raw)) {
+        return .Err("refused path containing '..': '$raw'")
+    }
+    let mapped = if (ctx.host_root.is_empty()) {
+        path_normalize(raw)
+    } else if (path_is_within(raw, ctx.inputs) || path_is_within(raw, ctx.work) || path_is_within(raw, ctx.out)) {
+        path_normalize(raw)
+    } else if (ctx.system_root is .Some(sr) && path_is_within(raw, sr)) {
+        path_normalize(raw)
+    } else {
+        path_normalize(path_join(ctx.host_root, raw))
+    }
+
+    let in_inputs = path_is_within(mapped, ctx.inputs)
+    let in_work = path_is_within(mapped, ctx.work)
+    let in_out = path_is_within(mapped, ctx.out)
+    let in_sys = match ctx.system_root {
+        .Some(sr) => path_is_within(mapped, sr)
+        .None => false
+    }
+    if (!in_inputs && !in_work && !in_out && !in_sys) {
+        return .Err("refused path outside allowed recipe directories: '$raw'")
+    }
+    let writable = in_work || in_out
+    let wants_write = match access {
+        .Write | .Entry => true
+        _ => false
+    }
+    if (wants_write && !writable) {
+        return .Err("refused write to read-only directory: '$raw'")
+    }
+    if (access is .Entry) {
+        if (mapped == strip_trailing_slashes(ctx.work) || mapped == strip_trailing_slashes(ctx.out)) {
+            return .Err("refused removing/moving/replacing allowed root: '$raw'")
+        }
+    }
+    // Verify symlink targets along existing prefix stay inside allowed roots.
+    let follows_leaf = match access {
+        .Read | .Write => true
+        _ => false
+    }
+    let resolved = resolve_symlinks_confined(ctx, mapped, follows_leaf, 0u64)?
+    if (wants_write && !(path_is_within(resolved, ctx.work) || path_is_within(resolved, ctx.out))) {
+        return .Err("refused symlink escaping writable directories: '$raw'")
+    }
+    .Ok(resolved)
+}
+
+priv fn resolve_symlinks_confined(ctx: HostCtx, path: str, follows_leaf: bool, depth: u64) -> Result<str, str> needs { RecipeSys, std.mem.Arena } {
+    if (depth > 40u64) {
+        return .Err("too many symbolic links while resolving '$path'")
+    }
+    let parts = path.split("/")
+    let cur: str = "/"
+    let missing = false
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        if (part.is_empty() || part == ".") { continue }
+        if (part == "..") {
+            return .Err("refused '..' during path resolution: '$path'")
+        }
+        let next = path_join(cur, part)
+        if (missing) {
+            cur = next
+            continue
+        }
+        let is_last = true
+        for j in (i + 1u64)..parts.len() {
+            if (!parts[j].is_empty() && parts[j] != ".") {
+                is_last = false
+                break
+            }
+        }
+        if (lstat_path(next) is .Some(st)) {
+            if (st.is_symlink() && (!is_last || follows_leaf)) {
+                let .Some(target) = readlink_opt(next) else {
+                    return .Err("cannot read symlink: '$next'")
+                }
+                let joined = if (target.starts_with("/")) {
+                    target
+                } else {
+                    path_normalize(path_join(cur, target))
+                }
+                let tail: str = ""
+                for j in (i + 1u64)..parts.len() {
+                    if (!parts[j].is_empty() && parts[j] != ".") {
+                        tail = if (tail.is_empty()) { parts[j].clone() } else { "$tail/${parts[j]}" }
+                    }
+                }
+                let full = if (tail.is_empty()) { joined } else { path_join(joined, tail) }
+                let full_norm = path_normalize(full)
+                let ok_in = path_is_within(full_norm, ctx.inputs)
+                    || path_is_within(full_norm, ctx.work)
+                    || path_is_within(full_norm, ctx.out)
+                    || (ctx.system_root is .Some(sr) && path_is_within(full_norm, sr))
+                if (!ok_in) {
+                    return .Err("refused symlink leading outside allowed directories: '$next' -> '$target'")
+                }
+                return resolve_symlinks_confined(ctx, full_norm, follows_leaf, depth + 1u64)
+            }
+            cur = next
+        } else {
+            missing = true
+            cur = next
+        }
+    }
+    .Ok(cur)
+}
+
+/// Simple wildcard match supporting `*`, `?`, and `[abc]`/`[!abc]`.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+    let pn = pattern.len()
+    let tn = text.len()
+    while (ti < tn) {
+        if (pi < pn && pattern.byte(pi) == 63u8) {
+            pi += 1u64
+            ti += 1u64
+        } else if (pi < pn && pattern.byte(pi) == 42u8) {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1u64
+        } else if (pi < pn && pattern.byte(pi) == text.byte(ti)) {
+            pi += 1u64
+            ti += 1u64
+        } else if (star_p is .Some(sp)) {
+            pi = sp + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while (pi < pn && pattern.byte(pi) == 42u8) {
+        pi += 1u64
+    }
+    pi == pn
+}
+
+priv fn has_glob_meta(s: str) -> bool {
+    s.contains("*") || s.contains("?")
+}
+
+/// Expand a glob pattern relative to its static directory prefix.
+pub fn expand_glob(pattern: str) -> Vec<str> needs { RecipeSys, std.mem.Arena } {
+    if (!has_glob_meta(pattern)) {
+        if (lstat_path(pattern).is_some()) {
+            return [pattern.clone()]
+        }
+        return []
+    }
+    let abs = pattern.starts_with("/")
+    let parts = pattern.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if (!p.is_empty()) { segs.push(p.clone()) }
+    }
+    let cur: Vec<str> = [if (abs) { "/" } else { "." }]
+    for si in 0u64..segs.len() {
+        let seg = segs[si]
+        let next: Vec<str> = []
+        if (!has_glob_meta(seg)) {
+            for base in cur {
+                let cand = path_join(base, seg)
+                if (lstat_path(cand).is_some()) {
+                    next.push(cand)
+                }
+            }
+        } else {
+            for base in cur {
+                if (!path_is_dir(base)) { continue }
+                let entries = listdir(base)
+                entries.sort_by { a, b =>
+                    if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+                }
+                for e in entries {
+                    if (e.starts_with(".") && !seg.starts_with(".")) { continue }
+                    if (glob_match(seg, e)) {
+                        next.push(path_join(base, e))
+                    }
+                }
+            }
+        }
+        cur = next
+        if (cur.is_empty()) { break }
+    }
+    cur
+}
+
+priv fn arg_str(args: [RhaiVal], idx: u64, fn_name: str) -> Result<str, str> {
+    if (idx >= args.len) {
+        return .Err("$fn_name: missing argument ${idx + 1u64}")
+    }
+    match args[idx] {
+        .Str(s) => .Ok(s.clone())
+        .Unit => .Ok("")
+        _ => .Ok(rhai_val_to_display(args[idx]))
+    }
+}
+
+priv fn arg_int(args: [RhaiVal], idx: u64, fn_name: str) -> Result<i64, str> {
+    if (idx >= args.len) {
+        return .Err("$fn_name: missing argument ${idx + 1u64}")
+    }
+    match args[idx] {
+        .Int(n) => .Ok(n)
+        _ => .Err("$fn_name: argument ${idx + 1u64} must be an integer")
+    }
+}
+
+priv fn arg_arr_strs(args: [RhaiVal], idx: u64, fn_name: str) -> Result<Vec<str>, str> {
+    if (idx >= args.len) {
+        return .Err("$fn_name: missing array argument ${idx + 1u64}")
+    }
+    let out: Vec<str> = []
+    match args[idx] {
+        .Arr(items) => {
+            for item in items {
+                out.push(rhai_val_to_display(item))
+            }
+        }
+        _ => return .Err("$fn_name: argument ${idx + 1u64} must be an array")
+    }
+    .Ok(out)
+}
+
+priv fn str_vec_to_rhai(items: Vec<str>) -> RhaiVal {
+    let out: Vec<RhaiVal> = []
+    for s in items {
+        out.push(.Str(s.clone()))
+    }
+    .Arr(out)
+}
+
+priv fn http_get_text(ctx: HostCtx, url: str) -> Result<str, str> needs { RecipeSys, std.mem.Arena } {
+    if (ctx.network_disabled) {
+        return .Err("network disabled: cannot fetch $url")
+    }
+    let args: Vec<str> = [
+        "--fail", "--silent", "--show-error", "--location",
+        "--proto", "=https,http,file",
+        "--retry", "3",
+        "--max-time", "${ctx.timeout_secs}",
+    ]
+    if (ctx.network_max_bytes > 0u64) {
+        args.push("--max-filesize")
+        args.push("${ctx.network_max_bytes}")
+    }
+    args.push("--")
+    args.push(url.clone())
+    let res = run_capture("curl", args.view_of(), ".")?
+    if (res.code != 0i32) {
+        return .Err("http_get failed for $url: ${res.stderr.trim()}")
+    }
+    .Ok(res.stdout)
+}
+
+priv fn download_file_verified(ctx: HostCtx, url: str, dest: str, sha256: str, limit: u64) -> Result<str, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (!sha256.is_empty() && !is_hex_lower(sha256, 64u64)) {
+        return .Err("invalid sha256 hex digest: '$sha256'")
+    }
+    if (path_is_file(dest) && !sha256.is_empty()) {
+        let have = sha256_file(dest)?
+        if (have == sha256) {
+            return .Ok(dest.clone())
+        }
+    }
+    if (ctx.network_disabled) {
+        return .Err("network disabled: cannot download $url")
+    }
+    mkdir_p(path_parent(dest), 0o755u32)?
+    let tmp = "$dest.part"
+    let args: Vec<str> = [
+        "--fail", "--silent", "--show-error", "--location",
+        "--proto", "=https,http,file",
+        "--retry", "3",
+        "--max-time", "${ctx.timeout_secs}",
+        "-o", tmp.clone(),
+    ]
+    let cap = if (limit > 0u64) { limit } else { ctx.network_max_bytes }
+    if (cap > 0u64) {
+        args.push("--max-filesize")
+        args.push("$cap")
+    }
+    args.push("--")
+    args.push(url.clone())
+    let res = run_capture("curl", args.view_of(), ".")?
+    if (res.code != 0i32) {
+        if (cstr_of(tmp) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+        return .Err("download failed for $url: ${res.stderr.trim()}")
+    }
+    if (!sha256.is_empty()) {
+        let got = sha256_file(tmp)?
+        if (got != sha256) {
+            if (cstr_of(tmp) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+            return .Err("SHA-256 mismatch for $url: expected $sha256, got $got")
+        }
+    }
+    let .Some(tc) = cstr_of(tmp) else { return .Err("invalid temp path") }
+    let .Some(dc) = cstr_of(dest) else { return .Err("invalid dest path") }
+    let rc = RecipeSys.rr_rename(tc, dc)
+    if (rc != 0i32) {
+        return .Err("cannot rename download into place: ${errno_str(rc)}")
+    }
+    .Ok(dest.clone())
+}
+
+pub fn parse_version_str(s: str) -> str {
+    let t = s.trim()
+    if (t.starts_with("v") || t.starts_with("V")) {
+        if (t.len() > 1u64 && t.byte(1u64) >= 48u8 && t.byte(1u64) <= 57u8) {
+            return t[1u64..t.len()].clone()
+        }
+    }
+    t
+}
+
+/// Dispatch any recipe helper function (pure always; PROGRAM_HELPERS only when allowed).
+/// Returns Ok(.Some(val)) if handled, Ok(.None) if not a registered helper name.
+pub fn call_recipe_helper(ctx: HostCtx, name: str, args: [RhaiVal]) -> Result<Option<RhaiVal>, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    // Path & string helpers
+    if (name == "join_path") {
+        let a = arg_str(args, 0u64, name)?
+        let b = arg_str(args, 1u64, name)?
+        return .Ok(.Some(.Str(path_join(a, b))))
+    }
+    if (name == "basename") {
+        let p = arg_str(args, 0u64, name)?
+        return .Ok(.Some(.Str(path_basename(p).clone())))
+    }
+    if (name == "dirname") {
+        return .Ok(.Some(.Str(path_parent(arg_str(args, 0u64, name)?))))
+    }
+    if (name == "trim") {
+        return .Ok(.Some(.Str(arg_str(args, 0u64, name)?.trim())))
+    }
+    if (name == "starts_with") {
+        let s = arg_str(args, 0u64, name)?
+        let p = arg_str(args, 1u64, name)?
+        return .Ok(.Some(.Bool(s.starts_with(p))))
+    }
+    if (name == "ends_with") {
+        let s = arg_str(args, 0u64, name)?
+        let p = arg_str(args, 1u64, name)?
+        return .Ok(.Some(.Bool(s.ends_with(p))))
+    }
+    if (name == "contains") {
+        let s = arg_str(args, 0u64, name)?
+        let p = arg_str(args, 1u64, name)?
+        return .Ok(.Some(.Bool(s.contains(p))))
+    }
+    if (name == "replace") {
+        let s = arg_str(args, 0u64, name)?
+        let f = arg_str(args, 1u64, name)?
+        let t = arg_str(args, 2u64, name)?
+        return .Ok(.Some(.Str(s.replace(f, t))))
+    }
+    if (name == "split") {
+        let s = arg_str(args, 0u64, name)?
+        let sep = arg_str(args, 1u64, name)?
+        let out: Vec<str> = []
+        for p in s.split(sep) { out.push(p.clone()) }
+        return .Ok(.Some(str_vec_to_rhai(out)))
+    }
+    if (name == "parse_version") {
+        return .Ok(.Some(.Str(parse_version_str(arg_str(args, 0u64, name)?))))
+    }
+    if (name == "env") {
+        let k = arg_str(args, 0u64, name)?
+        for ov in ctx.env_overrides {
+            if (ov.0 == k) { return .Ok(.Some(.Str(ov.1.clone()))) }
+        }
+        return .Ok(.Some(.Str(env_get(k) ?? "")))
+    }
+
+    // Logging helpers
+    if (name == "log") {
+        write_stderr("[recipe] ${arg_str(args, 0u64, name)?}")
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "warn") {
+        write_stderr("[recipe warn] ${arg_str(args, 0u64, name)?}")
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "progress") {
+        let done = arg_int(args, 0u64, name)?
+        let total = arg_int(args, 1u64, name)?
+        let what = if (args.len >= 3u64) { arg_str(args, 2u64, name)? } else { "" }
+        if (what.is_empty()) {
+            write_stderr("[progress] $done/$total")
+        } else {
+            write_stderr("[progress] $done/$total $what")
+        }
+        return .Ok(.Some(.Unit))
+    }
+
+    // File I/O helpers
+    if (name == "read_file") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        return .Ok(.Some(.Str(read_file_str(p)?)))
+    }
+    if (name == "read_file_or_empty") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        if (!path_is_file(p)) { return .Ok(.Some(.Str(""))) }
+        let s = match read_file_str(p) {
+            .Ok(t) => t
+            .Err(_) => ""
+        }
+        return .Ok(.Some(.Str(s)))
+    }
+    if (name == "write_file") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let content = arg_str(args, 1u64, name)?
+        mkdir_p(path_parent(p), 0o755u32)?
+        write_file_str(p, content)?
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "append_file") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let content = arg_str(args, 1u64, name)?
+        let prev = if (path_is_file(p)) { read_file_str(p)? } else { "" }
+        mkdir_p(path_parent(p), 0o755u32)?
+        write_file_str(p, "$prev$content")?
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "append_line_if_missing") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let line = arg_str(args, 1u64, name)?
+        let prev = if (path_is_file(p)) { read_file_str(p)? } else { "" }
+        for existing in prev.lines() {
+            if (existing == line) { return .Ok(.Some(.Unit)) }
+        }
+        let sep = if (prev.is_empty() || prev.ends_with("\n")) { "" } else { "\n" }
+        mkdir_p(path_parent(p), 0o755u32)?
+        write_file_str(p, "$prev$sep$line\n")?
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "replace_in_file") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let from = arg_str(args, 1u64, name)?
+        let to = arg_str(args, 2u64, name)?
+        let text = read_file_str(p)?
+        write_file_str(p, text.replace(from, to))?
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "glob_list") {
+        let pat = arg_str(args, 0u64, name)?
+        if (ctx.confine && path_has_dotdot(pat)) {
+            return .Err("refused glob containing '..': '$pat'")
+        }
+        return .Ok(.Some(str_vec_to_rhai(expand_glob(pat))))
+    }
+    if (name == "glob_exists") {
+        let pat = arg_str(args, 0u64, name)?
+        if (ctx.confine && path_has_dotdot(pat)) {
+            return .Err("refused glob containing '..': '$pat'")
+        }
+        return .Ok(.Some(.Bool(!expand_glob(pat).is_empty())))
+    }
+    if (name == "copy_file" || name == "copy_file_reflink") {
+        let src = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        let dst = confine_path(ctx, arg_str(args, 1u64, name)?, .Write)?
+        let .Some(st) = stat_path(src) else { return .Err("missing source file: '$src'") }
+        mkdir_p(path_parent(dst), 0o755u32)?
+        copy_file_bytes(src, dst, st.perm().to_u32())?
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "copy_into_dir") {
+        let pat = arg_str(args, 0u64, name)?
+        let dst_dir = confine_path(ctx, arg_str(args, 1u64, name)?, .Write)?
+        mkdir_p(dst_dir, 0o755u32)?
+        let matches = expand_glob(pat)
+        for m in matches {
+            let src = confine_path(ctx, m, .Read)?
+            let to = path_join(dst_dir, path_basename(src).clone())
+            copy_tree_recursive(src, to)?
+        }
+        return .Ok(.Some(.Int(matches.len().to_i64())))
+    }
+    if (name == "copy_tree_contents") {
+        let src_dir = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        let dst_dir = confine_path(ctx, arg_str(args, 1u64, name)?, .Write)?
+        mkdir_p(dst_dir, 0o755u32)?
+        for entry in listdir(src_dir) {
+            copy_tree_recursive(path_join(src_dir, entry), path_join(dst_dir, entry))?
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "copy_first_existing") {
+        let sources = arg_arr_strs(args, 0u64, name)?
+        let dst = confine_path(ctx, arg_str(args, 1u64, name)?, .Write)?
+        for s in sources {
+            let src = confine_path(ctx, s, .Read)?
+            if (stat_path(src) is .Some(st)) {
+                mkdir_p(path_parent(dst), 0o755u32)?
+                copy_file_bytes(src, dst, st.perm().to_u32())?
+                return .Ok(.Some(.Str(s.clone())))
+            }
+        }
+        return .Err("copy_first_existing: none of the source paths exist")
+    }
+
+    // Filesystem helpers
+    if (name == "exists") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Look)?
+        return .Ok(.Some(.Bool(lstat_path(p).is_some())))
+    }
+    if (name == "is_file") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        return .Ok(.Some(.Bool(path_is_file(p))))
+    }
+    if (name == "is_dir") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        return .Ok(.Some(.Bool(path_is_dir(p))))
+    }
+    if (name == "mkdir") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        mkdir_p(p, 0o755u32)?
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "rm") {
+        let pat = arg_str(args, 0u64, name)?
+        if (ctx.confine && path_has_dotdot(pat)) {
+            return .Err("refused rm pattern containing '..': '$pat'")
+        }
+        let matches = expand_glob(pat)
+        for m in matches {
+            let p = confine_path(ctx, m, .Entry)?
+            remove_tree(p)
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "mv") {
+        let src = confine_path(ctx, arg_str(args, 0u64, name)?, .Entry)?
+        let dst = confine_path(ctx, arg_str(args, 1u64, name)?, .Entry)?
+        mkdir_p(path_parent(dst), 0o755u32)?
+        let .Some(sc) = cstr_of(src) else { return .Err("invalid mv source path") }
+        let .Some(dc) = cstr_of(dst) else { return .Err("invalid mv dest path") }
+        let rc = RecipeSys.rr_rename(sc, dc)
+        if (rc != 0i32) {
+            // Fall back to copy+remove across filesystems.
+            copy_tree_recursive(src, dst)?
+            remove_tree(src)
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "ln" || name == "ln_force") {
+        let target = arg_str(args, 0u64, name)?
+        let link = confine_path(ctx, arg_str(args, 1u64, name)?, .Entry)?
+        mkdir_p(path_parent(link), 0o755u32)?
+        if (name == "ln_force" && cstr_of(link) is .Some(lc)) {
+            let _ = RecipeSys.rr_unlink(lc)
+        }
+        let .Some(tc) = cstr_of(target) else { return .Err("invalid symlink target") }
+        let .Some(lc2) = cstr_of(link) else { return .Err("invalid symlink path") }
+        let rc = RecipeSys.rr_symlink(tc, lc2)
+        if (rc != 0i32) {
+            return .Err("cannot create symlink '$link' -> '$target': ${errno_str(rc)}")
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "chmod") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let mode = arg_int(args, 1u64, name)?
+        let .Some(cs) = cstr_of(p) else { return .Err("invalid chmod path") }
+        let rc = RecipeSys.rr_chmod(cs, (mode & 0o7777i64).to_u32())
+        if (rc != 0i32) {
+            return .Err("chmod failed for '$p': ${errno_str(rc)}")
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "check_disk_space") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        let req = arg_int(args, 1u64, name)?
+        let .Some(cs) = cstr_of(p) else { return .Err("invalid path") }
+        let out_free: [u64; 1] = [0u64]
+        let rc = RecipeSys.rr_statvfs_free(cs, mut out_free)
+        if (rc != 0i32) {
+            return .Err("statvfs failed for '$p': ${errno_str(rc)}")
+        }
+        if (req > 0i64 && out_free[0] < req.to_u64()) {
+            return .Err("insufficient disk space at '$p': need $req bytes, have ${out_free[0]} bytes")
+        }
+        return .Ok(.Some(.Unit))
+    }
+
+    // Acquire & hash helpers
+    if (name == "download" || name == "download_exact") {
+        let url = arg_str(args, 0u64, name)?
+        let dest = confine_path(ctx, arg_str(args, 1u64, name)?, .Write)?
+        let sha = arg_str(args, 2u64, name)?
+        let limit = if (name == "download_exact" && args.len >= 4u64) { arg_int(args, 3u64, name)?.to_u64() } else { 0u64 }
+        let got = download_file_verified(ctx, url, dest, sha, limit)?
+        return .Ok(.Some(.Str(got)))
+    }
+    if (name == "fetch_bounded") {
+        let url = arg_str(args, 0u64, name)?
+        let dest = confine_path(ctx, arg_str(args, 1u64, name)?, .Write)?
+        let limit = arg_int(args, 2u64, name)?
+        let got = download_file_verified(ctx, url, dest, "", if (limit > 0i64) { limit.to_u64() } else { 0u64 })?
+        return .Ok(.Some(.Str(got)))
+    }
+    if (name == "verify_sha256") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        let exp = to_ascii_lower(arg_str(args, 1u64, name)?)
+        let got = sha256_file(p)?
+        if (got != exp) {
+            return .Err("SHA-256 mismatch for '$p': expected $exp, got $got")
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "verify_sha512") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        let exp = to_ascii_lower(arg_str(args, 1u64, name)?)
+        let h = compute_all_hashes_file(p)?
+        if (h.sha512 != exp) {
+            return .Err("SHA-512 mismatch for '$p': expected $exp, got ${h.sha512}")
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "verify_blake3") {
+        let p = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        let exp = to_ascii_lower(arg_str(args, 1u64, name)?)
+        let h = compute_all_hashes_file(p)?
+        if (h.blake3 != exp) {
+            return .Err("BLAKE3 mismatch for '$p': expected $exp, got ${h.blake3}")
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "fetch_sha256") {
+        let url = arg_str(args, 0u64, name)?
+        let filename = arg_str(args, 1u64, name)?
+        let body = http_get_text(ctx, url)?
+        for line in body.lines() {
+            let trimmed = line.trim()
+            if (trimmed.is_empty()) { continue }
+            if (trimmed.contains(filename)) {
+                let first = trimmed.split(" ")[0].trim()
+                if (is_hex_any(first, 64u64)) {
+                    return .Ok(.Some(.Str(to_ascii_lower(first))))
+                }
+            }
+        }
+        return .Err("fetch_sha256: no checksum found for '$filename' in $url")
+    }
+    if (name == "http_get") {
+        return .Ok(.Some(.Str(http_get_text(ctx, arg_str(args, 0u64, name)?)?)))
+    }
+    if (name == "github_latest_release" || name == "github_latest_tag") {
+        let repo = arg_str(args, 0u64, name)?
+        let body = http_get_text(ctx, "https://api.github.com/repos/$repo/releases/latest")?
+        if (json_extract_str_key(body, "tag_name") is .Some(tag)) {
+            return .Ok(.Some(.Str(if (name == "github_latest_release") { parse_version_str(tag) } else { tag })))
+        }
+        return .Err("$name: could not find tag_name for $repo")
+    }
+
+    // Build extraction helpers
+    if (name == "extract" || name == "extract_with_format") {
+        let archive = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        let dest = confine_path(ctx, arg_str(args, 1u64, name)?, .Write)?
+        let fmt = if (name == "extract_with_format") {
+            arg_str(args, 2u64, name)?
+        } else {
+            match source_archive_format(path_basename(archive), .None) {
+                .Some(f) => f
+                .None => return .Err("extract: cannot determine archive format for '$archive'")
+            }
+        }
+        extract_archive_safe(archive, fmt, dest, false)?
+        return .Ok(.Some(.Unit))
+    }
+
+    // System tree helpers (confined under `tree`)
+    if (name == "put") {
+        let tree = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let rel = arg_str(args, 1u64, name)?
+        let text = arg_str(args, 2u64, name)?
+        let mode = arg_int(args, 3u64, name)?
+        if (path_has_dotdot(rel)) { return .Err("put: refused '..' in '$rel'") }
+        let full = path_join(tree, if (rel.starts_with("/")) { rel[1u64..rel.len()].clone() } else { rel })
+        mkdir_p(path_parent(full), 0o755u32)?
+        write_file_mode_nofollow(full, std.bytes.of_str(text).view_of(), (mode & 0o7777i64).to_u32())?
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "put_link") {
+        let tree = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let rel = arg_str(args, 1u64, name)?
+        let target = arg_str(args, 2u64, name)?
+        if (path_has_dotdot(rel)) { return .Err("put_link: refused '..' in '$rel'") }
+        let full = path_join(tree, if (rel.starts_with("/")) { rel[1u64..rel.len()].clone() } else { rel })
+        mkdir_p(path_parent(full), 0o755u32)?
+        if (cstr_of(full) is .Some(fc)) { let _ = RecipeSys.rr_unlink(fc) }
+        let .Some(tc) = cstr_of(target) else { return .Err("invalid symlink target") }
+        let .Some(fc2) = cstr_of(full) else { return .Err("invalid symlink path") }
+        let rc = RecipeSys.rr_symlink(tc, fc2)
+        if (rc != 0i32) { return .Err("put_link failed: ${errno_str(rc)}") }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "tree_text") {
+        let tree = confine_path(ctx, arg_str(args, 0u64, name)?, .Read)?
+        let rel = arg_str(args, 1u64, name)?
+        if (path_has_dotdot(rel)) { return .Err("tree_text: refused '..' in '$rel'") }
+        let full = path_join(tree, if (rel.starts_with("/")) { rel[1u64..rel.len()].clone() } else { rel })
+        return .Ok(.Some(.Str(read_file_str(full)?)))
+    }
+    if (name == "enable_service") {
+        let tree = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let unit = arg_str(args, 1u64, name)?
+        let target = arg_str(args, 2u64, name)?
+        let wants = path_join(tree, "etc/systemd/system/$target.wants")
+        mkdir_p(wants, 0o755u32)?
+        let link = path_join(wants, unit)
+        if (cstr_of(link) is .Some(lc)) { let _ = RecipeSys.rr_unlink(lc) }
+        let .Some(tc) = cstr_of("/usr/lib/systemd/system/$unit") else { return .Err("invalid unit") }
+        let .Some(lc2) = cstr_of(link) else { return .Err("invalid link path") }
+        let rc = RecipeSys.rr_symlink(tc, lc2)
+        if (rc != 0i32) { return .Err("enable_service failed: ${errno_str(rc)}") }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "enable_dbus_alias") {
+        let tree = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
+        let unit = arg_str(args, 1u64, name)?
+        let link = path_join(tree, "etc/systemd/system/dbus-org.freedesktop.network1.service")
+        mkdir_p(path_parent(link), 0o755u32)?
+        if (cstr_of(link) is .Some(lc)) { let _ = RecipeSys.rr_unlink(lc) }
+        let .Some(tc) = cstr_of("/usr/lib/systemd/system/$unit") else { return .Err("invalid unit") }
+        let .Some(lc2) = cstr_of(link) else { return .Err("invalid link") }
+        let rc = RecipeSys.rr_symlink(tc, lc2)
+        if (rc != 0i32) { return .Err("enable_dbus_alias failed: ${errno_str(rc)}") }
+        return .Ok(.Some(.Unit))
+    }
+
+    // Program helpers (gated strictly by ctx.programs / ctx.root_programs_only)
+    if (is_program_helper(name)) {
+        let is_exec = name == "exec" || name == "exec_checked" || name == "exec_output"
+        if (!ctx.programs && !(ctx.root_programs_only && is_exec)) {
+            return .Err("helper '$name' is not available in host mode (requires Ginux)")
+        }
+        return call_program_helper(ctx, name, args)
+    }
+
+    .Ok(.None)
+}
+
+priv fn call_program_helper(ctx: HostCtx, name: str, args: [RhaiVal]) -> Result<Option<RhaiVal>, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (name == "shell" || name == "shell_in" || name == "shell_status" || name == "shell_status_in" || name == "shell_output" || name == "shell_output_in") {
+        let (cwd, cmd) = if (name.ends_with("_in")) {
+            (arg_str(args, 0u64, name)?, arg_str(args, 1u64, name)?)
+        } else {
+            (".", arg_str(args, 0u64, name)?)
+        }
+        let res = run_capture("/bin/sh", ["-eu", "-c", cmd], cwd)?
+        if (name.starts_with("shell_status")) {
+            return .Ok(.Some(.Int(res.code.to_i64())))
+        }
+        if (res.code != 0i32) {
+            return .Err("$name failed (exit ${res.code}): ${res.stderr.trim()}")
+        }
+        if (name.starts_with("shell_output")) {
+            return .Ok(.Some(.Str(res.stdout)))
+        }
+        if (!res.stdout.is_empty()) { write_stdout(res.stdout) }
+        if (!res.stderr.is_empty()) { write_stderr(res.stderr) }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "exec" || name == "exec_checked" || name == "exec_output") {
+        let cmd = arg_str(args, 0u64, name)?
+        let argv = arg_arr_strs(args, 1u64, name)?
+        let cwd = "."
+        if (args.len >= 3u64 && args[2] is .MapVal(opts)) {
+            for kv in opts {
+                if (kv.0 == "cwd" && kv.1 is .Str(d)) { cwd = d.clone() }
+            }
+        }
+        if (ctx.root_programs_only) {
+            if (ctx.system_root is .Some(sr)) {
+                if (!path_is_within(cmd, sr)) {
+                    return .Err("root program helper refused command outside system root: '$cmd'")
+                }
+            }
+        }
+        let res = run_capture(cmd, argv.view_of(), cwd)?
+        if (name == "exec") {
+            return .Ok(.Some(.Int(res.code.to_i64())))
+        }
+        if (res.code != 0i32) {
+            return .Err("$name '$cmd' failed (exit ${res.code}): ${res.stderr.trim()}")
+        }
+        if (name == "exec_output") {
+            return .Ok(.Some(.Str(res.stdout)))
+        }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "command_exists") {
+        let prog = arg_str(args, 0u64, name)?
+        let res = run_capture("/bin/sh", ["-c", "command -v -- \"$1\" >/dev/null 2>&1", "sh", prog], ".")?
+        return .Ok(.Some(.Bool(res.code == 0i32)))
+    }
+    if (name == "git_checkout") {
+        let url = arg_str(args, 0u64, name)?
+        let dest = arg_str(args, 1u64, name)?
+        let commit = arg_str(args, 2u64, name)?
+        let r1 = run_capture("git", ["clone", "--no-checkout", url, dest.clone()], ".")?
+        if (r1.code != 0i32) { return .Err("git clone failed: ${r1.stderr.trim()}") }
+        let r2 = run_capture("git", ["-C", dest.clone(), "checkout", "--detach", commit], ".")?
+        if (r2.code != 0i32) { return .Err("git checkout failed: ${r2.stderr.trim()}") }
+        return .Ok(.Some(.Str(dest)))
+    }
+    if (name == "rpm_installed") {
+        let pkg = arg_str(args, 0u64, name)?
+        let res = run_capture("rpm", ["-q", pkg], ".")?
+        return .Ok(.Some(.Bool(res.code == 0i32)))
+    }
+    if (name == "rpm_version") {
+        let pkg = arg_str(args, 0u64, name)?
+        let res = run_capture("rpm", ["-q", "--qf", "%{VERSION}", pkg.clone()], ".")?
+        if (res.code != 0i32) { return .Err("rpm_version: $pkg not installed") }
+        return .Ok(.Some(.Str(res.stdout.trim())))
+    }
+    if (name == "apk_installed") {
+        let pkg = arg_str(args, 0u64, name)?
+        let res = run_capture("apk", ["info", "-e", pkg], ".")?
+        return .Ok(.Some(.Bool(res.code == 0i32)))
+    }
+    if (name == "apk_version") {
+        let pkg = arg_str(args, 0u64, name)?
+        let res = run_capture("apk", ["info", "-v", pkg.clone()], ".")?
+        if (res.code != 0i32) { return .Err("apk_version: $pkg not installed") }
+        return .Ok(.Some(.Str(res.stdout.trim())))
+    }
+    if (name == "dnf_install" || name == "dnf_install_allow_erasing") {
+        let pkgs = arg_arr_strs(args, 0u64, name)?
+        let cmd_args: Vec<str> = ["install", "-y"]
+        if (name == "dnf_install_allow_erasing") { cmd_args.push("--allowerasing") }
+        for p in pkgs { cmd_args.push(p.clone()) }
+        let res = run_capture("dnf", cmd_args.view_of(), ".")?
+        if (res.code != 0i32) { return .Err("$name failed: ${res.stderr.trim()}") }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "apk_install") {
+        let pkgs = arg_arr_strs(args, 0u64, name)?
+        let cmd_args: Vec<str> = ["add", "--no-cache"]
+        for p in pkgs { cmd_args.push(p.clone()) }
+        let res = run_capture("apk", cmd_args.view_of(), ".")?
+        if (res.code != 0i32) { return .Err("apk_install failed: ${res.stderr.trim()}") }
+        return .Ok(.Some(.Unit))
+    }
+    if (name == "carry_link_flags") {
+        return .Ok(.Some(.Str("-Wl,-rpath,$$ORIGIN/../lib")))
+    }
+    .Err("helper '$name' is not yet implemented in this host build")
+}
+
+priv fn json_extract_str_key(json: str, key: str) -> Option<str> {
+    let needle = "\"$key\""
+    let i: u64 = 0u64
+    let n = json.len()
+    let nl = needle.len()
+    while (i + nl < n) {
+        if (json[i..(i + nl)] == needle) {
+            let p = i + nl
+            while (p < n && (json.byte(p) == 32u8 || json.byte(p) == 9u8 || json.byte(p) == 10u8 || json.byte(p) == 58u8)) {
+                p += 1u64
+            }
+            if (p < n && json.byte(p) == 34u8) {
+                p += 1u64
+                let buf = std.bytes.Bytes.new()
+                while (p < n) {
+                    let c = json.byte(p)
+                    p += 1u64
+                    if (c == 34u8) { return .Some(buf.to_str() ?? "") }
+                    if (c == 92u8 && p < n) {
+                        buf.push_byte(json.byte(p))
+                        p += 1u64
+                    } else {
+                        buf.push_byte(c)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}

@@ -1,0 +1,1976 @@
+/// Flat arena-indexed Rhai parser and tree-walking evaluator.
+/// Supports imperative recipe functions (build, configure, verify, latest,
+/// acquire, install), local scopes, control flow, arrays/maps/ranges, closures
+/// with value capture, string/array/map/int methods, `import ".." as alias`,
+/// and `//! extends: ..`.
+namespace recipe
+
+pub enum AstExpr {
+    Lit(RhaiVal),
+    Interp(str),
+    Var(str),
+    ModVar(str, str),
+    Unary(str, u64),
+    Binary(str, u64, u64),
+    Arr(Vec<u64>),
+    MapLit(Vec<(str, u64)>),
+    Index(u64, u64),
+    Field(u64, str),
+    Call(u64, Vec<u64>),
+    FreeCall(str, Vec<u64>),
+    ModCall(str, str, Vec<u64>),
+    MethodCall(u64, str, Vec<u64>),
+    Closure(Vec<str>, u64),
+    IfExpr(u64, u64, Option<u64>),
+    SwitchExpr(u64, Vec<(Vec<u64>, u64)>, Option<u64>),
+    BlockExpr(Vec<u64>, Option<u64>),
+    Assign(u64, str, u64),
+}
+
+pub enum AstStmt {
+    ExprStmt(u64),
+    LetStmt(str, bool, u64),
+    ReturnStmt(Option<u64>),
+    BreakStmt(Option<u64>),
+    ContinueStmt,
+    ThrowStmt(u64),
+    WhileStmt(u64, Vec<u64>),
+    LoopStmt(Vec<u64>),
+    ForStmt(str, Option<str>, u64, Vec<u64>),
+    TryStmt(Vec<u64>, Option<str>, Vec<u64>),
+    ImportStmt(str, str),
+    FnDecl(u64),
+}
+
+pub struct AstFnDef {
+    pub name: str,
+    pub module: str,
+    pub params: Vec<str>,
+    pub body: Vec<u64>,
+    pub is_private: bool,
+}
+
+pub struct AstClosureVal {
+    pub params: Vec<str>,
+    pub body_expr: u64,
+    pub captured: Vec<(str, RhaiVal)>,
+}
+
+pub struct RhaiProgram {
+    pub exprs: Vec<AstExpr>,
+    pub stmts: Vec<AstStmt>,
+    pub fns: Vec<AstFnDef>,
+    pub top_stmts: Vec<u64>,
+    pub imports: Vec<(str, str)>,
+    pub extends: Option<str>,
+}
+
+pub fn rhai_program_new() -> RhaiProgram {
+    RhaiProgram {
+        exprs: [],
+        stmts: [],
+        fns: [],
+        top_stmts: [],
+        imports: [],
+        extends: .None,
+    }
+}
+
+struct RParser {
+    toks: Vec<RTok>,
+    pos: u64,
+    cur_mod: str,
+}
+
+priv fn rtok_clone(t: RTok) -> RTok {
+    RTok { kind: t.kind.clone(), text: t.text.clone(), int_val: t.int_val, line: t.line }
+}
+
+priv fn rp_peek(p: RParser) -> RTok {
+    if (p.pos < p.toks.len()) {
+        rtok_clone(p.toks[p.pos])
+    } else {
+        RTok { kind: .Eof, text: "", int_val: 0i64, line: 0u64 }
+    }
+}
+
+priv fn rp_peek_at(p: RParser, off: u64) -> RTok {
+    let idx = p.pos + off
+    if (idx < p.toks.len()) {
+        rtok_clone(p.toks[idx])
+    } else {
+        RTok { kind: .Eof, text: "", int_val: 0i64, line: 0u64 }
+    }
+}
+
+priv fn rp_bump(mut p: RParser) -> RTok {
+    let t = rp_peek(p)
+    if (p.pos < p.toks.len()) {
+        p.pos += 1u64
+    }
+    t
+}
+
+priv fn rp_is_kw(p: RParser, kw: str) -> bool {
+    let t = rp_peek(p)
+    match t.kind {
+        .Ident => t.text == kw
+        _ => false
+    }
+}
+
+priv fn push_expr(mut prog: RhaiProgram, move e: AstExpr) -> u64 {
+    let id = prog.exprs.len()
+    prog.exprs.push(move e)
+    id
+}
+
+priv fn push_stmt(mut prog: RhaiProgram, move s: AstStmt) -> u64 {
+    let id = prog.stmts.len()
+    prog.stmts.push(move s)
+    id
+}
+
+priv fn parse_block_stmts(mut p: RParser, mut prog: RhaiProgram) -> Result<Vec<u64>, str> {
+    let t = rp_bump(mut p)
+    if (!(t.kind is .LBrace)) {
+        return .Err("expected '{' at line ${t.line}, got '${t.text}'")
+    }
+    let out: Vec<u64> = []
+    while (!(rp_peek(p).kind is .RBrace) && !(rp_peek(p).kind is .Eof)) {
+        if (rp_peek(p).kind is .Semi) {
+            let _ = rp_bump(mut p)
+            continue
+        }
+        out.push(parse_stmt(mut p, mut prog)?)
+    }
+    let close = rp_bump(mut p)
+    if (!(close.kind is .RBrace)) {
+        return .Err("expected '}' at line ${t.line}")
+    }
+    .Ok(out)
+}
+
+priv fn parse_stmt(mut p: RParser, mut prog: RhaiProgram) -> Result<u64, str> {
+    if (rp_is_kw(p, "private")) {
+        let _ = rp_bump(mut p)
+        if (rp_is_kw(p, "fn")) {
+            return parse_fn_decl(mut p, mut prog, true)
+        }
+    }
+    if (rp_is_kw(p, "fn")) {
+        return parse_fn_decl(mut p, mut prog, false)
+    }
+    if (rp_is_kw(p, "import")) {
+        let _ = rp_bump(mut p)
+        let pt = rp_bump(mut p)
+        if (!(pt.kind is .Str || pt.kind is .InterpStr)) {
+            return .Err("expected module path string after 'import' at line ${pt.line}")
+        }
+        let alias = ""
+        if (rp_is_kw(p, "as")) {
+            let _ = rp_bump(mut p)
+            let at = rp_bump(mut p)
+            if (!(at.kind is .Ident)) {
+                return .Err("expected alias after 'as' at line ${at.line}")
+            }
+            alias = at.text.clone()
+        }
+        if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+        prog.imports.push((pt.text.clone(), alias.clone()))
+        return .Ok(push_stmt(mut prog, .ImportStmt(pt.text.clone(), alias)))
+    }
+    if (rp_is_kw(p, "let") || rp_is_kw(p, "const")) {
+        let is_const = rp_is_kw(p, "const")
+        let _ = rp_bump(mut p)
+        let nt = rp_bump(mut p)
+        if (!(nt.kind is .Ident)) {
+            return .Err("expected identifier after let/const at line ${nt.line}")
+        }
+        let val_id = if (rp_peek(p).kind is .Eq) {
+            let _ = rp_bump(mut p)
+            parse_expr(mut p, mut prog, 0i32)?
+        } else {
+            push_expr(mut prog, .Lit(.Unit))
+        }
+        if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+        return .Ok(push_stmt(mut prog, .LetStmt(nt.text.clone(), is_const, val_id)))
+    }
+    if (rp_is_kw(p, "return")) {
+        let _ = rp_bump(mut p)
+        if (rp_peek(p).kind is .Semi || rp_peek(p).kind is .RBrace || rp_peek(p).kind is .Eof) {
+            if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+            return .Ok(push_stmt(mut prog, .ReturnStmt(.None)))
+        }
+        let v = parse_expr(mut p, mut prog, 0i32)?
+        if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+        return .Ok(push_stmt(mut prog, .ReturnStmt(.Some(v))))
+    }
+    if (rp_is_kw(p, "break")) {
+        let _ = rp_bump(mut p)
+        if (rp_peek(p).kind is .Semi || rp_peek(p).kind is .RBrace || rp_peek(p).kind is .Eof) {
+            if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+            return .Ok(push_stmt(mut prog, .BreakStmt(.None)))
+        }
+        let v = parse_expr(mut p, mut prog, 0i32)?
+        if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+        return .Ok(push_stmt(mut prog, .BreakStmt(.Some(v))))
+    }
+    if (rp_is_kw(p, "continue")) {
+        let _ = rp_bump(mut p)
+        if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+        return .Ok(push_stmt(mut prog, .ContinueStmt))
+    }
+    if (rp_is_kw(p, "throw")) {
+        let _ = rp_bump(mut p)
+        let v = parse_expr(mut p, mut prog, 0i32)?
+        if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+        return .Ok(push_stmt(mut prog, .ThrowStmt(v)))
+    }
+    if (rp_is_kw(p, "while")) {
+        let _ = rp_bump(mut p)
+        let cond = parse_expr(mut p, mut prog, 0i32)?
+        let body = parse_block_stmts(mut p, mut prog)?
+        return .Ok(push_stmt(mut prog, .WhileStmt(cond, body)))
+    }
+    if (rp_is_kw(p, "loop")) {
+        let _ = rp_bump(mut p)
+        let body = parse_block_stmts(mut p, mut prog)?
+        return .Ok(push_stmt(mut prog, .LoopStmt(body)))
+    }
+    if (rp_is_kw(p, "for")) {
+        let _ = rp_bump(mut p)
+        let var_name = ""
+        let idx_name: Option<str> = .None
+        if (rp_peek(p).kind is .LParen) {
+            let _ = rp_bump(mut p)
+            let vt = rp_bump(mut p)
+            if (!(vt.kind is .Ident)) { return .Err("expected loop variable at line ${vt.line}") }
+            var_name = vt.text.clone()
+            if (rp_peek(p).kind is .Comma) {
+                let _ = rp_bump(mut p)
+                let it = rp_bump(mut p)
+                if (!(it.kind is .Ident)) { return .Err("expected loop index variable at line ${it.line}") }
+                idx_name = .Some(it.text.clone())
+            }
+            let rp = rp_bump(mut p)
+            if (!(rp.kind is .RParen)) { return .Err("expected ')' in for loop at line ${rp.line}") }
+        } else {
+            let vt = rp_bump(mut p)
+            if (!(vt.kind is .Ident)) { return .Err("expected loop variable at line ${vt.line}") }
+            var_name = vt.text.clone()
+        }
+        if (!rp_is_kw(p, "in")) {
+            return .Err("expected 'in' in for loop at line ${rp_peek(p).line}")
+        }
+        let _ = rp_bump(mut p)
+        let iter_id = parse_expr(mut p, mut prog, 0i32)?
+        let body = parse_block_stmts(mut p, mut prog)?
+        return .Ok(push_stmt(mut prog, .ForStmt(var_name, idx_name, iter_id, body)))
+    }
+    if (rp_is_kw(p, "try")) {
+        let _ = rp_bump(mut p)
+        let try_body = parse_block_stmts(mut p, mut prog)?
+        let err_name: Option<str> = .None
+        let catch_body: Vec<u64> = []
+        if (rp_is_kw(p, "catch")) {
+            let _ = rp_bump(mut p)
+            if (rp_peek(p).kind is .LParen) {
+                let _ = rp_bump(mut p)
+                let et = rp_bump(mut p)
+                if (et.kind is .Ident) { err_name = .Some(et.text.clone()) }
+                let rp = rp_bump(mut p)
+                if (!(rp.kind is .RParen)) { return .Err("expected ')' after catch variable") }
+            }
+            catch_body = parse_block_stmts(mut p, mut prog)?
+        }
+        return .Ok(push_stmt(mut prog, .TryStmt(try_body, err_name, catch_body)))
+    }
+    let e = parse_expr(mut p, mut prog, 0i32)?
+    if (rp_peek(p).kind is .Semi) { let _ = rp_bump(mut p) }
+    .Ok(push_stmt(mut prog, .ExprStmt(e)))
+}
+
+priv fn parse_fn_decl(mut p: RParser, mut prog: RhaiProgram, is_private: bool) -> Result<u64, str> {
+    let _ = rp_bump(mut p) // fn
+    let nt = rp_bump(mut p)
+    if (!(nt.kind is .Ident)) {
+        return .Err("expected function name at line ${nt.line}")
+    }
+    let lp = rp_bump(mut p)
+    if (!(lp.kind is .LParen)) {
+        return .Err("expected '(' after function name '${nt.text}' at line ${lp.line}")
+    }
+    let params: Vec<str> = []
+    while (!(rp_peek(p).kind is .RParen) && !(rp_peek(p).kind is .Eof)) {
+        let pt = rp_bump(mut p)
+        if (!(pt.kind is .Ident)) {
+            return .Err("expected parameter name at line ${pt.line}")
+        }
+        params.push(pt.text.clone())
+        if (rp_peek(p).kind is .Comma) {
+            let _ = rp_bump(mut p)
+        } else {
+            break
+        }
+    }
+    let rp = rp_bump(mut p)
+    if (!(rp.kind is .RParen)) {
+        return .Err("expected ')' after parameters of '${nt.text}' at line ${rp.line}")
+    }
+    let body = parse_block_stmts(mut p, mut prog)?
+    let fid = prog.fns.len()
+    prog.fns.push(AstFnDef {
+        name: nt.text.clone(),
+        module: p.cur_mod.clone(),
+        params: params,
+        body: body,
+        is_private: is_private,
+    })
+    .Ok(push_stmt(mut prog, .FnDecl(fid)))
+}
+
+priv fn bin_prec(t: RTok) -> i32 {
+    match t.kind {
+        .OrOr => 1i32
+        .AndAnd => 2i32
+        .Pipe => 3i32
+        .Caret => 4i32
+        .Amp => 5i32
+        .EqEq | .NotEq => 6i32
+        .Lt | .LtEq | .Gt | .GtEq => 7i32
+        .Ident if t.text == "in" => 7i32
+        .Shl | .Shr => 8i32
+        .DotDot | .DotDotEq => 9i32
+        .Plus | .Minus => 10i32
+        .Star | .Slash | .Percent => 11i32
+        _ => -1i32
+    }
+}
+
+priv fn is_assign_op(k: RTokKind) -> bool {
+    match k {
+        .Eq | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq => true
+        _ => false
+    }
+}
+
+priv fn parse_expr(mut p: RParser, mut prog: RhaiProgram, min_prec: i32) -> Result<u64, str> {
+    let left = parse_unary(mut p, mut prog)?
+    // Handle assignment operators at precedence 0.
+    if (min_prec == 0i32 && is_assign_op(rp_peek(p).kind)) {
+        let op = rp_bump(mut p).text.clone()
+        let rhs = parse_expr(mut p, mut prog, 0i32)?
+        return .Ok(push_expr(mut prog, .Assign(left, op, rhs)))
+    }
+    loop {
+        let tok = rp_peek(p)
+        let prec = bin_prec(tok)
+        if (prec < min_prec) { break }
+        let op = rp_bump(mut p).text.clone()
+        let right = parse_expr(mut p, mut prog, prec + 1i32)?
+        left = push_expr(mut prog, .Binary(op, left, right))
+    }
+    .Ok(left)
+}
+
+priv fn parse_unary(mut p: RParser, mut prog: RhaiProgram) -> Result<u64, str> {
+    let t = rp_peek(p)
+    match t.kind {
+        .Bang | .Minus | .Plus | .Tilde => {
+            let op = rp_bump(mut p).text.clone()
+            let inner = parse_unary(mut p, mut prog)?
+            .Ok(push_expr(mut prog, .Unary(op, inner)))
+        }
+        _ => parse_postfix(mut p, mut prog)
+    }
+}
+
+priv fn parse_arg_list(mut p: RParser, mut prog: RhaiProgram) -> Result<Vec<u64>, str> {
+    let lp = rp_bump(mut p)
+    if (!(lp.kind is .LParen)) { return .Err("expected '('") }
+    let args: Vec<u64> = []
+    while (!(rp_peek(p).kind is .RParen) && !(rp_peek(p).kind is .Eof)) {
+        args.push(parse_expr(mut p, mut prog, 0i32)?)
+        if (rp_peek(p).kind is .Comma) {
+            let _ = rp_bump(mut p)
+        } else {
+            break
+        }
+    }
+    let rp = rp_bump(mut p)
+    if (!(rp.kind is .RParen)) {
+        return .Err("expected ')' at line ${rp.line}")
+    }
+    .Ok(args)
+}
+
+priv fn parse_postfix(mut p: RParser, mut prog: RhaiProgram) -> Result<u64, str> {
+    let expr = parse_primary(mut p, mut prog)?
+    loop {
+        let t = rp_peek(p)
+        match t.kind {
+            .LParen => {
+                let args = parse_arg_list(mut p, mut prog)?
+                expr = push_expr(mut prog, .Call(expr, args))
+            }
+            .LBracket => {
+                let _ = rp_bump(mut p)
+                let idx = parse_expr(mut p, mut prog, 0i32)?
+                let rb = rp_bump(mut p)
+                if (!(rb.kind is .RBracket)) {
+                    return .Err("expected ']' at line ${rb.line}")
+                }
+                expr = push_expr(mut prog, .Index(expr, idx))
+            }
+            .Dot => {
+                let _ = rp_bump(mut p)
+                let nt = rp_bump(mut p)
+                if (!(nt.kind is .Ident)) {
+                    return .Err("expected field or method name after '.' at line ${nt.line}")
+                }
+                if (rp_peek(p).kind is .LParen) {
+                    let args = parse_arg_list(mut p, mut prog)?
+                    expr = push_expr(mut prog, .MethodCall(expr, nt.text.clone(), args))
+                } else {
+                    expr = push_expr(mut prog, .Field(expr, nt.text.clone()))
+                }
+            }
+            _ => break
+        }
+    }
+    .Ok(expr)
+}
+
+priv fn parse_primary(mut p: RParser, mut prog: RhaiProgram) -> Result<u64, str> {
+    let t = rp_peek(p)
+    match t.kind {
+        .Int => {
+            let _ = rp_bump(mut p)
+            .Ok(push_expr(mut prog, .Lit(.Int(t.int_val))))
+        }
+        .Float => {
+            let _ = rp_bump(mut p)
+            .Ok(push_expr(mut prog, .Lit(.Float(t.text.clone()))))
+        }
+        .Str => {
+            let _ = rp_bump(mut p)
+            .Ok(push_expr(mut prog, .Lit(.Str(t.text.clone()))))
+        }
+        .InterpStr => {
+            let _ = rp_bump(mut p)
+            .Ok(push_expr(mut prog, .Interp(t.text.clone())))
+        }
+        .OrOr => {
+            // Zero-arg closure: || expr
+            let _ = rp_bump(mut p)
+            let body = parse_expr(mut p, mut prog, 0i32)?
+            .Ok(push_expr(mut prog, .Closure([], body)))
+        }
+        .Pipe => {
+            let _ = rp_bump(mut p)
+            let params: Vec<str> = []
+            while (!(rp_peek(p).kind is .Pipe) && !(rp_peek(p).kind is .Eof)) {
+                let pt = rp_bump(mut p)
+                if (!(pt.kind is .Ident)) {
+                    return .Err("expected closure parameter at line ${pt.line}")
+                }
+                params.push(pt.text.clone())
+                if (rp_peek(p).kind is .Comma) {
+                    let _ = rp_bump(mut p)
+                } else {
+                    break
+                }
+            }
+            let close = rp_bump(mut p)
+            if (!(close.kind is .Pipe)) {
+                return .Err("expected '|' closing closure params at line ${close.line}")
+            }
+            let body = parse_expr(mut p, mut prog, 0i32)?
+            .Ok(push_expr(mut prog, .Closure(params, body)))
+        }
+        .LParen => {
+            let _ = rp_bump(mut p)
+            if (rp_peek(p).kind is .RParen) {
+                let _ = rp_bump(mut p)
+                return .Ok(push_expr(mut prog, .Lit(.Unit)))
+            }
+            let inner = parse_expr(mut p, mut prog, 0i32)?
+            let rp = rp_bump(mut p)
+            if (!(rp.kind is .RParen)) {
+                return .Err("expected ')' at line ${rp.line}")
+            }
+            .Ok(inner)
+        }
+        .LBracket => {
+            let _ = rp_bump(mut p)
+            let items: Vec<u64> = []
+            while (!(rp_peek(p).kind is .RBracket) && !(rp_peek(p).kind is .Eof)) {
+                items.push(parse_expr(mut p, mut prog, 0i32)?)
+                if (rp_peek(p).kind is .Comma) {
+                    let _ = rp_bump(mut p)
+                } else {
+                    break
+                }
+            }
+            let rb = rp_bump(mut p)
+            if (!(rb.kind is .RBracket)) {
+                return .Err("expected ']' at line ${rb.line}")
+            }
+            .Ok(push_expr(mut prog, .Arr(items)))
+        }
+        .HashBrace => {
+            let _ = rp_bump(mut p)
+            let entries: Vec<(str, u64)> = []
+            while (!(rp_peek(p).kind is .RBrace) && !(rp_peek(p).kind is .Eof)) {
+                let kt = rp_bump(mut p)
+                let key = match kt.kind {
+                    .Ident | .Str | .InterpStr => kt.text.clone()
+                    _ => return .Err("expected map key at line ${kt.line}")
+                }
+                let col = rp_bump(mut p)
+                if (!(col.kind is .Colon)) {
+                    return .Err("expected ':' after map key '$key' at line ${col.line}")
+                }
+                let val = parse_expr(mut p, mut prog, 0i32)?
+                entries.push((key, val))
+                if (rp_peek(p).kind is .Comma) {
+                    let _ = rp_bump(mut p)
+                } else {
+                    break
+                }
+            }
+            let rb = rp_bump(mut p)
+            if (!(rb.kind is .RBrace)) {
+                return .Err("expected '}' at line ${rb.line}")
+            }
+            .Ok(push_expr(mut prog, .MapLit(entries)))
+        }
+        .LBrace => {
+            let stmts = parse_block_stmts(mut p, mut prog)?
+            .Ok(push_expr(mut prog, .BlockExpr(stmts, .None)))
+        }
+        .Ident => {
+            if (t.text == "true") {
+                let _ = rp_bump(mut p)
+                return .Ok(push_expr(mut prog, .Lit(.Bool(true))))
+            }
+            if (t.text == "false") {
+                let _ = rp_bump(mut p)
+                return .Ok(push_expr(mut prog, .Lit(.Bool(false))))
+            }
+            if (t.text == "if") {
+                let _ = rp_bump(mut p)
+                let cond = parse_expr(mut p, mut prog, 0i32)?
+                let then_stmts = parse_block_stmts(mut p, mut prog)?
+                let then_id = push_expr(mut prog, .BlockExpr(then_stmts, .None))
+                let else_id: Option<u64> = if (rp_is_kw(p, "else")) {
+                    let _ = rp_bump(mut p)
+                    if (rp_is_kw(p, "if")) {
+                        .Some(parse_primary(mut p, mut prog)?)
+                    } else {
+                        let es = parse_block_stmts(mut p, mut prog)?
+                        .Some(push_expr(mut prog, .BlockExpr(es, .None)))
+                    }
+                } else {
+                    .None
+                }
+                return .Ok(push_expr(mut prog, .IfExpr(cond, then_id, else_id)))
+            }
+            if (t.text == "switch") {
+                let _ = rp_bump(mut p)
+                let target = parse_expr(mut p, mut prog, 0i32)?
+                let lb = rp_bump(mut p)
+                if (!(lb.kind is .LBrace)) {
+                    return .Err("expected '{' after switch expression at line ${lb.line}")
+                }
+                let arms: Vec<(Vec<u64>, u64)> = []
+                let default_arm: Option<u64> = .None
+                while (!(rp_peek(p).kind is .RBrace) && !(rp_peek(p).kind is .Eof)) {
+                    if (rp_peek(p).kind is .Ident && rp_peek(p).text == "_") {
+                        let _ = rp_bump(mut p)
+                        let fa = rp_bump(mut p)
+                        if (!(fa.kind is .FatArrow)) { return .Err("expected '=>' in switch at line ${fa.line}") }
+                        default_arm = .Some(parse_expr(mut p, mut prog, 0i32)?)
+                    } else {
+                        let pats: Vec<u64> = [parse_expr(mut p, mut prog, 0i32)?]
+                        while (rp_peek(p).kind is .Pipe) {
+                            let _ = rp_bump(mut p)
+                            pats.push(parse_expr(mut p, mut prog, 0i32)?)
+                        }
+                        let fa = rp_bump(mut p)
+                        if (!(fa.kind is .FatArrow)) { return .Err("expected '=>' in switch at line ${fa.line}") }
+                        let body = parse_expr(mut p, mut prog, 0i32)?
+                        arms.push((pats, body))
+                    }
+                    if (rp_peek(p).kind is .Comma) { let _ = rp_bump(mut p) }
+                }
+                let rb = rp_bump(mut p)
+                if (!(rb.kind is .RBrace)) { return .Err("expected '}' ending switch") }
+                return .Ok(push_expr(mut prog, .SwitchExpr(target, arms, default_arm)))
+            }
+            // Identifier, module::fn, or free function call
+            let _ = rp_bump(mut p)
+            if (rp_peek(p).kind is .DoubleColon) {
+                let _ = rp_bump(mut p)
+                let member = rp_bump(mut p)
+                if (!(member.kind is .Ident)) {
+                    return .Err("expected identifier after '::' at line ${member.line}")
+                }
+                if (rp_peek(p).kind is .LParen) {
+                    let args = parse_arg_list(mut p, mut prog)?
+                    return .Ok(push_expr(mut prog, .ModCall(t.text.clone(), member.text.clone(), args)))
+                }
+                return .Ok(push_expr(mut prog, .ModVar(t.text.clone(), member.text.clone())))
+            }
+            if (rp_peek(p).kind is .LParen) {
+                let args = parse_arg_list(mut p, mut prog)?
+                return .Ok(push_expr(mut prog, .FreeCall(t.text.clone(), args)))
+            }
+            .Ok(push_expr(mut prog, .Var(t.text.clone())))
+        }
+        _ => .Err("unexpected token '${t.text}' at line ${t.line}")
+    }
+}
+
+/// Parse a Rhai source string into an existing `RhaiProgram` under module `mod_name`.
+pub fn rhai_parse_into(src: str, mod_name: str, mut prog: RhaiProgram) -> Result<(), str> {
+    if (mod_name.is_empty()) {
+        for line in src.lines() {
+            let t = line.trim()
+            if (t.starts_with("//! extends:")) {
+                let target = t[12u64..t.len()].trim()
+                if (!target.is_empty()) {
+                    prog.extends = .Some(target)
+                }
+            }
+        }
+    }
+    let toks = rhai_lex(src)?
+    let p = RParser { toks: toks, pos: 0u64, cur_mod: mod_name.clone() }
+    while (!(rp_peek(p).kind is .Eof)) {
+        if (rp_peek(p).kind is .Semi) {
+            let _ = rp_bump(mut p)
+            continue
+        }
+        let sid = parse_stmt(mut p, mut prog)?
+        if (mod_name.is_empty()) {
+            prog.top_stmts.push(sid)
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Evaluator
+// ============================================================================
+
+pub enum EvalFlow {
+    None,
+    Return(RhaiVal),
+    Break(RhaiVal),
+    Continue,
+    Throw(str),
+}
+
+pub struct RhaiEnv {
+    pub prog: RhaiProgram,
+    pub scopes: Vec<Vec<(str, RhaiVal)>>,
+    pub globals: Vec<(str, RhaiVal)>,
+    pub mod_vars: Vec<(str, str, RhaiVal)>,
+    pub closures: Vec<AstClosureVal>,
+    pub ctx: HostCtx,
+    pub flow: EvalFlow,
+    pub steps: u64,
+    pub max_steps: u64,
+    pub depth: u64,
+}
+
+pub fn rhai_env_new(move prog: RhaiProgram, move ctx: HostCtx) -> RhaiEnv {
+    RhaiEnv {
+        prog: move prog,
+        scopes: [[]],
+        globals: [],
+        mod_vars: [],
+        closures: [],
+        ctx: move ctx,
+        flow: .None,
+        steps: 0u64,
+        max_steps: 2000000u64,
+        depth: 0u64,
+    }
+}
+
+pub fn rhai_env_set_global(mut env: RhaiEnv, name: str, move val: RhaiVal) {
+    for i in 0u64..env.globals.len() {
+        if (env.globals[i].0 == name) {
+            env.globals[i] = (name.clone(), move val)
+            return
+        }
+    }
+    env.globals.push((name.clone(), move val))
+}
+
+priv fn env_define(mut env: RhaiEnv, name: str, move val: RhaiVal) {
+    let top = env.scopes.len() - 1u64
+    for i in 0u64..env.scopes[top].len() {
+        if (env.scopes[top][i].0 == name) {
+            env.scopes[top][i] = (name.clone(), move val)
+            return
+        }
+    }
+    env.scopes[top].push((name.clone(), move val))
+}
+
+priv fn env_get_val(env: RhaiEnv, name: str) -> Option<RhaiVal> {
+    let s = env.scopes.len()
+    while (s > 0u64) {
+        s -= 1u64
+        let frame = env.scopes[s]
+        let i = frame.len()
+        while (i > 0u64) {
+            i -= 1u64
+            if (frame[i].0 == name) {
+                return .Some(rhai_val_clone(frame[i].1))
+            }
+        }
+    }
+    for g in env.globals {
+        if (g.0 == name) {
+            return .Some(rhai_val_clone(g.1))
+        }
+    }
+    .None
+}
+
+priv fn env_assign_var(mut env: RhaiEnv, name: str, move val: RhaiVal) -> bool {
+    let s = env.scopes.len()
+    while (s > 0u64) {
+        s -= 1u64
+        let i = env.scopes[s].len()
+        while (i > 0u64) {
+            i -= 1u64
+            if (env.scopes[s][i].0 == name) {
+                env.scopes[s][i] = (name.clone(), move val)
+                return true
+            }
+        }
+    }
+    for i in 0u64..env.globals.len() {
+        if (env.globals[i].0 == name) {
+            env.globals[i] = (name.clone(), move val)
+            return true
+        }
+    }
+    false
+}
+
+priv fn env_snapshot_locals(env: RhaiEnv) -> Vec<(str, RhaiVal)> {
+    let out: Vec<(str, RhaiVal)> = []
+    for frame in env.scopes {
+        for kv in frame {
+            out.push((kv.0.clone(), rhai_val_clone(kv.1)))
+        }
+    }
+    out
+}
+
+priv fn find_fn_idx(prog: RhaiProgram, module: str, name: str, arity: u64) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    // Search in reverse so child/override definitions win over extended base.
+    let i = prog.fns.len()
+    while (i > 0u64) {
+        i -= 1u64
+        let f = prog.fns[i]
+        if (f.module == module && f.name == name) {
+            if (f.params.len() == arity) {
+                return .Some(i)
+            }
+            if (fallback is .None) {
+                fallback = .Some(i)
+            }
+        }
+    }
+    fallback
+}
+
+/// Load a recipe file, recursively parsing `//! extends:` and `import ".." as alias;`.
+pub fn rhai_load_program(recipe_path: str, recipes_dir: Option<str>) -> Result<RhaiProgram, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let prog = rhai_program_new()
+    let base_dir = path_parent(recipe_path)
+    let src = read_file_str(recipe_path)?
+    // First scan for extends without adding child fns yet.
+    let ext_opt: Option<str> = .None
+    for line in src.lines() {
+        let t = line.trim()
+        if (t.starts_with("//! extends:")) {
+            let tgt = t[12u64..t.len()].trim()
+            if (!tgt.is_empty()) { ext_opt = .Some(tgt) }
+        }
+    }
+    if (ext_opt is .Some(ext)) {
+        let ext_path = path_join(base_dir, ext)
+        if (!path_is_file(ext_path) && recipes_dir is .Some(rd)) {
+            ext_path = path_join(rd, ext)
+        }
+        if (path_is_file(ext_path)) {
+            let ext_src = read_file_str(ext_path)?
+            rhai_parse_into(ext_src, "", mut prog)?
+        }
+    }
+    rhai_parse_into(src, "", mut prog)?
+    // Parse imported modules under their alias namespace.
+    let imps: Vec<(str, str)> = []
+    for im in prog.imports {
+        imps.push((im.0.clone(), im.1.clone()))
+    }
+    for im in imps {
+        let ipath = path_join(base_dir, im.0)
+        if (!path_is_file(ipath) && recipes_dir is .Some(rd)) {
+            ipath = path_join(rd, im.0)
+        }
+        if (path_is_file(ipath)) {
+            let isrc = read_file_str(ipath)?
+            let alias = if (im.1.is_empty()) { path_stem_rhai(im.0).clone() } else { im.1.clone() }
+            rhai_parse_into(isrc, alias, mut prog)?
+        }
+    }
+    .Ok(prog)
+}
+
+priv fn clone_u64_vec(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in xs { out.push(x) }
+    out
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+priv fn ast_stmt_clone(s: AstStmt) -> AstStmt {
+    match s {
+        .ExprStmt(e) => .ExprStmt(e)
+        .LetStmt(n, c, e) => .LetStmt(n.clone(), c, e)
+        .ReturnStmt(o) => .ReturnStmt(o)
+        .BreakStmt(o) => .BreakStmt(o)
+        .ContinueStmt => .ContinueStmt
+        .ThrowStmt(e) => .ThrowStmt(e)
+        .WhileStmt(c, b) => .WhileStmt(c, clone_u64_vec(b.view_of()))
+        .LoopStmt(b) => .LoopStmt(clone_u64_vec(b.view_of()))
+        .ForStmt(v, io, it, b) => .ForStmt(v.clone(), match io { .Some(x) => .Some(x.clone()), .None => .None }, it, clone_u64_vec(b.view_of()))
+        .TryStmt(tb, eo, cb) => .TryStmt(clone_u64_vec(tb.view_of()), match eo { .Some(x) => .Some(x.clone()), .None => .None }, clone_u64_vec(cb.view_of()))
+        .ImportStmt(p, a) => .ImportStmt(p.clone(), a.clone())
+        .FnDecl(id) => .FnDecl(id)
+    }
+}
+
+priv fn ast_expr_clone(e: AstExpr) -> AstExpr {
+    match e {
+        .Lit(v) => .Lit(rhai_val_clone(v))
+        .Interp(s) => .Interp(s.clone())
+        .Var(n) => .Var(n.clone())
+        .ModVar(m, n) => .ModVar(m.clone(), n.clone())
+        .Unary(op, i) => .Unary(op.clone(), i)
+        .Binary(op, l, r) => .Binary(op.clone(), l, r)
+        .Arr(xs) => .Arr(clone_u64_vec(xs.view_of()))
+        .MapLit(es) => {
+            let out: Vec<(str, u64)> = []
+            for kv in es { out.push((kv.0.clone(), kv.1)) }
+            .MapLit(out)
+        }
+        .Index(o, i) => .Index(o, i)
+        .Field(o, f) => .Field(o, f.clone())
+        .Call(c, a) => .Call(c, clone_u64_vec(a.view_of()))
+        .FreeCall(n, a) => .FreeCall(n.clone(), clone_u64_vec(a.view_of()))
+        .ModCall(m, n, a) => .ModCall(m.clone(), n.clone(), clone_u64_vec(a.view_of()))
+        .MethodCall(o, n, a) => .MethodCall(o, n.clone(), clone_u64_vec(a.view_of()))
+        .Closure(ps, b) => .Closure(clone_str_vec(ps.view_of()), b)
+        .IfExpr(c, t, eo) => .IfExpr(c, t, eo)
+        .SwitchExpr(t, arms, def) => {
+            let out: Vec<(Vec<u64>, u64)> = []
+            for a in arms { out.push((clone_u64_vec(a.0.view_of()), a.1)) }
+            .SwitchExpr(t, out, def)
+        }
+        .BlockExpr(ss, r) => .BlockExpr(clone_u64_vec(ss.view_of()), r)
+        .Assign(l, op, r) => .Assign(l, op.clone(), r)
+    }
+}
+
+priv fn take_flow_ret(mut env: RhaiEnv) -> Option<RhaiVal> {
+    let out: Option<RhaiVal> = match env.flow {
+        .Return(rv) => .Some(rhai_val_clone(rv))
+        _ => .None
+    }
+    if (out.is_some()) { env.flow = .None }
+    out
+}
+
+priv fn take_flow_break(mut env: RhaiEnv) -> Option<RhaiVal> {
+    let out: Option<RhaiVal> = match env.flow {
+        .Break(bv) => .Some(rhai_val_clone(bv))
+        _ => .None
+    }
+    if (out.is_some()) { env.flow = .None }
+    out
+}
+
+priv fn take_flow_throw(mut env: RhaiEnv) -> Option<str> {
+    let out: Option<str> = match env.flow {
+        .Throw(msg) => .Some(msg.clone())
+        _ => .None
+    }
+    if (out.is_some()) { env.flow = .None }
+    out
+}
+
+/// Evaluate top-level declarations (const/let) into env.globals and mod_vars.
+pub fn rhai_exec_toplevel(mut env: RhaiEnv) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let top: Vec<u64> = []
+    for sid in env.prog.top_stmts { top.push(sid) }
+    for sid in top {
+        let _ = eval_stmt(mut env, sid)?
+        if (take_flow_throw(mut env) is .Some(msg)) {
+            return .Err(msg)
+        }
+    }
+    .Ok(())
+}
+
+/// Call a named recipe function (e.g., `build`, `verify`, `latest`).
+pub fn rhai_call_fn(mut env: RhaiEnv, module: str, name: str, args: Vec<RhaiVal>) -> Result<RhaiVal, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let .Some(fid) = find_fn_idx(env.prog, module, name, args.len()) else {
+        return .Err("function '$name' not found")
+    }
+    env.depth += 1u64
+    if (env.depth > 64u64) {
+        env.depth -= 1u64
+        return .Err("maximum recursion depth exceeded calling '$name'")
+    }
+    let params: Vec<str> = []
+    for pm in env.prog.fns[fid].params { params.push(pm.clone()) }
+    let body: Vec<u64> = []
+    for s in env.prog.fns[fid].body { body.push(s) }
+
+    env.scopes.push([])
+    for i in 0u64..params.len() {
+        let v: RhaiVal = if (i < args.len()) { rhai_val_clone(args[i]) } else { RhaiVal.Unit }
+        env_define(mut env, params[i], move v)
+    }
+    let last: RhaiVal = .Unit
+    let thrown: Option<str> = .None
+    for sid in body {
+        let v = eval_stmt(mut env, sid)?
+        last = move v
+        match env.flow {
+            .None => {}
+            .Return(_) => {
+                if (take_flow_ret(mut env) is .Some(rv)) { last = rv }
+                break
+            }
+            .Throw(_) => {
+                thrown = take_flow_throw(mut env)
+                break
+            }
+            _ => break
+        }
+    }
+    let _ = (try env.scopes.pop())
+    env.depth -= 1u64
+    if (thrown is .Some(msg)) {
+        return .Err(msg)
+    }
+    .Ok(last)
+}
+
+priv fn call_closure(mut env: RhaiEnv, cid: u64, args: Vec<RhaiVal>) -> Result<RhaiVal, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (cid >= env.closures.len()) {
+        return .Err("invalid closure reference")
+    }
+    let params: Vec<str> = []
+    for pm in env.closures[cid].params { params.push(pm.clone()) }
+    let captured: Vec<(str, RhaiVal)> = []
+    for kv in env.closures[cid].captured { captured.push((kv.0.clone(), rhai_val_clone(kv.1))) }
+    let body = env.closures[cid].body_expr
+    env.depth += 1u64
+    if (env.depth > 64u64) {
+        env.depth -= 1u64
+        return .Err("maximum recursion depth exceeded in closure")
+    }
+    env.scopes.push([])
+    for kv in captured {
+        env_define(mut env, kv.0.clone(), rhai_val_clone(kv.1))
+    }
+    for i in 0u64..params.len() {
+        let v: RhaiVal = if (i < args.len()) { rhai_val_clone(args[i]) } else { RhaiVal.Unit }
+        env_define(mut env, params[i], move v)
+    }
+    let res = eval_expr(mut env, body)?
+    let _ = (try env.scopes.pop())
+    env.depth -= 1u64
+    if (take_flow_ret(mut env) is .Some(rv)) {
+        return .Ok(rv)
+    }
+    .Ok(res)
+}
+
+priv fn eval_block_list(mut env: RhaiEnv, stmts: [u64]) -> Result<RhaiVal, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    env.scopes.push([])
+    let last: RhaiVal = .Unit
+    for sid in stmts {
+        let v = eval_stmt(mut env, sid)?
+        last = move v
+        if (!(env.flow is .None)) {
+            break
+        }
+    }
+    let _ = (try env.scopes.pop())
+    .Ok(last)
+}
+
+priv fn eval_stmt(mut env: RhaiEnv, sid: u64) -> Result<RhaiVal, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    env.steps += 1u64
+    if (env.steps > env.max_steps) {
+        return .Err("script exceeded maximum execution steps")
+    }
+    let s = ast_stmt_clone(env.prog.stmts[sid])
+    match s {
+        .FnDecl(_) => .Ok(.Unit)
+        .ImportStmt(_, _) => .Ok(.Unit)
+        .ExprStmt(eid) => eval_expr(mut env, eid)
+        .LetStmt(name, _, eid) => {
+            let val = eval_expr(mut env, eid)?
+            if (!(env.flow is .None)) { return .Ok(.Unit) }
+            if (env.scopes.len() == 1u64) {
+                rhai_env_set_global(mut env, name.clone(), move val)
+            } else {
+                env_define(mut env, name.clone(), move val)
+            }
+            .Ok(.Unit)
+        }
+        .ReturnStmt(opt) => {
+            let v: RhaiVal = match opt {
+                .Some(eid) => eval_expr(mut env, eid)?
+                .None => .Unit
+            }
+            env.flow = .Return(v)
+            .Ok(.Unit)
+        }
+        .BreakStmt(opt) => {
+            let v: RhaiVal = match opt {
+                .Some(eid) => eval_expr(mut env, eid)?
+                .None => .Unit
+            }
+            env.flow = .Break(v)
+            .Ok(.Unit)
+        }
+        .ContinueStmt => {
+            env.flow = .Continue
+            .Ok(.Unit)
+        }
+        .ThrowStmt(eid) => {
+            let v = eval_expr(mut env, eid)?
+            env.flow = .Throw(rhai_val_to_display(v))
+            .Ok(.Unit)
+        }
+        .WhileStmt(cond_id, body) => {
+            let body_copy: Vec<u64> = []
+            for b in body { body_copy.push(b) }
+            loop {
+                let c = eval_expr(mut env, cond_id)?
+                if (!(env.flow is .None)) { break }
+                if (!rhai_val_truthy(c)) { break }
+                let _ = eval_block_list(mut env, body_copy.view_of())?
+                match env.flow {
+                    .None => {}
+                    .Continue => { env.flow = .None }
+                    .Break(_) => { env.flow = .None; break }
+                    _ => break
+                }
+            }
+            .Ok(.Unit)
+        }
+        .LoopStmt(body) => {
+            let body_copy: Vec<u64> = []
+            for b in body { body_copy.push(b) }
+            let out: RhaiVal = .Unit
+            loop {
+                let _ = eval_block_list(mut env, body_copy.view_of())?
+                match env.flow {
+                    .None => {}
+                    .Continue => { env.flow = .None }
+                    .Break(_) => {
+                        if (take_flow_break(mut env) is .Some(bv)) { out = bv }
+                        break
+                    }
+                    _ => break
+                }
+            }
+            .Ok(out)
+        }
+        .ForStmt(vname, idx_opt, iter_id, body) => {
+            let iter_val = eval_expr(mut env, iter_id)?
+            if (!(env.flow is .None)) { return .Ok(.Unit) }
+            let items: Vec<RhaiVal> = match iter_val {
+                .Arr(xs) => {
+                    let c: Vec<RhaiVal> = []
+                    for x in xs { c.push(rhai_val_clone(x)) }
+                    c
+                }
+                .Range(start, end, incl) => {
+                    let c: Vec<RhaiVal> = []
+                    let i = start
+                    let limit = if (incl) { end + 1i64 } else { end }
+                    while (i < limit && c.len() < 1000000u64) {
+                        c.push(.Int(i))
+                        i += 1i64
+                    }
+                    c
+                }
+                .Str(st) => {
+                    let c: Vec<RhaiVal> = []
+                    for i in 0u64..st.len() {
+                        c.push(.Str(byte_to_str(st.byte(i))))
+                    }
+                    c
+                }
+                _ => return .Err("for loop expects an array, range, or string")
+            }
+            let body_copy: Vec<u64> = []
+            for b in body { body_copy.push(b) }
+            for i in 0u64..items.len() {
+                env.scopes.push([])
+                env_define(mut env, vname.clone(), rhai_val_clone(items[i]))
+                if (idx_opt is .Some(iname)) {
+                    env_define(mut env, iname.clone(), .Int(i.to_i64()))
+                }
+                let broken = false
+                for sid2 in body_copy {
+                    let _ = eval_stmt(mut env, sid2)?
+                    match env.flow {
+                        .None => {}
+                        .Continue => { env.flow = .None; break }
+                        .Break(_) => { env.flow = .None; broken = true; break }
+                        _ => { broken = true; break }
+                    }
+                }
+                let _ = (try env.scopes.pop())
+                if (broken) { break }
+            }
+            .Ok(.Unit)
+        }
+        .TryStmt(try_body, err_opt, catch_body) => {
+            let tb: Vec<u64> = []
+            for b in try_body { tb.push(b) }
+            let cb: Vec<u64> = []
+            for b in catch_body { cb.push(b) }
+            let res = eval_block_list(mut env, tb.view_of())
+            let err_msg: Option<str> = match res {
+                .Ok(v) => {
+                    if (take_flow_throw(mut env) is .Some(msg)) {
+                        .Some(msg)
+                    } else {
+                        return .Ok(v)
+                    }
+                }
+                .Err(e) => .Some(e)
+            }
+            if (err_msg is .Some(msg)) {
+                env.scopes.push([])
+                if (err_opt is .Some(en)) {
+                    env_define(mut env, en.clone(), .Str(msg))
+                }
+                let out: RhaiVal = .Unit
+                for sid2 in cb {
+                    let v = eval_stmt(mut env, sid2)?
+                    out = move v
+                    if (!(env.flow is .None)) { break }
+                }
+                let _ = (try env.scopes.pop())
+                return .Ok(out)
+            }
+            .Ok(.Unit)
+        }
+    }
+}
+
+priv fn eval_interp_str(mut env: RhaiEnv, tpl: str) -> Result<str, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = tpl.len()
+    while (i < n) {
+        let c = tpl.byte(i)
+        if (c == 92u8 && i + 1u64 < n && tpl.byte(i + 1u64) == 36u8) {
+            out.push_byte(36u8)
+            i += 2u64
+            continue
+        }
+        if (c == 36u8 && i + 1u64 < n && tpl.byte(i + 1u64) == 123u8) {
+            i += 2u64
+            let start = i
+            let depth: u64 = 1u64
+            while (i < n && depth > 0u64) {
+                let b = tpl.byte(i)
+                if (b == 123u8) { depth += 1u64 }
+                else if (b == 125u8) { depth -= 1u64 }
+                if (depth > 0u64) { i += 1u64 }
+            }
+            let inner = tpl[start..i].clone()
+            if (i < n) { i += 1u64 }
+            let toks = rhai_lex(inner)?
+            let p = RParser { toks: toks, pos: 0u64, cur_mod: "" }
+            let eid = parse_expr(mut p, mut env.prog, 0i32)?
+            let v = eval_expr(mut env, eid)?
+            let s = rhai_val_to_display(v)
+            out.push_bytes(std.bytes.of_str(s).view_of())
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn apply_bin_op(op: str, l: RhaiVal, r: RhaiVal) -> Result<RhaiVal, str> {
+    if (op == "==") { return .Ok(.Bool(rhai_val_eq(l, r))) }
+    if (op == "!=") { return .Ok(.Bool(!rhai_val_eq(l, r))) }
+    if (op == "+") {
+        return match (l, r) {
+            (.Int(a), .Int(b)) => .Ok(.Int(a + b))
+            (.Str(a), b) => .Ok(.Str("$a${rhai_val_to_display(b)}"))
+            (a, .Str(b)) => .Ok(.Str("${rhai_val_to_display(a)}$b"))
+            (.Arr(xs), .Arr(ys)) => {
+                let out: Vec<RhaiVal> = []
+                for x in xs { out.push(rhai_val_clone(x)) }
+                for y in ys { out.push(rhai_val_clone(y)) }
+                .Ok(.Arr(out))
+            }
+            _ => .Err("unsupported operands for '+'")
+        }
+    }
+    if (op == "..") {
+        let (a, b) = (l.as_int() ?? 0i64, r.as_int() ?? 0i64)
+        return .Ok(.Range(a, b, false))
+    }
+    if (op == "..=") {
+        let (a, b) = (l.as_int() ?? 0i64, r.as_int() ?? 0i64)
+        return .Ok(.Range(a, b, true))
+    }
+    if (op == "in") {
+        return match r {
+            .Arr(xs) => {
+                for x in xs { if (rhai_val_eq(l, x)) { return .Ok(.Bool(true)) } }
+                .Ok(.Bool(false))
+            }
+            .Str(s) => .Ok(.Bool(s.contains(rhai_val_to_display(l))))
+            .MapVal(ms) => {
+                let k = rhai_val_to_display(l)
+                for kv in ms { if (kv.0 == k) { return .Ok(.Bool(true)) } }
+                .Ok(.Bool(false))
+            }
+            .Range(a, b, incl) => {
+                let .Some(n) = l.as_int() else { return .Ok(.Bool(false)) }
+                .Ok(.Bool(n >= a && if (incl) { n <= b } else { n < b }))
+            }
+            _ => .Ok(.Bool(false))
+        }
+    }
+    if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+        return match (l, r) {
+            (.Int(a), .Int(b)) => .Ok(.Bool(
+                if (op == "<") { a < b }
+                else if (op == "<=") { a <= b }
+                else if (op == ">") { a > b }
+                else { a >= b }
+            ))
+            (.Str(a), .Str(b)) => .Ok(.Bool(
+                if (op == "<") { a < b }
+                else if (op == "<=") { a <= b }
+                else if (op == ">") { a > b }
+                else { a >= b }
+            ))
+            _ => .Err("unsupported operands for '$op'")
+        }
+    }
+    let a = l.as_int() ?? return .Err("expected int lhs for '$op'")
+    let b = r.as_int() ?? return .Err("expected int rhs for '$op'")
+    if (op == "-") { return .Ok(.Int(a - b)) }
+    if (op == "*") { return .Ok(.Int(a * b)) }
+    if (op == "/") {
+        if (b == 0i64) { return .Err("division by zero") }
+        return .Ok(.Int(a / b))
+    }
+    if (op == "%") {
+        if (b == 0i64) { return .Err("modulo by zero") }
+        return .Ok(.Int(a % b))
+    }
+    if (op == "&") { return .Ok(.Int(a & b)) }
+    if (op == "|") { return .Ok(.Int(a | b)) }
+    if (op == "^") { return .Ok(.Int(a ^ b)) }
+    if (op == "<<") { return .Ok(.Int(a << b)) }
+    if (op == ">>") { return .Ok(.Int(a >> b)) }
+    .Err("unsupported binary operator '$op'")
+}
+
+priv fn eval_assign_target(mut env: RhaiEnv, lhs_id: u64, op: str, move rhs: RhaiVal) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let lhs = ast_expr_clone(env.prog.exprs[lhs_id])
+    match lhs {
+        .Var(name) => {
+            let new_val = if (op == "=") {
+                rhai_val_clone(rhs)
+            } else {
+                let cur = env_get_val(env, name) ?? return .Err("undefined variable '$name'")
+                let bop = op[0u64..(op.len() - 1u64)].clone()
+                apply_bin_op(bop, cur, rhai_val_clone(rhs))?
+            }
+            if (!env_assign_var(mut env, name.clone(), move new_val)) {
+                return .Err("cannot assign to undefined variable '$name'")
+            }
+            .Ok(())
+        }
+        .Field(obj_id, field) => {
+            let obj_expr = ast_expr_clone(env.prog.exprs[obj_id])
+            let .Var(vname) = obj_expr else { return .Err("nested field assignment requires variable root") }
+            let cur = env_get_val(env, vname) ?? return .Err("undefined map '$vname'")
+            let .MapVal(entries) = cur else { return .Err("'$vname' is not a map") }
+            let updated: Vec<(str, RhaiVal)> = []
+            let found = false
+            for kv in entries {
+                if (kv.0 == field) {
+                    let nv = if (op == "=") { rhai_val_clone(rhs) } else { apply_bin_op(op[0u64..(op.len() - 1u64)].clone(), rhai_val_clone(kv.1), rhai_val_clone(rhs))? }
+                    updated.push((kv.0.clone(), move nv))
+                    found = true
+                } else {
+                    updated.push((kv.0.clone(), rhai_val_clone(kv.1)))
+                }
+            }
+            if (!found && op == "=") {
+                updated.push((field.clone(), rhai_val_clone(rhs)))
+            }
+            let _ = env_assign_var(mut env, vname.clone(), .MapVal(updated))
+            .Ok(())
+        }
+        .Index(obj_id, idx_id) => {
+            let obj_expr = ast_expr_clone(env.prog.exprs[obj_id])
+            let .Var(vname) = obj_expr else { return .Err("nested index assignment requires variable root") }
+            let idx_val = eval_expr(mut env, idx_id)?
+            let cur = env_get_val(env, vname) ?? return .Err("undefined variable '$vname'")
+            match cur {
+                .MapVal(entries) => {
+                    let k = rhai_val_to_display(idx_val)
+                    let updated: Vec<(str, RhaiVal)> = []
+                    let found = false
+                    for kv in entries {
+                        if (kv.0 == k) {
+                            let nv = if (op == "=") { rhai_val_clone(rhs) } else { apply_bin_op(op[0u64..(op.len() - 1u64)].clone(), rhai_val_clone(kv.1), rhai_val_clone(rhs))? }
+                            updated.push((kv.0.clone(), move nv))
+                            found = true
+                        } else {
+                            updated.push((kv.0.clone(), rhai_val_clone(kv.1)))
+                        }
+                    }
+                    if (!found && op == "=") {
+                        updated.push((k, rhai_val_clone(rhs)))
+                    }
+                    let _ = env_assign_var(mut env, vname.clone(), .MapVal(updated))
+                    .Ok(())
+                }
+                .Arr(items) => {
+                    let .Some(idx_i) = idx_val.as_int() else { return .Err("array index must be int") }
+                    if (idx_i < 0i64 || idx_i.to_u64() >= items.len()) { return .Err("array index out of bounds") }
+                    let u = idx_i.to_u64()
+                    let updated: Vec<RhaiVal> = []
+                    for i in 0u64..items.len() {
+                        if (i == u) {
+                            let nv = if (op == "=") { rhai_val_clone(rhs) } else { apply_bin_op(op[0u64..(op.len() - 1u64)].clone(), rhai_val_clone(items[i]), rhai_val_clone(rhs))? }
+                            updated.push(move nv)
+                        } else {
+                            updated.push(rhai_val_clone(items[i]))
+                        }
+                    }
+                    let _ = env_assign_var(mut env, vname.clone(), .Arr(updated))
+                    .Ok(())
+                }
+                _ => .Err("cannot index-assign into '${rhai_val_type(cur)}'")
+            }
+        }
+        _ => .Err("invalid assignment target")
+    }
+}
+
+priv fn eval_expr(mut env: RhaiEnv, eid: u64) -> Result<RhaiVal, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    env.steps += 1u64
+    if (env.steps > env.max_steps) {
+        return .Err("script exceeded maximum execution steps")
+    }
+    let e = ast_expr_clone(env.prog.exprs[eid])
+    match e {
+        .Lit(v) => .Ok(rhai_val_clone(v))
+        .Interp(tpl) => .Ok(.Str(eval_interp_str(mut env, tpl)?))
+        .Var(name) => {
+            match env_get_val(env, name) {
+                .Some(v) => .Ok(v)
+                .None => .Err("variable not found: '$name'")
+            }
+        }
+        .ModVar(mname, vname) => {
+            for mv in env.mod_vars {
+                if (mv.0 == mname && mv.1 == vname) {
+                    return .Ok(rhai_val_clone(mv.2))
+                }
+            }
+            .Err("module variable not found: '$mname::$vname'")
+        }
+        .Unary(op, inner) => {
+            let v = eval_expr(mut env, inner)?
+            if (op == "!") { return .Ok(.Bool(!rhai_val_truthy(v))) }
+            if (op == "-") {
+                let .Some(n) = v.as_int() else { return .Err("unary '-' expects int") }
+                return .Ok(.Int(0i64 - n))
+            }
+            if (op == "+") { return .Ok(v) }
+            if (op == "~") {
+                let .Some(n) = v.as_int() else { return .Err("unary '~' expects int") }
+                return .Ok(.Int(0i64 - n - 1i64))
+            }
+            .Err("unsupported unary op '$op'")
+        }
+        .Binary(op, lid, rid) => {
+            let lv = eval_expr(mut env, lid)?
+            if (!(env.flow is .None)) { return .Ok(.Unit) }
+            if (op == "&&") {
+                if (!rhai_val_truthy(lv)) { return .Ok(.Bool(false)) }
+                let rv = eval_expr(mut env, rid)?
+                return .Ok(.Bool(rhai_val_truthy(rv)))
+            }
+            if (op == "||") {
+                if (rhai_val_truthy(lv)) { return .Ok(.Bool(true)) }
+                let rv = eval_expr(mut env, rid)?
+                return .Ok(.Bool(rhai_val_truthy(rv)))
+            }
+            let rv = eval_expr(mut env, rid)?
+            if (!(env.flow is .None)) { return .Ok(.Unit) }
+            apply_bin_op(op, lv, rv)
+        }
+        .Arr(items) => {
+            let ids: Vec<u64> = []
+            for x in items { ids.push(x) }
+            let out: Vec<RhaiVal> = []
+            for id in ids {
+                out.push(eval_expr(mut env, id)?)
+                if (!(env.flow is .None)) { return .Ok(.Unit) }
+            }
+            .Ok(.Arr(out))
+        }
+        .MapLit(entries) => {
+            let pairs: Vec<(str, u64)> = []
+            for kv in entries { pairs.push((kv.0.clone(), kv.1)) }
+            let out: Vec<(str, RhaiVal)> = []
+            for kv in pairs {
+                let v = eval_expr(mut env, kv.1)?
+                if (!(env.flow is .None)) { return .Ok(.Unit) }
+                out.push((kv.0.clone(), move v))
+            }
+            .Ok(.MapVal(out))
+        }
+        .Index(obj_id, idx_id) => {
+            let obj = eval_expr(mut env, obj_id)?
+            let idx = eval_expr(mut env, idx_id)?
+            match obj {
+                .Arr(xs) => {
+                    let .Some(i) = idx.as_int() else { return .Err("array index must be int") }
+                    let pos = if (i < 0i64) { xs.len().to_i64() + i } else { i }
+                    if (pos < 0i64 || pos.to_u64() >= xs.len()) { return .Err("array index out of bounds: $i") }
+                    .Ok(rhai_val_clone(xs[pos.to_u64()]))
+                }
+                .MapVal(ms) => {
+                    let k = rhai_val_to_display(idx)
+                    for kv in ms {
+                        if (kv.0 == k) { return .Ok(rhai_val_clone(kv.1)) }
+                    }
+                    .Ok(.Unit)
+                }
+                .Str(s) => {
+                    let .Some(i) = idx.as_int() else { return .Err("string index must be int") }
+                    let pos = if (i < 0i64) { s.len().to_i64() + i } else { i }
+                    if (pos < 0i64 || pos.to_u64() >= s.len()) { return .Err("string index out of bounds: $i") }
+                    .Ok(.Str(byte_to_str(s.byte(pos.to_u64()))))
+                }
+                _ => .Err("cannot index '${rhai_val_type(obj)}'")
+            }
+        }
+        .Field(obj_id, field) => {
+            let obj = eval_expr(mut env, obj_id)?
+            match obj {
+                .MapVal(ms) => {
+                    for kv in ms {
+                        if (kv.0 == field) { return .Ok(rhai_val_clone(kv.1)) }
+                    }
+                    .Ok(.Unit)
+                }
+                _ => .Err("cannot access field '.$field' on '${rhai_val_type(obj)}'")
+            }
+        }
+        .Closure(params, body_expr) => {
+            let pcopy: Vec<str> = []
+            for pm in params { pcopy.push(pm.clone()) }
+            let cid = env.closures.len()
+            let cap = env_snapshot_locals(env)
+            env.closures.push(AstClosureVal { params: pcopy, body_expr: body_expr, captured: cap })
+            .Ok(.FnRef(cid))
+        }
+        .Assign(lhs_id, op, rhs_id) => {
+            let rv = eval_expr(mut env, rhs_id)?
+            if (!(env.flow is .None)) { return .Ok(.Unit) }
+            eval_assign_target(mut env, lhs_id, op, rv)?
+            .Ok(.Unit)
+        }
+        .IfExpr(cond_id, then_id, else_opt) => {
+            let c = eval_expr(mut env, cond_id)?
+            if (!(env.flow is .None)) { return .Ok(.Unit) }
+            if (rhai_val_truthy(c)) {
+                eval_expr(mut env, then_id)
+            } else if (else_opt is .Some(eid2)) {
+                eval_expr(mut env, eid2)
+            } else {
+                .Ok(.Unit)
+            }
+        }
+        .SwitchExpr(target_id, arms, default_opt) => {
+            let tv = eval_expr(mut env, target_id)?
+            if (!(env.flow is .None)) { return .Ok(.Unit) }
+            let acopy: Vec<(Vec<u64>, u64)> = []
+            for arm in arms {
+                let ps: Vec<u64> = []
+                for p in arm.0 { ps.push(p) }
+                acopy.push((ps, arm.1))
+            }
+            for arm in acopy {
+                for pid in arm.0 {
+                    let pv = eval_expr(mut env, pid)?
+                    if (rhai_val_eq(tv, pv)) {
+                        return eval_expr(mut env, arm.1)
+                    }
+                }
+            }
+            if (default_opt is .Some(def_id)) {
+                return eval_expr(mut env, def_id)
+            }
+            .Ok(.Unit)
+        }
+        .BlockExpr(stmts, _) => {
+            let scopy: Vec<u64> = []
+            for s in stmts { scopy.push(s) }
+            eval_block_list(mut env, scopy.view_of())
+        }
+        .Call(callee_id, arg_ids) => {
+            let callee = eval_expr(mut env, callee_id)?
+            let aids: Vec<u64> = []
+            for a in arg_ids { aids.push(a) }
+            let vals: Vec<RhaiVal> = []
+            for a in aids { vals.push(eval_expr(mut env, a)?) }
+            if (callee is .FnRef(cid)) {
+                return call_closure(mut env, cid, vals)
+            }
+            .Err("value of type '${rhai_val_type(callee)}' is not callable")
+        }
+        .FreeCall(name, arg_ids) => {
+            let aids: Vec<u64> = []
+            for a in arg_ids { aids.push(a) }
+            let vals: Vec<RhaiVal> = []
+            for a in aids {
+                vals.push(eval_expr(mut env, a)?)
+                if (!(env.flow is .None)) { return .Ok(.Unit) }
+            }
+            // Built-in free functions
+            if (name == "type_of") {
+                if (vals.is_empty()) { return .Err("type_of expects 1 argument") }
+                return .Ok(.Str(rhai_val_type(vals[0])))
+            }
+            if (name == "to_string") {
+                if (vals.is_empty()) { return .Err("to_string expects 1 argument") }
+                return .Ok(.Str(rhai_val_to_display(vals[0])))
+            }
+            if (name == "len") {
+                if (vals.is_empty()) { return .Err("len expects 1 argument") }
+                return eval_method(mut env, vals[0], "len", [])
+            }
+            if (name == "print") {
+                let s = if (vals.is_empty()) { "" } else { rhai_val_to_display(vals[0]) }
+                write_stderr(s)
+                return .Ok(.Unit)
+            }
+            if (name == "debug") {
+                let s = if (vals.is_empty()) { "" } else { rhai_val_to_json(vals[0]) }
+                write_stderr(s)
+                return .Ok(.Unit)
+            }
+            if (name == "parse_int") {
+                if (vals.is_empty()) { return .Err("parse_int expects 1 argument") }
+                let s = rhai_val_to_display(vals[0]).trim()
+                let n = std.num.parse_i64(s) catch { _ => return .Err("parse_int: invalid integer '$s'") }
+                return .Ok(.Int(n))
+            }
+            if (name == "is_installed") {
+                return .Ok(.Bool(false))
+            }
+            if (call_recipe_helper(env.ctx, name, vals.view_of())? is .Some(rv)) {
+                return .Ok(rv)
+            }
+            if (find_fn_idx(env.prog, "", name, vals.len()).is_some()) {
+                return rhai_call_fn(mut env, "", name, vals)
+            }
+            .Err("function not found: '$name'")
+        }
+        .ModCall(mname, fname, arg_ids) => {
+            let aids: Vec<u64> = []
+            for a in arg_ids { aids.push(a) }
+            let vals: Vec<RhaiVal> = []
+            for a in aids {
+                vals.push(eval_expr(mut env, a)?)
+                if (!(env.flow is .None)) { return .Ok(.Unit) }
+            }
+            if (find_fn_idx(env.prog, mname, fname, vals.len()).is_some()) {
+                return rhai_call_fn(mut env, mname, fname, vals)
+            }
+            .Err("module function not found: '$mname::$fname'")
+        }
+        .MethodCall(obj_id, mname, arg_ids) => {
+            let aids: Vec<u64> = []
+            for a in arg_ids { aids.push(a) }
+            let vals: Vec<RhaiVal> = []
+            for a in aids {
+                vals.push(eval_expr(mut env, a)?)
+                if (!(env.flow is .None)) { return .Ok(.Unit) }
+            }
+            // Mutating methods on variable targets (push, pop, append, clear, reverse, sort, insert, remove)
+            if (mname == "push" || mname == "pop" || mname == "shift" || mname == "append" || mname == "clear" || mname == "reverse" || mname == "sort" || mname == "insert" || mname == "remove" || mname == "mixin") {
+                let obj_expr = env.prog.exprs[obj_id]
+                if (obj_expr is .Var(vname)) {
+                    let cur = env_get_val(env, vname) ?? return .Err("undefined variable '$vname'")
+                    let (ret, updated) = eval_mut_method(cur, mname, vals.view_of())?
+                    let _ = env_assign_var(mut env, vname.clone(), updated)
+                    return .Ok(ret)
+                }
+            }
+            let obj = eval_expr(mut env, obj_id)?
+            eval_method(mut env, obj, mname, vals)
+        }
+    }
+}
+
+priv fn eval_mut_method(obj: RhaiVal, mname: str, args: [RhaiVal]) -> Result<(RhaiVal, RhaiVal), str> {
+    match obj {
+        .Arr(items) => {
+            let out: Vec<RhaiVal> = []
+            for x in items { out.push(rhai_val_clone(x)) }
+            if (mname == "push") {
+                if (!args.is_empty()) { out.push(rhai_val_clone(args[0])) }
+                return .Ok((.Unit, .Arr(out)))
+            }
+            if (mname == "pop") {
+                if (out.is_empty()) { return .Ok((.Unit, .Arr(out))) }
+                let popped = out.pop() ?? .Unit
+                return .Ok((popped, .Arr(out)))
+            }
+            if (mname == "shift") {
+                if (out.is_empty()) { return .Ok((.Unit, .Arr(out))) }
+                let first = rhai_val_clone(out[0])
+                let rest: Vec<RhaiVal> = []
+                for i in 1u64..out.len() { rest.push(rhai_val_clone(out[i])) }
+                return .Ok((first, .Arr(rest)))
+            }
+            if (mname == "append") {
+                if (!args.is_empty() && args[0] is .Arr(more)) {
+                    for x in more { out.push(rhai_val_clone(x)) }
+                }
+                return .Ok((.Unit, .Arr(out)))
+            }
+            if (mname == "clear") {
+                return .Ok((.Unit, .Arr([])))
+            }
+            if (mname == "reverse") {
+                let rev: Vec<RhaiVal> = []
+                let i = out.len()
+                while (i > 0u64) {
+                    i -= 1u64
+                    rev.push(rhai_val_clone(out[i]))
+                }
+                return .Ok((.Unit, .Arr(rev)))
+            }
+            if (mname == "sort") {
+                out.sort_by { a, b =>
+                    let sa = rhai_val_to_display(a)
+                    let sb = rhai_val_to_display(b)
+                    if (sa < sb) { .Less } else if (sa > sb) { .Greater } else { .Equal }
+                }
+                return .Ok((.Unit, .Arr(out)))
+            }
+            if (mname == "insert") {
+                let idx = (args[0].as_int() ?? 0i64).to_u64()
+                let next: Vec<RhaiVal> = []
+                let inserted = false
+                for i in 0u64..out.len() {
+                    if (i == idx) { next.push(rhai_val_clone(args[1])); inserted = true }
+                    next.push(rhai_val_clone(out[i]))
+                }
+                if (!inserted) { next.push(rhai_val_clone(args[1])) }
+                return .Ok((.Unit, .Arr(next)))
+            }
+            if (mname == "remove") {
+                let idx = (args[0].as_int() ?? 0i64).to_u64()
+                if (idx >= out.len()) { return .Ok((.Unit, .Arr(out))) }
+                let removed = rhai_val_clone(out[idx])
+                let next: Vec<RhaiVal> = []
+                for i in 0u64..out.len() {
+                    if (i != idx) { next.push(rhai_val_clone(out[i])) }
+                }
+                return .Ok((removed, .Arr(next)))
+            }
+            .Err("unsupported array method '$mname'")
+        }
+        .MapVal(entries) => {
+            let out: Vec<(str, RhaiVal)> = []
+            for kv in entries { out.push((kv.0.clone(), rhai_val_clone(kv.1))) }
+            if (mname == "remove") {
+                let key = rhai_val_to_display(args[0])
+                let removed: RhaiVal = .Unit
+                let next: Vec<(str, RhaiVal)> = []
+                for kv in out {
+                    if (kv.0 == key) { removed = rhai_val_clone(kv.1) }
+                    else { next.push((kv.0.clone(), rhai_val_clone(kv.1))) }
+                }
+                return .Ok((removed, .MapVal(next)))
+            }
+            if (mname == "clear") {
+                return .Ok((.Unit, .MapVal([])))
+            }
+            if (mname == "mixin") {
+                if (!args.is_empty() && args[0] is .MapVal(other)) {
+                    for okv in other {
+                        let found = false
+                        for i in 0u64..out.len() {
+                            if (out[i].0 == okv.0) {
+                                out[i] = (okv.0.clone(), rhai_val_clone(okv.1))
+                                found = true
+                                break
+                            }
+                        }
+                        if (!found) { out.push((okv.0.clone(), rhai_val_clone(okv.1))) }
+                    }
+                }
+                return .Ok((.Unit, .MapVal(out)))
+            }
+            .Err("unsupported map method '$mname'")
+        }
+        _ => .Err("cannot call mutating method '$mname' on '${rhai_val_type(obj)}'")
+    }
+}
+
+priv fn eval_method(mut env: RhaiEnv, obj: RhaiVal, mname: str, args: Vec<RhaiVal>) -> Result<RhaiVal, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (mname == "to_string") { return .Ok(.Str(rhai_val_to_display(obj))) }
+    if (mname == "clone") { return .Ok(rhai_val_clone(obj)) }
+    if (mname == "type_of") { return .Ok(.Str(rhai_val_type(obj))) }
+
+    match obj {
+        .Str(s) => {
+            if (mname == "len") { return .Ok(.Int(s.len().to_i64())) }
+            if (mname == "is_empty") { return .Ok(.Bool(s.is_empty())) }
+            if (mname == "trim") { return .Ok(.Str(s.trim())) }
+            if (mname == "to_upper") { return .Ok(.Str(to_ascii_upper(s))) }
+            if (mname == "to_lower") { return .Ok(.Str(to_ascii_lower(s))) }
+            if (mname == "starts_with") { return .Ok(.Bool(s.starts_with(rhai_val_to_display(args[0])))) }
+            if (mname == "ends_with") { return .Ok(.Bool(s.ends_with(rhai_val_to_display(args[0])))) }
+            if (mname == "contains") { return .Ok(.Bool(s.contains(rhai_val_to_display(args[0])))) }
+            if (mname == "replace") {
+                return .Ok(.Str(s.replace(rhai_val_to_display(args[0]), rhai_val_to_display(args[1]))))
+            }
+            if (mname == "split") {
+                let sep = rhai_val_to_display(args[0])
+                let out: Vec<RhaiVal> = []
+                for p in s.split(sep) { out.push(.Str(p.clone())) }
+                return .Ok(.Arr(out))
+            }
+            if (mname == "lines") {
+                let out: Vec<RhaiVal> = []
+                for p in s.lines() { out.push(.Str(p.clone())) }
+                return .Ok(.Arr(out))
+            }
+            if (mname == "sub_string") {
+                let start_i = args[0].as_int() ?? 0i64
+                let slen = s.len().to_i64()
+                let st = if (start_i < 0i64) { slen + start_i } else { start_i }
+                if (st < 0i64) { st = 0i64 }
+                if (st >= slen) { return .Ok(.Str("")) }
+                let end = if (args.len() >= 2u64) {
+                    let take = args[1].as_int() ?? 0i64
+                    if (take <= 0i64) { return .Ok(.Str("")) }
+                    if (st + take > slen) { slen } else { st + take }
+                } else {
+                    slen
+                }
+                return .Ok(.Str(s[st.to_u64()..end.to_u64()].clone()))
+            }
+            if (mname == "index_of") {
+                let needle = rhai_val_to_display(args[0])
+                let nl = needle.len()
+                if (nl == 0u64) { return .Ok(.Int(0i64)) }
+                if (nl > s.len()) { return .Ok(.Int(-1i64)) }
+                for i in 0u64..(s.len() - nl + 1u64) {
+                    if (s[i..(i + nl)] == needle) { return .Ok(.Int(i.to_i64())) }
+                }
+                return .Ok(.Int(-1i64))
+            }
+            if (mname == "strip_prefix") {
+                let p = rhai_val_to_display(args[0])
+                if (s.starts_with(p)) { return .Ok(.Str(s[p.len()..s.len()].clone())) }
+                return .Ok(.Str(s.clone()))
+            }
+            if (mname == "strip_suffix") {
+                let sf = rhai_val_to_display(args[0])
+                if (s.ends_with(sf)) { return .Ok(.Str(s[0u64..(s.len() - sf.len())].clone())) }
+                return .Ok(.Str(s.clone()))
+            }
+            if (mname == "parse_int" || mname == "to_int") {
+                let n = std.num.parse_i64(s.trim()) catch { _ => return .Err("cannot parse int from '$s'") }
+                return .Ok(.Int(n))
+            }
+            .Err("unsupported string method '$mname'")
+        }
+        .Arr(items) => {
+            if (mname == "len") { return .Ok(.Int(items.len().to_i64())) }
+            if (mname == "is_empty") { return .Ok(.Bool(items.is_empty())) }
+            if (mname == "pop") {
+                if (items.is_empty()) { return .Ok(.Unit) }
+                return .Ok(rhai_val_clone(items[items.len() - 1u64]))
+            }
+            if (mname == "first") {
+                if (items.is_empty()) { return .Ok(.Unit) }
+                return .Ok(rhai_val_clone(items[0]))
+            }
+            if (mname == "last") {
+                if (items.is_empty()) { return .Ok(.Unit) }
+                return .Ok(rhai_val_clone(items[items.len() - 1u64]))
+            }
+            if (mname == "contains") {
+                for x in items { if (rhai_val_eq(x, args[0])) { return .Ok(.Bool(true)) } }
+                return .Ok(.Bool(false))
+            }
+            if (mname == "index_of") {
+                for i in 0u64..items.len() {
+                    if (rhai_val_eq(items[i], args[0])) { return .Ok(.Int(i.to_i64())) }
+                }
+                return .Ok(.Int(-1i64))
+            }
+            if (mname == "join") {
+                let sep = if (args.is_empty()) { "" } else { rhai_val_to_display(args[0]) }
+                let out = ""
+                for i in 0u64..items.len() {
+                    if (i > 0u64) { out.push(sep) }
+                    out.push(rhai_val_to_display(items[i]))
+                }
+                return .Ok(.Str(out))
+            }
+            if (mname == "map") {
+                if (args.is_empty()) { return .Err("array.map expects a closure") }
+                let .FnRef(cid) = args[0] else { return .Err("array.map expects a closure") }
+                let out: Vec<RhaiVal> = []
+                for x in items {
+                    out.push(call_closure(mut env, cid, [rhai_val_clone(x)])?)
+                }
+                return .Ok(.Arr(out))
+            }
+            if (mname == "filter") {
+                if (args.is_empty()) { return .Err("array.filter expects a closure") }
+                let .FnRef(cid) = args[0] else { return .Err("array.filter expects a closure") }
+                let out: Vec<RhaiVal> = []
+                for x in items {
+                    let keep = call_closure(mut env, cid, [rhai_val_clone(x)])?
+                    if (rhai_val_truthy(keep)) { out.push(rhai_val_clone(x)) }
+                }
+                return .Ok(.Arr(out))
+            }
+            if (mname == "for_each") {
+                if (args.is_empty()) { return .Err("array.for_each expects a closure") }
+                let .FnRef(cid) = args[0] else { return .Err("array.for_each expects a closure") }
+                for x in items {
+                    let _ = call_closure(mut env, cid, [rhai_val_clone(x)])?
+                }
+                return .Ok(.Unit)
+            }
+            if (mname == "any") {
+                if (args.is_empty()) { return .Err("array.any expects a closure") }
+                let .FnRef(cid) = args[0] else { return .Err("array.any expects a closure") }
+                for x in items {
+                    if (rhai_val_truthy(call_closure(mut env, cid, [rhai_val_clone(x)])?)) {
+                        return .Ok(.Bool(true))
+                    }
+                }
+                return .Ok(.Bool(false))
+            }
+            if (mname == "all") {
+                if (args.is_empty()) { return .Err("array.all expects a closure") }
+                let .FnRef(cid) = args[0] else { return .Err("array.all expects a closure") }
+                for x in items {
+                    if (!rhai_val_truthy(call_closure(mut env, cid, [rhai_val_clone(x)])?)) {
+                        return .Ok(.Bool(false))
+                    }
+                }
+                return .Ok(.Bool(true))
+            }
+            if (mname == "find") {
+                if (args.is_empty()) { return .Err("array.find expects a closure") }
+                let .FnRef(cid) = args[0] else { return .Err("array.find expects a closure") }
+                for x in items {
+                    if (rhai_val_truthy(call_closure(mut env, cid, [rhai_val_clone(x)])?)) {
+                        return .Ok(rhai_val_clone(x))
+                    }
+                }
+                return .Ok(.Unit)
+            }
+            if (mname == "reduce") {
+                if (args.len() < 2u64) { return .Err("array.reduce expects (init, closure)") }
+                let acc = rhai_val_clone(args[0])
+                let .FnRef(cid) = args[1] else { return .Err("array.reduce expects a closure") }
+                for x in items {
+                    acc = call_closure(mut env, cid, [acc, rhai_val_clone(x)])?
+                }
+                return .Ok(acc)
+            }
+            .Err("unsupported array method '$mname'")
+        }
+        .MapVal(entries) => {
+            if (mname == "len") { return .Ok(.Int(entries.len().to_i64())) }
+            if (mname == "is_empty") { return .Ok(.Bool(entries.is_empty())) }
+            if (mname == "keys") {
+                let out: Vec<RhaiVal> = []
+                for kv in entries { out.push(.Str(kv.0.clone())) }
+                return .Ok(.Arr(out))
+            }
+            if (mname == "values") {
+                let out: Vec<RhaiVal> = []
+                for kv in entries { out.push(rhai_val_clone(kv.1)) }
+                return .Ok(.Arr(out))
+            }
+            if (mname == "contains") {
+                let k = rhai_val_to_display(args[0])
+                for kv in entries { if (kv.0 == k) { return .Ok(.Bool(true)) } }
+                return .Ok(.Bool(false))
+            }
+            if (mname == "get") {
+                let k = rhai_val_to_display(args[0])
+                for kv in entries { if (kv.0 == k) { return .Ok(rhai_val_clone(kv.1)) } }
+                return .Ok(.Unit)
+            }
+            .Err("unsupported map method '$mname'")
+        }
+        .Int(n) => {
+            if (mname == "abs") { return .Ok(.Int(if (n < 0i64) { 0i64 - n } else { n })) }
+            if (mname == "to_int") { return .Ok(.Int(n)) }
+            .Err("unsupported int method '$mname'")
+        }
+        _ => .Err("cannot call method '$mname' on '${rhai_val_type(obj)}'")
+    }
+}
