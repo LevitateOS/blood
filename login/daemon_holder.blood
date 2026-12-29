@@ -1,0 +1,314 @@
+/// Who has the computer's screen (H1 to H7) and how the greeter program is.
+/// State table: ../tools/reclogin/docs/states.md (part 3).
+/// Ported from tools/reclogin/src/bin/reclogind/holder.rs and `Program` in greeter.rs.
+///
+/// Every match over `Holder` and `Program` is exhaustive with no wildcard catch-all
+/// so the compiler refuses any forgotten state.
+namespace login
+
+/// After a return was accepted: how long the login console may stay shown (5s).
+pub const RETURN_WITHIN_MS: u64 = 5000u64
+/// How long the login console is asked for again after a session (10s).
+pub const ASK_AGAIN_MS: u64 = 10000u64
+/// How often a monitor is looked for (2s).
+pub const LOOK_EVERY_MS: u64 = 2000u64
+/// How long a greeter with its display and state has to say `ready` (60s).
+pub const READY_WITHIN_MS: u64 = 60000u64
+/// How often a ready greeter is pinged (3s).
+pub const PING_EVERY_MS: u64 = 3000u64
+/// How long a ready greeter has to answer a ping (10s).
+pub const PONG_WITHIN_MS: u64 = 10000u64
+/// Failures within this window make logind give up (180s).
+pub const GREETER_FAIL_WINDOW_MS: u64 = 180000u64
+pub const GREETER_FAIL_LIMIT: u64 = 3u64
+
+/// How the greeter's program is, one state at a time.
+@derive(Copy, Eq)
+pub enum Program {
+    /// Asked to go, and gone.
+    None,
+    /// Has `hello` only; display and state come once the login console is shown.
+    Waiting,
+    /// Has display and state; `Some(since_ms)` while shown, `None` while paused.
+    Starting(Option<u64>),
+    /// Said `ready` after its first frame; pings run from then on.
+    Ready,
+}
+
+pub fn program_name(p: Program) -> str {
+    match p {
+        .None => "none",
+        .Waiting => "waiting",
+        .Starting(_) => "starting",
+        .Ready => "ready",
+    }
+}
+
+pub fn program_listens(p: Program) -> bool {
+    match p {
+        .None => false,
+        .Waiting => false,
+        .Starting(_) => true,
+        .Ready => true,
+    }
+}
+
+pub fn program_is_waiting(p: Program) -> bool {
+    match p {
+        .None => false,
+        .Waiting => true,
+        .Starting(_) => false,
+        .Ready => false,
+    }
+}
+
+pub fn program_is_ready(p: Program) -> bool {
+    match p {
+        .None => false,
+        .Waiting => false,
+        .Starting(_) => false,
+        .Ready => true,
+    }
+}
+
+pub fn program_pause(p: Program) -> Program {
+    match p {
+        .None => .None,
+        .Waiting => .Waiting,
+        .Starting(_) => .Starting(.None),
+        .Ready => .Ready,
+    }
+}
+
+pub fn program_resume(p: Program, now_ms: u64) -> Program {
+    match p {
+        .None => .None,
+        .Waiting => .Waiting,
+        .Starting(s) => match s { .Some(t) => .Starting(.Some(t)), .None => .Starting(.Some(now_ms)) },
+        .Ready => .Ready,
+    }
+}
+
+pub fn program_start_timed_out(p: Program, now_ms: u64) -> bool {
+    match p {
+        .None => false,
+        .Waiting => false,
+        .Starting(s) => match s {
+            .Some(since_ms) => (if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }) >= READY_WITHIN_MS,
+            .None => false,
+        },
+        .Ready => false,
+    }
+}
+
+/// The states H1 to H7 (`../tools/reclogin/docs/states.md`, part 3).
+@derive(Copy, Eq)
+pub enum Holder {
+    /// H1: login console is shown; display and inputs are ours.
+    Login,
+    /// H2: a desktop from here starts, runs, or closes (`ended_console`).
+    Session(Option<u32>),
+    /// H3: another console is shown (`front_desktop_console`).
+    Elsewhere(Option<u32>),
+    /// H4: login service brings session on `console` to front (`console`, `attempt`, `until_ms`).
+    HandingOver(u32, u64, u64),
+    /// H5: session on `from` ended; login console was asked for (`from`, `since_ms`).
+    ComingBack(u32, u64),
+    /// H6: no monitor connected (`look_at_ms`, `back_from_and_since`).
+    NoMonitor(u64, Option<(u32, u64)>),
+    /// H7: greeter failed three times within three minutes; logind exits.
+    GaveUp,
+}
+
+/// What is due now (`holder_tick`).
+pub enum HolderDue {
+    Nothing,
+    AskAgain,
+    Look,
+    NotHandedOver,
+    HandedOver(u64),
+}
+
+pub fn holder_name(h: Holder) -> str {
+    match h {
+        .Login => "login",
+        .Session(_) => "session",
+        .Elsewhere(_) => "elsewhere",
+        .HandingOver(_, _, _) => "handing_over",
+        .ComingBack(_, _) => "coming_back",
+        .NoMonitor(_, _) => "no_monitor",
+        .GaveUp => "gave_up",
+    }
+}
+
+pub fn holder_is_login(h: Holder) -> bool {
+    match h {
+        .Login => true,
+        .Session(_) => false,
+        .Elsewhere(_) => false,
+        .HandingOver(_, _, _) => false,
+        .ComingBack(_, _) => false,
+        .NoMonitor(_, _) => false,
+        .GaveUp => false,
+    }
+}
+
+pub fn holder_is_session(h: Holder) -> bool {
+    match h {
+        .Login => false,
+        .Session(_) => true,
+        .Elsewhere(_) => false,
+        .HandingOver(_, _, _) => false,
+        .ComingBack(_, _) => false,
+        .NoMonitor(_, _) => false,
+        .GaveUp => false,
+    }
+}
+
+pub fn holder_is_no_monitor(h: Holder) -> bool {
+    match h {
+        .Login => false,
+        .Session(_) => false,
+        .Elsewhere(_) => false,
+        .HandingOver(_, _, _) => false,
+        .ComingBack(_, _) => false,
+        .NoMonitor(_, _) => true,
+        .GaveUp => false,
+    }
+}
+
+/// Login console was taken for a greeter: H1, plus any H4 attempt that did not get its session.
+pub fn holder_shown(h: Holder) -> (Holder, Option<u64>) {
+    match h {
+        .HandingOver(_, attempt, _) => (.Login, .Some(attempt)),
+        .Login => (.Login, .None),
+        .Session(_) => (.Login, .None),
+        .Elsewhere(_) => (.Login, .None),
+        .ComingBack(_, _) => (.Login, .None),
+        .NoMonitor(_, _) => (.Login, .None),
+        .GaveUp => (.GaveUp, .None),
+    }
+}
+
+/// Another console is shown; `desktop` is its number when a user desktop runs there.
+pub fn holder_left(h: Holder, desktop: Option<u32>) -> (Holder, Option<u64>) {
+    match h {
+        .Login => (.Elsewhere(desktop), .None),
+        .ComingBack(_, _) => (.Elsewhere(desktop), .None),
+        .Elsewhere(front) => {
+            let nf: Option<u32> = match desktop { .Some(d) => .Some(d), .None => front }
+            (.Elsewhere(nf), .None)
+        },
+        .HandingOver(console, attempt, _) => {
+            let nf: Option<u32> = match desktop { .Some(d) => .Some(d), .None => .Some(console) }
+            (.Elsewhere(nf), .Some(attempt))
+        },
+        .Session(e) => (.Session(e), .None),
+        .NoMonitor(l, b) => (.NoMonitor(l, b), .None),
+        .GaveUp => (.GaveUp, .None),
+    }
+}
+
+/// A login is ready to show its desktop: H2 from H1 or H3.
+pub fn holder_let_go(h: Holder) -> Option<Holder> {
+    match h {
+        .Login => .Some(.Session(.None)),
+        .Elsewhere(_) => .Some(.Session(.None)),
+        .Session(_) => .None,
+        .HandingOver(_, _, _) => .None,
+        .ComingBack(_, _) => .None,
+        .NoMonitor(_, _) => .None,
+        .GaveUp => .None,
+    }
+}
+
+/// The session of H2 on `console` is over.
+pub fn holder_session_over(h: Holder, console: u32) -> Holder {
+    match h {
+        .Session(_) => .Session(.Some(console)),
+        .Login => .Login,
+        .Elsewhere(f) => .Elsewhere(f),
+        .HandingOver(c, a, u) => .HandingOver(c, a, u),
+        .ComingBack(f, s) => .ComingBack(f, s),
+        .NoMonitor(l, b) => .NoMonitor(l, b),
+        .GaveUp => .GaveUp,
+    }
+}
+
+/// The login service accepted showing the session on `console`.
+/// Returns `(next_holder, answer_now)`.
+pub fn holder_accepted(h: Holder, console: u32, attempt: u64, now_ms: u64) -> (Holder, bool) {
+    match h {
+        .Login => (.HandingOver(console, attempt, now_ms + RETURN_WITHIN_MS), false),
+        .Elsewhere(_) => (.Elsewhere(.Some(console)), true),
+        .Session(e) => (.Session(e), true),
+        .HandingOver(c, a, u) => (.HandingOver(c, a, u), true),
+        .ComingBack(f, s) => (.ComingBack(f, s), true),
+        .NoMonitor(l, b) => (.NoMonitor(l, b), true),
+        .GaveUp => (.GaveUp, true),
+    }
+}
+
+/// The session watched in H3 ended. Returns `(next_holder, ask_for_login_console)`.
+pub fn holder_front_ended(h: Holder, active: Option<u32>, now_ms: u64) -> (Holder, bool) {
+    match h {
+        .Elsewhere(front) => {
+            if front is .Some(from) {
+                if active == .Some(from) {
+                    return (.ComingBack(from, now_ms), true)
+                }
+            }
+            (.Elsewhere(.None), false)
+        },
+        .Login => (.Login, false),
+        .Session(e) => (.Session(e), false),
+        .HandingOver(c, a, u) => (.HandingOver(c, a, u), false),
+        .ComingBack(f, s) => (.ComingBack(f, s), false),
+        .NoMonitor(l, b) => (.NoMonitor(l, b), false),
+        .GaveUp => (.GaveUp, false),
+    }
+}
+
+pub fn holder_tick(h: Holder, now_ms: u64, own: u32, active: Option<u32>) -> (Holder, HolderDue) {
+    match h {
+        .Login => (.Login, .Nothing),
+        .Session(e) => (.Session(e), .Nothing),
+        .Elsewhere(f) => (.Elsewhere(f), .Nothing),
+        .GaveUp => (.GaveUp, .Nothing),
+        .HandingOver(console, attempt, until_ms) => {
+            if now_ms < until_ms {
+                (.HandingOver(console, attempt, until_ms), .Nothing)
+            } else if active == .Some(own) {
+                (.HandingOver(console, attempt, until_ms), .NotHandedOver)
+            } else {
+                (.Elsewhere(.Some(console)), .HandedOver(attempt))
+            }
+        },
+        .ComingBack(from, since_ms) => {
+            let elapsed = if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }
+            if elapsed >= ASK_AGAIN_MS || (active != .Some(from) && active != .Some(own)) {
+                (.Elsewhere(.None), .Nothing)
+            } else if active == .Some(from) {
+                (.ComingBack(from, since_ms), .AskAgain)
+            } else {
+                (.ComingBack(from, since_ms), .Nothing)
+            }
+        },
+        .NoMonitor(look_at_ms, back) => {
+            let keep_back: Option<(u32, u64)> = match back {
+                .Some((from, since_ms)) => {
+                    let elapsed = if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }
+                    if active == .Some(from) && elapsed < ASK_AGAIN_MS { .Some((from, since_ms)) } else { .None }
+                },
+                .None => .None,
+            }
+            if now_ms >= look_at_ms {
+                (.NoMonitor(now_ms + LOOK_EVERY_MS, keep_back), .Look)
+            } else if keep_back.is_some() {
+                (.NoMonitor(look_at_ms, keep_back), .AskAgain)
+            } else {
+                (.NoMonitor(look_at_ms, keep_back), .Nothing)
+            }
+        },
+    }
+}

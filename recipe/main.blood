@@ -133,9 +133,8 @@ priv fn dispatch_command(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio
         if (!path_exists(file)) {
             return .Err("File not found: $file")
         }
-        write_stdout_line("Computing hashes for $file...")
+        write_stderr("Computing hashes for $file...\n")
         let h = compute_all_hashes_file(file)?
-        write_stdout_line("")
         print_cli_line("sha256:    \x1b[36m${h.sha256}\x1b[0m")
         print_cli_line("sha512:    \x1b[36m${h.sha512}\x1b[0m")
         print_cli_line("blake3:    \x1b[36m${h.blake3}\x1b[0m")
@@ -328,7 +327,10 @@ priv fn dispatch_command(opts: CliOpts) -> Result<(), str> needs { std.sys.Stdio
         let d = read_declaration(rp, .Some(recipes_path.clone()))?
         approve_check(opts.approvals.view_of(), d)?
         let dl_dir = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name)
-        let fetched = acquire_sources(d, dl_dir, opts.no_network)?
+        let target_root = resolve_host_root(opts.root)
+        let host_libc = detect_host_libc_in(target_root)
+        let host_os = detect_host_os_id_in(target_root)
+        let fetched = acquire_sources_for(d, dl_dir, opts.no_network, host_libc, host_os)?
         let j = "{\"activation\":null,\"dependencies\":[],\"freed_bytes\":0,\"kept\":true,\"name\":${json_quote(d.name)},\"operation\":\"download\",\"outputs\":{},\"schema_version\":1,\"state\":\"downloaded\",\"steps\":[{\"status\":\"done\",\"step\":\"download\"}],\"version\":${json_opt_str(d.version)},\"sources\":${fetched.len()}}"
         if (want_json(opts)) {
             return emit_json_out(j, opts)
@@ -433,6 +435,8 @@ priv fn run_host_rhai_phases(
     stage_root: str,
     out_pkg: str,
     prefix: Option<str>,
+    host_libc: str,
+    host_os_id: Option<str>,
     no_network: bool,
 ) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
     let prog = rhai_load_program(d.recipe_path, .Some(recipes_path.clone()))?
@@ -460,6 +464,7 @@ priv fn run_host_rhai_phases(
     rhai_env_set_global(mut env, "DEPS", .Arr([]))
     rhai_env_set_global(mut env, "NAME", .Str(d.name.clone()))
     rhai_env_set_global(mut env, "VERSION", .Str((d.version ?? "0.0.0").clone()))
+    rhai_env_set_host_consts(mut env, host_libc, host_os_id)
     match prefix {
         .Some(pf) => rhai_env_set_global(mut env, "PREFIX", .Str(pf.clone()))
         .None => rhai_env_set_global(mut env, "PREFIX", .Unit)
@@ -496,28 +501,20 @@ priv fn run_build_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_di
     }
     let dl_dir = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name)
     mkdir_p(dl_dir, 0o755u32)?
-    let fetched = acquire_sources(d, dl_dir, opts.no_network)?
+    let target_root = resolve_host_root(opts.root)
+    let host_libc = detect_host_libc_in(target_root)
+    let host_os = detect_host_os_id_in(target_root)
+    let fetched = acquire_sources_for(d, dl_dir, opts.no_network, host_libc, host_os)?
     let stage_root = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.unpack")
     let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
-    remove_tree(stage_root)
     remove_tree(out_pkg)
-    mkdir_p(stage_root, 0o755u32)?
     mkdir_p(out_pkg, 0o755u32)?
-    if (!fetched.is_empty()) {
-        let first_src = fetched[0].1
-        let first_entry = d.sources[0]
-        let fmt = source_archive_format(source_archive_filename(first_entry), first_entry.format)
-        if (fmt is .Some(f)) {
-            extract_archive_safe(first_src, f, stage_root, first_entry.strip)?
-        } else {
-            copy_file_bytes(first_src, path_join(stage_root, path_basename(first_src).clone()), 0o644u32)?
-        }
-    }
+    let unpacked_keys = unpack_selected_sources(d, fetched.view_of(), stage_root)?
     if (!d.files.is_empty()) {
-        place_declared_files(d, stage_root, out_pkg)?
+        place_declared_files_for(d, stage_root, out_pkg, unpacked_keys.view_of())?
     }
     let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
-    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, opts.no_network)?
+    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, host_libc, host_os, opts.no_network)?
     let ver = d.version ?? "0.0.0"
     let j = "{\"activation\":null,\"dependencies\":[],\"freed_bytes\":0,\"kept\":true,\"name\":${json_quote(d.name)},\"operation\":\"build\",\"outputs\":{\"out\":${json_quote(out_pkg)}},\"schema_version\":1,\"state\":\"built\",\"steps\":[{\"status\":\"done\",\"step\":\"build\"}],\"version\":${json_quote(ver)}}"
     if (want_json(opts)) {
@@ -532,13 +529,14 @@ priv fn run_install_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_
     let rp = resolve_recipe(target, recipes_path, pkg_root, state_dir, opts.no_network)?
     let d = read_declaration(rp, .Some(recipes_path.clone()))?
     approve_check(opts.approvals.view_of(), d)?
+    let target_root = resolve_host_root(opts.root)
+    let host_libc = detect_host_libc_in(target_root)
+    let host_os = detect_host_os_id_in(target_root)
     if (decl_runs_in(d) == "ginux") {
         let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
         run_ginux_operation(d, "install", state_dir, out_pkg)?
-        let host_libc = detect_host_libc()
-        let host_os = detect_host_os_id()
         let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
-        let skey = decl_state_key(d, prefix, host_libc, host_os)
+        let skey = decl_state_key(d, prefix, host_libc, host_os)?
         let ver = d.version ?? "0.0.0"
         let rec: Option<InstalledPkg> = if (!opts.no_activate) {
             .Some(store_activate_tree(pkg_root, d.name, ver, d.recipe_path, d.file_sha256, skey, out_pkg)?)
@@ -561,34 +559,18 @@ priv fn run_install_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_
     }
     let dl_dir = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name)
     mkdir_p(dl_dir, 0o755u32)?
-    let fetched = acquire_sources(d, dl_dir, opts.no_network)?
-    if (!d.sources.is_empty() && fetched.is_empty()) {
-        return .Err("${d.name}: no source matched host libc")
-    }
+    let fetched = acquire_sources_for(d, dl_dir, opts.no_network, host_libc, host_os)?
     let stage_root = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.unpack")
     let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
-    remove_tree(stage_root)
     remove_tree(out_pkg)
-    mkdir_p(stage_root, 0o755u32)?
     mkdir_p(out_pkg, 0o755u32)?
-    if (!fetched.is_empty()) {
-        let first_src = fetched[0].1
-        let first_entry = d.sources[0]
-        let fmt = source_archive_format(source_archive_filename(first_entry), first_entry.format)
-        if (fmt is .Some(f)) {
-            extract_archive_safe(first_src, f, stage_root, first_entry.strip)?
-        } else {
-            copy_file_bytes(first_src, path_join(stage_root, path_basename(first_src).clone()), 0o644u32)?
-        }
-    }
+    let unpacked_keys = unpack_selected_sources(d, fetched.view_of(), stage_root)?
     if (!d.files.is_empty()) {
-        place_declared_files(d, stage_root, out_pkg)?
+        place_declared_files_for(d, stage_root, out_pkg, unpacked_keys.view_of())?
     }
-    let host_libc = detect_host_libc()
-    let host_os = detect_host_os_id()
     let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
-    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, opts.no_network)?
-    let skey = decl_state_key(d, prefix, host_libc, host_os)
+    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, host_libc, host_os, opts.no_network)?
+    let skey = decl_state_key(d, prefix, host_libc, host_os)?
     let ver = d.version ?? "0.0.0"
     let rec: Option<InstalledPkg> = if (!opts.no_activate) {
         .Some(store_activate_tree(pkg_root, d.name, ver, d.recipe_path, d.file_sha256, skey, out_pkg)?)

@@ -6,6 +6,7 @@
  * mkfs/LUKS2 formatting).
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -150,8 +151,22 @@ int32_t rp_unlink(const char *path) {
     return unlink(path);
 }
 
+static int g_rp_cleanse_loaded = 0;
+static void (*g_rp_openssl_cleanse)(void *ptr, size_t len) = NULL;
+
 void rp_zeroize(uint8_t *buf, uint64_t len) {
-    if (buf && len > 0) {
+    if (!buf || len == 0) return;
+    if (!g_rp_cleanse_loaded) {
+        g_rp_cleanse_loaded = 1;
+        void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+        if (lib) {
+            *(void **)(&g_rp_openssl_cleanse) = dlsym(lib, "OPENSSL_cleanse");
+        }
+    }
+    if (g_rp_openssl_cleanse) {
+        g_rp_openssl_cleanse(buf, (size_t)len);
+    } else {
         explicit_bzero(buf, (size_t)len);
     }
 }
@@ -224,7 +239,7 @@ int64_t rp_read_file_capped(const char *path, uint8_t *buf, uint64_t cap) {
             continue;
         } else {
             int saved = errno;
-            explicit_bzero(buf, (size_t)cap);
+            rp_zeroize(buf, cap);
             close(fd);
             errno = saved;
             return -1;
@@ -237,14 +252,14 @@ int64_t rp_read_file_capped(const char *path, uint8_t *buf, uint64_t cap) {
         if (n < 0 && errno == EINTR) continue;
         close(fd);
         if (n > 0) {
-            explicit_bzero(&extra, sizeof(extra));
-            explicit_bzero(buf, (size_t)cap);
+            rp_zeroize(&extra, sizeof(extra));
+            rp_zeroize(buf, cap);
             errno = EFBIG;
             return -2;
         }
         if (n < 0) {
             int saved = errno;
-            explicit_bzero(buf, (size_t)cap);
+            rp_zeroize(buf, cap);
             errno = saved;
             return -1;
         }
@@ -443,25 +458,25 @@ int32_t rp_read_secret(const char *prompt, uint8_t *buf, uint64_t cap) {
         uint8_t ch = 0;
         ssize_t n = read(fd, &ch, 1);
         if (n == 0) {
-            explicit_bzero(&ch, sizeof(ch));
+            rp_zeroize(&ch, sizeof(ch));
             break;
         }
         if (n < 0) {
-            explicit_bzero(&ch, sizeof(ch));
+            rp_zeroize(&ch, sizeof(ch));
             err = (errno == 0) ? EIO : errno;
             break;
         }
         if (ch == '\n') {
-            explicit_bzero(&ch, sizeof(ch));
+            rp_zeroize(&ch, sizeof(ch));
             break;
         }
         if (len >= max_len) {
-            explicit_bzero(&ch, sizeof(ch));
+            rp_zeroize(&ch, sizeof(ch));
             err = -4;
             break;
         }
         local[len++] = ch;
-        explicit_bzero(&ch, sizeof(ch));
+        rp_zeroize(&ch, sizeof(ch));
     }
 
     tcsetattr(fd, TCSANOW, &saved);
@@ -475,19 +490,19 @@ int32_t rp_read_secret(const char *prompt, uint8_t *buf, uint64_t cap) {
     if (g_ending_signal != 0) {
         int sig = (int)g_ending_signal;
         g_ending_signal = 0;
-        explicit_bzero(local, sizeof(local));
-        if (buf && cap > 0) explicit_bzero(buf, (size_t)cap);
+        rp_zeroize(local, sizeof(local));
+        if (buf && cap > 0) rp_zeroize(buf, cap);
         raise(sig);
     }
 
     if (err == -4) {
-        explicit_bzero(local, sizeof(local));
-        if (buf && cap > 0) explicit_bzero(buf, (size_t)cap);
+        rp_zeroize(local, sizeof(local));
+        if (buf && cap > 0) rp_zeroize(buf, cap);
         return -4;
     }
     if (err != 0) {
-        explicit_bzero(local, sizeof(local));
-        if (buf && cap > 0) explicit_bzero(buf, (size_t)cap);
+        rp_zeroize(local, sizeof(local));
+        if (buf && cap > 0) rp_zeroize(buf, cap);
         errno = err;
         return -3;
     }
@@ -495,7 +510,7 @@ int32_t rp_read_secret(const char *prompt, uint8_t *buf, uint64_t cap) {
         len--;
     }
     if (len > 0) memcpy(buf, local, (size_t)len);
-    explicit_bzero(local, sizeof(local));
+    rp_zeroize(local, sizeof(local));
     return (int32_t)len;
 }
 
@@ -917,6 +932,9 @@ int32_t rp_cmd_finish(int32_t handle) {
         rc = -WTERMSIG(p->status);
         if (rc == 0) rc = -1;
     }
+    if (p->stdin_buf && p->stdin_len > 0) {
+        rp_zeroize(p->stdin_buf, p->stdin_len);
+    }
     free(p->stdin_buf);
     free(p->out_buf);
     free(p->err_buf);
@@ -964,6 +982,9 @@ int32_t rp_cmd_wait_collect(int32_t handle,
     } else {
         rc = -WTERMSIG(p->status);
         if (rc == 0) rc = -1;
+    }
+    if (p->stdin_buf && p->stdin_len > 0) {
+        rp_zeroize(p->stdin_buf, p->stdin_len);
     }
     free(p->stdin_buf);
     free(p->out_buf);

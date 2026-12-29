@@ -2402,115 +2402,172 @@ int64_t rab_buf_copy_u64(int32_t slot, uint64_t off_u64, uint64_t *dst, uint64_t
     return bytes / 8;
 }
 
-/* ---- Compact FIPS-180-4 SHA-256 ---- */
+/* ---- Dynamic libcrypto.so.3 SHA-256 loader (no -lcrypto link dependency) ---- */
+
+typedef struct evp_md_ctx_st EVP_MD_CTX;
+typedef struct evp_md_st EVP_MD;
 
 typedef struct {
-    uint32_t state[8];
-    uint64_t bits;
-    uint8_t buf[64];
-    size_t buflen;
+    int loaded;
+    void *handle;
+    const EVP_MD *(*EVP_sha256)(void);
+    EVP_MD_CTX *(*EVP_MD_CTX_new)(void);
+    void (*EVP_MD_CTX_free)(EVP_MD_CTX *);
+    int (*EVP_DigestInit_ex)(EVP_MD_CTX *, const EVP_MD *, void *);
+    int (*EVP_DigestUpdate)(EVP_MD_CTX *, const void *, size_t);
+    int (*EVP_DigestFinal_ex)(EVP_MD_CTX *, unsigned char *, unsigned int *);
+} RabCryptoApi;
+
+static RabCryptoApi g_crypto;
+static pthread_once_t g_crypto_once = PTHREAD_ONCE_INIT;
+
+static void rab_crypto_load_impl(void) {
+    void *h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return;
+    g_crypto.handle = h;
+    g_crypto.EVP_sha256 = (const EVP_MD *(*)(void))dlsym(h, "EVP_sha256");
+    g_crypto.EVP_MD_CTX_new = (EVP_MD_CTX *(*)(void))dlsym(h, "EVP_MD_CTX_new");
+    g_crypto.EVP_MD_CTX_free = (void (*)(EVP_MD_CTX *))dlsym(h, "EVP_MD_CTX_free");
+    g_crypto.EVP_DigestInit_ex = (int (*)(EVP_MD_CTX *, const EVP_MD *, void *))dlsym(h, "EVP_DigestInit_ex");
+    g_crypto.EVP_DigestUpdate = (int (*)(EVP_MD_CTX *, const void *, size_t))dlsym(h, "EVP_DigestUpdate");
+    g_crypto.EVP_DigestFinal_ex = (int (*)(EVP_MD_CTX *, unsigned char *, unsigned int *))dlsym(h, "EVP_DigestFinal_ex");
+    if (g_crypto.EVP_sha256 && g_crypto.EVP_MD_CTX_new && g_crypto.EVP_MD_CTX_free &&
+        g_crypto.EVP_DigestInit_ex && g_crypto.EVP_DigestUpdate && g_crypto.EVP_DigestFinal_ex) {
+        g_crypto.loaded = 1;
+    }
+}
+
+static int rab_crypto_ensure(void) {
+    pthread_once(&g_crypto_once, rab_crypto_load_impl);
+    return g_crypto.loaded;
+}
+
+/* ---- OpenSSL EVP SHA-256 wrapper for internal C workers ---- */
+
+typedef struct {
+    EVP_MD_CTX *ctx;
+    int ok;
 } RabSha256;
 
-static const uint32_t RAB_SHA256_K[64] = {
-    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
-    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
-    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
-    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
-    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
-    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
-    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
-    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
-};
-
-static inline uint32_t rab_rotr32(uint32_t x, uint32_t n) {
-    return (x >> n) | (x << (32U - n));
+static void rab_sw_sha256_init(RabSha256 *s) {
+    s->ctx = NULL;
+    s->ok = 0;
+    if (!rab_crypto_ensure()) return;
+    EVP_MD_CTX *ctx = g_crypto.EVP_MD_CTX_new();
+    if (!ctx) return;
+    if (g_crypto.EVP_DigestInit_ex(ctx, g_crypto.EVP_sha256(), NULL) != 1) {
+        g_crypto.EVP_MD_CTX_free(ctx);
+        return;
+    }
+    s->ctx = ctx;
+    s->ok = 1;
 }
 
-static void rab_sha256_init(RabSha256 *ctx) {
-    ctx->state[0] = 0x6a09e667U;
-    ctx->state[1] = 0xbb67ae85U;
-    ctx->state[2] = 0x3c6ef372U;
-    ctx->state[3] = 0xa54ff53aU;
-    ctx->state[4] = 0x510e527fU;
-    ctx->state[5] = 0x9b05688cU;
-    ctx->state[6] = 0x1f83d9abU;
-    ctx->state[7] = 0x5be0cd19U;
-    ctx->bits = 0;
-    ctx->buflen = 0;
+static void rab_sw_sha256_update(RabSha256 *s, const uint8_t *data, size_t len) {
+    if (!s->ok || !s->ctx || len == 0) return;
+    if (!data || g_crypto.EVP_DigestUpdate(s->ctx, data, len) != 1) {
+        s->ok = 0;
+    }
 }
 
-static void rab_sha256_compress(RabSha256 *ctx, const uint8_t block[64]) {
-    uint32_t w[64];
-    for (int i = 0; i < 16; i++) {
-        w[i] = ((uint32_t)block[i * 4] << 24) |
-               ((uint32_t)block[i * 4 + 1] << 16) |
-               ((uint32_t)block[i * 4 + 2] << 8) |
-               ((uint32_t)block[i * 4 + 3]);
+static int rab_sw_sha256_final(RabSha256 *s, uint8_t out[32]) {
+    int ok = 0;
+    if (s->ok && s->ctx && out) {
+        unsigned int out_len = 0;
+        ok = g_crypto.EVP_DigestFinal_ex(s->ctx, out, &out_len) == 1 && out_len == 32U;
     }
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = rab_rotr32(w[i - 15], 7) ^ rab_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = rab_rotr32(w[i - 2], 17) ^ rab_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    if (s->ctx) {
+        g_crypto.EVP_MD_CTX_free(s->ctx);
+        s->ctx = NULL;
     }
-    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
-    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t S1 = rab_rotr32(e, 6) ^ rab_rotr32(e, 11) ^ rab_rotr32(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t temp1 = h + S1 + ch + RAB_SHA256_K[i] + w[i];
-        uint32_t S0 = rab_rotr32(a, 2) ^ rab_rotr32(a, 13) ^ rab_rotr32(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t temp2 = S0 + maj;
-        h = g; g = f; f = e; e = d + temp1;
-        d = c; c = b; b = a; a = temp1 + temp2;
-    }
-    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+    s->ok = 0;
+    return ok ? 0 : -EIO;
 }
 
-static void rab_sha256_update(RabSha256 *ctx, const uint8_t *data, size_t len) {
-    if (len == 0) return;
-    ctx->bits += (uint64_t)len * 8ULL;
-    size_t off = 0;
-    if (ctx->buflen > 0) {
-        size_t take = 64 - ctx->buflen;
-        if (take > len) take = len;
-        memcpy(ctx->buf + ctx->buflen, data, take);
-        ctx->buflen += take;
-        off += take;
-        if (ctx->buflen == 64) {
-            rab_sha256_compress(ctx, ctx->buf);
-            ctx->buflen = 0;
+static void rab_sw_sha256_free(RabSha256 *s) {
+    if (s->ctx && g_crypto.EVP_MD_CTX_free) {
+        g_crypto.EVP_MD_CTX_free(s->ctx);
+    }
+    s->ctx = NULL;
+    s->ok = 0;
+}
+
+#define RAB_MAX_HASH 64
+static EVP_MD_CTX *g_rab_hash[RAB_MAX_HASH];
+static pthread_mutex_t g_rab_hash_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int32_t rab_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
+    if (!out32) return -1;
+    if (!rab_crypto_ensure()) return -1;
+    EVP_MD_CTX *ctx = g_crypto.EVP_MD_CTX_new();
+    if (!ctx) return -1;
+    unsigned int out_len = 0;
+    int ok = g_crypto.EVP_DigestInit_ex(ctx, g_crypto.EVP_sha256(), NULL) == 1;
+    if (ok && len > 0) {
+        if (!data) ok = 0;
+        else ok = g_crypto.EVP_DigestUpdate(ctx, data, (size_t)len) == 1;
+    }
+    if (ok) {
+        ok = g_crypto.EVP_DigestFinal_ex(ctx, out32, &out_len) == 1 && out_len == 32U;
+    }
+    g_crypto.EVP_MD_CTX_free(ctx);
+    return ok ? 0 : -1;
+}
+
+int32_t rab_sha256_new(void) {
+    if (!rab_crypto_ensure()) return -1;
+    EVP_MD_CTX *ctx = g_crypto.EVP_MD_CTX_new();
+    if (!ctx) return -1;
+    if (g_crypto.EVP_DigestInit_ex(ctx, g_crypto.EVP_sha256(), NULL) != 1) {
+        g_crypto.EVP_MD_CTX_free(ctx);
+        return -1;
+    }
+    pthread_mutex_lock(&g_rab_hash_mu);
+    for (int i = 0; i < RAB_MAX_HASH; i++) {
+        if (!g_rab_hash[i]) {
+            g_rab_hash[i] = ctx;
+            pthread_mutex_unlock(&g_rab_hash_mu);
+            return i;
         }
     }
-    while (len - off >= 64) {
-        rab_sha256_compress(ctx, data + off);
-        off += 64;
-    }
-    if (off < len) {
-        ctx->buflen = len - off;
-        memcpy(ctx->buf, data + off, ctx->buflen);
-    }
+    pthread_mutex_unlock(&g_rab_hash_mu);
+    g_crypto.EVP_MD_CTX_free(ctx);
+    return -1;
 }
 
-static void rab_sha256_final(RabSha256 *ctx, uint8_t out[32]) {
-    uint64_t bits = ctx->bits;
-    ctx->buf[ctx->buflen++] = 0x80U;
-    if (ctx->buflen > 56) {
-        while (ctx->buflen < 64) ctx->buf[ctx->buflen++] = 0;
-        rab_sha256_compress(ctx, ctx->buf);
-        ctx->buflen = 0;
-    }
-    while (ctx->buflen < 56) ctx->buf[ctx->buflen++] = 0;
-    for (int i = 0; i < 8; i++) {
-        ctx->buf[56 + i] = (uint8_t)(bits >> (56 - i * 8));
-    }
-    rab_sha256_compress(ctx, ctx->buf);
-    for (int i = 0; i < 8; i++) {
-        out[i * 4] = (uint8_t)(ctx->state[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(ctx->state[i]);
+int32_t rab_sha256_update(int32_t slot, const uint8_t *data, uint64_t len) {
+    if (slot < 0 || slot >= RAB_MAX_HASH) return -1;
+    if (len == 0) return 0;
+    if (!data) return -1;
+    pthread_mutex_lock(&g_rab_hash_mu);
+    EVP_MD_CTX *ctx = g_rab_hash[slot];
+    pthread_mutex_unlock(&g_rab_hash_mu);
+    if (!ctx) return -1;
+    return g_crypto.EVP_DigestUpdate(ctx, data, (size_t)len) == 1 ? 0 : -1;
+}
+
+int32_t rab_sha256_final(int32_t slot, uint8_t *out32) {
+    if (slot < 0 || slot >= RAB_MAX_HASH || !out32) return -1;
+    pthread_mutex_lock(&g_rab_hash_mu);
+    EVP_MD_CTX *ctx = g_rab_hash[slot];
+    g_rab_hash[slot] = NULL;
+    pthread_mutex_unlock(&g_rab_hash_mu);
+    if (!ctx) return -1;
+    unsigned int out_len = 0;
+    int ok = g_crypto.EVP_DigestFinal_ex(ctx, out32, &out_len) == 1 && out_len == 32U;
+    g_crypto.EVP_MD_CTX_free(ctx);
+    return ok ? 0 : -1;
+}
+
+void rab_sha256_free(int32_t slot) {
+    if (slot < 0 || slot >= RAB_MAX_HASH) return;
+    pthread_mutex_lock(&g_rab_hash_mu);
+    EVP_MD_CTX *ctx = g_rab_hash[slot];
+    g_rab_hash[slot] = NULL;
+    pthread_mutex_unlock(&g_rab_hash_mu);
+    if (ctx && g_crypto.EVP_MD_CTX_free) {
+        g_crypto.EVP_MD_CTX_free(ctx);
     }
 }
 
@@ -2733,7 +2790,15 @@ int32_t rab_zstd_dec_open_fd(int32_t in_fd, uint64_t start_off, int32_t track_sh
     g_zdec[slot].in_cap = in_cap;
     g_zdec[slot].in_pos = 0;
     g_zdec[slot].in_size = 0;
-    if (g_zdec[slot].track_sha) rab_sha256_init(&g_zdec[slot].sha);
+    if (g_zdec[slot].track_sha) {
+        rab_sw_sha256_init(&g_zdec[slot].sha);
+        if (!g_zdec[slot].sha.ok) {
+            g_zstd.freeDStream(ds);
+            free(ib);
+            pthread_mutex_lock(&g_zstd_mu); g_zdec[slot].used = 0; pthread_mutex_unlock(&g_zstd_mu);
+            return -ENOSYS;
+        }
+    }
     return slot;
 }
 
@@ -2762,7 +2827,7 @@ int64_t rab_zstd_dec_read(int32_t slot, uint8_t *buf, uint64_t cap) {
             }
             d->in_pos = 0;
             d->in_size = (size_t)r;
-            if (d->track_sha) rab_sha256_update(&d->sha, d->in_buf, d->in_size);
+            if (d->track_sha) rab_sw_sha256_update(&d->sha, d->in_buf, d->in_size);
         }
         RabZstdInBuf in = { d->in_buf, d->in_size, d->in_pos };
         size_t ret = g_zstd.decompressStream(d->ds, &out, &in);
@@ -2785,7 +2850,9 @@ int32_t rab_zstd_dec_drain_and_sha256(int32_t slot, uint8_t *out_digest32) {
     }
     RabZstdDec *d = &g_zdec[slot];
     if (rc == 0 && out_digest32 && d->track_sha) {
-        rab_sha256_final(&d->sha, out_digest32);
+        rc = rab_sw_sha256_final(&d->sha, out_digest32);
+    } else if (d->track_sha) {
+        rab_sw_sha256_free(&d->sha);
     }
     g_zstd.freeDStream(d->ds);
     free(d->in_buf);
@@ -2797,6 +2864,7 @@ int32_t rab_zstd_dec_drain_and_sha256(int32_t slot, uint8_t *out_digest32) {
 void rab_zstd_dec_close(int32_t slot) {
     if (slot < 0 || slot >= RAB_MAX_ZSTD || !g_zdec[slot].used) return;
     RabZstdDec *d = &g_zdec[slot];
+    if (d->track_sha) rab_sw_sha256_free(&d->sha);
     if (d->ds) g_zstd.freeDStream(d->ds);
     free(d->in_buf);
     d->ds = NULL; d->in_buf = NULL; d->in_cap = 0; d->in_pos = 0; d->in_size = 0; d->in_fd = -1;
@@ -2998,7 +3066,7 @@ static void *rab_hash_worker_fn(void *arg) {
             break;
         }
         RabSha256 sha;
-        rab_sha256_init(&sha);
+        rab_sw_sha256_init(&sha);
         int read_err = 0;
         for (;;) {
             ssize_t r = read(fd, buf, buf_sz);
@@ -3008,16 +3076,21 @@ static void *rab_hash_worker_fn(void *arg) {
                 break;
             }
             if (r == 0) break;
-            rab_sha256_update(&sha, buf, (size_t)r);
+            rab_sw_sha256_update(&sha, buf, (size_t)r);
         }
         if (read_err < 0) {
+            rab_sw_sha256_free(&sha);
             close(fd);
             char msg[512];
             snprintf(msg, sizeof(msg), "reading '%s': %s", rel, strerror(-read_err));
             rab_hash_set_err(j, read_err, msg);
             break;
         }
-        rab_sha256_final(&sha, j->out_digests + idx * 32ULL);
+        if (rab_sw_sha256_final(&sha, j->out_digests + idx * 32ULL) != 0) {
+            close(fd);
+            rab_hash_set_err(j, -EIO, "OpenSSL SHA-256 failed");
+            break;
+        }
 
         /* Sparse extents via SEEK_DATA/SEEK_HOLE (matches tools/recab/src/inventory.rs). */
         uint64_t size = j->sizes[idx];
@@ -3275,7 +3348,7 @@ static void rab_copy_set_err(RabCopyJob *j, int32_t rc, const char *msg) {
 static void rab_sha_feed_zeros(RabSha256 *sha, const uint8_t *zeros, size_t zlen, uint64_t rem) {
     while (rem > 0) {
         size_t take = (rem > (uint64_t)zlen) ? zlen : (size_t)rem;
-        rab_sha256_update(sha, zeros, take);
+        rab_sw_sha256_update(sha, zeros, take);
         rem -= (uint64_t)take;
     }
 }
@@ -3348,7 +3421,7 @@ static void *rab_copy_worker_fn(void *arg) {
 
         int need_hash = j->has_expected[idx] != 0;
         RabSha256 sha;
-        if (need_hash) rab_sha256_init(&sha);
+        if (need_hash) rab_sw_sha256_init(&sha);
         uint64_t hash_pos = 0;
         uint64_t written = 0;
         uint64_t ranges = 0;
@@ -3401,7 +3474,7 @@ static void *rab_copy_worker_fn(void *arg) {
                     if (r <= 0) { io_err = (r < 0) ? -errno : -EIO; break; }
                     int64_t w = rab_pwrite(out_fd, buf, (uint64_t)r, off);
                     if (w < 0) { io_err = (int)w; break; }
-                    if (need_hash) rab_sha256_update(&sha, buf, (size_t)r);
+                    if (need_hash) rab_sw_sha256_update(&sha, buf, (size_t)r);
                     off += (uint64_t)r;
                     hash_pos = off;
                     written += (uint64_t)r;
@@ -3412,6 +3485,7 @@ static void *rab_copy_worker_fn(void *arg) {
         }
         close(in_fd);
         if (io_err < 0) {
+            if (need_hash) rab_sw_sha256_free(&sha);
             close(out_fd);
             (void)unlinkat(parent_fd, leaf, 0);
             close(parent_fd);
@@ -3425,7 +3499,13 @@ static void *rab_copy_worker_fn(void *arg) {
                 rab_sha_feed_zeros(&sha, zeros, sizeof(zeros), size - hash_pos);
             }
             uint8_t dig[32];
-            rab_sha256_final(&sha, dig);
+            if (rab_sw_sha256_final(&sha, dig) != 0) {
+                close(out_fd);
+                (void)unlinkat(parent_fd, leaf, 0);
+                close(parent_fd);
+                rab_copy_set_err(j, -EIO, "OpenSSL SHA-256 failed");
+                break;
+            }
             memcpy(j->out_digests + idx * 32ULL, dig, 32);
             if (memcmp(dig, j->expected_sha256 + idx * 32ULL, 32) != 0) {
                 close(out_fd);

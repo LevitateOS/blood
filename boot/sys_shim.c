@@ -6,6 +6,7 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1188,4 +1189,49 @@ int32_t rb_execve_sh(void) {
     char *argv[3] = { (char *)"/bin/busybox", (char *)"sh", NULL };
     execve("/bin/busybox", argv, environ);
     return -errno;
+}
+
+/* -------------------- dlopen: libcrypto.so.3 (OpenSSL) -------------------- */
+
+typedef struct {
+    int loaded;
+    int ok;
+    void *lib;
+    const void *(*EVP_sha256)(void);
+    int (*EVP_Digest)(const void *data, size_t count, unsigned char *md, unsigned int *size, const void *type, void *impl);
+} rb_crypto_t;
+
+static rb_crypto_t g_rb_crypto;
+
+static int rb_crypto_load(void) {
+    if (g_rb_crypto.loaded) return g_rb_crypto.ok;
+    g_rb_crypto.loaded = 1;
+    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        fprintf(stderr, "recboot: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fflush(stderr);
+        return 0;
+    }
+    g_rb_crypto.lib = lib;
+#define LOAD_C(sym) do { *(void **)(&g_rb_crypto.sym) = dlsym(lib, #sym); if (!g_rb_crypto.sym) { fprintf(stderr, "recboot: missing OpenSSL symbol %s\n", #sym); fflush(stderr); dlclose(lib); memset(&g_rb_crypto, 0, sizeof(g_rb_crypto)); g_rb_crypto.loaded = 1; return 0; } } while (0)
+    LOAD_C(EVP_sha256);
+    LOAD_C(EVP_Digest);
+#undef LOAD_C
+    g_rb_crypto.ok = 1;
+    return 1;
+}
+
+int32_t rb_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
+    if (!out32) return -1;
+    if (!rb_crypto_load()) return -1;
+    static const uint8_t k_empty = 0;
+    const uint8_t *src = (len > 0 && data) ? data : &k_empty;
+    unsigned int md_len = 0;
+    if (g_rb_crypto.EVP_Digest(src, (size_t)len, out32, &md_len, g_rb_crypto.EVP_sha256(), NULL) != 1 || md_len != 32) {
+        fprintf(stderr, "recboot: OpenSSL EVP_Digest(SHA-256) failed\n");
+        fflush(stderr);
+        return -1;
+    }
+    return 0;
 }

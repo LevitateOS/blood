@@ -1,0 +1,626 @@
+/// How far the login is: one state at a time (A0 to A8).
+/// State table: ../tools/reclogin/docs/states.md (part 2).
+/// Ported from tools/reclogin/src/bin/reclogind/attempt.rs.
+///
+/// Every match over `Progress` is exhaustive with no wildcard catch-all
+/// so the compiler refuses any forgotten state.
+namespace login
+
+const POLLNVAL_ATTEMPT: i16 = 32i16
+
+/// How long a worker asked to end has before it is killed (15s).
+pub const END_WAIT_MS: u64 = 15000u64
+/// How long a desktop left behind has after SIGTERM before SIGKILL (10s).
+pub const DESKTOP_END_MS: u64 = 10000u64
+/// How long the session's console has to become the one shown (5s).
+pub const SHOW_WITHIN_MS: u64 = 5000u64
+/// No new worker this soon after a failed or cancelled attempt (1s).
+pub const FAILURE_PAUSE_MS: u64 = 1000u64
+/// How long a worker whose desktop has ended has to close and exit (60s).
+pub const CLOSE_WITHIN_MS: u64 = 60000u64
+/// How long an uninterruptible step keeps a worker from being killed (120s).
+pub const HOLD_MOST_MS: u64 = 120000u64
+/// A desktop that ends with an error this soon stopped right after it started (10s).
+pub const RIGHT_AFTER_MS: u64 = 10000u64
+
+pub const MSG_BROKEN: str = "The login could not be completed."
+pub const MSG_NOT_SHOWN: str = "The desktop's screen could not be shown."
+pub const MSG_NOT_STARTED: str = "The session could not be started."
+pub const MSG_STOPPED_EARLY: str = "The desktop stopped right after it started."
+pub const MSG_WORKER_GONE: str = "The desktop was ended, because the program behind it stopped."
+pub const MSG_SCREEN_AGAIN: str = "The login screen had to start again."
+
+/// A process group the worker started (the X server's, the desktop's):
+/// its number and its leader's process descriptor (`-1` when unavailable).
+@derive(Copy, Eq)
+pub struct Group {
+    pub pgid: i32,
+    pub leader_fd: i32,
+}
+
+pub fn group_new(pgid: i32, leader_fd: i32) -> Group {
+    Group { pgid, leader_fd }
+}
+
+pub fn group_from_pid(pid: i32) -> Group needs { LoginSys } {
+    if pid <= 1i32 { return Group { pgid: 0i32, leader_fd: -1i32 } }
+    let pfd = LoginSys.rl_pidfd_open(pid)
+    Group { pgid: pid, leader_fd: pfd }
+}
+
+pub fn group_close(mut g: Group) needs { LoginSys } {
+    if g.leader_fd >= 0i32 {
+        let _ = LoginSys.rl_close(g.leader_fd)
+        g.leader_fd = -1i32
+    }
+}
+
+pub fn group_leader_alive(g: Group) -> bool needs { LoginSys } {
+    if g.leader_fd < 0i32 || g.pgid <= 1i32 { return false }
+    LoginSys.rl_pidfd_send_signal(g.leader_fd, 0i32) == 0i32
+}
+
+pub fn group_leader_exited(g: Group) -> bool needs { LoginSys, std.mem.Arena } {
+    if g.leader_fd < 0i32 {
+        if g.pgid <= 1i32 { return true }
+        return LoginSys.rl_kill(g.pgid, 0i32) != 0i32
+    }
+    let fds: [i32; 1] = [g.leader_fd]
+    let evs: [i16; 1] = [POLLIN]
+    let rev: [i16; 1] = [0i16]
+    let n = LoginSys.rl_poll(fds, evs, mut rev, 1u64, 0i32)
+    if n > 0i32 && (rev[0] & (POLLIN | POLLHUP | POLLERR | POLLNVAL_ATTEMPT)) != 0i16 {
+        return true
+    }
+    !group_leader_alive(g)
+}
+
+pub fn group_signal(g: Group, sig: i32) needs { LoginSys } {
+    if group_leader_alive(g) {
+        let _ = LoginSys.rl_kill(-g.pgid, sig)
+    }
+}
+
+pub fn signal_groups(groups: [Group], sig: i32) needs { LoginSys } {
+    for i in 0..groups.len() {
+        group_signal(groups[i], sig)
+    }
+}
+
+/// What the worker had opened, for tidying up after one that does not.
+@derive(Copy, Eq)
+pub struct Opened {
+    pub accepted: bool,
+    pub x_server: Option<Group>,
+    pub desktop: Option<Group>,
+}
+
+pub fn opened_empty() -> Opened {
+    Opened { accepted: false, x_server: .None, desktop: .None }
+}
+
+pub fn opened_accepted() -> Opened {
+    Opened { accepted: true, x_server: .None, desktop: .None }
+}
+
+fn opened_left(op: Opened) -> Vec<Group> needs { LoginSys } {
+    let out: Vec<Group> = []
+    if op.desktop is .Some(d) {
+        if group_leader_alive(d) { out.push(d) } else { let dd = d; group_close(mut dd) }
+    }
+    if op.x_server is .Some(x) {
+        if group_leader_alive(x) { out.push(x) } else { let xx = x; group_close(mut xx) }
+    }
+    out
+}
+
+fn opened_desktop_ended(op: Opened) -> bool needs { LoginSys, std.mem.Arena } {
+    match op.desktop {
+        .Some(d) => group_leader_exited(d),
+        .None => false,
+    }
+}
+
+/// Why a login is ended by logind.
+@derive(Copy, Eq)
+pub enum Why {
+    Cancelled,
+    ScreenReplaced,
+    Impossible,
+    NotShown,
+    TooLong,
+    GoingDown,
+}
+
+/// How a login came to its closing.
+@derive(Copy, Eq)
+pub enum ClosingOver {
+    Failed,
+    Said,
+    Noticed,
+}
+
+/// The states A0 to A8 (`../tools/reclogin/docs/states.md`, part 2).
+pub enum Progress {
+    /// A0: no login, and nothing left of the last one (`pause_until_ms`).
+    NoLogin(Option<u64>),
+    /// A1: PAM checks the person (`open_question_id`).
+    Asking(Option<u64>),
+    /// A2: accepted; console, PAM session and X server are being prepared.
+    Opening,
+    /// A3: login screen was let go; desktop's console coming to front (`by_ms`).
+    Showing(Option<u64>, Opened),
+    /// A4: desktop runs (`since_ms`).
+    Running(u64, Opened),
+    /// A5: desktop ended after `ran_ms`, or login failed (`since_ms`, `over`, `ran_ms`, `opened`).
+    Closing(u64, ClosingOver, u64, Opened),
+    /// A6: worker asked to end (`why`, `since_ms`, `owed`, `said`, `opened`).
+    Ending(Why, u64, bool, bool, Opened),
+    /// A7: worker did not stop and was killed (`why`, `owed`, `opened`).
+    Killed(Why, bool, Opened),
+    /// A8: worker has gone, desktop processes still run (`groups`, `console`, `since_ms`, `killed`).
+    LeftBehind(Vec<Group>, u32, u64, bool),
+}
+
+pub fn progress_default() -> Progress {
+    .NoLogin(.None)
+}
+
+/// What the person is told about a change.
+pub enum Told {
+    Nothing,
+    Ignored,
+    Answer(str),
+    AnswerEnded,
+    Line(str),
+    AboutDesktop(str),
+}
+
+/// What is due now (`progress_tick`).
+pub enum AttemptDue {
+    Nothing,
+    Closing,
+    Shown,
+    NotShown,
+    TooLong,
+    Kill(bool),
+    KillLeft,
+    AllGone(u32),
+}
+
+pub fn progress_name(p: Progress) -> str {
+    match p {
+        .NoLogin(_) => "none",
+        .Asking(_) => "asking",
+        .Opening => "opening",
+        .Showing(_, _) => "showing",
+        .Running(_, _) => "running",
+        .Closing(_, _, _, _) => "closing",
+        .Ending(_, _, _, _, _) => "ending",
+        .Killed(_, _, _) => "killed",
+        .LeftBehind(_, _, _, _) => "left_behind",
+    }
+}
+
+pub fn progress_free(p: Progress, now_ms: u64) -> bool {
+    match p {
+        .NoLogin(pause) => match pause { .Some(t) => now_ms >= t, .None => true },
+        .Asking(_) => false,
+        .Opening => false,
+        .Showing(_, _) => false,
+        .Running(_, _) => false,
+        .Closing(_, _, _, _) => false,
+        .Ending(_, _, _, _, _) => false,
+        .Killed(_, _, _) => false,
+        .LeftBehind(_, _, _, _) => false,
+    }
+}
+
+pub fn progress_busy(p: Progress) -> bool {
+    match p {
+        .NoLogin(_) => false,
+        .Asking(_) => true,
+        .Opening => true,
+        .Showing(_, _) => true,
+        .Running(_, _) => true,
+        .Closing(_, _, _, _) => true,
+        .Ending(_, _, _, _, _) => true,
+        .Killed(_, _, _) => true,
+        .LeftBehind(_, _, _, _) => true,
+    }
+}
+
+pub fn progress_with_screen(p: Progress) -> bool {
+    match p {
+        .NoLogin(_) => false,
+        .Asking(_) => true,
+        .Opening => true,
+        .Showing(_, _) => false,
+        .Running(_, _) => false,
+        .Closing(_, _, _, _) => false,
+        .Ending(_, _, _, _, _) => false,
+        .Killed(_, _, _) => false,
+        .LeftBehind(_, _, _, _) => false,
+    }
+}
+
+pub fn progress_with_desktop(p: Progress) -> bool {
+    match p {
+        .NoLogin(_) => false,
+        .Asking(_) => false,
+        .Opening => false,
+        .Showing(_, _) => true,
+        .Running(_, _) => true,
+        .Closing(_, _, _, _) => false,
+        .Ending(_, _, _, _, _) => false,
+        .Killed(_, _, _) => false,
+        .LeftBehind(_, _, _, _) => false,
+    }
+}
+
+pub fn progress_timed(p: Progress) -> bool {
+    match p {
+        .NoLogin(_) => false,
+        .Asking(_) => false,
+        .Opening => false,
+        .Showing(by, _) => by.is_some(),
+        .Running(_, _) => false,
+        .Closing(_, _, _, _) => true,
+        .Ending(_, _, _, _, _) => true,
+        .Killed(_, _, _) => true,
+        .LeftBehind(_, _, _, _) => true,
+    }
+}
+
+pub fn progress_begin(p: Progress) -> (Progress, Told) {
+    match p {
+        .NoLogin(_) => (.Asking(.None), .Nothing),
+        .Asking(q) => (.Asking(q), .Ignored),
+        .Opening => (.Opening, .Ignored),
+        .Showing(by, op) => (.Showing(by, op), .Ignored),
+        .Running(s, op) => (.Running(s, op), .Ignored),
+        .Closing(s, o, r, op) => (.Closing(s, o, r, op), .Ignored),
+        .Ending(w, s, ow, sa, op) => (.Ending(w, s, ow, sa, op), .Ignored),
+        .Killed(w, ow, op) => (.Killed(w, ow, op), .Ignored),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), .Ignored),
+    }
+}
+
+pub fn progress_question(p: Progress, id: u64) -> (Progress, bool) {
+    match p {
+        .Asking(_) => (.Asking(.Some(id)), true),
+        .NoLogin(t) => (.NoLogin(t), false),
+        .Opening => (.Opening, false),
+        .Showing(by, op) => (.Showing(by, op), false),
+        .Running(s, op) => (.Running(s, op), false),
+        .Closing(s, o, r, op) => (.Closing(s, o, r, op), false),
+        .Ending(w, s, ow, sa, op) => (.Ending(w, s, ow, sa, op), false),
+        .Killed(w, ow, op) => (.Killed(w, ow, op), false),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), false),
+    }
+}
+
+pub fn progress_answer(p: Progress, id: u64) -> (Progress, bool) {
+    match p {
+        .Asking(q) => {
+            if q == .Some(id) { (.Asking(.None), true) } else { (.Asking(q), false) }
+        },
+        .NoLogin(t) => (.NoLogin(t), false),
+        .Opening => (.Opening, false),
+        .Showing(by, op) => (.Showing(by, op), false),
+        .Running(s, op) => (.Running(s, op), false),
+        .Closing(s, o, r, op) => (.Closing(s, o, r, op), false),
+        .Ending(w, s, ow, sa, op) => (.Ending(w, s, ow, sa, op), false),
+        .Killed(w, ow, op) => (.Killed(w, ow, op), false),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), false),
+    }
+}
+
+pub fn progress_accepted(p: Progress) -> (Progress, Told) {
+    match p {
+        .Asking(_) => (.Opening, .Nothing),
+        .Ending(w, s, ow, sa, op) => {
+            let nop = Opened { accepted: true, x_server: op.x_server, desktop: op.desktop }
+            (.Ending(w, s, ow, sa, nop), .Ignored)
+        },
+        .Killed(w, ow, op) => {
+            let nop = Opened { accepted: true, x_server: op.x_server, desktop: op.desktop }
+            (.Killed(w, ow, nop), .Ignored)
+        },
+        .NoLogin(t) => (.NoLogin(t), .Ignored),
+        .Opening => (.Opening, .Ignored),
+        .Showing(by, op) => (.Showing(by, op), .Ignored),
+        .Running(s, op) => (.Running(s, op), .Ignored),
+        .Closing(s, o, r, op) => (.Closing(s, o, r, op), .Ignored),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), .Ignored),
+    }
+}
+
+pub fn progress_ready(p: Progress, x_server: Option<Group>, now_ms: u64) -> (Progress, Told) {
+    match p {
+        .Opening => {
+            let op = Opened { accepted: true, x_server, desktop: .None }
+            (.Showing(.Some(now_ms + SHOW_WITHIN_MS), op), .Nothing)
+        },
+        .Showing(by, op) => (.Showing(by, Opened { accepted: op.accepted, x_server, desktop: op.desktop }), .Ignored),
+        .Running(s, op) => (.Running(s, Opened { accepted: op.accepted, x_server, desktop: op.desktop }), .Ignored),
+        .Closing(s, o, r, op) => (.Closing(s, o, r, Opened { accepted: op.accepted, x_server, desktop: op.desktop }), .Ignored),
+        .Ending(w, s, ow, sa, op) => (.Ending(w, s, ow, sa, Opened { accepted: op.accepted, x_server, desktop: op.desktop }), .Ignored),
+        .Killed(w, ow, op) => (.Killed(w, ow, Opened { accepted: op.accepted, x_server, desktop: op.desktop }), .Ignored),
+        .NoLogin(t) => (.NoLogin(t), .Ignored),
+        .Asking(q) => (.Asking(q), .Ignored),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), .Ignored),
+    }
+}
+
+pub fn progress_started(p: Progress, desktop: Group, now_ms: u64) -> (Progress, Told) {
+    match p {
+        .Showing(_, op) => {
+            let nop = Opened { accepted: op.accepted, x_server: op.x_server, desktop: .Some(desktop) }
+            (.Running(now_ms, nop), .Nothing)
+        },
+        .Running(s, op) => (.Running(s, Opened { accepted: op.accepted, x_server: op.x_server, desktop: .Some(desktop) }), .Ignored),
+        .Closing(s, o, r, op) => (.Closing(s, o, r, Opened { accepted: op.accepted, x_server: op.x_server, desktop: .Some(desktop) }), .Ignored),
+        .Ending(w, s, ow, sa, op) => (.Ending(w, s, ow, sa, Opened { accepted: op.accepted, x_server: op.x_server, desktop: .Some(desktop) }), .Ignored),
+        .Killed(w, ow, op) => (.Killed(w, ow, Opened { accepted: op.accepted, x_server: op.x_server, desktop: .Some(desktop) }), .Ignored),
+        .NoLogin(t) => (.NoLogin(t), .Ignored),
+        .Asking(q) => (.Asking(q), .Ignored),
+        .Opening => (.Opening, .Ignored),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), .Ignored),
+    }
+}
+
+fn progress_done(p: Progress) -> Progress {
+    match p {
+        .Ending(w, s, ow, _, op) => .Ending(w, s, ow, true, op),
+        .Closing(s, ov, r, op) => {
+            let nov: ClosingOver = match ov { .Noticed => .Said, _ => ov }
+            .Closing(s, nov, r, op)
+        },
+        .NoLogin(t) => .NoLogin(t),
+        .Asking(q) => .Asking(q),
+        .Opening => .Opening,
+        .Showing(by, op) => .Showing(by, op),
+        .Running(s, op) => .Running(s, op),
+        .Killed(w, ow, op) => .Killed(w, ow, op),
+        .LeftBehind(g, c, s, k) => .LeftBehind(g.clone(), c, s, k),
+    }
+}
+
+pub fn progress_failed(p: Progress, text: str, now_ms: u64) -> (Progress, Told) {
+    match p {
+        .Asking(_) => (.Closing(now_ms, .Failed, 0u64, opened_empty()), .Answer(text.clone())),
+        .Opening => (.Closing(now_ms, .Failed, 0u64, opened_accepted()), .Answer(text.clone())),
+        .Showing(_, op) => {
+            let msg = if text.is_empty() { MSG_NOT_STARTED } else { text.clone() }
+            (.Closing(now_ms, .Failed, 0u64, op), .Line(msg))
+        },
+        .NoLogin(t) => (.NoLogin(t), .Ignored),
+        .Running(s, op) => (.Running(s, op), .Ignored),
+        .Closing(s, o, r, op) => (.Closing(s, o, r, op), .Ignored),
+        .Ending(w, s, ow, _, op) => (.Ending(w, s, ow, true, op), .Ignored),
+        .Killed(w, ow, op) => (.Killed(w, ow, op), .Ignored),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), .Ignored),
+    }
+}
+
+fn how_it_ended(status: i32, ran_ms: u64) -> Told {
+    let exited = (status & 127i32) == 0i32
+    let code = (status >> 8i32) & 255i32
+    if status == -1i32 || (exited && (code == 126i32 || code == 127i32)) {
+        return .Line(MSG_NOT_STARTED)
+    }
+    let normal = exited && code == 0i32
+    if !normal && ran_ms < RIGHT_AFTER_MS {
+        return .AboutDesktop(MSG_STOPPED_EARLY)
+    }
+    .Nothing
+}
+
+pub fn progress_ended(p: Progress, status: i32, now_ms: u64) -> (Progress, Told) {
+    match p {
+        .Asking(_) => progress_failed(.Asking(.None), MSG_NOT_STARTED, now_ms),
+        .Opening => progress_failed(.Opening, MSG_NOT_STARTED, now_ms),
+        .Showing(_, op) => (.Closing(now_ms, .Said, 0u64, op), how_it_ended(status, 0u64)),
+        .Running(since_ms, op) => {
+            let ran = if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }
+            (.Closing(now_ms, .Said, ran, op), how_it_ended(status, ran))
+        },
+        .Closing(since_ms, ov, ran, op) => match ov {
+            .Noticed => (.Closing(since_ms, .Said, ran, op), how_it_ended(status, ran)),
+            .Failed => (.Closing(since_ms, .Failed, ran, op), .Ignored),
+            .Said => (.Closing(since_ms, .Said, ran, op), .Ignored),
+        },
+        .NoLogin(t) => (.NoLogin(t), .Ignored),
+        .Ending(w, s, ow, _, op) => (.Ending(w, s, ow, true, op), .Ignored),
+        .Killed(w, ow, op) => (.Killed(w, ow, op), .Ignored),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), .Ignored),
+    }
+}
+
+pub fn progress_end(p: Progress, why: Why, now_ms: u64) -> (Progress, Told) {
+    let (owed_raw, said, op) = match p {
+        .Asking(_) => (true, false, opened_empty()),
+        .Opening => (true, false, opened_accepted()),
+        .Showing(_, opened) => (false, false, opened),
+        .Running(_, opened) => (false, false, opened),
+        .Closing(_, ov, _, opened) => (false, ov != .Noticed, opened),
+        .NoLogin(t) => return (.NoLogin(t), .Ignored),
+        .Ending(w, s, ow, sa, opened) => return (.Ending(w, s, ow, sa, opened), .Ignored),
+        .Killed(w, ow, opened) => return (.Killed(w, ow, opened), .Ignored),
+        .LeftBehind(g, c, s, k) => return (.LeftBehind(g.clone(), c, s, k), .Ignored),
+    }
+    let owed = owed_raw && why != .ScreenReplaced
+    let told: Told = match why {
+        .Cancelled => .Nothing,
+        .TooLong => .Nothing,
+        .GoingDown => .Nothing,
+        .ScreenReplaced => .Line(MSG_SCREEN_AGAIN),
+        .NotShown => .Line(MSG_NOT_SHOWN),
+        .Impossible => if owed { .Nothing } else { .Line(MSG_BROKEN) },
+    }
+    let since_ms = match why {
+        .TooLong => if now_ms >= END_WAIT_MS { now_ms - END_WAIT_MS } else { 0u64 },
+        _ => now_ms,
+    }
+    (.Ending(why, since_ms, owed, said, op), told)
+}
+
+pub fn progress_kill(p: Progress) -> Progress {
+    match p {
+        .Ending(why, _, owed, _, op) => .Killed(why, owed, op),
+        .NoLogin(t) => .NoLogin(t),
+        .Asking(q) => .Asking(q),
+        .Opening => .Opening,
+        .Showing(by, op) => .Showing(by, op),
+        .Running(s, op) => .Running(s, op),
+        .Closing(s, o, r, op) => .Closing(s, o, r, op),
+        .Killed(w, ow, op) => .Killed(w, ow, op),
+        .LeftBehind(g, c, s, k) => .LeftBehind(g.clone(), c, s, k),
+    }
+}
+
+pub fn progress_hold_over(p: Progress, now_ms: u64) -> Progress {
+    match p {
+        .Ending(why, _, owed, said, op) => .Ending(why, now_ms, owed, said, op),
+        .NoLogin(t) => .NoLogin(t),
+        .Asking(q) => .Asking(q),
+        .Opening => .Opening,
+        .Showing(by, op) => .Showing(by, op),
+        .Running(s, op) => .Running(s, op),
+        .Closing(s, o, r, op) => .Closing(s, o, r, op),
+        .Killed(w, ow, op) => .Killed(w, ow, op),
+        .LeftBehind(g, c, s, k) => .LeftBehind(g.clone(), c, s, k),
+    }
+}
+
+fn tidy_opened(op: Opened, killed: bool, console: u32, now_ms: u64) -> (Progress, bool) needs { LoginSys } {
+    let give_back = op.accepted || killed
+    let groups = opened_left(op)
+    if groups.is_empty() {
+        (.NoLogin(.Some(now_ms + FAILURE_PAUSE_MS)), give_back)
+    } else {
+        (.LeftBehind(groups, console, now_ms, false), false)
+    }
+}
+
+fn answer_for_end(why: Why, owed: bool) -> Told {
+    if !owed { return .Nothing }
+    match why {
+        .Cancelled => .AnswerEnded,
+        .GoingDown => .AnswerEnded,
+        .ScreenReplaced => .Answer(MSG_BROKEN),
+        .Impossible => .Answer(MSG_BROKEN),
+        .NotShown => .Answer(MSG_BROKEN),
+        .TooLong => .Answer(MSG_BROKEN),
+    }
+}
+
+/// The worker has gone. Returns `(next_progress, told, give_back_console)`.
+pub fn progress_gone(p: Progress, console: u32, now_ms: u64) -> (Progress, Told, bool) needs { LoginSys } {
+    match p {
+        .Asking(_) => {
+            let (nxt, gb) = tidy_opened(opened_empty(), false, console, now_ms)
+            (nxt, .Answer(MSG_BROKEN), gb)
+        },
+        .Opening => {
+            let (nxt, gb) = tidy_opened(opened_accepted(), false, console, now_ms)
+            (nxt, .Answer(MSG_BROKEN), gb)
+        },
+        .Showing(_, op) => {
+            let (nxt, gb) = tidy_opened(op, false, console, now_ms)
+            (nxt, .AboutDesktop(MSG_WORKER_GONE), gb)
+        },
+        .Running(_, op) => {
+            let (nxt, gb) = tidy_opened(op, false, console, now_ms)
+            (nxt, .AboutDesktop(MSG_WORKER_GONE), gb)
+        },
+        .Closing(since_ms, ov, _, op) => match ov {
+            .Failed => (Progress.NoLogin(.Some(since_ms + FAILURE_PAUSE_MS)), .Nothing, false),
+            .Said => (Progress.NoLogin(.None), .Nothing, false),
+            .Noticed => {
+                let (nxt, gb) = tidy_opened(op, false, console, now_ms)
+                (nxt, .Nothing, gb)
+            },
+        },
+        .Ending(why, _, owed, said, op) => {
+            let (nxt, gb) = if said {
+                (Progress.NoLogin(.Some(now_ms + FAILURE_PAUSE_MS)), false)
+            } else {
+                tidy_opened(op, false, console, now_ms)
+            }
+            (nxt, answer_for_end(why, owed), gb)
+        },
+        .Killed(why, owed, op) => {
+            let (nxt, gb) = tidy_opened(op, true, console, now_ms)
+            (nxt, answer_for_end(why, owed), gb)
+        },
+        .NoLogin(t) => (.NoLogin(t), .Ignored, false),
+        .LeftBehind(g, c, s, k) => (.LeftBehind(g.clone(), c, s, k), .Ignored, false),
+    }
+}
+
+/// What time brings, one step at a time.
+pub fn progress_tick(p: Progress, now_ms: u64, held_since: Option<u64>, in_front: bool) -> (Progress, AttemptDue) needs { LoginSys, std.mem.Arena } {
+    match p {
+        .NoLogin(t) => (.NoLogin(t), .Nothing),
+        .Asking(q) => (.Asking(q), .Nothing),
+        .Opening => (.Opening, .Nothing),
+        .Killed(w, ow, op) => (.Killed(w, ow, op), .Nothing),
+        .Showing(by, op) => match by {
+            .None => (.Showing(.None, op), .Nothing),
+            .Some(deadline) => {
+                if in_front {
+                    (.Showing(.None, op), .Shown)
+                } else if now_ms >= deadline {
+                    (.Showing(.Some(deadline), op), .NotShown)
+                } else {
+                    (.Showing(.Some(deadline), op), .Nothing)
+                }
+            },
+        },
+        .Running(since_ms, op) => {
+            if opened_desktop_ended(op) {
+                let ran = if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }
+                (.Closing(now_ms, .Noticed, ran, op), .Closing)
+            } else {
+                (.Running(since_ms, op), .Nothing)
+            }
+        },
+        .Closing(since_ms, ov, ran, op) => {
+            let elapsed = if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }
+            let due: AttemptDue = if elapsed >= CLOSE_WITHIN_MS { .TooLong } else { .Nothing }
+            (.Closing(since_ms, ov, ran, op), due)
+        },
+        .Ending(why, since_ms, owed, said, op) => {
+            let hit = match held_since {
+                .Some(hs) => (if now_ms >= hs { now_ms - hs } else { 0u64 }) >= HOLD_MOST_MS,
+                .None => (if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }) >= END_WAIT_MS,
+            }
+            if hit {
+                (.Killed(why, owed, op), .Kill(held_since.is_some()))
+            } else {
+                (.Ending(why, since_ms, owed, said, op), .Nothing)
+            }
+        },
+        .LeftBehind(groups, console, since_ms, killed) => {
+            let alive: Vec<Group> = []
+            for i in 0..groups.len() {
+                if group_leader_alive(groups[i]) {
+                    alive.push(groups[i])
+                } else {
+                    let g = groups[i]
+                    group_close(mut g)
+                }
+            }
+            if alive.is_empty() {
+                return (.NoLogin(.Some(since_ms + FAILURE_PAUSE_MS)), .AllGone(console))
+            }
+            let elapsed = if now_ms >= since_ms { now_ms - since_ms } else { 0u64 }
+            let should_kill = !killed && elapsed >= DESKTOP_END_MS
+            let next_killed = killed || should_kill
+            let due: AttemptDue = if should_kill { .KillLeft } else { .Nothing }
+            (.LeftBehind(alive, console, since_ms, next_killed), due)
+        },
+    }
+}

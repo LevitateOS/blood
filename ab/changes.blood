@@ -39,6 +39,43 @@ pub fn pkg_change_to_change(p: PackageChange, root: Slot, count: u64) -> Change 
     }
 }
 
+/// Both roots only moved this package forward since the last copy, and
+/// `beside`, the other one's change of it, has the newer version. Then a
+/// copy takes that one, and the root with it lacks nothing of this.
+pub fn pkg_change_is_older_than(p: PackageChange, beside: PackageChange) -> bool {
+    let .Some(own) = p.to else { return false }
+    let .Some(newer) = beside.to else { return false }
+    let (forward_own, forward_newer) = match p.from {
+        .Some(fr) => (
+            version_is_older(fr.version.clone(), own.version.clone()),
+            version_is_older(fr.version, newer.version.clone()),
+        ),
+        .None => (true, true),
+    }
+    p.name == beside.name
+        && p.name != RECEIPT_RELEASE
+        && forward_own
+        && forward_newer
+        && version_is_older(own.version, newer.version)
+}
+
+/// `own` without the packages that `beside`, the changes of the other root,
+/// has in a newer version.
+fn not_older(own: Vec<PackageChange>, beside: Vec<PackageChange>) -> Vec<PackageChange> {
+    let out: Vec<PackageChange> = []
+    for pkg in own {
+        let older = false
+        for newer in beside {
+            if pkg_change_is_older_than(pkg.clone(), newer.clone()) {
+                older = true
+                break
+            }
+        }
+        if !older { out.push(pkg.clone()) }
+    }
+    out
+}
+
 @derive(Copy, Eq)
 pub enum ChangeCause { Hand, Package, Contents }
 
@@ -98,10 +135,6 @@ pub fn own_by_hand(o: Own) -> Vec<FileChange> {
     out
 }
 
-pub fn own_is_empty(o: Own) -> bool {
-    o.packages.is_empty() && own_by_hand(o).is_empty()
-}
-
 pub fn own_changes(o: Own, slot: Slot) -> Vec<Change> {
     let cs = package_changes_list(slot, o.packages.clone())
     for fc in file_changes_list(slot, o) {
@@ -125,17 +158,34 @@ pub fn checked_release_mount(c: Checked) needs { AbSys, std.sys.Stdio, std.mem.A
     if c.mounted is .Some(m) { mounted_drop(m) }
 }
 
+/// The packages of `own` that `beside` does not have, not in a newer
+/// version either.
+fn checked_lacking(c: Checked, own: Own, beside: Own) -> Vec<PackageChange> {
+    // Without a base nobody knows which version came from which.
+    if c.based { not_older(own.packages, beside.packages) } else { own.packages.clone() }
+}
+
 pub fn checked_relation(c: Checked) -> Relation {
-    let r = relation_of(!own_is_empty(c.booted_own), !own_is_empty(c.other_own))
+    let has_b = !checked_lacking(c.clone(), c.booted_own.clone(), c.other_own.clone()).is_empty()
+        || !own_by_hand(c.booted_own.clone()).is_empty()
+    let has_o = !checked_lacking(c.clone(), c.other_own.clone(), c.booted_own.clone()).is_empty()
+        || !own_by_hand(c.other_own.clone()).is_empty()
+    let r = relation_of(has_b, has_o)
     if r is .Same { return .Same }
     if !c.based { return .Unknown }
     r
 }
 
 pub fn checked_changes(c: Checked) -> Vec<Change> {
-    let out = own_changes(c.booted_own, c.booted.slot)
-    for ch in own_changes(c.other_own, c.other.slot) {
+    let out = package_changes_list(c.booted.slot, checked_lacking(c.clone(), c.booted_own.clone(), c.other_own.clone()))
+    for fc in file_changes_list(c.booted.slot, c.booted_own.clone()) {
+        out.push(fc.clone())
+    }
+    for ch in package_changes_list(c.other.slot, checked_lacking(c.clone(), c.other_own.clone(), c.booted_own.clone())) {
         out.push(ch.clone())
+    }
+    for fc in file_changes_list(c.other.slot, c.other_own.clone()) {
+        out.push(fc.clone())
     }
     out
 }
@@ -236,7 +286,7 @@ pub fn changes_above(path: str) -> Vec<str> {
 
 pub fn changes_shown(path: str) -> str { "/$path" }
 
-pub fn changes_as_copied(verified: Inventory, now: Inventory, clock: Option<str>) -> (Inventory, bool) {
+pub fn changes_as_copied(verified: Inventory, now: Inventory, clock: Option<str>) -> (Inventory, bool) needs { AbSys } {
     let vmap: std.Map<str, Node> = std.Map.new()
     let nmap: std.Map<str, Node> = std.Map.new()
     let keys: std.Map<str, u8> = std.Map.new()
@@ -429,7 +479,7 @@ fn differing_files(
     was_accs: std.Map<str, std.Map<str, str>>,
     now: Side,
     boundaries: std.Map<str, u8>,
-) -> Vec<FileChange> {
+) -> Vec<FileChange> needs { AbSys } {
     let bkeys = std.Map.keys(boundaries)
     let wmap: std.Map<str, Node> = std.Map.new()
     let nmap: std.Map<str, Node> = std.Map.new()
@@ -466,9 +516,16 @@ fn differing_files(
         let .Some(action) = act else { continue }
         let skip_any = false
         match (wo.clone(), no.clone()) {
-            (.Some(w), _) if kept_by_tools(p, w) => skip_any = true,
-            (_, .Some(n)) if kept_by_tools(p, n.clone()) || is_abs_node(n) => skip_any = true,
-            _ => (),
+            (.Some(w), .Some(n)) => {
+                if kept_by_tools(p, w) || kept_by_tools(p, n.clone()) || is_abs_node(n) { skip_any = true }
+            },
+            (.Some(w), .None) => {
+                if kept_by_tools(p, w) { skip_any = true }
+            },
+            (.None, .Some(n)) => {
+                if kept_by_tools(p, n.clone()) || is_abs_node(n) { skip_any = true }
+            },
+            (.None, .None) => (),
         }
         if skip_any {
             for folder in changes_above(p) {
@@ -642,7 +699,7 @@ fn split_own(
     side: Side,
     beside: Side,
     boundaries: std.Map<str, u8>,
-) -> (Own, Own) {
+) -> (Own, Own) needs { AbSys } {
     let theirs: std.Map<str, Node> = std.Map.new()
     for n in beside.files.entries { std.Map.insert(mut theirs, n.path_str.clone(), n.clone()) }
     let own_files: Vec<FileChange> = []
@@ -1014,11 +1071,10 @@ pub struct Quick {
 }
 
 fn quick_of_slot(
-    slot: Slot,
     own: Option<std.Map<str, PkgVersion>>,
     beside: Option<std.Map<str, PkgVersion>>,
     was: Option<std.Map<str, PkgVersion>>,
-) -> Vec<Change> {
+) -> Vec<PackageChange> {
     let .Some(own_m) = own else { return [] }
     let base_m: std.Map<str, PkgVersion> = match was {
         .Some(w) => w,
@@ -1053,7 +1109,7 @@ fn quick_of_slot(
         }
         pkgs = kept
     }
-    package_changes_list(slot, pkgs)
+    pkgs
 }
 
 pub fn changes_quick(r: Running, rec: Option<OtherRec>) -> Result<Quick, AbErr> needs { AbSys, std.mem.Arena } {
@@ -1087,8 +1143,16 @@ pub fn changes_quick(r: Running, rec: Option<OtherRec>) -> Result<Quick, AbErr> 
         (.None, .Some(rc)) if changes_unsettled(rc) => other_v.clone(),
         _ => .None,
     }
-    let changes = quick_of_slot(r.booted, booted_v.clone(), other_v.clone(), was.clone())
-    for c in quick_of_slot(r.booted.other(), other_v.clone(), booted_v.clone(), was.clone()) {
+    let ours = quick_of_slot(booted_v.clone(), other_v.clone(), was.clone())
+    let theirs = quick_of_slot(other_v.clone(), booted_v.clone(), was.clone())
+    if was is .Some(_) {
+        let no_ours = not_older(ours.clone(), theirs.clone())
+        let no_theirs = not_older(theirs, ours)
+        ours = no_ours
+        theirs = no_theirs
+    }
+    let changes = package_changes_list(r.booted, ours)
+    for c in package_changes_list(r.booted.other(), theirs) {
         changes.push(c.clone())
     }
     if (kept is .Some(k)) && (half is .None) {
@@ -1145,7 +1209,7 @@ fn rec_digest(state_dir: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena
         .Err(c) if c == ENOENT => [],
         .Err(c) => return .Err(err_io("reading '$p'", c)),
     }
-    .Ok(sha256_hex_slice(bs.view_of()))
+    sha256_hex_slice(bs.view_of())
 }
 
 fn changes_keep_cache(r: Running, base: Option<Base>, changes: Changes, mark: Option<Mark>) needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {

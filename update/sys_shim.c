@@ -1669,3 +1669,227 @@ void ru_zstd_c_free(int32_t slot) {
     }
     pthread_mutex_unlock(&g_zstd_mu);
 }
+
+/* ---- Lazy OpenSSL 3 libcrypto bindings (SHA-256, Ed25519 verify, cleanse) ---- */
+
+typedef struct evp_md_st RuEvpMd;
+typedef struct evp_md_ctx_st RuEvpMdCtx;
+typedef struct evp_pkey_st RuEvpPkey;
+typedef struct evp_pkey_ctx_st RuEvpPkeyCtx;
+typedef struct engine_st RuEngine;
+
+typedef struct {
+    int initialized;
+    int available;
+    void *handle;
+    const RuEvpMd *(*evp_sha256)(void);
+    RuEvpMdCtx *(*md_ctx_new)(void);
+    void (*md_ctx_free)(RuEvpMdCtx *ctx);
+    int (*digest_init_ex)(RuEvpMdCtx *ctx, const RuEvpMd *type, RuEngine *impl);
+    int (*digest_update)(RuEvpMdCtx *ctx, const void *d, size_t cnt);
+    int (*digest_final_ex)(RuEvpMdCtx *ctx, unsigned char *md, unsigned int *s);
+    int (*digest)(const void *data, size_t count, unsigned char *md, unsigned int *size, const RuEvpMd *type, RuEngine *impl);
+    int (*obj_txt2nid)(const char *s);
+    RuEvpPkey *(*pkey_new_raw_public_key)(int type, RuEngine *e, const unsigned char *key, size_t keylen);
+    void (*pkey_free)(RuEvpPkey *pkey);
+    int (*digest_verify_init)(RuEvpMdCtx *ctx, RuEvpPkeyCtx **pctx, const RuEvpMd *type, RuEngine *e, RuEvpPkey *pkey);
+    int (*digest_verify)(RuEvpMdCtx *ctx, const unsigned char *sigret, size_t siglen, const unsigned char *tbs, size_t tbslen);
+    void (*openssl_cleanse)(void *ptr, size_t len);
+} RuCryptoApi;
+
+#define RU_MAX_HASH_SLOTS 64
+#define RU_NID_ED25519_FALLBACK 1087
+
+static RuCryptoApi g_crypto;
+static RuEvpMdCtx *g_hash_slots[RU_MAX_HASH_SLOTS];
+static pthread_mutex_t g_crypto_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int ru_crypto_load_locked(void) {
+    if (g_crypto.initialized) return g_crypto.available;
+    g_crypto.initialized = 1;
+    void *h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return 0;
+
+    g_crypto.handle = h;
+    *(void **)(&g_crypto.evp_sha256) = dlsym(h, "EVP_sha256");
+    *(void **)(&g_crypto.md_ctx_new) = dlsym(h, "EVP_MD_CTX_new");
+    *(void **)(&g_crypto.md_ctx_free) = dlsym(h, "EVP_MD_CTX_free");
+    *(void **)(&g_crypto.digest_init_ex) = dlsym(h, "EVP_DigestInit_ex");
+    *(void **)(&g_crypto.digest_update) = dlsym(h, "EVP_DigestUpdate");
+    *(void **)(&g_crypto.digest_final_ex) = dlsym(h, "EVP_DigestFinal_ex");
+    *(void **)(&g_crypto.digest) = dlsym(h, "EVP_Digest");
+    *(void **)(&g_crypto.obj_txt2nid) = dlsym(h, "OBJ_txt2nid");
+    *(void **)(&g_crypto.pkey_new_raw_public_key) = dlsym(h, "EVP_PKEY_new_raw_public_key");
+    *(void **)(&g_crypto.pkey_free) = dlsym(h, "EVP_PKEY_free");
+    *(void **)(&g_crypto.digest_verify_init) = dlsym(h, "EVP_DigestVerifyInit");
+    *(void **)(&g_crypto.digest_verify) = dlsym(h, "EVP_DigestVerify");
+    *(void **)(&g_crypto.openssl_cleanse) = dlsym(h, "OPENSSL_cleanse");
+
+    if (!g_crypto.evp_sha256 || !g_crypto.md_ctx_new || !g_crypto.md_ctx_free ||
+        !g_crypto.digest_init_ex || !g_crypto.digest_update || !g_crypto.digest_final_ex ||
+        !g_crypto.digest || !g_crypto.pkey_new_raw_public_key || !g_crypto.pkey_free ||
+        !g_crypto.digest_verify_init || !g_crypto.digest_verify) {
+        dlclose(h);
+        memset(&g_crypto, 0, sizeof(g_crypto));
+        g_crypto.initialized = 1;
+        return 0;
+    }
+    g_crypto.available = 1;
+    return 1;
+}
+
+int32_t ru_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
+    static const uint8_t empty = 0;
+    if (!out32) return -1;
+    if (len > 0 && !data) return -1;
+    pthread_mutex_lock(&g_crypto_mu);
+    if (!ru_crypto_load_locked()) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return -1;
+    }
+    unsigned int md_len = 0;
+    const void *src = len ? (const void *)data : (const void *)&empty;
+    int ok = g_crypto.digest(src, (size_t)len, out32, &md_len, g_crypto.evp_sha256(), NULL);
+    pthread_mutex_unlock(&g_crypto_mu);
+    return (ok == 1 && md_len == 32) ? 0 : -1;
+}
+
+int32_t ru_sha256_new(void) {
+    pthread_mutex_lock(&g_crypto_mu);
+    if (!ru_crypto_load_locked()) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return -1;
+    }
+    int slot = -1;
+    for (int i = 0; i < RU_MAX_HASH_SLOTS; i++) {
+        if (!g_hash_slots[i]) { slot = i; break; }
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return -1;
+    }
+    RuEvpMdCtx *ctx = g_crypto.md_ctx_new();
+    if (!ctx) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return -1;
+    }
+    if (g_crypto.digest_init_ex(ctx, g_crypto.evp_sha256(), NULL) != 1) {
+        g_crypto.md_ctx_free(ctx);
+        pthread_mutex_unlock(&g_crypto_mu);
+        return -1;
+    }
+    g_hash_slots[slot] = ctx;
+    pthread_mutex_unlock(&g_crypto_mu);
+    return (int32_t)slot;
+}
+
+int32_t ru_sha256_reset(int32_t slot) {
+    if (slot < 0 || slot >= RU_MAX_HASH_SLOTS) return -1;
+    pthread_mutex_lock(&g_crypto_mu);
+    if (!g_crypto.available || !g_hash_slots[slot]) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return -1;
+    }
+    int ok = g_crypto.digest_init_ex(g_hash_slots[slot], g_crypto.evp_sha256(), NULL);
+    pthread_mutex_unlock(&g_crypto_mu);
+    return (ok == 1) ? 0 : -1;
+}
+
+int32_t ru_sha256_update(int32_t slot, const uint8_t *data, uint64_t len) {
+    if (slot < 0 || slot >= RU_MAX_HASH_SLOTS) return -1;
+    if (len > 0 && !data) return -1;
+    pthread_mutex_lock(&g_crypto_mu);
+    if (!g_crypto.available || !g_hash_slots[slot]) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return -1;
+    }
+    int ok = 1;
+    if (len > 0) {
+        ok = g_crypto.digest_update(g_hash_slots[slot], data, (size_t)len);
+    }
+    pthread_mutex_unlock(&g_crypto_mu);
+    return (ok == 1) ? 0 : -1;
+}
+
+int32_t ru_sha256_final(int32_t slot, uint8_t *out32) {
+    if (slot < 0 || slot >= RU_MAX_HASH_SLOTS) return -1;
+    pthread_mutex_lock(&g_crypto_mu);
+    RuEvpMdCtx *ctx = g_hash_slots[slot];
+    g_hash_slots[slot] = NULL;
+    if (!ctx) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return -1;
+    }
+    int ok = 0;
+    unsigned int md_len = 0;
+    if (g_crypto.available && out32) {
+        ok = g_crypto.digest_final_ex(ctx, out32, &md_len);
+    }
+    if (g_crypto.md_ctx_free) g_crypto.md_ctx_free(ctx);
+    pthread_mutex_unlock(&g_crypto_mu);
+    return (ok == 1 && md_len == 32) ? 0 : -1;
+}
+
+void ru_sha256_free(int32_t slot) {
+    if (slot < 0 || slot >= RU_MAX_HASH_SLOTS) return;
+    pthread_mutex_lock(&g_crypto_mu);
+    RuEvpMdCtx *ctx = g_hash_slots[slot];
+    g_hash_slots[slot] = NULL;
+    if (ctx && g_crypto.md_ctx_free) {
+        g_crypto.md_ctx_free(ctx);
+    }
+    pthread_mutex_unlock(&g_crypto_mu);
+}
+
+int32_t ru_ed25519_verify(const uint8_t *pk32, const uint8_t *msg, uint64_t msg_len, const uint8_t *sig64) {
+    static const uint8_t empty = 0;
+    if (!pk32 || !sig64) return 0;
+    if (msg_len > 0 && !msg) return 0;
+    pthread_mutex_lock(&g_crypto_mu);
+    if (!ru_crypto_load_locked()) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return 0;
+    }
+    int nid = g_crypto.obj_txt2nid ? g_crypto.obj_txt2nid("ED25519") : 0;
+    if (nid <= 0) nid = RU_NID_ED25519_FALLBACK;
+
+    RuEvpPkey *pkey = g_crypto.pkey_new_raw_public_key(nid, NULL, pk32, 32);
+    if (!pkey) {
+        pthread_mutex_unlock(&g_crypto_mu);
+        return 0;
+    }
+    RuEvpMdCtx *ctx = g_crypto.md_ctx_new();
+    if (!ctx) {
+        g_crypto.pkey_free(pkey);
+        pthread_mutex_unlock(&g_crypto_mu);
+        return 0;
+    }
+    int ok = 0;
+    if (g_crypto.digest_verify_init(ctx, NULL, NULL, NULL, pkey) == 1) {
+        const unsigned char *m = msg_len ? (const unsigned char *)msg : &empty;
+        if (g_crypto.digest_verify(ctx, sig64, 64, m, (size_t)msg_len) == 1) {
+            ok = 1;
+        }
+    }
+    g_crypto.md_ctx_free(ctx);
+    g_crypto.pkey_free(pkey);
+    pthread_mutex_unlock(&g_crypto_mu);
+    return ok ? 1 : 0;
+}
+
+void ru_cleanse(uint8_t *buf, uint64_t len) {
+    if (!buf || len == 0) return;
+    pthread_mutex_lock(&g_crypto_mu);
+    int use_ossl = ru_crypto_load_locked() && g_crypto.openssl_cleanse != NULL;
+    void (*fn)(void *, size_t) = use_ossl ? g_crypto.openssl_cleanse : NULL;
+    pthread_mutex_unlock(&g_crypto_mu);
+    if (fn) {
+        fn(buf, (size_t)len);
+    } else {
+        volatile uint8_t *p = buf;
+        for (uint64_t i = 0; i < len; i++) {
+            p[i] = 0;
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 Blood `v0.0.25` port of `tools/recipe` (`levitate-recipe` `0.5.1`).
 
-> **Pre-alpha caveat:** Uses Blood's unaudited `std.crypto` (`sha256`, `sha512`) and `std.hash` (`blake3`). Intended for parity evaluation and benchmarking; `distro/builder/src/recipe/tools.rs` remains on `Backend::Rust`.
+> **Note:** Intended for parity evaluation and benchmarking; `distro/builder/src/recipe/tools.rs` remains on `Backend::Rust`. SHA-256 and SHA-512 use system OpenSSL `libcrypto` via lazy `dlopen`, and BLAKE3 uses a spec-exact pure C implementation in `sys_shim.c`.
 
 ## Modules
 
@@ -12,7 +12,7 @@ Blood `v0.0.25` port of `tools/recipe` (`levitate-recipe` `0.5.1`).
 | `entry_guard.blood` | `recipe_guard.main` entry point for `recipe-ginux-guard` |
 | `sys_shim.c` | Thin Linux syscall/ABI shim (`rr_*`): dynamic heap buffers, `stat`/`lstat`/`fstat`/`statvfs`, `open` (`O_NOFOLLOW`), `flock`, `readlink`, `realpath`, `listdir`, `isatty`, `getrandom`, `getpwnam`, `rr_harden_process` (`close_range`, signal reset, `umask`, `rlimit`), `rr_read_as_caller_dyn` (fork + `setgroups(0, NULL)` + `setresgid`/`setresuid`), `rr_exec_clean_replace` / `rr_exec_clean_wait_fwd` (cleared env + signal forwarding), `rr_exec_capture_dyn`, optional `dlopen("libzstd.so.1")` probe |
 | `sys.blood` | `RecipeSys` extern service + path, JSON, hex, env, and subprocess wrappers |
-| `crypto.blood` | `sha256`, `sha512`, `blake3` via Blood `std.crypto` / `std.hash` |
+| `crypto.blood` | `sha256`, `sha512` (system OpenSSL `libcrypto` via `dlopen`), and `blake3` (pure C in `sys_shim.c`) |
 | `toml.blood` | Strict TOML parser (tables, dotted keys, inline tables, strings, integers, booleans, arrays, duplicate-key rejection) |
 | `guard.blood` | Full port of `src/bin/recipe-ginux-guard.rs` (`--version`, `--check-config [--image-allowlist LIST] FILE`, protocol 1, fixed roots, verb/name/bound/path validation, privilege-dropped config read, trusted allowlist chain check, `/proc/<pid>` owner verification, `prune --keep`, root-only staging, signal forwarding, exact `InstanceConfig::render` layout) |
 | `pins.blood` | `NAME.pins` parser (`version V`, `[LIBC FORMAT]` / `[OS_ID LIBC FORMAT]`, validation, duplicate-URL check, section selection) |

@@ -960,6 +960,355 @@ int32_t rr_utimens(const char *path, int64_t mtime_sec) {
     return utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -errno;
 }
 
+/* ---- OpenSSL libcrypto (dlopen) SHA-256 / SHA-512 ---- */
+
+typedef struct rr_evp_md_ctx_st rr_evp_md_ctx_t;
+typedef struct rr_evp_md_st rr_evp_md_t;
+
+typedef struct {
+    void *handle;
+    rr_evp_md_ctx_t *(*ctx_new)(void);
+    void (*ctx_free)(rr_evp_md_ctx_t *);
+    const rr_evp_md_t *(*sha256)(void);
+    const rr_evp_md_t *(*sha512)(void);
+    int (*digest_init_ex)(rr_evp_md_ctx_t *, const rr_evp_md_t *, void *);
+    int (*digest_update)(rr_evp_md_ctx_t *, const void *, size_t);
+    int (*digest_final_ex)(rr_evp_md_ctx_t *, unsigned char *, unsigned int *);
+} RrCryptoApi;
+
+static pthread_mutex_t g_crypto_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_crypto_state = 0; /* 0 = unloaded, 1 = ready, -1 = failed */
+static RrCryptoApi g_crypto;
+
+static int rr_crypto_try_load(const char *soname, RrCryptoApi *out) {
+    void *h = dlopen(soname, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) {
+        return 0;
+    }
+    RrCryptoApi api;
+    memset(&api, 0, sizeof(api));
+    api.handle = h;
+    api.ctx_new = (rr_evp_md_ctx_t *(*)(void))dlsym(h, "EVP_MD_CTX_new");
+    api.ctx_free = (void (*)(rr_evp_md_ctx_t *))dlsym(h, "EVP_MD_CTX_free");
+    api.sha256 = (const rr_evp_md_t *(*)(void))dlsym(h, "EVP_sha256");
+    api.sha512 = (const rr_evp_md_t *(*)(void))dlsym(h, "EVP_sha512");
+    api.digest_init_ex = (int (*)(rr_evp_md_ctx_t *, const rr_evp_md_t *, void *))dlsym(h, "EVP_DigestInit_ex");
+    api.digest_update = (int (*)(rr_evp_md_ctx_t *, const void *, size_t))dlsym(h, "EVP_DigestUpdate");
+    api.digest_final_ex = (int (*)(rr_evp_md_ctx_t *, unsigned char *, unsigned int *))dlsym(h, "EVP_DigestFinal_ex");
+    if (!api.ctx_new || !api.ctx_free || !api.sha256 || !api.sha512
+        || !api.digest_init_ex || !api.digest_update || !api.digest_final_ex) {
+        dlclose(h);
+        return 0;
+    }
+    *out = api;
+    return 1;
+}
+
+static int rr_crypto_ensure(void) {
+    pthread_mutex_lock(&g_crypto_mu);
+    if (g_crypto_state == 0) {
+        if (rr_crypto_try_load("libcrypto.so.3", &g_crypto)
+            || rr_crypto_try_load("libcrypto.so", &g_crypto)) {
+            g_crypto_state = 1;
+        } else {
+            g_crypto_state = -1;
+        }
+    }
+    int st = g_crypto_state;
+    pthread_mutex_unlock(&g_crypto_mu);
+    return st > 0 ? 0 : -ENOSYS;
+}
+
+static int32_t rr_evp_digest(
+    const uint8_t *data,
+    uint64_t len,
+    uint8_t *out,
+    unsigned int expected_len,
+    int is_sha512
+) {
+    if (!out || (!data && len > 0)) {
+        return -EINVAL;
+    }
+    if (rr_crypto_ensure() != 0) {
+        return -ENOSYS;
+    }
+    const rr_evp_md_t *md = is_sha512 ? g_crypto.sha512() : g_crypto.sha256();
+    if (!md) {
+        return -EIO;
+    }
+    rr_evp_md_ctx_t *ctx = g_crypto.ctx_new();
+    if (!ctx) {
+        return -ENOMEM;
+    }
+    unsigned int out_len = 0;
+    int ok = g_crypto.digest_init_ex(ctx, md, NULL) == 1
+          && (len == 0 || g_crypto.digest_update(ctx, data, (size_t)len) == 1)
+          && g_crypto.digest_final_ex(ctx, out, &out_len) == 1
+          && out_len == expected_len;
+    g_crypto.ctx_free(ctx);
+    return ok ? 0 : -EIO;
+}
+
+int32_t rr_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
+    return rr_evp_digest(data, len, out32, 32u, 0);
+}
+
+int32_t rr_sha512(const uint8_t *data, uint64_t len, uint8_t *out64) {
+    return rr_evp_digest(data, len, out64, 64u, 1);
+}
+
+/* ---- Pure C BLAKE3 (unkeyed, 32-byte digest, official spec) ---- */
+
+#define RR_B3_OUT_LEN 32u
+#define RR_B3_BLOCK_LEN 64u
+#define RR_B3_CHUNK_LEN 1024u
+
+#define RR_B3_CHUNK_START 1u
+#define RR_B3_CHUNK_END 2u
+#define RR_B3_PARENT 4u
+#define RR_B3_ROOT 8u
+
+static const uint32_t RR_B3_IV[8] = {
+    0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+    0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+};
+
+static const uint8_t RR_B3_MSG_PERM[16] = {
+    2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
+};
+
+static inline uint32_t rr_b3_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static inline uint32_t rr_b3_load32(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static inline void rr_b3_store32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void rr_b3_g(uint32_t s[16], int a, int b, int c, int d, uint32_t mx, uint32_t my) {
+    s[a] = s[a] + s[b] + mx;
+    s[d] = rr_b3_rotr32(s[d] ^ s[a], 16u);
+    s[c] = s[c] + s[d];
+    s[b] = rr_b3_rotr32(s[b] ^ s[c], 12u);
+    s[a] = s[a] + s[b] + my;
+    s[d] = rr_b3_rotr32(s[d] ^ s[a], 8u);
+    s[c] = s[c] + s[d];
+    s[b] = rr_b3_rotr32(s[b] ^ s[c], 7u);
+}
+
+static void rr_b3_round(uint32_t s[16], const uint32_t m[16]) {
+    rr_b3_g(s, 0, 4, 8, 12, m[0], m[1]);
+    rr_b3_g(s, 1, 5, 9, 13, m[2], m[3]);
+    rr_b3_g(s, 2, 6, 10, 14, m[4], m[5]);
+    rr_b3_g(s, 3, 7, 11, 15, m[6], m[7]);
+    rr_b3_g(s, 0, 5, 10, 15, m[8], m[9]);
+    rr_b3_g(s, 1, 6, 11, 12, m[10], m[11]);
+    rr_b3_g(s, 2, 7, 8, 13, m[12], m[13]);
+    rr_b3_g(s, 3, 4, 9, 14, m[14], m[15]);
+}
+
+static void rr_b3_compress(
+    const uint32_t cv[8],
+    const uint8_t block[RR_B3_BLOCK_LEN],
+    uint32_t block_len,
+    uint64_t counter,
+    uint32_t flags,
+    uint32_t out[16]
+) {
+    uint32_t m[16];
+    for (int i = 0; i < 16; i++) {
+        m[i] = rr_b3_load32(block + (size_t)i * 4u);
+    }
+    uint32_t s[16];
+    for (int i = 0; i < 8; i++) {
+        s[i] = cv[i];
+    }
+    s[8]  = RR_B3_IV[0];
+    s[9]  = RR_B3_IV[1];
+    s[10] = RR_B3_IV[2];
+    s[11] = RR_B3_IV[3];
+    s[12] = (uint32_t)counter;
+    s[13] = (uint32_t)(counter >> 32);
+    s[14] = block_len;
+    s[15] = flags;
+
+    for (int r = 0; r < 7; r++) {
+        rr_b3_round(s, m);
+        if (r < 6) {
+            uint32_t perm[16];
+            for (int i = 0; i < 16; i++) {
+                perm[i] = m[RR_B3_MSG_PERM[i]];
+            }
+            memcpy(m, perm, sizeof(perm));
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        s[i] ^= s[i + 8];
+        s[i + 8] ^= cv[i];
+    }
+    memcpy(out, s, sizeof(s));
+}
+
+static void rr_b3_output_cv(
+    const uint32_t cv[8],
+    const uint8_t block[RR_B3_BLOCK_LEN],
+    uint32_t block_len,
+    uint64_t counter,
+    uint32_t flags,
+    uint32_t out_cv[8]
+) {
+    uint32_t words[16];
+    rr_b3_compress(cv, block, block_len, counter, flags, words);
+    memcpy(out_cv, words, 8u * sizeof(uint32_t));
+}
+
+static void rr_b3_output_root(
+    const uint32_t cv[8],
+    const uint8_t block[RR_B3_BLOCK_LEN],
+    uint32_t block_len,
+    uint64_t counter,
+    uint32_t flags,
+    uint8_t out32[RR_B3_OUT_LEN]
+) {
+    uint32_t words[16];
+    rr_b3_compress(cv, block, block_len, counter, flags | RR_B3_ROOT, words);
+    for (int i = 0; i < 8; i++) {
+        rr_b3_store32(out32 + (size_t)i * 4u, words[i]);
+    }
+}
+
+static void rr_b3_make_parent_block(
+    const uint32_t left_cv[8],
+    const uint32_t right_cv[8],
+    uint8_t block[RR_B3_BLOCK_LEN]
+) {
+    for (int i = 0; i < 8; i++) {
+        rr_b3_store32(block + (size_t)i * 4u, left_cv[i]);
+        rr_b3_store32(block + 32u + (size_t)i * 4u, right_cv[i]);
+    }
+}
+
+typedef struct {
+    uint32_t cv[8];
+    uint8_t block[RR_B3_BLOCK_LEN];
+    uint32_t block_len;
+    uint32_t blocks_compressed;
+    uint64_t chunk_counter;
+} RrB3Chunk;
+
+static void rr_b3_chunk_init(RrB3Chunk *c, uint64_t chunk_counter) {
+    memcpy(c->cv, RR_B3_IV, sizeof(RR_B3_IV));
+    memset(c->block, 0, sizeof(c->block));
+    c->block_len = 0;
+    c->blocks_compressed = 0;
+    c->chunk_counter = chunk_counter;
+}
+
+static uint32_t rr_b3_chunk_start_flag(const RrB3Chunk *c) {
+    return c->blocks_compressed == 0 ? RR_B3_CHUNK_START : 0u;
+}
+
+static void rr_b3_chunk_update(RrB3Chunk *c, const uint8_t *data, size_t len) {
+    while (len > 0) {
+        if (c->block_len == RR_B3_BLOCK_LEN) {
+            uint32_t next_cv[8];
+            rr_b3_output_cv(c->cv, c->block, RR_B3_BLOCK_LEN, c->chunk_counter,
+                            rr_b3_chunk_start_flag(c), next_cv);
+            memcpy(c->cv, next_cv, sizeof(next_cv));
+            c->blocks_compressed++;
+            memset(c->block, 0, sizeof(c->block));
+            c->block_len = 0;
+        }
+        size_t want = RR_B3_BLOCK_LEN - c->block_len;
+        size_t take = len < want ? len : want;
+        memcpy(c->block + c->block_len, data, take);
+        c->block_len += (uint32_t)take;
+        data += take;
+        len -= take;
+    }
+}
+
+static void rr_b3_stack_push(
+    uint32_t cv_stack[54][8],
+    size_t *cv_stack_len,
+    uint32_t new_cv[8],
+    uint64_t total_chunks
+) {
+    while ((total_chunks & 1u) == 0u) {
+        (*cv_stack_len)--;
+        uint8_t parent_block[RR_B3_BLOCK_LEN];
+        rr_b3_make_parent_block(cv_stack[*cv_stack_len], new_cv, parent_block);
+        uint32_t parent_cv[8];
+        rr_b3_output_cv(RR_B3_IV, parent_block, RR_B3_BLOCK_LEN, 0u, RR_B3_PARENT, parent_cv);
+        memcpy(new_cv, parent_cv, sizeof(parent_cv));
+        total_chunks >>= 1;
+    }
+    memcpy(cv_stack[*cv_stack_len], new_cv, 8u * sizeof(uint32_t));
+    (*cv_stack_len)++;
+}
+
+int32_t rr_blake3(const uint8_t *data, uint64_t len, uint8_t *out32) {
+    if (!out32 || (!data && len > 0)) {
+        return -EINVAL;
+    }
+    uint32_t cv_stack[54][8];
+    size_t cv_stack_len = 0;
+    RrB3Chunk chunk;
+    rr_b3_chunk_init(&chunk, 0u);
+
+    uint64_t pos = 0;
+    while (pos < len) {
+        uint64_t chunk_len = (uint64_t)chunk.blocks_compressed * RR_B3_BLOCK_LEN + chunk.block_len;
+        if (chunk_len == RR_B3_CHUNK_LEN) {
+            uint32_t chunk_cv[8];
+            rr_b3_output_cv(chunk.cv, chunk.block, chunk.block_len, chunk.chunk_counter,
+                            rr_b3_chunk_start_flag(&chunk) | RR_B3_CHUNK_END, chunk_cv);
+            uint64_t total_chunks = chunk.chunk_counter + 1u;
+            rr_b3_stack_push(cv_stack, &cv_stack_len, chunk_cv, total_chunks);
+            rr_b3_chunk_init(&chunk, total_chunks);
+        }
+        uint64_t chunk_cur = (uint64_t)chunk.blocks_compressed * RR_B3_BLOCK_LEN + chunk.block_len;
+        uint64_t want = RR_B3_CHUNK_LEN - chunk_cur;
+        uint64_t rem = len - pos;
+        uint64_t take = rem < want ? rem : want;
+        rr_b3_chunk_update(&chunk, data + pos, (size_t)take);
+        pos += take;
+    }
+
+    uint32_t out_cv[8];
+    uint8_t out_block[RR_B3_BLOCK_LEN];
+    uint32_t out_flags = rr_b3_chunk_start_flag(&chunk) | RR_B3_CHUNK_END;
+
+    if (cv_stack_len == 0) {
+        rr_b3_output_root(chunk.cv, chunk.block, chunk.block_len, chunk.chunk_counter, out_flags, out32);
+        return 0;
+    }
+
+    rr_b3_output_cv(chunk.cv, chunk.block, chunk.block_len, chunk.chunk_counter, out_flags, out_cv);
+    while (cv_stack_len > 0) {
+        cv_stack_len--;
+        rr_b3_make_parent_block(cv_stack[cv_stack_len], out_cv, out_block);
+        if (cv_stack_len == 0) {
+            rr_b3_output_root(RR_B3_IV, out_block, RR_B3_BLOCK_LEN, 0u, RR_B3_PARENT, out32);
+            return 0;
+        }
+        uint32_t next_cv[8];
+        rr_b3_output_cv(RR_B3_IV, out_block, RR_B3_BLOCK_LEN, 0u, RR_B3_PARENT, next_cv);
+        memcpy(out_cv, next_cv, sizeof(next_cv));
+    }
+    return 0;
+}
+
 /* ---- Optional libzstd.so.1 check (dlopen) ---- */
 int32_t rr_zstd_lib_available(void) {
     static int checked = 0;

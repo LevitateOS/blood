@@ -1,4 +1,5 @@
 /// Login screen form state machine (ported from tools/reclogin/src/ui/form.rs).
+/// State table: ../tools/reclogin/docs/states.md (part 1).
 namespace login
 
 @derive(Eq)
@@ -27,7 +28,9 @@ pub enum Focus {
     LogIn,
     Confirm,
     Cancel,
+    EndGuest,
     Power(PowerAction),
+    Nowhere,
 }
 
 @derive(Copy, Eq)
@@ -37,6 +40,14 @@ pub enum Screen {
     Guest,
     Other,
     NoUsers,
+}
+
+@derive(Copy, Eq)
+pub enum Shown {
+    Plain,
+    SessionMenu,
+    PowerQuestion,
+    Keyboard,
 }
 
 pub enum Key {
@@ -54,24 +65,6 @@ pub enum Key {
     CtrlAltF(u32),
 }
 
-pub enum Answered {
-    Hidden(u64),
-    Shown(str),
-}
-
-pub struct Field {
-    pub label: str,
-    pub answer: Option<Answered>,
-}
-
-pub struct Talk {
-    pub changing: bool,
-    pub asked: bool,
-    pub messages: Vec<(MessageKind, str)>,
-    pub fields: Vec<Field>,
-    pub asking: Option<(u64, PromptKind)>,
-}
-
 @derive(Copy, Eq)
 pub enum Shift {
     Off,
@@ -80,7 +73,6 @@ pub enum Shift {
 }
 
 pub struct KeyboardState {
-    pub open: bool,
     pub shift: Shift,
     pub symbols: bool,
 }
@@ -92,13 +84,12 @@ pub struct Form {
     pub show_password: bool,
     pub focus: Focus,
     pub session_id: Option<str>,
-    pub menu_open: bool,
+    pub stage: Stage,
+    pub over: Over,
+    pub next_attempt: u64,
+    pub going_down_since_ms: Option<u64>,
     pub notice: Option<(MessageKind, str)>,
-    pub busy: bool,
     pub caps_lock: bool,
-    pub talk: Talk,
-    pub question: Option<PowerAction>,
-    pub question_people: Vec<LoggedIn>,
     pub keyboard: KeyboardState,
     pub pointer_x: f64,
     pub pointer_y: f64,
@@ -150,34 +141,101 @@ pub fn form_new(state: State) -> Form {
         show_password: false,
         focus,
         session_id,
-        menu_open: false,
+        stage: .Ready,
+        over: .Nothing,
+        next_attempt: 1u64,
+        going_down_since_ms: .None,
         notice: .None,
-        busy: false,
         caps_lock: false,
-        talk: Talk { changing: false, asked: false, messages: [], fields: [], asking: .None },
-        question: .None,
-        question_people: [],
-        keyboard: KeyboardState { open: false, shift: .Off, symbols: false },
+        keyboard: KeyboardState { shift: .Off, symbols: false },
         pointer_x: 0.0,
         pointer_y: 0.0,
         pointer_visible: false,
     }
 }
 
+pub fn form_next_attempt(mut f: Form) -> u64 {
+    let a = f.next_attempt
+    f.next_attempt += 1u64
+    a
+}
+
 pub fn form_clear_password(mut f: Form) needs { LoginSys } {
-    let bs = std.bytes.of_str(f.password)
-    let blen = bs.len()
-    LoginSys.rl_zeroize(mut bs, blen)
+    zeroize_secret_str(f.password)
     f.password = ""
 }
 
+pub fn form_busy(f: Form) -> bool {
+    stage_is_busy(f.stage)
+}
+
 pub fn form_talking(f: Form) -> bool {
-    f.talk.asked || !f.talk.fields.is_empty() || !f.talk.messages.is_empty() || f.talk.asking.is_some()
+    match f.stage {
+        .Asked(_, _, _, _) => true,
+        .Checking(_, _, _, talk) => !talk.fields.is_empty() || !talk.messages.is_empty(),
+        .Starting(_, talk) => !talk.fields.is_empty() || !talk.messages.is_empty(),
+        .Cancelling(_, talk) => !talk.fields.is_empty() || !talk.messages.is_empty(),
+        .Ready => false,
+        .Auto(_, _) => false,
+        .Returning(_, _) => false,
+        .EndingGuest(_) => false,
+        .GoingDown(_) => false,
+    }
+}
+
+pub fn form_asked(f: Form) -> bool {
+    match f.stage {
+        .Asked(_, _, _, _) => true,
+        .Ready => false,
+        .Auto(_, _) => false,
+        .Checking(_, _, _, _) => false,
+        .Starting(_, _) => false,
+        .Cancelling(_, _) => false,
+        .Returning(_, _) => false,
+        .EndingGuest(_) => false,
+        .GoingDown(_) => false,
+    }
+}
+
+pub fn form_question(f: Form) -> Option<PowerAction> {
+    match f.over {
+        .PowerQuestion(act, _, _) => .Some(act),
+        .Nothing => .None,
+        .SessionMenu(_, _) => .None,
+        .Keyboard => .None,
+    }
+}
+
+pub fn form_question_people(f: Form) -> Vec<LoggedIn> {
+    match f.over {
+        .PowerQuestion(_, ppl, _) => ppl.clone(),
+        .Nothing => [],
+        .SessionMenu(_, _) => [],
+        .Keyboard => [],
+    }
+}
+
+pub fn form_menu(f: Form) -> Option<u64> {
+    match f.over {
+        .SessionMenu(at, _) => .Some(at),
+        .Nothing => .None,
+        .PowerQuestion(_, _, _) => .None,
+        .Keyboard => .None,
+    }
+}
+
+pub fn form_shown(f: Form, state: State) -> Shown {
+    match f.over {
+        .PowerQuestion(_, _, _) => .PowerQuestion,
+        .SessionMenu(_, _) => .SessionMenu,
+        .Keyboard => if osk_eligible(f, state) { .Keyboard } else { .Plain },
+        .Nothing => .Plain,
+    }
 }
 
 pub fn form_guest_running(state: State) -> bool {
     for i in 0..state.running.len() {
-        if state.running[i].user == "guest" { return true }
+        if state.running[i].user == GUEST_ACCOUNT { return true }
     }
     false
 }
@@ -210,9 +268,20 @@ pub fn form_screen(f: Form, state: State) -> Screen {
     }
 }
 
+pub fn screen_has_password(s: Screen) -> bool {
+    match s {
+        .Login => true,
+        .Other => true,
+        .NoUsers => true,
+        .Return => false,
+        .Guest => false,
+    }
+}
+
 pub fn form_select(mut f: Form, row: Row, state: State) {
+    if !stage_can_choose(f.stage) { return }
     f.row = .Some(row.clone())
-    f.menu_open = false
+    if form_menu(f).is_some() { f.over = over_closed(f.over) }
     f.notice = .None
     if row is .User(u) {
         if state.last_session_for.lookup(u) is .Some(sid) {
@@ -224,6 +293,14 @@ pub fn form_select(mut f: Form, row: Row, state: State) {
 }
 
 pub fn form_entered(mut f: Form, state: State) {
+    if !stage_listens(f.stage) {
+        f.focus = .Nowhere
+        return
+    }
+    if form_asked(f) {
+        f.focus = .Password
+        return
+    }
     match form_screen(f, state) {
         .Return | .Guest => f.focus = .LogIn,
         .Other | .NoUsers => f.focus = .UserName,
@@ -241,24 +318,89 @@ pub fn form_current_session(f: Form, state: State) -> Option<Session> {
 }
 
 pub fn form_open_menu(mut f: Form, state: State) {
-    if state.sessions.len() > 1u64 {
-        f.menu_open = true
-        f.focus = .Session
+    if !stage_can_choose(f.stage) || state.sessions.len() <= 1u64 { return }
+    let idx = 0u64
+    if f.session_id is .Some(sid) {
+        for i in 0..state.sessions.len() {
+            if state.sessions[i].id == sid { idx = i; break }
+        }
+    }
+    f.over = .SessionMenu(idx, over_keyboard(f.over))
+    f.focus = .Session
+}
+
+pub fn form_close_over(mut f: Form, state: State) {
+    f.over = over_closed(f.over)
+    form_entered(mut f, state)
+}
+
+pub fn form_ask_power(mut f: Form, act: PowerAction, people: Vec<LoggedIn>, state: State) {
+    let _ = state
+    if !stage_listens(f.stage) { return }
+    f.notice = .None
+    f.over = .PowerQuestion(act, people.clone(), over_keyboard(f.over))
+    f.focus = .Cancel
+}
+
+pub fn form_apply_stage(mut f: Form, state: State, next_stage: Stage, eff: StageEffect) -> StageEffect needs { LoginSys } {
+    f.stage = next_stage.clone()
+    f.over = over_settled(f.over, f.stage)
+    match eff {
+        .Ignored => .Ignored,
+        .Done => {
+            if !stage_listens(f.stage) {
+                f.focus = .Nowhere
+            }
+            if !is_going_down(f.stage) { f.going_down_since_ms = .None }
+            .Done
+        },
+        .Answer(id, secret) => {
+            f.focus = .Nowhere
+            .Answer(id, secret.clone())
+        },
+        .Question => {
+            form_clear_password(mut f)
+            f.focus = if form_asked(f) { .Password } else { .Nowhere }
+            .Question
+        },
+        .Back(messages, notice, erase) => {
+            if erase { form_clear_password(mut f) }
+            f.notice = notice.clone()
+            f.going_down_since_ms = .None
+            form_entered(mut f, state)
+            .Back(messages.clone(), notice.clone(), erase)
+        },
+    }
+}
+
+pub fn is_going_down(st: Stage) -> bool {
+    match st {
+        .GoingDown(_) => true,
+        .Ready => false,
+        .Auto(_, _) => false,
+        .Checking(_, _, _, _) => false,
+        .Asked(_, _, _, _) => false,
+        .Starting(_, _) => false,
+        .Cancelling(_, _) => false,
+        .Returning(_, _) => false,
+        .EndingGuest(_) => false,
     }
 }
 
 pub fn form_push_char(mut f: Form, ch: str) {
+    if !stage_listens(f.stage) || form_question(f).is_some() || form_menu(f).is_some() { return }
     if f.focus == .UserName {
         if f.user_name.len() < 128u64 { f.user_name.push(ch) }
-    } else {
+    } else if f.focus == .Password || form_asked(f) {
         if f.password.len() < SECRET_MAX { f.password.push(ch) }
     }
 }
 
 pub fn form_backspace(mut f: Form) {
+    if !stage_listens(f.stage) || form_question(f).is_some() || form_menu(f).is_some() { return }
     if f.focus == .UserName {
         f.user_name = drop_last_char(f.user_name)
-    } else {
+    } else if f.focus == .Password || form_asked(f) {
         f.password = drop_last_char(f.password)
     }
 }
@@ -270,4 +412,28 @@ fn drop_last_char(s: str) -> str {
         i -= 1u64
     }
     s[0u64..i].clone()
+}
+
+pub fn form_main_button_label(f: Form, state: State) -> str {
+    match form_screen(f, state) {
+        .Return => {
+            match form_chosen_user(f, state) {
+                .Some(u) => "RETURN TO ${to_ascii_upper(first_name(state, u.name))}'S DESKTOP",
+                .None => "RETURN TO DESKTOP",
+            }
+        },
+        .Guest => if form_guest_running(state) { "RETURN TO THE GUEST SESSION" } else { "START GUEST SESSION" },
+        .Login => "LOG IN",
+        .Other => "LOG IN",
+        .NoUsers => "LOG IN",
+    }
+}
+
+fn to_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { b.push_byte(c - 32u8) } else { b.push_byte(c) }
+    }
+    b.to_str() catch { _ => s }
 }

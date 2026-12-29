@@ -323,42 +323,73 @@ pub fn check_luks_unlock_initramfs(path: str) needs { std.sys.Fs, InitSys } fail
     fail err("no unlock for an encrypted root: missing ${str_join(missing, " and ")}")
 }
 
-fn modules_digest_walk(root: str, rel: str, mut h: std.crypto.Sha256) needs { std.sys.Fs } fails { InitErr } {
+fn sha256_update_res(h: i32, data: [u8]) -> Result<(), InitErr> needs { InitSys } {
+    if InitSys.ri_sha256_update(h, data, data.len) != 0i32 {
+        return .Err(err("SHA-256 update failed (libcrypto.so.3 unavailable or OpenSSL error)"))
+    }
+    .Ok(())
+}
+
+fn modules_digest_walk(root: str, rel: str, h: i32) -> Result<(), InitErr> needs { std.sys.Fs, InitSys } {
     let dir = if rel.is_empty() { root.clone() } else { path_join(root, rel) }
-    let names = list_names_sorted(dir)?
+    let entries = std.sys.Fs.list(dir) catch { e => return .Err(err("reading $dir: ${io_err_msg(e)}")) }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
     for name in names {
         let p = if rel.is_empty() { name.clone() } else { path_join(rel, name) }
         let full = path_join(root, p)
-        let meta = std.sys.Fs.stat(full) catch { e => fail err("reading $full: ${io_err_msg(e)}") }
+        let meta = std.sys.Fs.stat(full) catch { e => return .Err(err("reading $full: ${io_err_msg(e)}")) }
         let pbytes = std.bytes.of_str(p)
-        bytes_push_u64_le(mut h, pbytes.len())
-        h.update(pbytes.view_of())
+        bytes_push_u64_le(h, pbytes.len())?
+        sha256_update_res(h, pbytes.view_of())?
         if meta.kind is .Dir {
             let tag = std.bytes.of_str("d")
-            h.update(tag.view_of())
-            modules_digest_walk(root, p, mut h)?
+            sha256_update_res(h, tag.view_of())?
+            modules_digest_walk(root, p, h)?
         } else if meta.kind is .Symlink {
-            let target = read_link_path(full)?
+            let target = std.sys.Fs.read_link(full) catch { e => return .Err(err("reading symlink $full: ${io_err_msg(e)}")) }
             let tbytes = std.bytes.of_str(target)
             let tag = std.bytes.of_str("l")
-            h.update(tag.view_of())
-            bytes_push_u64_le(mut h, tbytes.len())
-            h.update(tbytes.view_of())
+            sha256_update_res(h, tag.view_of())?
+            bytes_push_u64_le(h, tbytes.len())?
+            sha256_update_res(h, tbytes.view_of())?
         } else if meta.kind is .File {
             let tag = std.bytes.of_str("f")
-            h.update(tag.view_of())
-            let content = read_file_bytes(full)?
-            let digest = std.crypto.sha256(content.view_of())
-            h.update(digest[0..32])
+            sha256_update_res(h, tag.view_of())?
+            let content = std.sys.Fs.read(full) catch { e => return .Err(err("reading $full: ${io_err_msg(e)}")) }
+            let digest = [0u8; 32]
+            if InitSys.ri_sha256(content.view_of(), content.len(), mut digest) != 0i32 {
+                return .Err(err("SHA-256 failed (libcrypto.so.3 unavailable or OpenSSL error)"))
+            }
+            sha256_update_res(h, digest[0..32])?
         } else {
-            fail err("special file in kernel modules")
+            return .Err(err("special file in kernel modules"))
         }
     }
+    .Ok(())
 }
 
-pub fn modules_digest(root: str) -> str needs { std.sys.Fs } fails { InitErr } {
-    let h = std.crypto.Sha256.new()
-    modules_digest_walk(root, "", mut h)?
-    let digest = h.finish()
+pub fn modules_digest(root: str) -> str needs { std.sys.Fs, InitSys } fails { InitErr } {
+    let h = InitSys.ri_sha256_new()
+    if h < 0i32 {
+        fail err("SHA-256 init failed (libcrypto.so.3 unavailable or OpenSSL error)")
+    }
+    let walk_res = modules_digest_walk(root, "", h)
+    match walk_res {
+        .Err(e) => {
+            InitSys.ri_sha256_free(h)
+            fail e
+        },
+        .Ok(()) => (),
+    }
+    let digest = [0u8; 32]
+    let rc = InitSys.ri_sha256_final(h, mut digest)
+    InitSys.ri_sha256_free(h)
+    if rc != 0i32 {
+        fail err("SHA-256 finalize failed (libcrypto.so.3 unavailable or OpenSSL error)")
+    }
     bytes_to_hex_lower(digest[0..32])
 }

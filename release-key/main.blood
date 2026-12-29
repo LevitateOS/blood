@@ -1,8 +1,6 @@
 /// levitate-release-key: offline Ed25519 signer of LevitateOS, EmberOS and AcornOS releases.
 /// Blood rewrite with full CLI, format, and cryptographic parity to tools/release-key/src/main.rs.
-///
-/// DO NOT USE for real signing keys or releases until Blood's `std.crypto`
-/// (ed25519, sha256, scrypt, hkdf, hmac, chacha20_poly1305) is independently audited.
+/// Crypto uses OpenSSL 3 (`libcrypto.so.3`) loaded lazily via `dlopen` in `sys_shim.c`.
 namespace release_key
 
 const VERSION: str = "0.3.0"
@@ -66,6 +64,31 @@ extern service KeyLibc {
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
     fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn rk_cleanse(@ptr mut buf: [u8], len: u64) = "rk_cleanse"
+    fn rk_rand_bytes(@ptr mut buf: [u8], len: u64) -> i32 = "rk_rand_bytes"
+    fn rk_sha256(@ptr data: [u8], dlen: u64, @ptr mut out32: [u8]) -> i32 = "rk_sha256"
+    fn rk_ed25519_public(@ptr seed32: [u8], @ptr mut out_pk32: [u8]) -> i32 = "rk_ed25519_public"
+    fn rk_ed25519_sign(@ptr seed32: [u8], @ptr msg: [u8], msg_len: u64, @ptr mut out_sig64: [u8]) -> i32 = "rk_ed25519_sign"
+    fn rk_ed25519_verify(@ptr pk32: [u8], @ptr msg: [u8], msg_len: u64, @ptr sig64: [u8]) -> i32 = "rk_ed25519_verify"
+    fn rk_hmac_sha256(@ptr key: [u8], klen: u64, @ptr data: [u8], dlen: u64, @ptr mut out32: [u8]) -> i32 = "rk_hmac_sha256"
+    fn rk_scrypt(
+        @ptr pass: [u8], pass_len: u64,
+        @ptr salt: [u8], salt_len: u64,
+        n_val: u64, r_val: u64, p_val: u64, maxmem: u64,
+        @ptr mut out: [u8], out_len: u64,
+    ) -> i32 = "rk_scrypt"
+    fn rk_chacha20_poly1305_seal(
+        @ptr key32: [u8], @ptr nonce12: [u8],
+        @ptr aad: [u8], aad_len: u64,
+        @ptr pt: [u8], pt_len: u64,
+        @ptr mut out_ct_tag: [u8],
+    ) -> i32 = "rk_chacha20_poly1305_seal"
+    fn rk_chacha20_poly1305_open(
+        @ptr key32: [u8], @ptr nonce12: [u8],
+        @ptr aad: [u8], aad_len: u64,
+        @ptr ct_tag: [u8], ct_tag_len: u64,
+        @ptr mut out_pt: [u8],
+    ) -> i32 = "rk_chacha20_poly1305_open"
 }
 
 struct CmdErr { msg: str }
@@ -92,12 +115,19 @@ struct Key {
     seed: [u8; 32],
 }
 
-fn Key.public_bytes(k: Key) -> [u8; 32] {
-    std.crypto.ed25519_public(k.seed)
+fn Key.public_bytes(k: Key) -> [u8; 32] needs { KeyLibc } fails { CmdErr } {
+    let seed = k.seed
+    defer { zero_32(mut seed) }
+    let pk = [0u8; 32]
+    if KeyLibc.rk_ed25519_public(seed, mut pk) != 0i32 {
+        zero_32(mut pk)
+        fail CmdErr { msg: "Ed25519 public key derivation failed (is libcrypto.so.3 installed?)" }
+    }
+    pk
 }
 
-fn Key.public_b64(k: Key) -> str {
-    let pub_b = k.public_bytes()
+fn Key.public_b64(k: Key) -> str needs { KeyLibc } fails { CmdErr } {
+    let pub_b = k.public_bytes()?
     std.enc.base64_str(pub_b, .Standard)
 }
 
@@ -112,16 +142,12 @@ fn Key.plaintext(k: Key) -> str {
     "$KEY_FORMAT\nname: ${k.name}\nrole: $role\nseed: $sb\n"
 }
 
-fn zero_32(mut buf: [u8; 32]) {
-    for i in 0..32u64 {
-        buf[i] = 0u8
-    }
+fn zero_32(mut buf: [u8; 32]) needs { KeyLibc } {
+    KeyLibc.rk_cleanse(mut buf, 32u64)
 }
 
-fn zero_16(mut buf: [u8; 16]) {
-    for i in 0..16u64 {
-        buf[i] = 0u8
-    }
+fn zero_16(mut buf: [u8; 16]) needs { KeyLibc } {
+    KeyLibc.rk_cleanse(mut buf, 16u64)
 }
 
 fn print_out(line: str) needs { std.sys.Stdio } {
@@ -139,26 +165,21 @@ fn hex_lower(bytes: [u8]) -> str {
     out
 }
 
-fn check_value(seed_b64: str) -> str {
-    let digest = std.crypto.sha256(std.bytes.of_str(seed_b64).view_of())
+fn check_value(seed_b64: str) -> str needs { KeyLibc } fails { CmdErr } {
+    let data = std.bytes.of_str(seed_b64)
+    let digest = [0u8; 32]
+    if KeyLibc.rk_sha256(data.view_of(), data.len(), mut digest) != 0i32 {
+        zero_32(mut digest)
+        fail CmdErr { msg: "SHA-256 digest failed (is libcrypto.so.3 installed?)" }
+    }
     let full = hex_lower(digest)
     full[0..8].clone()
 }
 
 fn rand_fill(mut buf: [u8]) needs { KeyLibc } fails { CmdErr } {
     let total = buf.len()
-    loop (filled: u64 = 0u64) {
-        if filled >= total { break }
-        let n = KeyLibc.getrandom(mut buf[filled..total], 0u32) catch { e => {
-            if e.code == 4i32 { // EINTR
-                continue(filled)
-            }
-            fail CmdErr { msg: "getrandom: ${e.message()}" }
-        } }
-        if n <= 0i64 {
-            fail CmdErr { msg: "getrandom returned $n" }
-        }
-        continue(filled + n.to_u64())
+    if KeyLibc.rk_rand_bytes(mut buf, total) != 0i32 {
+        fail CmdErr { msg: "RAND_bytes failed (is libcrypto.so.3 installed?)" }
     }
 }
 
@@ -296,8 +317,11 @@ fn parent_dir(path: str) -> str {
     }
 }
 
-fn zero_vec_u8(mut buf: Vec<u8>) {
-    std.Vec.zeroize(mut buf)
+fn zero_vec_u8(mut buf: Vec<u8>) needs { KeyLibc } {
+    let n = buf.len()
+    if n > 0u64 {
+        KeyLibc.rk_cleanse(mut buf, n)
+    }
 }
 
 fn read_tty_line(fd: i32) -> str needs { KeyLibc } fails { CmdErr } {
@@ -621,7 +645,7 @@ fn write_replace(path: str, bytes: [u8]) needs { KeyLibc, std.mem.Arena } fails 
     sync_dir(parent)?
 }
 
-fn decode_seed(text: str, what: str) -> [u8; 32] fails { CmdErr } {
+fn decode_seed(text: str, what: str) -> [u8; 32] needs { KeyLibc } fails { CmdErr } {
     let raw = std.enc.base64_decode_vec(std.bytes.of_str(text.trim()).view_of(), .Standard) catch { _ => {
         fail CmdErr { msg: "$what is not base64" }
     } }
@@ -651,7 +675,7 @@ fn strip_prefix(s: str, prefix: str) -> Option<str> {
     }
 }
 
-fn parse_key_text(text: str, path: str) -> Key fails { CmdErr } {
+fn parse_key_text(text: str, path: str) -> Key needs { KeyLibc } fails { CmdErr } {
     let lines = text.lines()
     let first = if lines.len() > 0u64 { lines[0].trim().clone() } else { "" }
     if first != KEY_FORMAT {
@@ -722,10 +746,11 @@ fn write_key(out: str, key: Key, passphrase: str) needs { KeyLibc, std.sys.Fs, s
     write_new(out, encrypted.view_of())?
 }
 
-fn print_public(key: Key) needs { std.sys.Stdio } {
+fn print_public(key: Key) needs { KeyLibc, std.sys.Stdio } fails { CmdErr } {
     let role = role_of(key.name).as_str()
+    let pub_b64 = key.public_b64()?
     print_err("public key of ${key.name} (role $role), the line of distro/keys/release/${key.name}.pub:")
-    print_out(key.public_b64())
+    print_out(pub_b64)
 }
 
 fn cmd_keygen(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.Arena } fails { CmdErr } {
@@ -763,7 +788,7 @@ fn cmd_keygen(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.A
     defer { zero_32(mut key.seed) }
     write_key(out, key, passphrase)?
     print_err("wrote $out (age passphrase encryption, mode 0600)")
-    print_public(key)
+    print_public(key)?
 }
 
 fn cmd_public(args: [str]) needs { KeyLibc, std.sys.Stdio, std.mem.Arena } fails { CmdErr } {
@@ -771,7 +796,7 @@ fn cmd_public(args: [str]) needs { KeyLibc, std.sys.Stdio, std.mem.Arena } fails
     if a.positional.len() != 1u64 { fail CmdErr { msg: USAGE } }
     let key = open_key(a.positional[0], a.flag("--allow-plain-key"))?
     defer { zero_32(mut key.seed) }
-    print_public(key)
+    print_public(key)?
 }
 
 fn cmd_paper(args: [str]) needs { KeyLibc, std.sys.Stdio, std.mem.Arena } fails { CmdErr } {
@@ -782,8 +807,8 @@ fn cmd_paper(args: [str]) needs { KeyLibc, std.sys.Stdio, std.mem.Arena } fails 
     let seed_s = key.seed_b64()
     defer { std.text.zeroize(mut seed_s) }
     let role = role_of(key.name).as_str()
-    let chk = check_value(seed_s)
-    let pub_s = key.public_b64()
+    let chk = check_value(seed_s)?
+    let pub_s = key.public_b64()?
     print_out("LevitateOS release key ${key.name} (role: $role)\nseed:   $seed_s\ncheck:  $chk\npublic: $pub_s")
 }
 
@@ -835,7 +860,7 @@ fn cmd_restore(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.
         } }
         let check = to_ascii_lower(ask_line("Check value from the sheet (8 hex characters): ")?)
         let with_nl = "$compact\n"
-        let ok = check == check_value(compact) || check == check_value(with_nl)
+        let ok = check == check_value(compact)? || check == check_value(with_nl)?
         std.text.zeroize(mut with_nl)
         std.text.zeroize(mut compact)
         if !ok {
@@ -852,7 +877,7 @@ fn cmd_restore(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.
     defer { std.text.zeroize(mut passphrase) }
     write_key(out, key, passphrase)?
     print_err("wrote $out; compare the public key below with distro/keys/release/${key.name}.pub")
-    print_public(key)
+    print_public(key)?
 }
 
 fn cmd_encrypt(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.Arena } fails { CmdErr } {
@@ -882,7 +907,7 @@ fn cmd_encrypt(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.
     defer { std.text.zeroize(mut passphrase) }
     write_key(out, key, passphrase)?
     print_err("wrote $out. Check that the public key below equals distro/keys/release/${key.name}.pub, then remove the plain file: shred -u $plain_path")
-    print_public(key)
+    print_public(key)?
 }
 
 fn cmd_sign(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.Arena } fails { CmdErr } {
@@ -906,15 +931,23 @@ fn cmd_sign(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.Are
     }
     let key = open_key(key_path, a.flag("--allow-plain-key"))?
     defer { zero_32(mut key.seed) }
-    print_out("key ${key.public_b64()} ${key.name}")
+    print_out("key ${key.public_b64()?} ${key.name}")
+    let seed_copy = key.seed
+    defer { zero_32(mut seed_copy) }
     for i in 0..files.len() {
         let file = files[i]
         let bytes = contents[i].view_of()
-        let sig = std.crypto.ed25519_sign_bytes(key.seed, bytes)
+        let sig = [0u8; 64]
+        if KeyLibc.rk_ed25519_sign(seed_copy, bytes, bytes.len(), mut sig) != 0i32 {
+            fail CmdErr { msg: "Ed25519 signing failed for $file" }
+        }
         let sig_b64 = std.enc.base64_str(sig, .Standard)
         let sig_line = std.bytes.of_str("$sig_b64\n")
         write_replace("$file.sig", sig_line.view_of())?
-        let digest = std.crypto.sha256(bytes)
+        let digest = [0u8; 32]
+        if KeyLibc.rk_sha256(bytes, bytes.len(), mut digest) != 0i32 {
+            fail CmdErr { msg: "SHA-256 digest failed for $file" }
+        }
         print_out("sha256 ${hex_lower(digest)}  $file")
     }
 }
@@ -1246,10 +1279,13 @@ fn cmd_verify(args: [str]) needs { KeyLibc, std.sys.Fs, std.sys.Stdio, std.mem.A
         let sig_res = std.enc.base64_decode_vec(std.bytes.of_str(line).view_of(), .Standard) catch { _ => continue }
         if sig_res.len() != 64u64 { continue }
         for k in 0..pub_keys.len() {
-            let chk = std.crypto.ed25519_verify_bytes(pub_keys[k], bytes.view_of(), sig_res.view_of())
-            if chk is .Valid {
+            let pk = pub_keys[k]
+            if KeyLibc.rk_ed25519_verify(pk, bytes.view_of(), bytes.len(), sig_res.view_of()) == 0i32 {
                 let matched = pub_files[k]
-                let digest = std.crypto.sha256(bytes.view_of())
+                let digest = [0u8; 32]
+                if KeyLibc.rk_sha256(bytes.view_of(), bytes.len(), mut digest) != 0i32 {
+                    fail CmdErr { msg: "SHA-256 digest failed for $data_path" }
+                }
                 print_out("$data_path verifies with $matched")
                 print_out("sha256 ${hex_lower(digest)}  $data_path")
                 return

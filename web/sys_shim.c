@@ -1972,6 +1972,8 @@ int32_t rw_asset_copy(int32_t idx, uint8_t *dst, uint64_t len) {
 typedef struct {
     int loaded;
     int ok;
+    int crypto_loaded;
+    int crypto_ok;
     void *libssl;
     void *libcrypto;
     const void *(*TLS_server_method)(void);
@@ -1994,6 +1996,8 @@ typedef struct {
     void *(*EVP_PKEY_Q_keygen)(void *libctx, const char *propq, const char *type, ...);
     void (*EVP_PKEY_free)(void *pkey);
     const void *(*EVP_sha256)(void);
+    int (*EVP_Digest)(const void *data, size_t count, unsigned char *md, unsigned int *size, const void *type, void *impl);
+    void (*OPENSSL_cleanse)(void *ptr, size_t len);
     void *(*X509_new)(void);
     void (*X509_free)(void *x);
     int (*X509_set_version)(void *x, long version);
@@ -2051,10 +2055,62 @@ int32_t rw_tls_last_err(uint8_t *buf, uint64_t cap) {
     return (int32_t)n;
 }
 
+static int rw_crypto_load(void) {
+    if (g_ossl.crypto_loaded) return g_ossl.crypto_ok;
+    g_ossl.crypto_loaded = 1;
+    if (!g_ossl.libcrypto) {
+        g_ossl.libcrypto = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_GLOBAL);
+        if (!g_ossl.libcrypto) {
+            g_ossl.libcrypto = dlopen("libcrypto.so", RTLD_LAZY | RTLD_GLOBAL);
+        }
+    }
+    if (!g_ossl.libcrypto) {
+        fprintf(stderr, "recweb: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fflush(stderr);
+        return 0;
+    }
+#define LOAD_CH(sym) do { *(void **)(&g_ossl.sym) = dlsym(g_ossl.libcrypto, #sym); if (!g_ossl.sym) { fprintf(stderr, "recweb: missing OpenSSL symbol %s\n", #sym); fflush(stderr); return 0; } } while (0)
+    LOAD_CH(EVP_sha256);
+    LOAD_CH(EVP_Digest);
+    LOAD_CH(OPENSSL_cleanse);
+#undef LOAD_CH
+    g_ossl.crypto_ok = 1;
+    return 1;
+}
+
+int32_t rw_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
+    if (!out32) return -1;
+    if (!rw_crypto_load()) return -1;
+    static const uint8_t k_empty = 0;
+    const uint8_t *src = (len > 0 && data) ? data : &k_empty;
+    unsigned int md_len = 0;
+    if (g_ossl.EVP_Digest(src, (size_t)len, out32, &md_len, g_ossl.EVP_sha256(), NULL) != 1 || md_len != 32) {
+        fprintf(stderr, "recweb: OpenSSL EVP_Digest(SHA-256) failed\n");
+        fflush(stderr);
+        return -1;
+    }
+    return 0;
+}
+
+void rw_cleanse(uint8_t *buf, uint64_t len) {
+    if (!buf || len == 0) return;
+    if (rw_crypto_load()) {
+        g_ossl.OPENSSL_cleanse(buf, (size_t)len);
+    } else {
+        volatile uint8_t *vp = (volatile uint8_t *)buf;
+        for (uint64_t i = 0; i < len; i++) vp[i] = 0;
+    }
+}
+
 static int rw_ossl_load(void) {
     if (g_ossl.loaded) return g_ossl.ok;
     g_ossl.loaded = 1;
-    g_ossl.libcrypto = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_GLOBAL);
+    if (!g_ossl.libcrypto) {
+        g_ossl.libcrypto = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_GLOBAL);
+        if (!g_ossl.libcrypto) {
+            g_ossl.libcrypto = dlopen("libcrypto.so", RTLD_LAZY | RTLD_GLOBAL);
+        }
+    }
     g_ossl.libssl = dlopen("libssl.so.3", RTLD_LAZY);
     if (!g_ossl.libcrypto || !g_ossl.libssl) {
         rw_tls_set_err("could not load libssl.so.3 / libcrypto.so.3");

@@ -206,8 +206,34 @@ fn draw_all_screens(
     hits
 }
 
-fn send_begin(ch: Channel, form: Form, state: State) needs { LoginSys, std.mem.Arena } {
-    if form.busy { return }
+fn send_stage_cancel(ch: Channel, mut form: Form, state: State) needs { LoginSys, std.mem.Arena } {
+    if !stage_can_cancel(form.stage) { return }
+    let att_opt = stage_attempt(form.stage)
+    let (ns, eff) = stage_cancel(form.stage)
+    let _ = form_apply_stage(mut form, state, ns, eff)
+    if att_opt is .Some(att) {
+        let _ = channel_send_raw(ch, to_daemon_encode(.Cancel(att)), [])
+    }
+}
+
+fn handle_submit(ch: Channel, mut form: Form, state: State) needs { LoginSys, std.mem.Arena } {
+    if form_asked(form) {
+        let ans_text = form.password.clone()
+        let shown: Answered = match form.stage {
+            .Asked(_, _, .Visible, _) => .Shown(ans_text.clone()),
+            _ => .Hidden(ans_text.len()),
+        }
+        let (ns, eff) = stage_answer(form.stage, shown, ans_text)
+        let res = form_apply_stage(mut form, state, ns, eff)
+        form_clear_password(mut form)
+        if res is .Answer(pid, sec) {
+            let _ = channel_send_raw(ch, to_daemon_encode(.Answer(pid)), [])
+            let _ = channel_send_secret(ch, sec)
+            zeroize_secret_str(sec)
+        }
+        return
+    }
+    if !stage_is_ready(form.stage) { return }
     if form_current_session(form, state) is .Some(s) {
         let _ = channel_send_raw(ch, to_daemon_encode(.ChooseSession(s.id.clone())), [])
     }
@@ -215,52 +241,62 @@ fn send_begin(ch: Channel, form: Form, state: State) needs { LoginSys, std.mem.A
     match scr {
         .Return => {
             if form.row is .Some(.User(u)) {
-                let _ = channel_send_raw(ch, to_daemon_encode(.ReturnTo(u.clone())), [])
+                form.notice = .None
+                let att = form_next_attempt(mut form)
+                let (ns, eff) = stage_return_to(form.stage, att, u.clone())
+                let _ = form_apply_stage(mut form, state, ns, eff)
+                let _ = channel_send_raw(ch, to_daemon_encode(.ReturnTo(att, u.clone())), [])
             }
         },
         .Guest => {
+            form.notice = .None
+            let att = form_next_attempt(mut form)
             if form_guest_running(state) {
-                let _ = channel_send_raw(ch, to_daemon_encode(.ReturnTo("guest")), [])
+                let (ns, eff) = stage_return_to(form.stage, att, GUEST_ACCOUNT)
+                let _ = form_apply_stage(mut form, state, ns, eff)
+                let _ = channel_send_raw(ch, to_daemon_encode(.ReturnTo(att, GUEST_ACCOUNT)), [])
             } else {
-                let _ = channel_send_raw(ch, to_daemon_encode(.Begin(.Guest)), [])
+                let (ns, eff) = stage_begin(form.stage, att, true, .None)
+                let _ = form_apply_stage(mut form, state, ns, eff)
+                let _ = channel_send_raw(ch, to_daemon_encode(.Begin(att, .Guest)), [])
             }
         },
         .Other | .NoUsers => {
-            if !form.user_name.trim().is_empty() {
-                let _ = channel_send_raw(ch, to_daemon_encode(.Begin(.TypedUser(form.user_name.trim()))), [])
+            let typed_user = form.user_name.trim()
+            if typed_user.is_empty() {
+                form.notice = .Some((.Error, "Type a user name first."))
+                form.focus = .UserName
+                return
             }
+            if form.password.is_empty() {
+                form.notice = .Some((.Error, "Type your password first."))
+                form.focus = .Password
+                return
+            }
+            form.notice = .None
+            let sec = form.password.clone()
+            form_clear_password(mut form)
+            let att = form_next_attempt(mut form)
+            let (ns, eff) = stage_begin(form.stage, att, false, .Some(sec))
+            let _ = form_apply_stage(mut form, state, ns, eff)
+            let _ = channel_send_raw(ch, to_daemon_encode(.Begin(att, .TypedUser(typed_user))), [])
         },
         .Login => {
             if form.row is .Some(.User(u)) {
-                let _ = channel_send_raw(ch, to_daemon_encode(.Begin(.User(u.clone()))), [])
+                if form.password.is_empty() {
+                    form.notice = .Some((.Error, "Type your password first."))
+                    form.focus = .Password
+                    return
+                }
+                form.notice = .None
+                let sec = form.password.clone()
+                form_clear_password(mut form)
+                let att = form_next_attempt(mut form)
+                let (ns, eff) = stage_begin(form.stage, att, false, .Some(sec))
+                let _ = form_apply_stage(mut form, state, ns, eff)
+                let _ = channel_send_raw(ch, to_daemon_encode(.Begin(att, .User(u.clone()))), [])
             }
         },
-    }
-}
-
-fn handle_submit(ch: Channel, mut form: Form, state: State) needs { LoginSys, std.mem.Arena } {
-    if form.talk.asking is .Some((pid, _)) {
-        let _ = channel_send_raw(ch, to_daemon_encode(.Answer(pid)), [])
-        let _ = channel_send_secret(ch, form.password)
-        let answered_len = form.password.len()
-        form_clear_password(mut form)
-        for i in 0..form.talk.fields.len() {
-            if form.talk.fields[i].answer.is_none() {
-                form.talk.fields[i].answer = .Some(.Hidden(answered_len))
-                break
-            }
-        }
-        form.talk.asking = .None
-        form.busy = true
-        return
-    }
-    if form_screen(form, state) == .Login || form_screen(form, state) == .Other || form_screen(form, state) == .NoUsers {
-        form.notice = .None
-        form.busy = true
-        send_begin(ch, form, state)
-    } else {
-        form.busy = true
-        send_begin(ch, form, state)
     }
 }
 
@@ -291,52 +327,90 @@ fn handle_to_greeter(
             if form.row.is_none() { form = form_new(state) }
             true
         },
-        .Prompt(id, kind, text) => {
-            if !form.password.is_empty() && !form.talk.asked && kind == .Secret {
-                let _ = channel_send_raw(ch, to_daemon_encode(.Answer(id)), [])
-                let _ = channel_send_secret(ch, form.password)
-                form_clear_password(mut form)
-                form.busy = true
+        .AutoLogin(user) => {
+            let (ns, eff) = stage_auto_login(form.stage, user)
+            let res = form_apply_stage(mut form, state, ns, eff)
+            if res is .Ignored {
+                log_msg(GREETER_WHO, "ignored auto_login in state ${stage_name(form.stage)}")
                 return false
             }
-            form.busy = false
-            form.talk.asked = true
-            form.talk.asking = .Some((id, kind))
-            form.talk.fields.push(Field { label: text.clone(), answer: .None })
-            form.focus = .Password
             true
         },
-        .Message(kind, text) => {
-            if kind == .Success { form.talk.changing = true }
-            if form_talking(form) {
-                form.talk.messages.push((kind, text.clone()))
-            } else {
-                form.notice = .Some((kind, text.clone()))
+        .Prompt(attempt, id, kind, text) => {
+            let (ns, eff) = stage_prompt(form.stage, attempt, id, kind, text)
+            let res = form_apply_stage(mut form, state, ns, eff)
+            match res {
+                .Ignored => {
+                    log_msg(GREETER_WHO, "ignored prompt for attempt $attempt in state ${stage_name(form.stage)}")
+                    false
+                },
+                .Answer(pid, sec) => {
+                    let _ = channel_send_raw(ch, to_daemon_encode(.Answer(pid)), [])
+                    let _ = channel_send_secret(ch, sec)
+                    zeroize_secret_str(sec)
+                    false
+                },
+                _ => true,
             }
+        },
+        .Message(attempt, kind, text) => {
+            let (ns, eff) = stage_message(form.stage, attempt, kind, text)
+            let res = form_apply_stage(mut form, state, ns, eff)
+            if res is .Ignored {
+                log_msg(GREETER_WHO, "ignored message for attempt $attempt in state ${stage_name(form.stage)}")
+                return false
+            }
+            true
+        },
+        .Accepted(attempt) => {
+            let (ns, eff) = stage_accepted(form.stage, attempt)
+            let res = form_apply_stage(mut form, state, ns, eff)
+            if res is .Ignored {
+                log_msg(GREETER_WHO, "ignored accepted for attempt $attempt in state ${stage_name(form.stage)}")
+                return false
+            }
+            true
+        },
+        .Notice(kind, text) => {
+            form.notice = .Some((kind, text.clone()))
+            true
+        },
+        .GoingDown(act) => {
+            let (ns, eff) = stage_going_down(form.stage, act)
+            let _ = form_apply_stage(mut form, state, ns, eff)
+            form.going_down_since_ms = .Some(LoginSys.rl_now_mono_ms())
             true
         },
         .PowerRefused(text) => {
-            form.question = .None
-            form.notice = .Some((.Error, text.clone()))
+            if form_question(form).is_some() { form.over = over_closed(form.over) }
+            let (ns, eff) = stage_power_refused(form.stage, text.clone())
+            let res = form_apply_stage(mut form, state, ns, eff)
+            if res is .Ignored {
+                form.notice = .Some((.Error, text.clone()))
+            }
             true
         },
         .PowerQuestion(act, ppl) => {
-            form.question = .Some(act)
-            form.question_people = ppl.clone()
-            form.focus = .Cancel
+            form_ask_power(mut form, act, ppl.clone(), state)
             true
         },
-        .AuthResult(ok, text) => {
-            form.busy = false
-            form.talk = Talk { changing: false, asked: false, messages: [], fields: [], asking: .None }
-            form_clear_password(mut form)
-            if !ok && !text.is_empty() {
-                form.notice = .Some((.Error, text.clone()))
+        .AuthResult(attempt, ok, text) => {
+            let (ns, eff) = stage_auth_result(form.stage, attempt, ok, text)
+            let res = form_apply_stage(mut form, state, ns, eff)
+            if res is .Ignored {
+                log_msg(GREETER_WHO, "ignored auth_result for attempt $attempt in state ${stage_name(form.stage)}")
+                return false
             }
             true
         },
         .Pause => {
             paused = true
+            // Clear a half-typed password when leaving the console and close L1.
+            if form_question(form).is_some() { form.over = over_closed(form.over) }
+            if !form.password.is_empty() {
+                form_clear_password(mut form)
+                form.notice = .Some((.Info, "Password cleared when leaving the login screen."))
+            }
             if scr_opt is .Some(s) {
                 let sc = s.clone()
                 kms_mark_hidden(mut sc)
@@ -372,12 +446,14 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
     let state = state_default()
     let got_state = false
 
+    let first_attempt = 1u64
+
     // Wait for Hello, Display, and initial State
     while !got_state || drm_fd < 0i32 {
         let .Some(pkt) = channel_recv_raw(ch)? else { return .Ok(0u8) }
         let msg = to_greeter_decode(pkt.text)?
         match msg {
-            .Hello(ver, bd, pd, upd) => {
+            .Hello(ver, bd, pd, upd, fa) => {
                 if ver != PROTOCOL_VERSION {
                     for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
                     return .Err("protocol version mismatch: got $ver, need $PROTOCOL_VERSION")
@@ -385,6 +461,7 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
                 brand_dir = bd
                 page_dir = pd
                 user_pages_dir = upd
+                if fa > 0u64 { first_attempt = fa }
             },
             .Display(_) => {
                 if pkt.fds.len() == 1u64 { drm_fd = pkt.fds[0] }
@@ -412,6 +489,7 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
     } else { .None }
     let ps = page_store_load(brand_dir, page_dir, user_pages_dir)
     let form = form_new(state)
+    form.next_attempt = first_attempt
     let scr = match kms_open(drm_fd) {
         .Ok(s) => s.clone(),
         .Err("NO_SCREEN") => return .Ok(GREETER_EXIT_NO_SCREEN),
@@ -505,47 +583,72 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
                                 .ToggleShowPassword => { form.show_password = !form.show_password; dirty = true },
                                 .Submit => { handle_submit(ch, mut form, state); dirty = true },
                                 .Cancel => {
-                                    form.question = .None
-                                    if form_talking(form) {
-                                        let _ = channel_send_raw(ch, to_daemon_encode(.Cancel), [])
-                                        form.talk = Talk { changing: false, asked: false, messages: [], fields: [], asking: .None }
+                                    if form_question(form).is_some() {
+                                        form_close_over(mut form, state)
+                                    } else {
+                                        send_stage_cancel(ch, mut form, state)
                                     }
                                     dirty = true
                                 },
                                 .ConfirmPower(act) => {
-                                    form.question = .None
+                                    form_close_over(mut form, state)
                                     let _ = channel_send_raw(ch, to_daemon_encode(.PowerReq(act, true)), [])
                                     dirty = true
                                 },
-                                .SessionButton => { form.menu_open = !form.menu_open; dirty = true },
+                                .SessionButton => {
+                                    if form_menu(form).is_some() { form_close_over(mut form, state) }
+                                    else { form_open_menu(mut form, state) }
+                                    dirty = true
+                                },
                                 .SessionChoice(sid) => {
                                     form.session_id = .Some(sid.clone())
-                                    form.menu_open = false
+                                    form_close_over(mut form, state)
                                     let _ = channel_send_raw(ch, to_daemon_encode(.ChooseSession(sid.clone())), [])
                                     dirty = true
                                 },
                                 .LayoutButton | .OskLayout => { cycle_layout(ch, state, mut inp); dirty = true },
-                                .OskButton => { form.keyboard.open = !form.keyboard.open; dirty = true },
+                                .OskButton => {
+                                    if over_keyboard(form.over) { osk_close(mut form) }
+                                    else { osk_open(mut form, state) }
+                                    dirty = true
+                                },
                                 .OskHide => { osk_close(mut form); dirty = true },
                                 .OskShift => {
-                                    form.keyboard.shift = match form.keyboard.shift { .Off => .Once, .Once => .Lock, .Lock => .Off }
-                                    dirty = true
+                                    if osk_keys_work(form) {
+                                        form.keyboard.shift = match form.keyboard.shift { .Off => .Once, .Once => .Lock, .Lock => .Off }
+                                        dirty = true
+                                    }
                                 },
-                                .OskSymbols => { form.keyboard.symbols = !form.keyboard.symbols; dirty = true },
-                                .OskBackspace => { form_backspace(mut form); dirty = true },
-                                .OskEnter => { handle_submit(ch, mut form, state); dirty = true },
+                                .OskSymbols => {
+                                    if osk_keys_work(form) {
+                                        form.keyboard.symbols = !form.keyboard.symbols
+                                        dirty = true
+                                    }
+                                },
+                                .OskBackspace => { if osk_keys_work(form) { form_backspace(mut form); dirty = true } },
+                                .OskEnter => { if osk_keys_work(form) { handle_submit(ch, mut form, state); dirty = true } },
                                 .OskChar(ch_s) => {
-                                    form_push_char(mut form, ch_s)
-                                    if form.keyboard.shift == .Once { form.keyboard.shift = .Off }
-                                    dirty = true
+                                    if osk_keys_work(form) {
+                                        form_push_char(mut form, ch_s)
+                                        if form.keyboard.shift == .Once { form.keyboard.shift = .Off }
+                                        dirty = true
+                                    }
                                 },
                                 .PowerButton(act) => {
-                                    let _ = channel_send_raw(ch, to_daemon_encode(.PowerReq(act, false)), [])
-                                    dirty = true
+                                    if stage_listens(form.stage) {
+                                        let _ = channel_send_raw(ch, to_daemon_encode(.PowerReq(act, false)), [])
+                                        dirty = true
+                                    }
                                 },
                                 .EndGuestButton => {
-                                    let _ = channel_send_raw(ch, to_daemon_encode(.EndGuest), [])
-                                    dirty = true
+                                    if stage_is_ready(form.stage) {
+                                        form.notice = .None
+                                        let att = form_next_attempt(mut form)
+                                        let (ns, eff) = stage_end_guest(form.stage, att)
+                                        let _ = form_apply_stage(mut form, state, ns, eff)
+                                        let _ = channel_send_raw(ch, to_daemon_encode(.EndGuest(att)), [])
+                                        dirty = true
+                                    }
                                 },
                             }
                             break
@@ -555,36 +658,83 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
                         .F1 => { ps.fallback_only = !ps.fallback_only; dirty = true },
                         .CtrlAltF(vt) => { let _ = channel_send_raw(ch, to_daemon_encode(.SwitchConsole(vt)), []) },
                         .Escape => {
-                            if form.question.is_some() { form.question = .None; dirty = true }
-                            else if form.menu_open { form.menu_open = false; dirty = true }
-                            else if form_talking(form) {
-                                let _ = channel_send_raw(ch, to_daemon_encode(.Cancel), [])
-                                form.talk = Talk { changing: false, asked: false, messages: [], fields: [], asking: .None }
+                            if form_question(form).is_some() || form_menu(form).is_some() {
+                                form_close_over(mut form, state)
+                                dirty = true
+                            } else if stage_can_cancel(form.stage) {
+                                send_stage_cancel(ch, mut form, state)
                                 dirty = true
                             }
                         },
-                        .Enter => { handle_submit(ch, mut form, state); dirty = true },
+                        .Enter => {
+                            if form_question(form) is .Some(act) {
+                                if form.focus == .Cancel {
+                                    form_close_over(mut form, state)
+                                } else {
+                                    form_close_over(mut form, state)
+                                    let _ = channel_send_raw(ch, to_daemon_encode(.PowerReq(act, true)), [])
+                                }
+                                dirty = true
+                            } else if form.focus == .Cancel {
+                                send_stage_cancel(ch, mut form, state)
+                                dirty = true
+                            } else if form.focus == .EndGuest {
+                                if stage_is_ready(form.stage) {
+                                    form.notice = .None
+                                    let att = form_next_attempt(mut form)
+                                    let (ns, eff) = stage_end_guest(form.stage, att)
+                                    let _ = form_apply_stage(mut form, state, ns, eff)
+                                    let _ = channel_send_raw(ch, to_daemon_encode(.EndGuest(att)), [])
+                                    dirty = true
+                                }
+                            } else if form.focus != .Nowhere {
+                                handle_submit(ch, mut form, state)
+                                dirty = true
+                            }
+                        },
                         .Backspace => { form_backspace(mut form); dirty = true },
                         .Char(txt) => { form_push_char(mut form, txt); dirty = true },
                         .Tab => {
-                            form.focus = match form.focus { .UserName => .Password, .Password => .LogIn, _ => .Password }
-                            dirty = true
+                            if !stage_listens(form.stage) {
+                                if stage_can_cancel(form.stage) {
+                                    form.focus = if form.focus == .Cancel { .Nowhere } else { .Cancel }
+                                    dirty = true
+                                }
+                            } else if form_question(form).is_some() {
+                                form.focus = if form.focus == .Cancel { .Confirm } else { .Cancel }
+                                dirty = true
+                            } else {
+                                form.focus = match form.focus { .UserName => .Password, .Password => .LogIn, _ => .Password }
+                                dirty = true
+                            }
                         },
                         .BackTab => {
-                            form.focus = match form.focus { .Password => .UserName, _ => .Password }
-                            dirty = true
+                            if !stage_listens(form.stage) {
+                                if stage_can_cancel(form.stage) {
+                                    form.focus = if form.focus == .Cancel { .Nowhere } else { .Cancel }
+                                    dirty = true
+                                }
+                            } else if form_question(form).is_some() {
+                                form.focus = if form.focus == .Cancel { .Confirm } else { .Cancel }
+                                dirty = true
+                            } else {
+                                form.focus = match form.focus { .Password => .UserName, _ => .Password }
+                                dirty = true
+                            }
                         },
                         .Up | .Down => {
-                            let rows = form_rows(state)
-                            if !rows.is_empty() {
-                                let cur = 0u64
-                                for r in 0..rows.len() {
-                                    if form.row is .Some(cr) { if row_eq(cr, rows[r]) { cur = r; break } }
+                            if stage_can_choose(form.stage) {
+                                let rows = form_rows(state)
+                                if !rows.is_empty() {
+                                    let cur = 0u64
+                                    for r in 0..rows.len() {
+                                        if form.row is .Some(cr) { if row_eq(cr, rows[r]) { cur = r; break } }
+                                    }
+                                    let is_down = match k { .Down => true, _ => false }
+                                    let next_i = if is_down { (cur + 1u64) % rows.len() } else { (cur + rows.len() - 1u64) % rows.len() }
+                                    form_select(mut form, rows[next_i], state)
+                                    dirty = true
                                 }
-                                let is_down = match k { .Down => true, _ => false }
-                                let next_i = if is_down { (cur + 1u64) % rows.len() } else { (cur + rows.len() - 1u64) % rows.len() }
-                                form_select(mut form, rows[next_i], state)
-                                dirty = true
                             }
                         },
                         _ => {},
@@ -605,6 +755,20 @@ fn run_greeter_daemon(locked: bool) -> Result<u8, str> needs { LoginSys, std.mem
         }
         let cur_min = LoginSys.rl_now_secs() / 60i64
         if cur_min != last_min && !paused { last_min = cur_min; dirty = true }
+
+        // S9 90-second fallback if the system did not restart or shut down.
+        if form.going_down_since_ms is .Some(gd_ms) {
+            if now_ms >= gd_ms && now_ms - gd_ms >= 90000u64 {
+                let reason = match form.stage {
+                    .GoingDown(.ShutDown) => "The system did not shut down.",
+                    _ => "The system did not restart.",
+                }
+                let (ns, eff) = stage_power_refused(form.stage, reason)
+                let _ = form_apply_stage(mut form, state, ns, eff)
+                form.going_down_since_ms = .None
+                dirty = true
+            }
+        }
 
         if dirty && !paused && !scr.asleep {
             hits = draw_all_screens(mut scr, mut ps, brand, state, form, inp.osk_table, bg_name)

@@ -6,6 +6,7 @@
  * pthread worker pool for parallel EROFS extraction.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
@@ -73,8 +74,22 @@ int32_t rs_getrandom(uint8_t *buf, uint64_t len) {
     return 0;
 }
 
+static int g_rs_cleanse_loaded = 0;
+static void (*g_rs_openssl_cleanse)(void *ptr, size_t len) = NULL;
+
 void rs_zeroize(uint8_t *buf, uint64_t len) {
-    if (buf && len > 0) {
+    if (!buf || len == 0) return;
+    if (!g_rs_cleanse_loaded) {
+        g_rs_cleanse_loaded = 1;
+        void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+        if (lib) {
+            *(void **)(&g_rs_openssl_cleanse) = dlsym(lib, "OPENSSL_cleanse");
+        }
+    }
+    if (g_rs_openssl_cleanse) {
+        g_rs_openssl_cleanse(buf, (size_t)len);
+    } else {
         explicit_bzero(buf, (size_t)len);
     }
 }
@@ -558,7 +573,7 @@ void rs_buf_free(int32_t slot) {
 void rs_buf_free_zero(int32_t slot) {
     if (slot < 0 || slot >= RS_MAX_DYN_BUFS || !g_dyn_bufs[slot].active) return;
     if (g_dyn_bufs[slot].data && g_dyn_bufs[slot].cap > 0) {
-        explicit_bzero(g_dyn_bufs[slot].data, (size_t)g_dyn_bufs[slot].cap);
+        rs_zeroize(g_dyn_bufs[slot].data, g_dyn_bufs[slot].cap);
     }
     free(g_dyn_bufs[slot].data);
     memset(&g_dyn_bufs[slot], 0, sizeof(g_dyn_bufs[slot]));
@@ -573,12 +588,12 @@ int32_t rs_read_stdin_dyn_capped(uint64_t max_bytes, uint64_t *out_len) {
         ssize_t n = read(STDIN_FILENO, tmp, sizeof(tmp));
         if (n > 0) {
             if (g_dyn_bufs[slot].len > max_bytes || (uint64_t)n > max_bytes - g_dyn_bufs[slot].len) {
-                explicit_bzero(tmp, sizeof(tmp));
+                rs_zeroize(tmp, sizeof(tmp));
                 rs_buf_free_zero(slot);
                 return -EFBIG;
             }
             if (dyn_buf_append(&g_dyn_bufs[slot], tmp, (uint64_t)n) != 0) {
-                explicit_bzero(tmp, sizeof(tmp));
+                rs_zeroize(tmp, sizeof(tmp));
                 rs_buf_free_zero(slot);
                 return -ENOMEM;
             }
@@ -588,12 +603,12 @@ int32_t rs_read_stdin_dyn_capped(uint64_t max_bytes, uint64_t *out_len) {
             continue;
         } else {
             int e = errno;
-            explicit_bzero(tmp, sizeof(tmp));
+            rs_zeroize(tmp, sizeof(tmp));
             rs_buf_free_zero(slot);
             return -e;
         }
     }
-    explicit_bzero(tmp, sizeof(tmp));
+    rs_zeroize(tmp, sizeof(tmp));
     *out_len = g_dyn_bufs[slot].len;
     return slot;
 }
@@ -2078,4 +2093,12 @@ void rs_erofs_abort(int32_t job_id) {
         pthread_join(job->threads[i], NULL);
     }
     job_free(job);
+}
+
+int32_t rs_getcwd(uint8_t *out_buf, uint64_t out_cap) {
+    if (!out_buf || out_cap == 0) return -EINVAL;
+    if (!getcwd((char *)out_buf, (size_t)out_cap)) {
+        return -errno;
+    }
+    return (int32_t)strlen((const char *)out_buf);
 }

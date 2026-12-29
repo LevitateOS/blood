@@ -226,7 +226,20 @@ fn run_session_worker() -> u8 needs { LoginSys, std.mem.Arena } {
         let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("started")), ("pid", jint(dpid.to_i64()))]))}\n", [])
         let st: [i32; 1] = [0i32]
         let _ = LoginSys.rl_waitpid_block(dpid, mut st)
+        let wait_status = st[0]
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("hold"))]))}\n", [])
+        let _ = LoginSys.rl_pam_close_session(h)
+        let _ = LoginSys.rl_pam_setcred(h, PAM_DELETE_CRED)
+        let _ = LoginSys.rl_pam_end(h, PAM_SUCCESS)
+        if is_guest {
+            let _ = guest_cleanup_locked(false)
+            let _ = LoginSys.rl_close(lock_fd)
+        }
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("hold_over"))]))}\n", [])
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("ended")), ("status", jint(wait_status.to_i64()))]))}\n", [])
+        return 0u8
     }
+    let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("hold"))]))}\n", [])
     let _ = LoginSys.rl_pam_close_session(h)
     let _ = LoginSys.rl_pam_setcred(h, PAM_DELETE_CRED)
     let _ = LoginSys.rl_pam_end(h, PAM_SUCCESS)
@@ -234,7 +247,8 @@ fn run_session_worker() -> u8 needs { LoginSys, std.mem.Arena } {
         let _ = guest_cleanup_locked(false)
         let _ = LoginSys.rl_close(lock_fd)
     }
-    let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("ended"))]))}\n", [])
+    let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("hold_over"))]))}\n", [])
+    let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("ended")), ("status", jint(-1i64))]))}\n", [])
     0u8
 }
 
@@ -370,10 +384,52 @@ fn spawn_session_worker() -> Result<(i32, Channel), str> needs { LoginSys, std.m
     .Ok((pid, p_ch))
 }
 
-fn send_greeter_init(gch: Channel, disp: Display, opts: DaemonOpts, st: State) needs { LoginSys, std.mem.Arena } {
-    let _ = channel_send_raw(gch, to_greeter_encode(.Hello(PROTOCOL_VERSION, opts.brand_dir.clone(), .Some(SYSTEM_PAGE_DIR), .Some(USER_PAGES_DIR))), [])
+fn first_attempt_for_gen(generation: u64) -> u64 {
+    (generation << 32u64) | 1u64
+}
+
+fn send_greeter_hello(gch: Channel, opts: DaemonOpts, generation: u64) needs { LoginSys, std.mem.Arena } {
+    let _ = channel_send_raw(gch, to_greeter_encode(.Hello(
+        PROTOCOL_VERSION,
+        opts.brand_dir.clone(),
+        .Some(SYSTEM_PAGE_DIR),
+        .Some(USER_PAGES_DIR),
+        first_attempt_for_gen(generation),
+    )), [])
+}
+
+fn send_greeter_display_and_state(gch: Channel, disp: Display, st: State) needs { LoginSys, std.mem.Arena } {
     let _ = channel_send_raw(gch, to_greeter_encode(.Display(disp.path.clone())), [disp.fd])
     let _ = channel_send_raw(gch, to_greeter_encode(.StateMsg(st.clone())), [])
+}
+
+fn send_told(gch: Channel, attempt: u64, told: Told) needs { LoginSys, std.mem.Arena } {
+    if gch.fd < 0i32 { return }
+    match told {
+        .Nothing => {},
+        .Ignored => {},
+        .Answer(text) => {
+            let _ = channel_send_raw(gch, to_greeter_encode(.AuthResult(attempt, false, text.clone())), [])
+        },
+        .AnswerEnded => {
+            let _ = channel_send_raw(gch, to_greeter_encode(.AuthResult(attempt, false, "")), [])
+        },
+        .Line(text) => {
+            let _ = channel_send_raw(gch, to_greeter_encode(.Notice(.Error, text.clone())), [])
+        },
+        .AboutDesktop(text) => {
+            let _ = channel_send_raw(gch, to_greeter_encode(.Notice(.Error, text.clone())), [])
+        },
+    }
+}
+
+fn has_guest_running(view: LoginView) -> bool {
+    for i in 0..view.sessions.len() {
+        if view.sessions[i].user == GUEST_NAME && seat_is_local(view.sessions[i]) {
+            return true
+        }
+    }
+    false
 }
 
 fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Arena } {
@@ -406,13 +462,27 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
     if spawn_login_helper() is .Ok((hp, hc)) { helper_pid = hp; helper_ch = hc }
 
     let greeter_pid = -1i32
+    let greeter_stopped_pid = -1i32
     let greeter_ch = Channel { fd: -1i32 }
     let greeter_gen = 0u64
     let fail_times_ms: Vec<u64> = []
     let worker_pid = -1i32
     let worker_ch = Channel { fd: -1i32 }
-    let worker_vt = 0u32
     let worker_guest = false
+
+    let progress = progress_default()
+    let holder: Holder = if console_is_shown(console) { .Login } else { .Elsewhere(.None) }
+    let program: Program = .None
+    let attempt_id = 0u64
+    let attempt_is_auto = false
+    let attempt_console = 0u32
+    let hold_since: Option<u64> = .None
+    let pending_notice: Option<(MessageKind, str)> = .None
+    let guest_end_wait: Option<(u64, u64)> = .None
+    let pending_activate: Option<(i64, u32, u64)> = .None
+    let pending_power: Option<(i64, PowerAction)> = .None
+    let next_helper_req = 1i64
+
     let chosen_session = ""
     let awaiting_secret = false
     let ping_seq = 1u64
@@ -425,36 +495,59 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
     let q_people_n = 0u64
 
     while !stop {
-        // Start greeter when none is running and no session worker owns the display
-        if greeter_pid < 0i32 && worker_pid < 0i32 && console_is_shown(console) {
-            if !display_set_master(disp) {
-                if display_reopen(disp) is .Ok(nd) { disp = nd; let _ = display_set_master(disp) }
+        let loop_now_ms = LoginSys.rl_now_mono_ms()
+
+        // Start greeter when none is running, not in H2/H7, and not waiting on a session
+        if greeter_pid < 0i32 && !holder_is_session(holder) && holder != .GaveUp && !progress_with_desktop(progress) {
+            if console_is_shown(console) && !holder_is_login(holder) && !holder_is_no_monitor(holder) {
+                let (nh, fail_ret) = holder_shown(holder)
+                holder = nh
+                if fail_ret is .Some(ra) {
+                    if greeter_ch.fd >= 0i32 {
+                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(ra, false, "The session did not come to the front.")), [])
+                    }
+                }
             }
-            let st = build_state(cfg, guest_set, view)
-            match spawn_greeter(opts, guid, ggid) {
-                .Ok((gp, gc)) => {
-                    greeter_pid = gp
-                    greeter_ch = gc
-                    greeter_gen += 1u64
-                    last_ping_ms = LoginSys.rl_now_mono_ms()
-                    last_pong_ms = last_ping_ms
-                    send_greeter_init(greeter_ch, disp, opts, st)
-                },
-                .Err(e) => { log_msg(DAEMON_WHO, e); LoginSys.rl_sleep_ms(1000u32) },
+            if holder_is_login(holder) {
+                if !display_set_master(disp) {
+                    if display_reopen(disp) is .Ok(nd) { disp = nd; let _ = display_set_master(disp) }
+                }
+                let st = build_state(cfg, guest_set, view)
+                match spawn_greeter(opts, guid, ggid) {
+                    .Ok((gp, gc)) => {
+                        greeter_pid = gp
+                        greeter_stopped_pid = -1i32
+                        greeter_ch = gc
+                        greeter_gen += 1u64
+                        last_ping_ms = loop_now_ms
+                        last_pong_ms = loop_now_ms
+                        send_greeter_hello(greeter_ch, opts, greeter_gen)
+                        send_greeter_display_and_state(greeter_ch, disp, st)
+                        program = .Starting(.Some(loop_now_ms))
+                        if pending_notice is .Some((nk, nt)) {
+                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Notice(nk, nt.clone())), [])
+                            pending_notice = .None
+                        }
+                    },
+                    .Err(e) => { log_msg(DAEMON_WHO, e); LoginSys.rl_sleep_ms(1000u32) },
+                }
             }
         }
 
+        let poll_timeout = if progress_timed(progress) || holder_is_no_monitor(holder) { 250i32 } else { 1000i32 }
         let pfds: Vec<i32> = [sfd]
         let pevs: Vec<i16> = [POLLIN]
         let prev: Vec<i16> = [0i16]
         let g_idx = -1i32
         let h_idx = -1i32
         let w_idx = -1i32
-        if greeter_ch.fd >= 0i32 { g_idx = pfds.len().to_i32(); pfds.push(greeter_ch.fd); pevs.push(POLLIN); prev.push(0i16) }
+        if greeter_ch.fd >= 0i32 && !holder_is_session(holder) {
+            g_idx = pfds.len().to_i32(); pfds.push(greeter_ch.fd); pevs.push(POLLIN); prev.push(0i16)
+        }
         if helper_ch.fd >= 0i32 { h_idx = pfds.len().to_i32(); pfds.push(helper_ch.fd); pevs.push(POLLIN); prev.push(0i16) }
         if worker_ch.fd >= 0i32 { w_idx = pfds.len().to_i32(); pfds.push(worker_ch.fd); pevs.push(POLLIN); prev.push(0i16) }
 
-        let _ = LoginSys.rl_poll(pfds.view_of(), pevs.view_of(), mut prev, pfds.len(), 1000i32)
+        let _ = LoginSys.rl_poll(pfds.view_of(), pevs.view_of(), mut prev, pfds.len(), poll_timeout)
         let now_ms = LoginSys.rl_now_mono_ms()
 
         // Signals
@@ -465,6 +558,23 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                 if sig == SIGTERM || sig == SIGINT || sig == SIGHUP {
                     stop = true
                 } else if sig == SIGUSR1 {
+                    let desktop_vt: Option<u32> = .None
+                    if console_active(console) is .Some(act_vt) {
+                        for si in 0..view.sessions.len() {
+                            if seat_is_local(view.sessions[si]) && view.sessions[si].console == act_vt {
+                                desktop_vt = .Some(act_vt)
+                                break
+                            }
+                        }
+                    }
+                    let (nh, ret_done) = holder_left(holder, desktop_vt)
+                    holder = nh
+                    if ret_done is .Some(ra) {
+                        if greeter_ch.fd >= 0i32 {
+                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(ra, true, "")), [])
+                        }
+                    }
+                    program = program_pause(program)
                     if greeter_ch.fd >= 0i32 { let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Pause), []) }
                     inputs_revoke_all(mut inputs)
                     display_drop_master(disp)
@@ -472,14 +582,43 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                 } else if sig == SIGUSR2 {
                     console_ack_acquire(console)
                     if console_is_shown(console) {
-                        let _ = display_set_master(disp)
-                        if greeter_ch.fd >= 0i32 { let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Resume), []) }
+                        if progress_with_desktop(progress) && attempt_console > 0u32 {
+                            // Keep H2: desktop is starting or running, return to its console.
+                            console_switch_to(console, attempt_console)
+                        } else {
+                            let (nh, fail_ret) = holder_shown(holder)
+                            holder = nh
+                            if fail_ret is .Some(ra) {
+                                if greeter_ch.fd >= 0i32 {
+                                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(ra, false, "The session did not come to the front.")), [])
+                                }
+                            }
+                            let _ = display_set_master(disp)
+                            if greeter_ch.fd >= 0i32 {
+                                if program_is_waiting(program) {
+                                    let st = build_state(cfg, guest_set, view)
+                                    send_greeter_display_and_state(greeter_ch, disp, st)
+                                    program = .Starting(.Some(now_ms))
+                                } else {
+                                    program = program_resume(program, now_ms)
+                                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Resume), [])
+                                }
+                            }
+                        }
                     }
                 } else if sig == SIGCHLD {
                     let st_buf: [i32; 1] = [0i32]
                     if cleaner_pid > 0i32 && LoginSys.rl_waitpid_nohang(cleaner_pid, mut st_buf) > 0i32 {
                         cleaner_pid = -1i32
-                        if greeter_ch.fd >= 0i32 {
+                        if guest_end_wait is .Some((att, _)) {
+                            if !has_guest_running(view) {
+                                if greeter_ch.fd >= 0i32 {
+                                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, true, "")), [])
+                                }
+                                guest_end_wait = .None
+                            }
+                        }
+                        if greeter_ch.fd >= 0i32 && program_listens(program) {
                             let _ = channel_send_raw(greeter_ch, to_greeter_encode(.StateMsg(build_state(cfg, guest_set, view))), [])
                         }
                     }
@@ -490,18 +629,30 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                     }
                     if greeter_pid > 0i32 && LoginSys.rl_waitpid_nohang(greeter_pid, mut st_buf) > 0i32 {
                         let ec = LoginSys.rl_wait_exit_code(st_buf[0])
+                        let was_stopped = greeter_pid == greeter_stopped_pid
                         inputs_revoke_all(mut inputs)
                         channel_close(greeter_ch)
                         greeter_ch = Channel { fd: -1i32 }
                         greeter_pid = -1i32
-                        if ec != 0i32 && ec != GREETER_EXIT_NO_SCREEN.to_i32() && worker_pid < 0i32 {
+                        greeter_stopped_pid = -1i32
+                        program = .None
+                        if !was_stopped && progress_with_screen(progress) && !attempt_is_auto {
+                            let (np, told) = progress_end(progress, .ScreenReplaced, now_ms)
+                            progress = np
+                            if told is .Line(lt) { pending_notice = .Some((.Error, lt)) }
+                            if worker_pid > 0i32 && hold_since.is_none() { let _ = LoginSys.rl_kill(worker_pid, SIGTERM) }
+                        }
+                        if ec == GREETER_EXIT_NO_SCREEN.to_i32() && !holder_is_session(holder) {
+                            holder = .NoMonitor(now_ms + LOOK_EVERY_MS, .None)
+                        } else if !was_stopped && ec != 0i32 && !holder_is_session(holder) {
                             fail_times_ms.push(now_ms)
                             let recent = 0u64
                             for fi in 0..fail_times_ms.len() {
-                                if now_ms - fail_times_ms[fi] <= 180000u64 { recent += 1u64 }
+                                if now_ms >= fail_times_ms[fi] && now_ms - fail_times_ms[fi] <= GREETER_FAIL_WINDOW_MS { recent += 1u64 }
                             }
-                            if recent >= 3u64 {
+                            if recent >= GREETER_FAIL_LIMIT {
                                 log_msg(DAEMON_WHO, "greeter failed 3 times within 3 minutes; giving up")
+                                holder = .GaveUp
                                 exit_code = 3u8
                                 stop = true
                             }
@@ -509,12 +660,35 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                     }
                     if worker_pid > 0i32 && LoginSys.rl_waitpid_nohang(worker_pid, mut st_buf) > 0i32 {
                         let was_guest = worker_guest
+                        let done_console = attempt_console
                         worker_pid = -1i32
                         channel_close(worker_ch)
                         worker_ch = Channel { fd: -1i32 }
                         worker_guest = false
+                        hold_since = .None
+                        let (np, told, give_back) = progress_gone(progress, done_console, now_ms)
+                        progress = np
+                        if told is .AboutDesktop(dt) {
+                            pending_notice = .Some((.Error, dt.clone()))
+                        } else {
+                            send_told(greeter_ch, attempt_id, told)
+                        }
                         if was_guest { cleaner_pid = guest_spawn_cleanup_child() }
-                        let _ = console_show(console, console.number)
+                        if holder_is_session(holder) {
+                            holder = holder_session_over(holder, done_console)
+                            let act_vt = console_active(console)
+                            if give_back || act_vt == .Some(done_console) || act_vt == .Some(console.number) {
+                                if act_vt == .Some(console.number) {
+                                    let (nh, _) = holder_shown(holder)
+                                    holder = nh
+                                } else {
+                                    holder = .ComingBack(done_console, now_ms)
+                                    console_switch_to(console, console.number)
+                                }
+                            } else {
+                                holder = .Elsewhere(act_vt)
+                            }
+                        }
                     }
                 }
             }
@@ -526,15 +700,63 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                 .Ok(.Some(pkt)) => {
                     for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
                     if jparse(pkt.text.trim()) is .Ok(hv) {
-                        if jget_str(hv, "type") == .Some("report") {
+                        let ht = jget_str(hv, "type") ?? ""
+                        if ht == "report" {
                             view = login_view_from_json(hv)
-                            if greeter_ch.fd >= 0i32 {
+                            if guest_end_wait is .Some((att, _)) {
+                                if !has_guest_running(view) && cleaner_pid < 0i32 {
+                                    if greeter_ch.fd >= 0i32 {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, true, "")), [])
+                                    }
+                                    guest_end_wait = .None
+                                }
+                            }
+                            if holder is .Elsewhere(.Some(fvt)) {
+                                let still_there = false
+                                for si in 0..view.sessions.len() {
+                                    if seat_is_local(view.sessions[si]) && view.sessions[si].console == fvt {
+                                        still_there = true; break
+                                    }
+                                }
+                                if !still_there {
+                                    let (nh, ask_back) = holder_front_ended(holder, console_active(console), now_ms)
+                                    holder = nh
+                                    if ask_back { console_switch_to(console, console.number) }
+                                }
+                            }
+                            if greeter_ch.fd >= 0i32 && program_listens(program) {
                                 let _ = channel_send_raw(greeter_ch, to_greeter_encode(.StateMsg(build_state(cfg, guest_set, view))), [])
                             }
-                        } else if jget_str(hv, "type") == .Some("done") {
+                        } else if ht == "done" {
+                            let req = jget_i64(hv, "request") ?? 0i64
                             let ok = jget_bool(hv, "ok") ?? false
-                            if !ok && greeter_ch.fd >= 0i32 {
-                                let txt = jget_str(hv, "text") ?? "The login service is not available."
+                            let txt = jget_str(hv, "text") ?? "The login service is not available."
+                            if pending_activate is .Some((areq, avt, aatt)) && areq == req {
+                                pending_activate = .None
+                                if ok {
+                                    let (nh, answer_now) = holder_accepted(holder, avt, aatt, now_ms)
+                                    holder = nh
+                                    if answer_now && greeter_ch.fd >= 0i32 {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(aatt, true, "")), [])
+                                    }
+                                } else if greeter_ch.fd >= 0i32 {
+                                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(aatt, false, txt)), [])
+                                }
+                            } else if pending_power is .Some((preq, pact)) && preq == req {
+                                pending_power = .None
+                                if ok {
+                                    if greeter_ch.fd >= 0i32 {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.GoingDown(pact)), [])
+                                    }
+                                    if progress_with_screen(progress) {
+                                        let (np, _) = progress_end(progress, .GoingDown, now_ms)
+                                        progress = np
+                                        if worker_pid > 0i32 && hold_since.is_none() { let _ = LoginSys.rl_kill(worker_pid, SIGTERM) }
+                                    }
+                                } else if greeter_ch.fd >= 0i32 {
+                                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.PowerRefused(txt)), [])
+                                }
+                            } else if !ok && greeter_ch.fd >= 0i32 {
                                 let _ = channel_send_raw(greeter_ch, to_greeter_encode(.PowerRefused(txt)), [])
                             }
                         }
@@ -551,19 +773,62 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                     for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
                     if jparse(pkt.text.trim()) is .Ok(wv) {
                         let wt = jget_str(wv, "type") ?? ""
-                        if wt == "prompt" || wt == "message" {
-                            if greeter_ch.fd >= 0i32 { let _ = channel_send_raw(greeter_ch, pkt.text, []) }
+                        if wt == "hold" {
+                            hold_since = .Some(now_ms)
+                        } else if wt == "hold_over" {
+                            hold_since = .None
+                            progress = progress_hold_over(progress, now_ms)
+                        } else if wt == "prompt" {
+                            let pid = (jget_i64(wv, "id") ?? 0i64).to_u64()
+                            let pk = prompt_kind_parse(jget_str(wv, "kind") ?? "secret") ?? .Secret
+                            let ptxt = jget_str(wv, "text") ?? ""
+                            let (np, ok_q) = progress_question(progress, pid)
+                            progress = np
+                            if ok_q && greeter_ch.fd >= 0i32 && program_listens(program) {
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Prompt(attempt_id, pid, pk, ptxt)), [])
+                            }
+                        } else if wt == "message" {
+                            let mk = message_kind_parse(jget_str(wv, "kind") ?? "info") ?? .Info
+                            let mtxt = jget_str(wv, "text") ?? ""
+                            if greeter_ch.fd >= 0i32 && program_listens(program) {
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Message(attempt_id, mk, mtxt)), [])
+                            }
+                        } else if wt == "accepted" {
+                            let (np, _) = progress_accepted(progress)
+                            progress = np
+                            if greeter_ch.fd >= 0i32 && program_listens(program) {
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Accepted(attempt_id)), [])
+                            }
+                        } else if wt == "started" {
+                            let dpid = (jget_i64(wv, "pid") ?? 0i64).to_i32()
+                            let (np, _) = progress_started(progress, group_from_pid(dpid), now_ms)
+                            progress = np
                         } else if wt == "failed" {
                             let ft = jget_str(wv, "text") ?? "Authentication failed."
-                            if greeter_ch.fd >= 0i32 { let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(false, ft)), []) }
-                        } else if wt == "ready_to_start" {
-                            if greeter_ch.fd >= 0i32 {
-                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(true, "")), [])
-                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Quit), [])
+                            let (np, told) = progress_failed(progress, ft, now_ms)
+                            progress = np
+                            send_told(greeter_ch, attempt_id, told)
+                        } else if wt == "ended" {
+                            let wst = (jget_i64(wv, "status") ?? -1i64).to_i32()
+                            let (np, told) = progress_ended(progress, wst, now_ms)
+                            progress = np
+                            match told {
+                                .AboutDesktop(dt) => { pending_notice = .Some((.Error, dt.clone())) },
+                                _ => send_told(greeter_ch, attempt_id, told),
                             }
+                        } else if wt == "ready_to_start" {
+                            let (np, _) = progress_ready(progress, .None, now_ms)
+                            progress = np
+                            if holder_let_go(holder) is .Some(nh) { holder = nh }
+                            if greeter_ch.fd >= 0i32 {
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(attempt_id, true, "")), [])
+                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Quit), [])
+                                greeter_stopped_pid = greeter_pid
+                            }
+                            program = .None
                             inputs_revoke_all(mut inputs)
                             display_drop_master(disp)
-                            if worker_vt > 0u32 { let _ = console_show(console, worker_vt) }
+                            if attempt_console > 0u32 { console_switch_to(console, attempt_console) }
                         }
                     }
                 },
@@ -587,6 +852,11 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                         for i in 0..pkt.fds.len() { let _ = LoginSys.rl_close(pkt.fds[i]) }
                         if to_daemon_decode(pkt.text) is .Ok(dm) {
                             match dm {
+                                .Ready => {
+                                    program = .Ready
+                                    last_pong_ms = now_ms
+                                    last_ping_ms = now_ms
+                                },
                                 .OpenDevice(rid, path) => match inputs_open(mut inputs, greeter_gen, rid, path) {
                                     .Ok(fd) => {
                                         let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Device(rid)), [fd])
@@ -600,18 +870,36 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                                 .ChooseSession(sid) => chosen_session = sid,
                                 .SwitchConsole(vt) => console_switch_to(console, vt),
                                 .Pong(_) => last_pong_ms = now_ms,
-                                .Answer(_) => {
-                                    if worker_ch.fd >= 0i32 { let _ = channel_send_raw(worker_ch, pkt.text, []) }
+                                .Answer(pid) => {
+                                    let (np, ok_a) = progress_answer(progress, pid)
+                                    progress = np
+                                    if ok_a && worker_ch.fd >= 0i32 {
+                                        let _ = channel_send_raw(worker_ch, pkt.text, [])
+                                    }
                                     awaiting_secret = true
                                 },
-                                .Cancel => {
-                                    if worker_pid > 0i32 { let _ = LoginSys.rl_kill(worker_pid, SIGTERM) }
+                                .Cancel(att) => {
+                                    if att == attempt_id && progress_busy(progress) {
+                                        let (np, told) = progress_end(progress, .Cancelled, now_ms)
+                                        progress = np
+                                        send_told(greeter_ch, attempt_id, told)
+                                        if worker_pid > 0i32 && hold_since.is_none() {
+                                            let _ = LoginSys.rl_kill(worker_pid, SIGTERM)
+                                        }
+                                    }
                                 },
-                                .ReturnTo(user) => {
+                                .ReturnTo(att, user) => {
                                     if helper_ch.fd >= 0i32 {
                                         if login_view_newest_local(view, user) is .Some(ss) {
-                                            let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("activate")), ("request", jint(1i64)), ("id", jstr(ss.id))]))}\n", [])
+                                            let rid = next_helper_req
+                                            next_helper_req += 1i64
+                                            pending_activate = .Some((rid, ss.console, att))
+                                            let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("activate")), ("request", jint(rid)), ("id", jstr(ss.id))]))}\n", [])
+                                        } else {
+                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "The session is not running.")), [])
                                         }
+                                    } else {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "The login service is not available.")), [])
                                     }
                                 },
                                 .PowerReq(act, conf) => {
@@ -624,15 +912,21 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                                             q_people_n = people.len()
                                             let _ = channel_send_raw(greeter_ch, to_greeter_encode(.PowerQuestion(act, people)), [])
                                         } else if helper_ch.fd >= 0i32 {
-                                            let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("power")), ("request", jint(2i64)), ("action", jstr(power_action_str(act)))]))}\n", [])
+                                            let rid = next_helper_req
+                                            next_helper_req += 1i64
+                                            pending_power = .Some((rid, act))
+                                            let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("power")), ("request", jint(rid)), ("action", jstr(power_action_str(act)))]))}\n", [])
                                         }
                                     } else if helper_ch.fd >= 0i32 {
-                                        let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("power")), ("request", jint(2i64)), ("action", jstr(power_action_str(act)))]))}\n", [])
+                                        let rid = next_helper_req
+                                        next_helper_req += 1i64
+                                        pending_power = .Some((rid, act))
+                                        let _ = channel_send_raw(helper_ch, "${jencode(jobj([("type", jstr("power")), ("request", jint(rid)), ("action", jstr(power_action_str(act)))]))}\n", [])
                                     }
                                 },
-                                .Begin(who) => {
-                                    if worker_pid > 0i32 {
-                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(false, "Try again in a moment.")), [])
+                                .Begin(att, who) => {
+                                    if !progress_free(progress, now_ms) {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "Try again in a moment.")), [])
                                     } else {
                                         let specs = discover_sessions()
                                         let chosen_spec: Option<SessionSpec> = .None
@@ -641,37 +935,49 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                                         }
                                         if chosen_spec.is_none() && !specs.is_empty() { chosen_spec = .Some(specs[0].clone()) }
                                         let .Some(spec) = chosen_spec else {
-                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(false, "No desktop session is installed.")), [])
+                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "No desktop session is installed.")), [])
                                             continue
                                         }
                                         let qvt = LoginSys.rl_vt_openqry(console.tty0_fd)
                                         if qvt <= 0i32 {
-                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(false, "There is no free console for the session.")), [])
+                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "There is no free console for the session.")), [])
                                             continue
                                         }
-                                        worker_vt = qvt.to_u32()
+                                        let (np, _) = progress_begin(progress)
+                                        progress = np
+                                        attempt_id = att
+                                        attempt_is_auto = false
+                                        attempt_console = qvt.to_u32()
+                                        hold_since = .None
                                         if spawn_session_worker() is .Ok((wp, wc)) {
                                             worker_pid = wp
                                             worker_ch = wc
                                             match who {
                                                 .Guest => {
                                                     worker_guest = true
-                                                    let _ = channel_send_raw(worker_ch, "${jencode(jobj([("type", jstr("start_guest")), ("session_id", jstr(spec.id)), ("session_kind", jstr(session_kind_str(spec.kind))), ("console", jint(worker_vt.to_i64())), ("rules_check", jbool(cfg.guest_rules_check))]))}\n", [])
+                                                    let _ = channel_send_raw(worker_ch, "${jencode(jobj([("type", jstr("start_guest")), ("session_id", jstr(spec.id)), ("session_kind", jstr(session_kind_str(spec.kind))), ("console", jint(attempt_console.to_i64())), ("rules_check", jbool(cfg.guest_rules_check))]))}\n", [])
                                                 },
                                                 .User(u) | .TypedUser(u) => {
                                                     worker_guest = false
                                                     last_save(u, spec.id)
-                                                    let _ = channel_send_raw(worker_ch, "${jencode(jobj([("type", jstr("start")), ("user", jstr(u)), ("session_id", jstr(spec.id)), ("session_kind", jstr(session_kind_str(spec.kind))), ("console", jint(worker_vt.to_i64()))]))}\n", [])
+                                                    let _ = channel_send_raw(worker_ch, "${jencode(jobj([("type", jstr("start")), ("user", jstr(u)), ("session_id", jstr(spec.id)), ("session_kind", jstr(session_kind_str(spec.kind))), ("console", jint(attempt_console.to_i64()))]))}\n", [])
                                                 },
                                             }
+                                        } else {
+                                            progress = progress_default()
+                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, MSG_NOT_STARTED)), [])
                                         }
                                     }
                                 },
-                                .EndGuest => {
+                                .EndGuest(att) => {
                                     cleaner_pid = guest_spawn_cleanup_child()
-                                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(true, "")), [])
+                                    if cleaner_pid > 0i32 {
+                                        guest_end_wait = .Some((att, now_ms + GUEST_ENDS_WITHIN_MS))
+                                    } else {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "The guest session could not be ended.")), [])
+                                    }
                                 },
-                                _ => {},
+                                .SetLayout(_) => {},
                             }
                         }
                     },
@@ -684,14 +990,93 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
             }
         }
 
-        // Ping/pong watchdog
-        if greeter_pid > 0i32 && greeter_ch.fd >= 0i32 && now_ms - last_ping_ms >= 3000u64 {
-            last_ping_ms = now_ms
-            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Ping(ping_seq)), [])
-            ping_seq += 1u64
-            if now_ms - last_pong_ms >= 10000u64 {
-                log_msg(DAEMON_WHO, "greeter stopped answering pings; terminating")
+        // Timed transitions: Progress (A0..A8)
+        let in_front_now = match console_active(console) { .Some(a) => a == attempt_console, .None => false }
+        let (np_t, adue) = progress_tick(progress, now_ms, hold_since, in_front_now)
+        progress = np_t
+        match adue {
+            .Nothing => {},
+            .Closing => {},
+            .Shown => {},
+            .NotShown => {
+                let (np2, told) = progress_end(progress, .NotShown, now_ms)
+                progress = np2
+                if told is .Line(lt) { pending_notice = .Some((.Error, lt)) }
+                if worker_pid > 0i32 && hold_since.is_none() { let _ = LoginSys.rl_kill(worker_pid, SIGTERM) }
+            },
+            .TooLong => {
+                let (np2, _) = progress_end(progress, .TooLong, now_ms)
+                progress = np2
+                if worker_pid > 0i32 && hold_since.is_none() { let _ = LoginSys.rl_kill(worker_pid, SIGTERM) }
+            },
+            .Kill(_) => {
+                if worker_pid > 0i32 { let _ = LoginSys.rl_kill(worker_pid, SIGKILL) }
+            },
+            .KillLeft => {
+                if progress is .LeftBehind(gs, _, _, _) {
+                    signal_groups(gs.view_of(), SIGKILL)
+                }
+            },
+            .AllGone(done_vt) => {
+                if holder_is_session(holder) {
+                    holder = holder_session_over(holder, done_vt)
+                    holder = .ComingBack(done_vt, now_ms)
+                    console_switch_to(console, console.number)
+                }
+            },
+        }
+
+        // Timed transitions: Holder (H1..H7)
+        let (nh_t, hdue) = holder_tick(holder, now_ms, console.number, console_active(console))
+        holder = nh_t
+        match hdue {
+            .Nothing => {},
+            .AskAgain => console_switch_to(console, console.number),
+            .Look => {
+                if display_reopen(disp) is .Ok(nd) {
+                    disp = nd
+                    if display_set_master(disp) {
+                        holder = .Login
+                    }
+                }
+            },
+            .NotHandedOver => {
+                let (nh2, fail_ret) = holder_shown(holder)
+                holder = nh2
+                if fail_ret is .Some(ra) && greeter_ch.fd >= 0i32 {
+                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(ra, false, "The session did not come to the front.")), [])
+                }
+            },
+            .HandedOver(att) => {
+                if greeter_ch.fd >= 0i32 {
+                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, true, "")), [])
+                }
+            },
+        }
+
+        // Guest-end timeout (70s)
+        if guest_end_wait is .Some((att, deadline_ms)) {
+            if now_ms >= deadline_ms {
+                guest_end_wait = .None
+                if greeter_ch.fd >= 0i32 {
+                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "The guest session did not end.")), [])
+                }
+            }
+        }
+
+        // Greeter startup timeout (60s) & ping/pong watchdog (3s / 10s)
+        if greeter_pid > 0i32 && greeter_ch.fd >= 0i32 {
+            if program_start_timed_out(program, now_ms) {
+                log_msg(DAEMON_WHO, "greeter did not become ready within 60s; terminating")
                 let _ = LoginSys.rl_kill(greeter_pid, SIGKILL)
+            } else if program_is_ready(program) && holder_is_login(holder) && now_ms - last_ping_ms >= PING_EVERY_MS {
+                last_ping_ms = now_ms
+                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Ping(ping_seq)), [])
+                ping_seq += 1u64
+                if now_ms - last_pong_ms >= PONG_WITHIN_MS {
+                    log_msg(DAEMON_WHO, "greeter stopped answering pings; terminating")
+                    let _ = LoginSys.rl_kill(greeter_pid, SIGKILL)
+                }
             }
         }
     }

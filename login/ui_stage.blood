@@ -1,0 +1,602 @@
+/// What the login screen is doing: one state at a time (S1 to S9) and at most
+/// one thing lying over it (L1 to L3).
+/// State table: ../tools/reclogin/docs/states.md (part 1).
+/// Ported from tools/reclogin/src/ui/stage.rs.
+///
+/// Every match over `Stage` and `Over` is exhaustive with no wildcard catch-all
+/// so the compiler refuses any forgotten state.
+namespace login
+
+pub const GUEST_ACCOUNT: str = "guest"
+
+pub enum Answered {
+    Hidden(u64),
+    Shown(str),
+}
+
+pub struct Field {
+    pub label: str,
+    pub answer: Option<Answered>,
+}
+
+/// What PAM said and asked during the login attempt under way.
+pub struct Talk {
+    pub messages: Vec<(MessageKind, str)>,
+    pub fields: Vec<Field>,
+    pub answered_at: u64,
+    pub changing: bool,
+}
+
+pub fn talk_default() -> Talk {
+    Talk {
+        messages: [],
+        fields: [],
+        answered_at: 0u64,
+        changing: false,
+    }
+}
+
+pub fn talk_with_messages(messages: Vec<(MessageKind, str)>) -> Talk {
+    let changing = false
+    for i in 0..messages.len() {
+        if messages[i].0 == .Success { changing = true }
+    }
+    Talk {
+        messages: messages.clone(),
+        fields: [],
+        answered_at: 0u64,
+        changing,
+    }
+}
+
+pub fn talk_ask(mut t: Talk, label: str) {
+    let found_at: Option<u64> = .None
+    for i in 0..t.fields.len() {
+        if t.fields[i].label == label {
+            found_at = .Some(i)
+            break
+        }
+    }
+    if found_at is .Some(at) {
+        let nf: Vec<Field> = []
+        for i in 0..at { nf.push(t.fields[i].clone()) }
+        t.fields = move nf
+        let old = if t.answered_at < t.messages.len() { t.answered_at } else { t.messages.len() }
+        let nm: Vec<(MessageKind, str)> = []
+        for i in old..t.messages.len() { nm.push(t.messages[i].clone()) }
+        t.messages = move nm
+        t.answered_at = 0u64
+    }
+    t.fields.push(Field { label: label.clone(), answer: .None })
+}
+
+pub fn talk_answered(mut t: Talk, ans: Answered) {
+    t.answered_at = t.messages.len()
+    let i = t.fields.len()
+    while i > 0u64 {
+        i -= 1u64
+        if t.fields[i].answer.is_none() {
+            t.fields[i].answer = .Some(ans.clone())
+            return
+        }
+    }
+}
+
+pub fn talk_hear(mut t: Talk, kind: MessageKind, text: str) {
+    if kind == .Success { t.changing = true }
+    t.messages.push((kind, text.clone()))
+}
+
+/// The states S1 to S9 (`../tools/reclogin/docs/states.md`, part 1).
+pub enum Stage {
+    /// S1: waits for the person.
+    Ready,
+    /// S2: the automatic login runs; the page stays usable.
+    Auto(str, Vec<(MessageKind, str)>),
+    /// S3: PAM checks, or the guest's session is prepared.
+    /// Carries `(attempt, guest, pending_secret, talk)`.
+    Checking(u64, bool, Option<str>, Talk),
+    /// S4: PAM asked a question of its own; the person types the answer.
+    /// Carries `(attempt, prompt_id, prompt_kind, talk)`.
+    Asked(u64, u64, PromptKind, Talk),
+    /// S5: PAM accepted the person; the desktop is being prepared.
+    Starting(u64, Talk),
+    /// S6: Cancel was sent; the login is being ended.
+    Cancelling(u64, Talk),
+    /// S7: a running session is being brought to the front.
+    Returning(u64, str),
+    /// S8: the guest session is being ended.
+    EndingGuest(u64),
+    /// S9: the login service accepted a restart or shut down.
+    GoingDown(PowerAction),
+}
+
+/// What the greeter must do about a `Stage` transition.
+pub enum StageEffect {
+    /// No row in the state table: nothing changed.
+    Ignored,
+    /// The new state says it all.
+    Done,
+    /// Send this secret as the answer to `prompt_id`.
+    Answer(u64, str),
+    /// A new field to type into: an empty one, with focus on it.
+    Question,
+    /// Back on S1. `erase`: what was typed belonged to the attempt and goes.
+    Back(Vec<(MessageKind, str)>, Option<(MessageKind, str)>, bool),
+}
+
+pub fn zeroize_secret_str(s: str) needs { LoginSys } {
+    if s.is_empty() { return }
+    let bs = std.bytes.of_str(s)
+    let blen = bs.len()
+    LoginSys.rl_zeroize(mut bs, blen)
+}
+
+fn zeroize_opt_secret(opt: Option<str>) needs { LoginSys } {
+    if opt is .Some(s) {
+        zeroize_secret_str(s)
+    }
+}
+
+fn stage_back(messages: Vec<(MessageKind, str)>, text: str, erase: bool) -> (Stage, StageEffect) {
+    let notice: Option<(MessageKind, str)> = if !text.is_empty() {
+        .Some((.Error, text.clone()))
+    } else {
+        .None
+    }
+    (.Ready, .Back(messages.clone(), notice, erase))
+}
+
+/// A person's name for a sentence: the first word of real_name, else the account name.
+pub fn first_name(state: State, user: str) -> str {
+    for i in 0..state.users.len() {
+        if state.users[i].name == user {
+            let rn = state.users[i].real_name.trim()
+            if !rn.is_empty() {
+                match split_once_char(rn, 32u8) {
+                    .Some((first, _)) => if !first.is_empty() { return first },
+                    .None => return rn,
+                }
+            }
+            break
+        }
+    }
+    if user == GUEST_ACCOUNT { "the guest" } else { user.clone() }
+}
+
+pub fn stage_is_ready(st: Stage) -> bool {
+    match st {
+        .Ready => true,
+        .Auto(_, _) => false,
+        .Checking(_, _, _, _) => false,
+        .Asked(_, _, _, _) => false,
+        .Starting(_, _) => false,
+        .Cancelling(_, _) => false,
+        .Returning(_, _) => false,
+        .EndingGuest(_) => false,
+        .GoingDown(_) => false,
+    }
+}
+
+/// The number of the attempt this state waits for, if it waits for one.
+pub fn stage_attempt(st: Stage) -> Option<u64> {
+    match st {
+        .Ready => .None,
+        .Auto(_, _) => .Some(AUTOMATIC),
+        .Checking(attempt, _, _, _) => .Some(attempt),
+        .Asked(attempt, _, _, _) => .Some(attempt),
+        .Starting(attempt, _) => .Some(attempt),
+        .Cancelling(attempt, _) => .Some(attempt),
+        .Returning(attempt, _) => .Some(attempt),
+        .EndingGuest(attempt) => .Some(attempt),
+        .GoingDown(_) => .None,
+    }
+}
+
+/// Its `data-state` name for Agent Pages and logs.
+pub fn stage_name(st: Stage) -> str {
+    match st {
+        .Ready => "ready",
+        .Auto(_, _) => "auto",
+        .Checking(_, _, _, _) => "checking",
+        .Asked(_, _, _, _) => "asked",
+        .Starting(_, _) => "starting",
+        .Cancelling(_, _) => "cancelling",
+        .Returning(_, _) => "returning",
+        .EndingGuest(_) => "ending-guest",
+        .GoingDown(_) => "going-down",
+    }
+}
+
+/// What it says while it waits, in the reserved line under the field or above the button.
+/// S1 and S4 wait for the person and say nothing.
+pub fn stage_words(st: Stage, state: State) -> Option<str> {
+    match st {
+        .Ready => .None,
+        .Auto(user, _) => .Some("Logging in ${first_name(state, user)} automatically"),
+        .Checking(_, guest, _, _) => {
+            if guest { .Some("Preparing the guest session…") } else { .Some("Checking the password…") }
+        },
+        .Asked(_, _, _, _) => .None,
+        .Starting(_, _) => .Some("Starting the desktop…"),
+        .Cancelling(_, _) => .Some("Cancelling…"),
+        .Returning(_, user) => {
+            if user == GUEST_ACCOUNT {
+                .Some("Going back to the guest session…")
+            } else {
+                .Some("Going back to ${first_name(state, user)}'s desktop…")
+            }
+        },
+        .EndingGuest(_) => .Some("Ending the guest session…"),
+        .GoingDown(action) => match action {
+            .Restart => .Some("Restarting…"),
+            .ShutDown => .Some("Shutting down…"),
+            .Sleep => .Some("Going to sleep…"),
+        },
+    }
+}
+
+/// Whether the person can choose someone or a session (S1, S2).
+pub fn stage_can_choose(st: Stage) -> bool {
+    match st {
+        .Ready => true,
+        .Auto(_, _) => true,
+        .Checking(_, _, _, _) => false,
+        .Asked(_, _, _, _) => false,
+        .Starting(_, _) => false,
+        .Cancelling(_, _) => false,
+        .Returning(_, _) => false,
+        .EndingGuest(_) => false,
+        .GoingDown(_) => false,
+    }
+}
+
+/// Whether the fields take typing and the footer's power actions work (S1, S2, S4).
+pub fn stage_listens(st: Stage) -> bool {
+    match st {
+        .Ready => true,
+        .Auto(_, _) => true,
+        .Checking(_, _, _, _) => false,
+        .Asked(_, _, _, _) => true,
+        .Starting(_, _) => false,
+        .Cancelling(_, _) => false,
+        .Returning(_, _) => false,
+        .EndingGuest(_) => false,
+        .GoingDown(_) => false,
+    }
+}
+
+/// Whether there is something to cancel (S2 to S5).
+pub fn stage_can_cancel(st: Stage) -> bool {
+    match st {
+        .Ready => false,
+        .Auto(_, _) => true,
+        .Checking(_, _, _, _) => true,
+        .Asked(_, _, _, _) => true,
+        .Starting(_, _) => true,
+        .Cancelling(_, _) => false,
+        .Returning(_, _) => false,
+        .EndingGuest(_) => false,
+        .GoingDown(_) => false,
+    }
+}
+
+pub fn stage_talk(st: Stage) -> Option<Talk> {
+    match st {
+        .Ready => .None,
+        .Auto(_, _) => .None,
+        .Checking(_, _, _, talk) => .Some(talk.clone()),
+        .Asked(_, _, _, talk) => .Some(talk.clone()),
+        .Starting(_, talk) => .Some(talk.clone()),
+        .Cancelling(_, talk) => .Some(talk.clone()),
+        .Returning(_, _) => .None,
+        .EndingGuest(_) => .None,
+        .GoingDown(_) => .None,
+    }
+}
+
+pub fn stage_is_busy(st: Stage) -> bool {
+    match st {
+        .Ready => false,
+        .Auto(_, _) => true,
+        .Checking(_, _, _, _) => true,
+        .Asked(_, _, _, _) => false,
+        .Starting(_, _) => true,
+        .Cancelling(_, _) => true,
+        .Returning(_, _) => true,
+        .EndingGuest(_) => true,
+        .GoingDown(_) => true,
+    }
+}
+
+// -- events from the person ---------------------------------------------
+
+pub fn stage_begin(st: Stage, attempt: u64, guest: bool, secret: Option<str>) -> (Stage, StageEffect) {
+    match st {
+        .Ready => (.Checking(attempt, guest, secret.clone(), talk_default()), .Done),
+        .Auto(u, m) => (.Auto(u.clone(), m.clone()), .Ignored),
+        .Checking(a, g, s, t) => (.Checking(a, g, s.clone(), t.clone()), .Ignored),
+        .Asked(a, i, k, t) => (.Asked(a, i, k, t.clone()), .Ignored),
+        .Starting(a, t) => (.Starting(a, t.clone()), .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_answer(st: Stage, shown: Answered, secret: str) -> (Stage, StageEffect) {
+    match st {
+        .Asked(attempt, id, _, talk) => {
+            let nt = talk.clone()
+            talk_answered(mut nt, shown)
+            (.Checking(attempt, false, .None, nt), .Answer(id, secret.clone()))
+        },
+        .Ready => (.Ready, .Ignored),
+        .Auto(u, m) => (.Auto(u.clone(), m.clone()), .Ignored),
+        .Checking(a, g, s, t) => (.Checking(a, g, s.clone(), t.clone()), .Ignored),
+        .Starting(a, t) => (.Starting(a, t.clone()), .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_cancel(st: Stage) -> (Stage, StageEffect) needs { LoginSys } {
+    match st {
+        .Auto(_, messages) => (.Cancelling(AUTOMATIC, talk_with_messages(messages)), .Done),
+        .Checking(attempt, _, secret, talk) => {
+            zeroize_opt_secret(secret)
+            (.Cancelling(attempt, talk.clone()), .Done)
+        },
+        .Asked(attempt, _, _, talk) => (.Cancelling(attempt, talk.clone()), .Done),
+        .Starting(attempt, talk) => (.Cancelling(attempt, talk.clone()), .Done),
+        .Ready => (.Ready, .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_return_to(st: Stage, attempt: u64, user: str) -> (Stage, StageEffect) {
+    match st {
+        .Ready => (.Returning(attempt, user.clone()), .Done),
+        .Auto(u, m) => (.Auto(u.clone(), m.clone()), .Ignored),
+        .Checking(a, g, s, t) => (.Checking(a, g, s.clone(), t.clone()), .Ignored),
+        .Asked(a, i, k, t) => (.Asked(a, i, k, t.clone()), .Ignored),
+        .Starting(a, t) => (.Starting(a, t.clone()), .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_end_guest(st: Stage, attempt: u64) -> (Stage, StageEffect) {
+    match st {
+        .Ready => (.EndingGuest(attempt), .Done),
+        .Auto(u, m) => (.Auto(u.clone(), m.clone()), .Ignored),
+        .Checking(a, g, s, t) => (.Checking(a, g, s.clone(), t.clone()), .Ignored),
+        .Asked(a, i, k, t) => (.Asked(a, i, k, t.clone()), .Ignored),
+        .Starting(a, t) => (.Starting(a, t.clone()), .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+// -- events from logind -------------------------------------------------
+
+pub fn stage_auto_login(st: Stage, user: str) -> (Stage, StageEffect) needs { LoginSys } {
+    match st {
+        .Ready => (.Auto(user.clone(), []), .Done),
+        .Auto(_, _) => (.Auto(user.clone(), []), .Done),
+        .Checking(_, _, secret, _) => {
+            zeroize_opt_secret(secret)
+            (.Auto(user.clone(), []), .Done)
+        },
+        .Asked(a, i, k, t) => (.Asked(a, i, k, t.clone()), .Ignored),
+        .Starting(a, t) => (.Starting(a, t.clone()), .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_prompt(st: Stage, from: u64, id: u64, kind: PromptKind, label: str) -> (Stage, StageEffect) needs { LoginSys } {
+    match st {
+        .Checking(attempt, guest, secret, talk) => {
+            if attempt != from {
+                return (.Checking(attempt, guest, secret.clone(), talk.clone()), .Ignored)
+            }
+            if kind == .Secret {
+                if secret is .Some(sec) {
+                    return (.Checking(attempt, guest, .None, talk.clone()), .Answer(id, sec.clone()))
+                }
+            } else {
+                zeroize_opt_secret(secret)
+            }
+            let nt = talk.clone()
+            talk_ask(mut nt, label)
+            (.Asked(attempt, id, kind, nt), .Question)
+        },
+        .Ready => (.Ready, .Ignored),
+        .Auto(u, m) => (.Auto(u.clone(), m.clone()), .Ignored),
+        .Asked(a, i, k, t) => (.Asked(a, i, k, t.clone()), .Ignored),
+        .Starting(a, t) => (.Starting(a, t.clone()), .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_message(st: Stage, from: u64, kind: MessageKind, text: str) -> (Stage, StageEffect) {
+    match st {
+        .Auto(user, messages) => {
+            if from != AUTOMATIC { return (.Auto(user.clone(), messages.clone()), .Ignored) }
+            let nm = messages.clone()
+            nm.push((kind, text.clone()))
+            (.Auto(user.clone(), nm), .Done)
+        },
+        .Checking(attempt, guest, secret, talk) => {
+            if attempt != from { return (.Checking(attempt, guest, secret.clone(), talk.clone()), .Ignored) }
+            let nt = talk.clone()
+            talk_hear(mut nt, kind, text)
+            (.Checking(attempt, guest, secret.clone(), nt), .Done)
+        },
+        .Asked(attempt, id, pkind, talk) => {
+            if attempt != from { return (.Asked(attempt, id, pkind, talk.clone()), .Ignored) }
+            let nt = talk.clone()
+            talk_hear(mut nt, kind, text)
+            (.Asked(attempt, id, pkind, nt), .Done)
+        },
+        .Starting(attempt, talk) => {
+            if attempt != from { return (.Starting(attempt, talk.clone()), .Ignored) }
+            let nt = talk.clone()
+            talk_hear(mut nt, kind, text)
+            (.Starting(attempt, nt), .Done)
+        },
+        .Ready => (.Ready, .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_accepted(st: Stage, from: u64) -> (Stage, StageEffect) needs { LoginSys } {
+    match st {
+        .Auto(user, messages) => {
+            if from != AUTOMATIC { return (.Auto(user.clone(), messages.clone()), .Ignored) }
+            (.Starting(AUTOMATIC, talk_with_messages(messages)), .Done)
+        },
+        .Checking(attempt, guest, secret, talk) => {
+            if attempt != from { return (.Checking(attempt, guest, secret.clone(), talk.clone()), .Ignored) }
+            zeroize_opt_secret(secret)
+            (.Starting(attempt, talk.clone()), .Done)
+        },
+        .Asked(attempt, id, pkind, talk) => {
+            if attempt != from { return (.Asked(attempt, id, pkind, talk.clone()), .Ignored) }
+            (.Starting(attempt, talk.clone()), .Done)
+        },
+        .Ready => (.Ready, .Ignored),
+        .Starting(a, t) => (.Starting(a, t.clone()), .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_auth_result(st: Stage, from: u64, ok: bool, text: str) -> (Stage, StageEffect) needs { LoginSys } {
+    match st {
+        .Auto(user, messages) => {
+            if from != AUTOMATIC { return (.Auto(user.clone(), messages.clone()), .Ignored) }
+            if ok { return (.Starting(AUTOMATIC, talk_with_messages(messages)), .Done) }
+            stage_back(messages, text, false)
+        },
+        .Checking(attempt, guest, secret, talk) => {
+            if attempt != from { return (.Checking(attempt, guest, secret.clone(), talk.clone()), .Ignored) }
+            zeroize_opt_secret(secret)
+            if ok { return (.Starting(attempt, talk.clone()), .Done) }
+            stage_back(talk.messages, text, true)
+        },
+        .Asked(attempt, id, pkind, talk) => {
+            if attempt != from { return (.Asked(attempt, id, pkind, talk.clone()), .Ignored) }
+            if ok { return (.Starting(attempt, talk.clone()), .Done) }
+            stage_back(talk.messages, text, true)
+        },
+        .Starting(attempt, talk) => {
+            if attempt != from { return (.Starting(attempt, talk.clone()), .Ignored) }
+            if ok { return (.Starting(attempt, talk.clone()), .Done) }
+            stage_back(talk.messages, text, attempt != AUTOMATIC)
+        },
+        .Cancelling(attempt, talk) => {
+            if attempt != from { return (.Cancelling(attempt, talk.clone()), .Ignored) }
+            if ok { return (.Cancelling(attempt, talk.clone()), .Done) }
+            stage_back([], "", attempt != AUTOMATIC)
+        },
+        .Returning(attempt, user) => {
+            if attempt != from { return (.Returning(attempt, user.clone()), .Ignored) }
+            stage_back([], text, false)
+        },
+        .EndingGuest(attempt) => {
+            if attempt != from { return (.EndingGuest(attempt), .Ignored) }
+            stage_back([], text, false)
+        },
+        .Ready => (.Ready, .Ignored),
+        .GoingDown(act) => (.GoingDown(act), .Ignored),
+    }
+}
+
+pub fn stage_going_down(st: Stage, action: PowerAction) -> (Stage, StageEffect) needs { LoginSys } {
+    let eff: StageEffect = match st {
+        .Ready => .Done,
+        .Auto(_, _) => .Done,
+        .Checking(_, _, secret, _) => {
+            zeroize_opt_secret(secret)
+            .Done
+        },
+        .Asked(_, _, _, _) => .Question,
+        .Starting(_, _) => .Done,
+        .Cancelling(_, _) => .Done,
+        .Returning(_, _) => .Done,
+        .EndingGuest(_) => .Done,
+        .GoingDown(_) => .Done,
+    }
+    (.GoingDown(action), eff)
+}
+
+pub fn stage_power_refused(st: Stage, text: str) -> (Stage, StageEffect) {
+    match st {
+        .GoingDown(_) => stage_back([], text, false),
+        .Ready => (.Ready, .Ignored),
+        .Auto(u, m) => (.Auto(u.clone(), m.clone()), .Ignored),
+        .Checking(a, g, s, t) => (.Checking(a, g, s.clone(), t.clone()), .Ignored),
+        .Asked(a, i, k, t) => (.Asked(a, i, k, t.clone()), .Ignored),
+        .Starting(a, t) => (.Starting(a, t.clone()), .Ignored),
+        .Cancelling(a, t) => (.Cancelling(a, t.clone()), .Ignored),
+        .Returning(a, u) => (.Returning(a, u.clone()), .Ignored),
+        .EndingGuest(a) => (.EndingGuest(a), .Ignored),
+    }
+}
+
+/// What lies over the state (L1 to L3). The keyboard comes back when a
+/// question or menu over it closes.
+pub enum Over {
+    Nothing,
+    /// L1: `(action, people, keyboard_underneath)`.
+    PowerQuestion(PowerAction, Vec<LoggedIn>, bool),
+    /// L2: `(highlight_index, keyboard_underneath)`.
+    SessionMenu(u64, bool),
+    /// L3: the on-screen keyboard.
+    Keyboard,
+}
+
+pub fn over_keyboard(ov: Over) -> bool {
+    match ov {
+        .Nothing => false,
+        .PowerQuestion(_, _, kb) => kb,
+        .SessionMenu(_, kb) => kb,
+        .Keyboard => true,
+    }
+}
+
+pub fn over_closed(ov: Over) -> Over {
+    if over_keyboard(ov) { .Keyboard } else { .Nothing }
+}
+
+pub fn over_settled(ov: Over, st: Stage) -> Over {
+    let stays = match ov {
+        .Nothing => true,
+        .Keyboard => true,
+        .PowerQuestion(_, _, _) => stage_listens(st),
+        .SessionMenu(_, _) => stage_can_choose(st),
+    }
+    if stays { ov.clone() } else { over_closed(ov) }
+}

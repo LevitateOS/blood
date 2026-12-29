@@ -1253,3 +1253,103 @@ int32_t ri_gzip_decompress_strict(const uint8_t *input, uint64_t in_len, uint64_
     *out_len = (uint64_t)rlen;
     return 0;
 }
+
+/* ---- Inline ABI-stable libcrypto.so.3 (OpenSSL) SHA-256 via dlopen ---- */
+
+typedef struct evp_md_ctx_st EVP_MD_CTX;
+
+typedef struct {
+    int loaded;
+    int ok;
+    void *lib;
+    const void *(*EVP_sha256)(void);
+    int (*EVP_Digest)(const void *data, size_t count, unsigned char *md, unsigned int *size, const void *type, void *impl);
+    EVP_MD_CTX *(*EVP_MD_CTX_new)(void);
+    void (*EVP_MD_CTX_free)(EVP_MD_CTX *ctx);
+    int (*EVP_DigestInit_ex)(EVP_MD_CTX *ctx, const void *type, void *impl);
+    int (*EVP_DigestUpdate)(EVP_MD_CTX *ctx, const void *d, size_t cnt);
+    int (*EVP_DigestFinal_ex)(EVP_MD_CTX *ctx, unsigned char *md, unsigned int *s);
+} ri_crypto_t;
+
+static ri_crypto_t g_ri_crypto;
+static EVP_MD_CTX *g_ri_hash[64];
+
+static int ri_crypto_load(void) {
+    if (g_ri_crypto.loaded) return g_ri_crypto.ok;
+    g_ri_crypto.loaded = 1;
+    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        fprintf(stderr, "recinit: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fflush(stderr);
+        return 0;
+    }
+    g_ri_crypto.lib = lib;
+#define LOAD_C(sym) do { *(void **)(&g_ri_crypto.sym) = dlsym(lib, #sym); if (!g_ri_crypto.sym) { fprintf(stderr, "recinit: missing OpenSSL symbol %s\n", #sym); fflush(stderr); dlclose(lib); memset(&g_ri_crypto, 0, sizeof(g_ri_crypto)); g_ri_crypto.loaded = 1; return 0; } } while (0)
+    LOAD_C(EVP_sha256);
+    LOAD_C(EVP_Digest);
+    LOAD_C(EVP_MD_CTX_new);
+    LOAD_C(EVP_MD_CTX_free);
+    LOAD_C(EVP_DigestInit_ex);
+    LOAD_C(EVP_DigestUpdate);
+    LOAD_C(EVP_DigestFinal_ex);
+#undef LOAD_C
+    g_ri_crypto.ok = 1;
+    return 1;
+}
+
+int32_t ri_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
+    if (!out32) return -1;
+    if (!ri_crypto_load()) return -1;
+    static const uint8_t k_empty = 0;
+    const uint8_t *src = (len > 0 && data) ? data : &k_empty;
+    unsigned int md_len = 0;
+    if (g_ri_crypto.EVP_Digest(src, (size_t)len, out32, &md_len, g_ri_crypto.EVP_sha256(), NULL) != 1 || md_len != 32) {
+        fprintf(stderr, "recinit: OpenSSL EVP_Digest(SHA-256) failed\n");
+        fflush(stderr);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t ri_sha256_new(void) {
+    if (!ri_crypto_load()) return -1;
+    int slot = -1;
+    for (int i = 0; i < 64; i++) {
+        if (!g_ri_hash[i]) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    EVP_MD_CTX *ctx = g_ri_crypto.EVP_MD_CTX_new();
+    if (!ctx) return -1;
+    if (g_ri_crypto.EVP_DigestInit_ex(ctx, g_ri_crypto.EVP_sha256(), NULL) != 1) {
+        g_ri_crypto.EVP_MD_CTX_free(ctx);
+        return -1;
+    }
+    g_ri_hash[slot] = ctx;
+    return slot;
+}
+
+int32_t ri_sha256_update(int32_t h, const uint8_t *data, uint64_t len) {
+    if (h < 0 || h >= 64 || !g_ri_hash[h] || !g_ri_crypto.ok) return -1;
+    if (len == 0) return 0;
+    if (!data) return -1;
+    return g_ri_crypto.EVP_DigestUpdate(g_ri_hash[h], data, (size_t)len) == 1 ? 0 : -1;
+}
+
+int32_t ri_sha256_final(int32_t h, uint8_t *out32) {
+    if (h < 0 || h >= 64 || !g_ri_hash[h] || !out32 || !g_ri_crypto.ok) return -1;
+    unsigned int md_len = 0;
+    if (g_ri_crypto.EVP_DigestFinal_ex(g_ri_hash[h], out32, &md_len) != 1 || md_len != 32) {
+        return -1;
+    }
+    return 0;
+}
+
+void ri_sha256_free(int32_t h) {
+    if (h < 0 || h >= 64 || !g_ri_hash[h]) return;
+    EVP_MD_CTX *ctx = g_ri_hash[h];
+    g_ri_hash[h] = NULL;
+    if (g_ri_crypto.ok && g_ri_crypto.EVP_MD_CTX_free) {
+        g_ri_crypto.EVP_MD_CTX_free(ctx);
+    }
+}

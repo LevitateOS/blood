@@ -1,8 +1,6 @@
-/// Minimal age-encryption.org/v1 scrypt passphrase encrypt/decrypt using Blood std.crypto.
+/// Minimal age-encryption.org/v1 scrypt passphrase encrypt/decrypt using OpenSSL 3
+/// (`libcrypto.so.3` loaded via `dlopen` in `sys_shim.c`).
 /// Byte-compatible with the Rust `age` crate (scrypt stanza + HKDF-SHA256 + HMAC-SHA256 + ChaCha20-Poly1305 STREAM).
-///
-/// DO NOT USE for real signing keys or secrets until Blood's `std.crypto`
-/// (scrypt, hkdf, hmac, chacha20_poly1305) is independently audited.
 namespace release_key
 
 pub const AGE_MAGIC: str = "age-encryption.org/v1"
@@ -14,35 +12,55 @@ const TAG_SIZE: u64 = 16u64
 
 pub struct AgeErr { msg: str }
 
-fn hkdf_sha256_32(ikm: [u8], salt: [u8], info: [u8]) -> [u8; 32] fails { AgeErr } {
-    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+/// RFC 5869 HKDF-SHA256 extract + single-block expand (output length 32 == HashLen).
+fn hkdf_sha256_32(ikm: [u8], salt: [u8], info: [u8]) -> [u8; 32] needs { KeyLibc } fails { AgeErr } {
+    let prk = [0u8; 32]
     defer { zero_32(mut prk) }
-    let okm = std.crypto.hkdf_sha256_expand(prk, info, 32u64) catch { _ => {
-        fail AgeErr { msg: "HKDF expand failed" }
-    } }
-    defer { zero_vec_u8(mut okm) }
+    if salt.len() == 0u64 {
+        let zero_salt = [0u8; 32]
+        if KeyLibc.rk_hmac_sha256(zero_salt, 32u64, ikm, ikm.len(), mut prk) != 0i32 {
+            fail AgeErr { msg: "HKDF extract failed" }
+        }
+    } else {
+        if KeyLibc.rk_hmac_sha256(salt, salt.len(), ikm, ikm.len(), mut prk) != 0i32 {
+            fail AgeErr { msg: "HKDF extract failed" }
+        }
+    }
+    let t_in = std.bytes.Bytes.with_capacity(info.len() + 1u64)
+    t_in.push_bytes(info)
+    t_in.push_byte(1u8)
+    let t_in_vec = std.bytes.Bytes.into_vec(move t_in)
+    defer { zero_vec_u8(mut t_in_vec) }
     let out = [0u8; 32]
-    for i in 0..32u64 {
-        out[i] = okm[i]
+    if KeyLibc.rk_hmac_sha256(prk, 32u64, t_in_vec.view_of(), t_in_vec.len(), mut out) != 0i32 {
+        zero_32(mut out)
+        fail AgeErr { msg: "HKDF expand failed" }
     }
     out
 }
 
-fn scrypt_wrap_key(passphrase: [u8], salt: [u8], log_n: u8) -> [u8; 32] fails { AgeErr } {
+fn scrypt_wrap_key(passphrase: [u8], salt: [u8], log_n: u8) -> [u8; 32] needs { KeyLibc } fails { AgeErr } {
+    if log_n == 0u8 || log_n > 30u8 {
+        fail AgeErr { msg: "invalid scrypt parameters (log_n=$log_n)" }
+    }
     let label_bytes = std.bytes.of_str(AGE_SCRYPT_LABEL)
     let full_salt = std.bytes.Bytes.with_capacity(label_bytes.len() + salt.len())
     full_salt.push_bytes(label_bytes.view_of())
     full_salt.push_bytes(salt)
+    let full_salt_vec = std.bytes.Bytes.into_vec(move full_salt)
     let n_val = 1u64 << log_n.to_u64()
-    // 128 * N * r with r = 8 plus generous headroom.
-    let mem_needed = 128u64 * n_val * 8u64 + 65536u64
-    let params = std.crypto.ScryptParams.new(log_n, 8u32, 1u32, mem_needed) catch { _ => {
-        fail AgeErr { msg: "invalid scrypt parameters (log_n=$log_n)" }
-    } }
+    // 128 * N * r with r = 8, p = 1 plus 1 MiB headroom for B and XY buffers.
+    let mem_needed = 128u64 * n_val * 8u64 + 1048576u64
     let out = [0u8; 32]
-    std.crypto.scrypt_into(passphrase, full_salt.view_of(), params, mut out) catch { _ => {
+    if KeyLibc.rk_scrypt(
+        passphrase, passphrase.len(),
+        full_salt_vec.view_of(), full_salt_vec.len(),
+        n_val, 8u64, 1u64, mem_needed,
+        mut out, 32u64,
+    ) != 0i32 {
+        zero_32(mut out)
         fail AgeErr { msg: "scrypt derivation failed" }
-    } }
+    }
     out
 }
 
@@ -77,25 +95,40 @@ pub fn age_encrypt_with_rand(
     salt: [u8; 16],
     file_key: [u8; 16],
     payload_nonce: [u8; 16],
-) -> Vec<u8> fails { AgeErr } {
+) -> Vec<u8> needs { KeyLibc } fails { AgeErr } {
     let wrap_key = scrypt_wrap_key(passphrase, salt, log_n)?
     defer { zero_32(mut wrap_key) }
     let zero_nonce = [0u8; 12]
     let empty_aad: Vec<u8> = []
-    let wrapped = std.bytes.Bytes.with_capacity(32u64)
-    std.crypto.chacha20_poly1305_seal(wrap_key, zero_nonce, empty_aad.view_of(), file_key, mut wrapped) catch { _ => {
+    let wrapped = [0u8; 32]
+    if KeyLibc.rk_chacha20_poly1305_seal(
+        wrap_key, zero_nonce,
+        empty_aad.view_of(), 0u64,
+        file_key, 16u64,
+        mut wrapped,
+    ) != 0i32 {
+        zero_32(mut wrapped)
         fail AgeErr { msg: "wrapping age file key failed" }
-    } }
+    }
 
     let salt_b64 = std.enc.base64_str(salt, .StandardNoPad)
-    let body_b64 = std.enc.base64_str(wrapped.view_of(), .StandardNoPad)
+    let body_b64 = std.enc.base64_str(wrapped, .StandardNoPad)
 
     // Header bytes up to and including "---" (no trailing space).
     let header_prefix = "$AGE_MAGIC\n-> scrypt $salt_b64 $log_n\n$body_b64\n---"
     let header_info = std.bytes.of_str(AGE_HEADER_INFO)
     let mac_key = hkdf_sha256_32(file_key, empty_aad.view_of(), header_info.view_of())?
     defer { zero_32(mut mac_key) }
-    let mac = std.crypto.hmac_sha256(mac_key, std.bytes.of_str(header_prefix).view_of())
+    let header_prefix_bytes = std.bytes.of_str(header_prefix)
+    let mac = [0u8; 32]
+    if KeyLibc.rk_hmac_sha256(
+        mac_key, 32u64,
+        header_prefix_bytes.view_of(), header_prefix_bytes.len(),
+        mut mac,
+    ) != 0i32 {
+        zero_32(mut mac)
+        fail AgeErr { msg: "computing age header MAC failed" }
+    }
     let mac_b64 = std.enc.base64_str(mac, .StandardNoPad)
 
     let out = std.bytes.Bytes.with_capacity(header_prefix.len() + 64u64 + plaintext.len() + 32u64)
@@ -109,9 +142,17 @@ pub fn age_encrypt_with_rand(
     let total = plaintext.len()
     if total == 0u64 {
         let nonce = make_stream_nonce(0u64, true)
-        std.crypto.chacha20_poly1305_seal(payload_key, nonce, empty_aad.view_of(), empty_aad.view_of(), mut out) catch { _ => {
+        let tag_out = [0u8; 16]
+        if KeyLibc.rk_chacha20_poly1305_seal(
+            payload_key, nonce,
+            empty_aad.view_of(), 0u64,
+            empty_aad.view_of(), 0u64,
+            mut tag_out,
+        ) != 0i32 {
+            zero_16(mut tag_out)
             fail AgeErr { msg: "STREAM encryption failed" }
-        } }
+        }
+        out.push_bytes(tag_out)
         return std.bytes.Bytes.into_vec(move out)
     }
 
@@ -120,9 +161,17 @@ pub fn age_encrypt_with_rand(
         let take = if remaining > CHUNK_SIZE { CHUNK_SIZE } else { remaining }
         let is_last = off + take >= total
         let nonce = make_stream_nonce(counter, is_last)
-        std.crypto.chacha20_poly1305_seal(payload_key, nonce, empty_aad.view_of(), plaintext[off..off + take], mut out) catch { _ => {
+        let chunk_out: Vec<u8> = std.Vec.filled(take + TAG_SIZE, 0u8)
+        if KeyLibc.rk_chacha20_poly1305_seal(
+            payload_key, nonce,
+            empty_aad.view_of(), 0u64,
+            plaintext[off..off + take], take,
+            mut chunk_out,
+        ) != 0i32 {
+            zero_vec_u8(mut chunk_out)
             fail AgeErr { msg: "STREAM encryption failed" }
-        } }
+        }
+        out.push_bytes(chunk_out.view_of())
         if is_last { break }
         continue(off + take, counter + 1u64)
     }
@@ -146,7 +195,7 @@ pub fn age_is_scrypt(bytes: [u8]) -> bool fails { AgeErr } {
     l2.starts_with("-> scrypt ")
 }
 
-pub fn age_decrypt_bytes(bytes: [u8], passphrase: [u8], max_log_n: u8) -> Vec<u8> fails { AgeErr } {
+pub fn age_decrypt_bytes(bytes: [u8], passphrase: [u8], max_log_n: u8) -> Vec<u8> needs { KeyLibc } fails { AgeErr } {
     let .Some(nl1) = find_byte(bytes, 0u64, 10u8) else { fail AgeErr { msg: "not an age file" } }
     let l1 = std.text.from_utf8_slice(bytes[0..nl1]) catch { _ => fail AgeErr { msg: "not an age file" } }
     if l1 != AGE_MAGIC { fail AgeErr { msg: "not an age file" } }
@@ -210,28 +259,31 @@ pub fn age_decrypt_bytes(bytes: [u8], passphrase: [u8], max_log_n: u8) -> Vec<u8
     defer { zero_32(mut wrap_key) }
     let zero_nonce = [0u8; 12]
     let empty_aad: Vec<u8> = []
-    let file_key_buf = std.bytes.Bytes.with_capacity(16u64)
-    std.crypto.chacha20_poly1305_open(wrap_key, zero_nonce, empty_aad.view_of(), wrapped_vec.view_of(), mut file_key_buf) catch { _ => {
-        file_key_buf.zeroize()
-        fail AgeErr { msg: "decryption failed (wrong passphrase or corrupt header)" }
-    } }
-    if file_key_buf.len() != 16u64 {
-        file_key_buf.zeroize()
-        fail AgeErr { msg: "invalid unwrapped file key length" }
-    }
     let file_key = [0u8; 16]
-    for i in 0..16u64 {
-        file_key[i] = file_key_buf.byte(i)
-    }
-    file_key_buf.zeroize()
     defer { zero_16(mut file_key) }
+    if KeyLibc.rk_chacha20_poly1305_open(
+        wrap_key, zero_nonce,
+        empty_aad.view_of(), 0u64,
+        wrapped_vec.view_of(), wrapped_vec.len(),
+        mut file_key,
+    ) != 0i32 {
+        fail AgeErr { msg: "decryption failed (wrong passphrase or corrupt header)" }
+    }
 
     // Verify header MAC over bytes[0 .. nl3 + 1 + 3] (up to and including "---").
     let header_end = nl3 + 4u64
     let header_info = std.bytes.of_str(AGE_HEADER_INFO)
     let mac_key = hkdf_sha256_32(file_key, empty_aad.view_of(), header_info.view_of())?
     defer { zero_32(mut mac_key) }
-    let actual_mac = std.crypto.hmac_sha256(mac_key, bytes[0..header_end])
+    let actual_mac = [0u8; 32]
+    if KeyLibc.rk_hmac_sha256(
+        mac_key, 32u64,
+        bytes[0..header_end], header_end,
+        mut actual_mac,
+    ) != 0i32 {
+        zero_32(mut actual_mac)
+        fail AgeErr { msg: "age header MAC computation failed" }
+    }
     if !ct_eq_32(actual_mac, expected_mac) {
         fail AgeErr { msg: "age header MAC mismatch" }
     }
@@ -263,11 +315,34 @@ pub fn age_decrypt_bytes(bytes: [u8], passphrase: [u8], max_log_n: u8) -> Vec<u8
         }
         let is_last = remaining <= max_chunk_sealed
         let chunk_len = if is_last { remaining } else { max_chunk_sealed }
+        let pt_len = chunk_len - TAG_SIZE
         let nonce = make_stream_nonce(counter, is_last)
-        std.crypto.chacha20_poly1305_open(payload_key, nonce, empty_aad.view_of(), bytes[off..off + chunk_len], mut out) catch { _ => {
-            out.zeroize()
-            fail AgeErr { msg: "age STREAM authentication failed" }
-        } }
+        if pt_len == 0u64 {
+            let dummy = [0u8; 1]
+            if KeyLibc.rk_chacha20_poly1305_open(
+                payload_key, nonce,
+                empty_aad.view_of(), 0u64,
+                bytes[off..off + chunk_len], chunk_len,
+                mut dummy,
+            ) != 0i32 {
+                out.zeroize()
+                fail AgeErr { msg: "age STREAM authentication failed" }
+            }
+        } else {
+            let pt_buf: Vec<u8> = std.Vec.filled(pt_len, 0u8)
+            if KeyLibc.rk_chacha20_poly1305_open(
+                payload_key, nonce,
+                empty_aad.view_of(), 0u64,
+                bytes[off..off + chunk_len], chunk_len,
+                mut pt_buf,
+            ) != 0i32 {
+                zero_vec_u8(mut pt_buf)
+                out.zeroize()
+                fail AgeErr { msg: "age STREAM authentication failed" }
+            }
+            out.push_bytes(pt_buf.view_of())
+            zero_vec_u8(mut pt_buf)
+        }
         if is_last {
             // An empty final chunk is only valid when it is the very first chunk.
             if chunk_len == TAG_SIZE && counter > 0u64 {

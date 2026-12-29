@@ -1,6 +1,6 @@
-# `blood/login` (port of `tools/reclogin` 0.5.0)
+# `blood/login` (port of `tools/reclogin` 0.6.0)
 
-Port of `tools/reclogin` (`0.5.0`, commit `b352643`) to **Blood `v0.0.25`**, producing three native Linux x86_64 binaries from one package (`blood/login/package.blood`):
+Port of `tools/reclogin` (`0.6.0`, commit `a07eaae`) to **Blood `v0.0.25`**, producing three native Linux x86_64 binaries from one package (`blood/login/package.blood`). State tables: [`../tools/reclogin/docs/states.md`](../tools/reclogin/docs/states.md).
 
 | Blood Binary | Entry | Rust Counterpart | Role |
 |---|---|---|---|
@@ -8,7 +8,7 @@ Port of `tools/reclogin` (`0.5.0`, commit `b352643`) to **Blood `v0.0.25`**, pro
 | `login-greeter` | `login_greeter.main` | `reclogin-greeter` | Unprivileged KMS/DRM renderer, libinput/xkbcommon input + OSK, `F1` rescue toggle, shipped default + custom system + per-user Agent Pages, seccomp `no_new_sockets`, `--render-png` |
 | `login-page` | `login_page.main` | `reclogin-page` | Agent Page Standard `0.1` (`madebyagent.page/standard/0.1`) guide generator, strict HTML/CSS/SVG validator (`code`, `line`, `column`, `message`), atomic edits, drawn-page H16 verifier, 13-state preview PNG renderer, versioned storage (max 10), and standalone stdio MCP server (§6 7 tools) |
 
-> **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha and `std.crypto.sha256` (used for Agent Page content digests) is unaudited. These binaries are for evaluation and parity comparison and do not replace the Rust `tools/reclogin` binaries in OS releases yet.
+> **Pre-alpha caveat:** Blood `v0.0.25` is early pre-alpha (Agent Page SHA-256 content digests use system OpenSSL `libcrypto.so.3` via `dlopen`). These binaries are for evaluation and parity comparison and do not replace the Rust `tools/reclogin` binaries in OS releases yet.
 
 ## Build
 
@@ -38,13 +38,13 @@ Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed
 
 ## Architecture
 
-- `package.blood` — package manifest (`name: "login"`, `entry: "logind.main"`, `version: "0.5.0"`, `c_sources: ["sys_shim.c"]`, `symbols: ["rl_*"]`).
+- `package.blood` — package manifest (`name: "login"`, `entry: "logind.main"`, `version: "0.6.0"`, `c_sources: ["sys_shim.c"]`, `symbols: ["rl_*"]`).
 - `sys_shim.c` / `sys.blood` — thin Linux syscall/ABI + `dlopen` shim with zero business logic.
-- `json.blood`, `brand.blood`, `config.blood`, `protocol.blood`, `wire.blood` — shared protocol v2 types, `SOCK_SEQPACKET` + `SCM_RIGHTS` framing, zeroized raw secret packets, `/etc/reclogin.conf`, and `brand.json`.
+- `json.blood`, `brand.blood`, `config.blood`, `protocol.blood`, `wire.blood` — shared protocol v3 types, `SOCK_SEQPACKET` + `SCM_RIGHTS` framing, zeroized raw secret packets, `/etc/reclogin.conf`, and `brand.json`.
 - `page_diag.blood`, `page_rules.blood`, `page_edits.blood`, `page_html.blood`, `page_css.blood`, `page_storage.blood`, `page_presets.blood`, `page_render.blood`, `page_main.blood` — Agent Page Standard `0.1` implementation (named `page_rules.blood` instead of `page_spec.blood` because Blood's build loader treats `*_spec.blood` as spec/test files).
-- `ui_form.blood`, `ui_osk.blood`, `ui_screens.blood` — form state machine, OSK table, clock, icons, built-in recovery screen, and cohesive host-protected overlays.
+- `ui_stage.blood`, `ui_form.blood`, `ui_osk.blood`, `ui_screens.blood` — screen state machine (S1–S9, L1–L3), form state machine, OSK table, clock, icons, built-in recovery screen, and cohesive host-protected overlays.
 - `greeter_kms.blood`, `greeter_input.blood`, `greeter_main.blood` — KMS/DRM display, libinput/xkbcommon input, `PageStore`, `F1` rescue toggle, seccomp `no_new_sockets`, and `--render-png`.
-- `daemon_console.blood`, `daemon_display.blood`, `daemon_inputs.blood`, `daemon_sandbox.blood`, `daemon_sessions.blood`, `daemon_guest.blood`, `daemon_logind.blood`, `daemon_main.blood` — root daemon, VT/KD switching, display discovery, `EVIOCREVOKE` input gate, Landlock/netns/caps/rlimit sandbox, user/session/layout discovery, guest cleanup, D-Bus login1 helper, and PAM worker.
+- `daemon_attempt.blood`, `daemon_holder.blood`, `daemon_console.blood`, `daemon_display.blood`, `daemon_inputs.blood`, `daemon_sandbox.blood`, `daemon_sessions.blood`, `daemon_guest.blood`, `daemon_logind.blood`, `daemon_main.blood` — attempt machine (A0–A8), screen holder machine (H1–H7) + `Program`, root daemon, VT/KD switching, display discovery, `EVIOCREVOKE` input gate, Landlock/netns/caps/rlimit sandbox, user/session/layout discovery, guest cleanup, D-Bus login1 helper, and PAM worker.
 - `entry_logind.blood`, `entry_greeter.blood`, `entry_page.blood` — binary entry points.
 
 ## Parity Status (Honest Summary)

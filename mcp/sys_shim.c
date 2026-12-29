@@ -5,7 +5,9 @@
  * that Blood v0.0.25 stdlib does not expose directly.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <poll.h>
@@ -1546,5 +1548,88 @@ void rm_cache_set_other_program(
         } else {
             g_cache_op_set = 0;
         }
+    }
+}
+
+/* -------------------- dlopen: libcrypto.so.3 (OpenSSL) -------------------- */
+
+typedef struct {
+    int loaded;
+    int ok;
+    void *lib;
+    const void *(*EVP_sha256)(void);
+    int (*EVP_Digest)(const void *data, size_t count, unsigned char *md, unsigned int *size, const void *type, void *impl);
+    unsigned char *(*HMAC)(const void *evp_md, const void *key, int key_len, const unsigned char *d, size_t n, unsigned char *md, unsigned int *md_len);
+    int (*CRYPTO_memcmp)(const void *a, const void *b, size_t len);
+    void (*OPENSSL_cleanse)(void *ptr, size_t len);
+} rm_crypto_t;
+
+static rm_crypto_t g_rm_crypto;
+
+static int rm_crypto_load(void) {
+    if (g_rm_crypto.loaded) return g_rm_crypto.ok;
+    g_rm_crypto.loaded = 1;
+    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        fprintf(stderr, "mcp: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fflush(stderr);
+        return 0;
+    }
+    g_rm_crypto.lib = lib;
+#define LOAD_C(sym) do { *(void **)(&g_rm_crypto.sym) = dlsym(lib, #sym); if (!g_rm_crypto.sym) { fprintf(stderr, "mcp: missing OpenSSL symbol %s\n", #sym); fflush(stderr); dlclose(lib); memset(&g_rm_crypto, 0, sizeof(g_rm_crypto)); g_rm_crypto.loaded = 1; return 0; } } while (0)
+    LOAD_C(EVP_sha256);
+    LOAD_C(EVP_Digest);
+    LOAD_C(HMAC);
+    LOAD_C(CRYPTO_memcmp);
+    LOAD_C(OPENSSL_cleanse);
+#undef LOAD_C
+    g_rm_crypto.ok = 1;
+    return 1;
+}
+
+int32_t rm_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
+    if (!out32) return -1;
+    if (!rm_crypto_load()) return -1;
+    static const uint8_t k_empty = 0;
+    const uint8_t *src = (len > 0 && data) ? data : &k_empty;
+    unsigned int md_len = 0;
+    if (g_rm_crypto.EVP_Digest(src, (size_t)len, out32, &md_len, g_rm_crypto.EVP_sha256(), NULL) != 1 || md_len != 32) {
+        fprintf(stderr, "mcp: OpenSSL EVP_Digest(SHA-256) failed\n");
+        fflush(stderr);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t rm_hmac_sha256(const uint8_t *key, uint64_t klen, const uint8_t *data, uint64_t dlen, uint8_t *out32) {
+    if (!out32 || klen > (uint64_t)INT_MAX) return -1;
+    if (!rm_crypto_load()) return -1;
+    static const uint8_t k_empty = 0;
+    const uint8_t *k = (klen > 0 && key) ? key : &k_empty;
+    const uint8_t *d = (dlen > 0 && data) ? data : &k_empty;
+    unsigned int md_len = 0;
+    if (!g_rm_crypto.HMAC(g_rm_crypto.EVP_sha256(), k, (int)klen, d, (size_t)dlen, out32, &md_len) || md_len != 32) {
+        fprintf(stderr, "mcp: OpenSSL HMAC(SHA-256) failed\n");
+        fflush(stderr);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t rm_ct_eq(const uint8_t *a, const uint8_t *b, uint64_t len) {
+    if (len == 0) return 0;
+    if (!a || !b) return -1;
+    if (!rm_crypto_load()) return -1;
+    return g_rm_crypto.CRYPTO_memcmp(a, b, (size_t)len) == 0 ? 0 : 1;
+}
+
+void rm_cleanse(uint8_t *buf, uint64_t len) {
+    if (!buf || len == 0) return;
+    if (rm_crypto_load()) {
+        g_rm_crypto.OPENSSL_cleanse(buf, (size_t)len);
+    } else {
+        volatile uint8_t *vp = (volatile uint8_t *)buf;
+        for (uint64_t i = 0; i < len; i++) vp[i] = 0;
     }
 }

@@ -1,8 +1,9 @@
-/// Protocol v2 types & JSON codecs shared between `logind` and `login-greeter`
+/// Protocol v3 types & JSON codecs shared between `logind` and `login-greeter`
 /// (ported from tools/reclogin/src/protocol.rs).
 namespace login
 
-pub const PROTOCOL_VERSION: u32 = 2u32
+pub const PROTOCOL_VERSION: u32 = 3u32
+pub const AUTOMATIC: u64 = 0u64
 pub const GREETER_EXIT_NO_MODE: u8 = 4u8
 pub const GREETER_EXIT_NO_SCREEN: u8 = 5u8
 pub const GREETER_SOCKET_FD: i32 = 3i32
@@ -306,15 +307,19 @@ pub fn state_from_json(v: JVal) -> Result<State, str> {
 }
 
 pub enum ToGreeter {
-    Hello(u32, str, Option<str>, Option<str>),
+    Hello(u32, str, Option<str>, Option<str>, u64),
     Display(str),
     Device(u64),
     DeviceRefused(u64, str),
     StateMsg(State),
-    Prompt(u64, PromptKind, str),
-    Message(MessageKind, str),
+    AutoLogin(str),
+    Prompt(u64, u64, PromptKind, str),
+    Message(u64, MessageKind, str),
+    Accepted(u64),
+    Notice(MessageKind, str),
+    GoingDown(PowerAction),
     PowerRefused(str),
-    AuthResult(bool, str),
+    AuthResult(u64, bool, str),
     Pause,
     Resume,
     Quit,
@@ -331,11 +336,12 @@ pub fn to_greeter_handles(m: ToGreeter) -> u64 {
 
 pub fn to_greeter_encode(m: ToGreeter) -> str {
     let v = match m {
-        .Hello(ver, brand_dir, page_dir, user_pages_dir) => {
+        .Hello(ver, brand_dir, page_dir, user_pages_dir, first_attempt) => {
             let fs: Vec<(str, JVal)> = [
                 ("type", jstr("hello")),
                 ("version", jint(ver.to_i64())),
                 ("brand_dir", jstr(brand_dir)),
+                ("first_attempt", jint(first_attempt.to_i64())),
             ]
             if page_dir is .Some(p) { fs.push(("page_dir", jstr(p))) }
             if user_pages_dir is .Some(p) { fs.push(("user_pages_dir", jstr(p))) }
@@ -359,20 +365,40 @@ pub fn to_greeter_encode(m: ToGreeter) -> str {
                 _ => jobj([("type", jstr("state"))]),
             }
         },
-        .Prompt(id, kind, text) => jobj([
+        .AutoLogin(user) => jobj([
+            ("type", jstr("auto_login")),
+            ("user", jstr(user)),
+        ]),
+        .Prompt(attempt, id, kind, text) => jobj([
             ("type", jstr("prompt")),
+            ("attempt", jint(attempt.to_i64())),
             ("id", jint(id.to_i64())),
             ("kind", jstr(prompt_kind_str(kind))),
             ("text", jstr(text)),
         ]),
-        .Message(kind, text) => jobj([
+        .Message(attempt, kind, text) => jobj([
             ("type", jstr("message")),
+            ("attempt", jint(attempt.to_i64())),
             ("kind", jstr(message_kind_str(kind))),
             ("text", jstr(text)),
         ]),
+        .Accepted(attempt) => jobj([
+            ("type", jstr("accepted")),
+            ("attempt", jint(attempt.to_i64())),
+        ]),
+        .Notice(kind, text) => jobj([
+            ("type", jstr("notice")),
+            ("kind", jstr(message_kind_str(kind))),
+            ("text", jstr(text)),
+        ]),
+        .GoingDown(action) => jobj([
+            ("type", jstr("going_down")),
+            ("action", jstr(power_action_str(action))),
+        ]),
         .PowerRefused(text) => jobj([("type", jstr("power_refused")), ("text", jstr(text))]),
-        .AuthResult(ok, text) => jobj([
+        .AuthResult(attempt, ok, text) => jobj([
             ("type", jstr("auth_result")),
+            ("attempt", jint(attempt.to_i64())),
             ("ok", jbool(ok)),
             ("text", jstr(text)),
         ]),
@@ -404,25 +430,43 @@ pub fn to_greeter_decode(raw: str) -> Result<ToGreeter, str> {
             let brand_dir = jget_str(v, "brand_dir") ?? DEFAULT_BRAND_DIR
             let page_dir = jget_str(v, "page_dir")
             let user_pages_dir = jget_str(v, "user_pages_dir")
-            .Ok(.Hello(ver, brand_dir, page_dir, user_pages_dir))
+            let first_attempt = (jget_i64(v, "first_attempt") ?? 1i64).to_u64()
+            .Ok(.Hello(ver, brand_dir, page_dir, user_pages_dir, first_attempt))
         },
         "display" => .Ok(.Display(jget_str(v, "path") ?? "")),
         "device" => .Ok(.Device((jget_i64(v, "request_id") ?? 0i64).to_u64())),
         "device_refused" => .Ok(.DeviceRefused((jget_i64(v, "request_id") ?? 0i64).to_u64(), jget_str(v, "reason") ?? "")),
         "state" => .Ok(.StateMsg(state_from_json(v)?)),
+        "auto_login" => .Ok(.AutoLogin(jget_str(v, "user") ?? "")),
         "prompt" => {
+            let attempt = (jget_i64(v, "attempt") ?? 0i64).to_u64()
             let id = (jget_i64(v, "id") ?? 0i64).to_u64()
             let kind = prompt_kind_parse(jget_str(v, "kind") ?? "secret") ?? .Secret
             let text = jget_str(v, "text") ?? ""
-            .Ok(.Prompt(id, kind, text))
+            .Ok(.Prompt(attempt, id, kind, text))
         },
         "message" => {
+            let attempt = (jget_i64(v, "attempt") ?? 0i64).to_u64()
             let kind = message_kind_parse(jget_str(v, "kind") ?? "info") ?? .Info
             let text = jget_str(v, "text") ?? ""
-            .Ok(.Message(kind, text))
+            .Ok(.Message(attempt, kind, text))
+        },
+        "accepted" => .Ok(.Accepted((jget_i64(v, "attempt") ?? 0i64).to_u64())),
+        "notice" => {
+            let kind = message_kind_parse(jget_str(v, "kind") ?? "info") ?? .Info
+            let text = jget_str(v, "text") ?? ""
+            .Ok(.Notice(kind, text))
+        },
+        "going_down" => {
+            let act = power_action_parse(jget_str(v, "action") ?? "") ?? return .Err("invalid going_down action")
+            .Ok(.GoingDown(act))
         },
         "power_refused" => .Ok(.PowerRefused(jget_str(v, "text") ?? "")),
-        "auth_result" => .Ok(.AuthResult(jget_bool(v, "ok") ?? false, jget_str(v, "text") ?? "")),
+        "auth_result" => .Ok(.AuthResult(
+            (jget_i64(v, "attempt") ?? 0i64).to_u64(),
+            jget_bool(v, "ok") ?? false,
+            jget_str(v, "text") ?? "",
+        )),
         "pause" => .Ok(.Pause),
         "resume" => .Ok(.Resume),
         "quit" => .Ok(.Quit),
@@ -453,12 +497,12 @@ pub enum ToDaemon {
     Ready,
     OpenDevice(u64, str),
     CloseDevice(u64),
-    Begin(Who),
+    Begin(u64, Who),
     Answer(u64),
-    Cancel,
+    Cancel(u64),
     ChooseSession(str),
-    ReturnTo(str),
-    EndGuest,
+    ReturnTo(u64, str),
+    EndGuest(u64),
     PowerReq(PowerAction, bool),
     SetLayout(str),
     SwitchConsole(u32),
@@ -474,19 +518,23 @@ pub fn to_daemon_encode(m: ToDaemon) -> str {
             ("path", jstr(path)),
         ]),
         .CloseDevice(rid) => jobj([("type", jstr("close_device")), ("request_id", jint(rid.to_i64()))]),
-        .Begin(who) => {
+        .Begin(attempt, who) => {
             let wv = match who {
                 .User(n) => jobj([("kind", jstr("user")), ("name", jstr(n))]),
                 .TypedUser(n) => jobj([("kind", jstr("typed_user")), ("name", jstr(n))]),
                 .Guest => jobj([("kind", jstr("guest"))]),
             }
-            jobj([("type", jstr("begin")), ("who", wv)])
+            jobj([("type", jstr("begin")), ("attempt", jint(attempt.to_i64())), ("who", wv)])
         },
         .Answer(pid) => jobj([("type", jstr("answer")), ("prompt_id", jint(pid.to_i64()))]),
-        .Cancel => jobj([("type", jstr("cancel"))]),
+        .Cancel(attempt) => jobj([("type", jstr("cancel")), ("attempt", jint(attempt.to_i64()))]),
         .ChooseSession(id) => jobj([("type", jstr("choose_session")), ("id", jstr(id))]),
-        .ReturnTo(user) => jobj([("type", jstr("return_to")), ("user", jstr(user))]),
-        .EndGuest => jobj([("type", jstr("end_guest"))]),
+        .ReturnTo(attempt, user) => jobj([
+            ("type", jstr("return_to")),
+            ("attempt", jint(attempt.to_i64())),
+            ("user", jstr(user)),
+        ]),
+        .EndGuest(attempt) => jobj([("type", jstr("end_guest")), ("attempt", jint(attempt.to_i64()))]),
         .PowerReq(act, conf) => jobj([
             ("type", jstr("power")),
             ("action", jstr(power_action_str(act))),
@@ -507,20 +555,21 @@ pub fn to_daemon_decode(raw: str) -> Result<ToDaemon, str> {
         "open_device" => .Ok(.OpenDevice((jget_i64(v, "request_id") ?? 0i64).to_u64(), jget_str(v, "path") ?? "")),
         "close_device" => .Ok(.CloseDevice((jget_i64(v, "request_id") ?? 0i64).to_u64())),
         "begin" => {
+            let attempt = (jget_i64(v, "attempt") ?? 0i64).to_u64()
             let .Some(wv) = jget(v, "who") else { return .Err("begin missing who") }
             let kind = jget_str(wv, "kind") ?? ""
             match kind {
-                "user" => .Ok(.Begin(.User(jget_str(wv, "name") ?? ""))),
-                "typed_user" => .Ok(.Begin(.TypedUser(jget_str(wv, "name") ?? ""))),
-                "guest" => .Ok(.Begin(.Guest)),
+                "user" => .Ok(.Begin(attempt, .User(jget_str(wv, "name") ?? ""))),
+                "typed_user" => .Ok(.Begin(attempt, .TypedUser(jget_str(wv, "name") ?? ""))),
+                "guest" => .Ok(.Begin(attempt, .Guest)),
                 _ => .Err("invalid who.kind"),
             }
         },
         "answer" => .Ok(.Answer((jget_i64(v, "prompt_id") ?? 0i64).to_u64())),
-        "cancel" => .Ok(.Cancel),
+        "cancel" => .Ok(.Cancel((jget_i64(v, "attempt") ?? 0i64).to_u64())),
         "choose_session" => .Ok(.ChooseSession(jget_str(v, "id") ?? "")),
-        "return_to" => .Ok(.ReturnTo(jget_str(v, "user") ?? "")),
-        "end_guest" => .Ok(.EndGuest),
+        "return_to" => .Ok(.ReturnTo((jget_i64(v, "attempt") ?? 0i64).to_u64(), jget_str(v, "user") ?? "")),
+        "end_guest" => .Ok(.EndGuest((jget_i64(v, "attempt") ?? 0i64).to_u64())),
         "power" => {
             let act = power_action_parse(jget_str(v, "action") ?? "") ?? return .Err("invalid power action")
             let conf = jget_bool(v, "confirmed") ?? false
