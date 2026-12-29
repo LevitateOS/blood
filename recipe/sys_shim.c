@@ -1309,6 +1309,137 @@ int32_t rr_blake3(const uint8_t *data, uint64_t len, uint8_t *out32) {
     return 0;
 }
 
+typedef struct {
+    RrB3Chunk chunk;
+    uint32_t cv_stack[54][8];
+    size_t cv_stack_len;
+} RrB3State;
+
+static void rr_b3_state_init(RrB3State *st) {
+    st->cv_stack_len = 0;
+    rr_b3_chunk_init(&st->chunk, 0u);
+}
+
+static void rr_b3_state_update(RrB3State *st, const uint8_t *data, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t chunk_len = (uint64_t)st->chunk.blocks_compressed * RR_B3_BLOCK_LEN + st->chunk.block_len;
+        if (chunk_len == RR_B3_CHUNK_LEN) {
+            uint32_t chunk_cv[8];
+            rr_b3_output_cv(st->chunk.cv, st->chunk.block, st->chunk.block_len, st->chunk.chunk_counter,
+                            rr_b3_chunk_start_flag(&st->chunk) | RR_B3_CHUNK_END, chunk_cv);
+            uint64_t total_chunks = st->chunk.chunk_counter + 1u;
+            rr_b3_stack_push(st->cv_stack, &st->cv_stack_len, chunk_cv, total_chunks);
+            rr_b3_chunk_init(&st->chunk, total_chunks);
+        }
+        uint64_t chunk_cur = (uint64_t)st->chunk.blocks_compressed * RR_B3_BLOCK_LEN + st->chunk.block_len;
+        size_t want = (size_t)(RR_B3_CHUNK_LEN - chunk_cur);
+        size_t rem = len - pos;
+        size_t take = rem < want ? rem : want;
+        rr_b3_chunk_update(&st->chunk, data + pos, take);
+        pos += take;
+    }
+}
+
+static void rr_b3_state_final(RrB3State *st, uint8_t *out32) {
+    uint32_t out_cv[8];
+    uint8_t out_block[RR_B3_BLOCK_LEN];
+    uint32_t out_flags = rr_b3_chunk_start_flag(&st->chunk) | RR_B3_CHUNK_END;
+    if (st->cv_stack_len == 0) {
+        rr_b3_output_root(st->chunk.cv, st->chunk.block, st->chunk.block_len, st->chunk.chunk_counter, out_flags, out32);
+        return;
+    }
+    rr_b3_output_cv(st->chunk.cv, st->chunk.block, st->chunk.block_len, st->chunk.chunk_counter, out_flags, out_cv);
+    while (st->cv_stack_len > 0) {
+        st->cv_stack_len--;
+        rr_b3_make_parent_block(st->cv_stack[st->cv_stack_len], out_cv, out_block);
+        if (st->cv_stack_len == 0) {
+            rr_b3_output_root(RR_B3_IV, out_block, RR_B3_BLOCK_LEN, 0u, RR_B3_PARENT, out32);
+            return;
+        }
+        uint32_t next_cv[8];
+        rr_b3_output_cv(RR_B3_IV, out_block, RR_B3_BLOCK_LEN, 0u, RR_B3_PARENT, next_cv);
+        memcpy(out_cv, next_cv, sizeof(next_cv));
+    }
+}
+
+int32_t rr_sha256_file(const char *path, uint8_t *out32) {
+    if (!path || !out32) return -EINVAL;
+    int lrc = rr_crypto_ensure();
+    if (lrc != 0) return lrc;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    rr_evp_md_ctx_t *ctx = g_crypto.ctx_new();
+    if (!ctx) { close(fd); return -ENOMEM; }
+    if (g_crypto.digest_init_ex(ctx, g_crypto.sha256(), NULL) != 1) {
+        g_crypto.ctx_free(ctx); close(fd); return -EIO;
+    }
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno; g_crypto.ctx_free(ctx); close(fd); return -e;
+        }
+        if (n == 0) break;
+        if (g_crypto.digest_update(ctx, buf, (size_t)n) != 1) {
+            g_crypto.ctx_free(ctx); close(fd); return -EIO;
+        }
+    }
+    close(fd);
+    unsigned int out_len = 0;
+    int ok = g_crypto.digest_final_ex(ctx, out32, &out_len) == 1 && out_len == 32u;
+    g_crypto.ctx_free(ctx);
+    return ok ? 0 : -EIO;
+}
+
+int32_t rr_hash_file_all(const char *path, uint8_t *out_sha256, uint8_t *out_sha512, uint8_t *out_blake3) {
+    if (!path || !out_sha256 || !out_sha512 || !out_blake3) return -EINVAL;
+    int lrc = rr_crypto_ensure();
+    if (lrc != 0) return lrc;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    rr_evp_md_ctx_t *c256 = g_crypto.ctx_new();
+    rr_evp_md_ctx_t *c512 = g_crypto.ctx_new();
+    if (!c256 || !c512) {
+        if (c256) g_crypto.ctx_free(c256);
+        if (c512) g_crypto.ctx_free(c512);
+        close(fd);
+        return -ENOMEM;
+    }
+    if (g_crypto.digest_init_ex(c256, g_crypto.sha256(), NULL) != 1
+        || g_crypto.digest_init_ex(c512, g_crypto.sha512(), NULL) != 1) {
+        g_crypto.ctx_free(c256); g_crypto.ctx_free(c512); close(fd); return -EIO;
+    }
+    RrB3State b3;
+    rr_b3_state_init(&b3);
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            g_crypto.ctx_free(c256); g_crypto.ctx_free(c512); close(fd);
+            return -e;
+        }
+        if (n == 0) break;
+        if (g_crypto.digest_update(c256, buf, (size_t)n) != 1
+            || g_crypto.digest_update(c512, buf, (size_t)n) != 1) {
+            g_crypto.ctx_free(c256); g_crypto.ctx_free(c512); close(fd); return -EIO;
+        }
+        rr_b3_state_update(&b3, buf, (size_t)n);
+    }
+    close(fd);
+    unsigned int l256 = 0, l512 = 0;
+    int ok = g_crypto.digest_final_ex(c256, out_sha256, &l256) == 1 && l256 == 32u
+          && g_crypto.digest_final_ex(c512, out_sha512, &l512) == 1 && l512 == 64u;
+    g_crypto.ctx_free(c256);
+    g_crypto.ctx_free(c512);
+    if (!ok) return -EIO;
+    rr_b3_state_final(&b3, out_blake3);
+    return 0;
+}
+
 /* ---- Optional libzstd.so.1 check (dlopen) ---- */
 int32_t rr_zstd_lib_available(void) {
     static int checked = 0;

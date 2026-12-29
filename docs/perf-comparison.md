@@ -1,10 +1,10 @@
 # BLOODLOSS: Tool Rewrites & Rust vs Blood Performance Comparison
 
-This repository holds **18 BLOODLOSS tool packages (27 binaries)** ported from `tools/` and `distro/builder/` in **Blood `v0.0.25`**. Sections 1–6 cover the initial **15 standalone tool packages (21 binaries, 230/230 automated parity checks)** against the existing Rust release builds (`target/release/`). Section 7 adds installed-LevitateOS measurements for all 21 initial binaries plus `recipe`, `login`, and `web` (6 more binaries).
+This repository holds **18 BLOODLOSS tool packages (27 binaries)** ported from `tools/` and `distro/builder/` in **Blood `v0.0.25`**. Sections 1–6 cover the initial **15 standalone tool packages (21 binaries, 230/230 automated parity checks)** against earlier Rust release builds (`target/release/`). Section 7 adds installed-LevitateOS measurements (`i5-1240P`). Section 8 records the **2026-12-29 full 18-package (27-binary) Xeon re-benchmark** after replacing all `std.crypto`/`std.hash` with system OpenSSL `libcrypto.so.3` (plus streaming pure-C BLAKE3 in `recipe`), porting `login 0.7.0`, and finishing `recipe 0.5.1` (including single-pass streaming `recipe hash`). See [`parity.md`](parity.md) for the per-tool status matrix.
 
-> **Important caveat (Blood v0.0.25 pre-alpha):** Blood's maintainers mark the compiler as early pre-alpha with unaudited cryptography (`std.crypto`) and known ownership-checker gaps. These Blood binaries (compiled to `.artifacts/blood/`) are for evaluation and benchmarking only — they do not replace the Rust tools shipped in LevitateOS/EmberOS/AcornOS releases.
+> **Important caveat (Blood v0.0.25 pre-alpha):** Blood's maintainers mark the compiler as early pre-alpha with known ownership-checker gaps. All cryptographic primitives across the Blood packages have been moved off `std.crypto`/`std.hash` to system OpenSSL `libcrypto.so.3` via lazy `dlopen()` (plus spec-exact pure-C BLAKE3 in `recipe/sys_shim.c`). These Blood binaries (compiled to `.artifacts/blood/`) are used by BLOODLOSS (`blood_tools = true`) and do not replace the Rust tools shipped in LevitateOS/EmberOS/AcornOS releases.
 >
-> **Do not use `release-key` until audited:** `release-key/` is retained strictly for parity checks and benchmarking. Do **not** use it for real keys, tokens, or release signatures until Blood's `std.crypto` (`ed25519`, `sha256`, `scrypt`, `hkdf`, `hmac`, `chacha20_poly1305`) passes an independent security audit.
+> **Do not use `release-key` for real release keys:** `release-key/` now calls OpenSSL `libcrypto.so.3` and passes cross-tool parity checks, but it is retained strictly for parity checks and benchmarking. Do **not** use it for real keys, tokens, or release signatures until Blood's ownership checker is audited and immutable `str` temporaries can be zeroized in place.
 
 ## 1. Rewritten Tools
 
@@ -17,14 +17,14 @@ This repository holds **18 BLOODLOSS tool packages (27 binaries)** ported from `
 | `iso` ← `reciso` (+ `recuki`) | `tools/reciso/src/*` + `tools/recuki/src/lib.rs` | `iso/` | 1,166 → ~1,070 | Multi-UKI UEFI ISO builder (parallel `ukify` via `std.sys.spawn_io`, PE section reader, `systemd-sbsign`/`sbsign` signer, FAT16 `efiboot.img` via `mkfs.fat`/`mmd`/`mcopy`, `xorriso`, `.sha512`) |
 | `agent` ← `recagent` (4 binaries) | `tools/recagent/src/*.rs` (27 files) | `agent/` (`*.blood` + `sys_shim.c`) | 6,803 → 6,847 + 880 C shim | AI mark launcher, PAM check helper, mark starter, rule watcher (`poll` + `fork`), systemd/OpenRC/container service runner, PTY relay, Landlock v6 / seccomp BPF / cgroup BPF loopback walls (`sys_shim.c` mirrors Rust's `libc` crate) |
 | `firewall` ← `recfirewall` | `tools/recfirewall/src/*.rs` + `src/firewalld/*.rs` | `firewall/` (`*.blood` + `sys_shim.c`) | 7,383 → 7,530 + 752 C shim | nftables firewall manager (`state`, `change`, `check`, `load`, `hold`), line-aware TOML parser, netlink table lock & `v6only` dump, socket inspection, `unshare` nft validation, firewalld XML/zone/policy/service migration (264 known services, 12 stock zones) |
-| `init` ← `recinit` | `tools/recinit/src/**` | `init/` (`*.blood` + `sys_shim.c`) | 3,211 → 4,501* + 146 C shim | Rootless initramfs builder (`build-tiny`, `build-install`), newc CPIO, pure Blood `std.compress.{gzip,zstd}` + `std.crypto.Sha256`, ELF dep collector, microcode concatenation (*includes 1,280 LOC verbatim embedded init templates) |
+| `init` ← `recinit` | `tools/recinit/src/**` | `init/` (`*.blood` + `sys_shim.c`) | 3,211 → 4,501* + 146 C shim | Rootless initramfs builder (`build-tiny`, `build-install`), newc CPIO, `dlopen` `libzstd.so.1`/`libz.so.1` + OpenSSL SHA-256, ELF dep collector, microcode concatenation (*includes 1,280 LOC verbatim embedded init templates) |
 | `part` ← `recpart` | `tools/recpart/src/*.rs` | `part/` (`*.blood` + `sys_shim.c`) | 6,554 → 7,784 + 669 C shim | Disk inspection, layout planning (`--mode ab` / `--layout`), LUKS/argon2id + parallel `mkfs` via non-blocking `poll()` pool (`list-disks`, `inspect`, `plan`, `apply`) |
 | `boot` ← `recboot` (2 bins) | `tools/recboot/src/**` (excl. `rec_power.rs`) | `boot/` (`*.blood` + `sys_shim.c`) | 4,532 → 5,028 + 789 C shim | ESP/systemd-boot manager (`status`, `refresh`), PE `.sdmagic`, efivarfs/Secure Boot, plus PID 1 `init-boot` with multi-console LUKS prompt & native `switch_root` |
 | `strap` ← `recstrap` (3 bins) | `tools/recstrap/src/**` (excl. `recfstab.rs`) | `strap/` (`*.blood` + `sys_shim.c`) | 6,483 → 7,193 + 1,424 C shim | EROFS rootfs extractor (8-worker pthread pool), bind-mounted `chroot`, and system configurator (`setup`: `inspect`, `plan`, `apply`, `x11-keyboard`) with durable `apply.json` progress |
 | `ab` ← `recab` | `tools/recab/src/**` | `ab/` (`*.blood` + `sys_shim.c`) | 17,947 → 18,896 + 2,227 C shim | A/B root partition & update manager (`status`, `copy`, `update`, `changes`, `compare`, `check`, `verify`, `take`, etc.) with pure Blood state/ledger/plan logic (uses `/var/lib/ab`, `/run/ab`, `usr/lib/ab`; single-threaded inventory/sync; `ext_init.blood` copy fallback) |
-| `mcp` ← `recmcp` | `tools/recmcp/src/**` (`--features system`) | `mcp/` (`*.blood` + `sys_shim.c`) | 31,706 → 22,189 + 1,391 C shim | Stdio JSON-RPC 2.0 MCP server (`allow`, `connect`, all **26 tools**) with `std.crypto` HMAC-SHA256/SHA-256 (**pre-alpha unaudited crypto caveat**; single-threaded stdio loop, `events/stream` returns `-32601`) |
+| `mcp` ← `recmcp` | `tools/recmcp/src/**` (`--features system`) | `mcp/` (`*.blood` + `sys_shim.c`) | 31,706 → 22,189 + 1,391 C shim | Stdio JSON-RPC 2.0 MCP server (`allow`, `connect`, all **26 base tools** + conditional `login_page_*` and `kde_*` tools) with OpenSSL HMAC-SHA256/SHA-256 (single-threaded stdio loop, `events/stream` returns `-32601`) |
 | `install-split` ← `install-split-pane` | `distro/builder/install-split-pane/src/**` | `install-split/` (`*.blood` + `sys_shim.c`) | 1,076 → 3,372 + 465 C shim | Live-ISO split-pane terminal host (`--look`, `--smoke`, PTY multiplexing, VT100/ANSI emulator, combining/ZWJ clusters, OSC 52 passthrough, truecolor dimming, diffing `Renderer`, `POLLOUT` write queue, `SIGWINCH`) |
-| `update` ← `recupdate` | `tools/recupdate/src/**` | `update/` (`*.blood` + `sys_shim.c`) | 6,163 → 8,205 + 1,144 C shim | Signed release checker/downloader/updater (all 8 subcommands, Ed25519 + revocation union, `channel-seen.json`, `curl -q --proto/--proto-redir` HTTPS transport, `RENAME_EXCHANGE`, `efivarfs` check; **uses pre-alpha unaudited `std.crypto`**) |
+| `update` ← `recupdate` | `tools/recupdate/src/**` | `update/` (`*.blood` + `sys_shim.c`) | 6,163 → 8,205 + 1,144 C shim | Signed release checker/downloader/updater (all 8 subcommands, OpenSSL Ed25519 + revocation union, `channel-seen.json`, `curl -q --proto/--proto-redir` + manual 5-hop HTTPS-latched redirect loop, `RENAME_EXCHANGE`, `efivarfs` check) |
 
 Total: **97,764 lines** of Blood + **10,869 lines** of thin Linux syscall C shims.
 
@@ -180,14 +180,14 @@ Startup latency favors Blood on 6 of 7 Wave 1 binaries (up to **1.35x faster** o
 
 ### Key Takeaways
 
-1. **Blood matches or beats Rust in startup, daemon, and CPU-bound workloads:** `recguest` matched throughput and used **92 KiB less peak RSS** over 20k live QMP requests, `levitate-release-key` was **1.53x–1.61x faster** at Ed25519 + SHA-256 signing/verifying (though **do not use it** until `std.crypto` is audited), and all 4 `recagent` binaries plus `reciso` had **0.07–0.13 ms faster** cold startup than Rust.
+1. **Blood matches or beats Rust in startup, daemon, and CPU-bound workloads:** `recguest` matched throughput and used **92 KiB less peak RSS** over 20k live QMP requests, `levitate-release-key` was **1.53x–1.61x faster** at Ed25519 + SHA-256 signing/verifying (though **do not use it** for real keys; see Section 8), and all 4 `recagent` binaries plus `reciso` had **0.07–0.13 ms faster** cold startup than Rust.
 2. **Binary sizes favor Blood on larger tools:** Blood has a slightly larger fixed runtime than Rust for tiny single-file tools (`rec-power`, `recguest`), but was **7%–39% smaller** than LTO+stripped Rust on `levitate-release-key`, `recfstab`, `reciso`, `recagent-launcher`, `recagent-start`, and `recfirewall` (`1,294.9 KiB` vs `2,117.3 KiB`).
 3. **`reciso` parallel UKI fix:** Replacing `std.tasks.par_map` (and removing `.Scheduler` cap) with non-blocking `std.sys.spawn_io` + `Vec.drain_with` shrank `reciso` by **40 KiB** (`835.1 → 795.1 KiB`) and cut the calm 2-UKI build time from **4.568 s to 2.939 s** (1.35 s UKI phase, 0.06 s EFI image, 1.21 s `xorriso`, 0.32 s `sha512sum`). An idle re-run of `python3 bench/compare.py --only reciso` is needed to compare steady-state timing against Rust without concurrent host load.
 4. **`recagent` and `recfirewall` show Blood handles real systems-programming complexity:** `recagent` (4 binaries, `sys_shim.c` 880 lines) covers `SCM_RIGHTS`, `SO_PEERCRED`/`SO_PEERPIDFD`, `pidfd_*`, PTYs, `termios`, `signalfd`, `poll`, `open_tree`/`move_mount`/`mount_setattr`, Landlock v6, seccomp BPF, and cgroup BPF loopback blocking. `recfirewall` (`sys_shim.c` 752 lines) covers netlink table locking & `v6only` socket dumping, `unshare` nft validation, `/proc/net` listening-socket inspection, line-aware TOML parsing, and full firewalld XML/zone/policy/service migration — compiling in **26 s** (vs Rust **44.01 s**) and running **1.04x–1.06x faster** across `state`, `change --preview`, and `check`.
 5. **Notable Blood `v0.0.25` ergonomic/correctness details encountered:**
    - `std.os.args()[0]` is the first *argument*, not `argv[0]`; `rec-power` reads `/proc/self/cmdline` up to the first NUL byte for symlink dispatch (`poweroff`/`reboot`/`halt`/`shutdown`).
    - `std.sys.Host` may only be provided inside `pub fn main() -> u8` of a lowercase namespace (`<ns>.main`), so multi-binary packages use thin 8-line entry files (`entry_check.blood`, `entry_start.blood`, `entry_launcher.blood`).
-   - `std.crypto` already includes Ed25519, SHA-256/512, scrypt, HKDF-SHA256, HMAC-SHA256, and ChaCha20-Poly1305, making a ~250-line byte-compatible `age-encryption.org/v1` implementation straightforward (**unaudited**).
+   - Originally prototyped with `std.crypto`; all packages have since migrated to system OpenSSL `libcrypto.so.3` via lazy `dlopen()` (plus pure-C streaming BLAKE3 in `recipe/sys_shim.c`).
    - `std.os.unix_connect` is built in, simplifying `recguest`.
    - `std.sys.Fs` has `stat_follow_os(OsPath)` (not `stat_follow(str)`) and `make_dir_all` (not `mkdir_all`).
    - `std.json.Cursor` iterates arrays via `.index(i)` until catch (no `.array_len()`).
@@ -200,7 +200,7 @@ Startup latency favors Blood on 6 of 7 Wave 1 binaries (up to **1.35x faster** o
 A full code-level audit against `tools/rec*` HEAD closed the following gaps (rebuilt across all 17 binaries in 67 s, `186 / 186` parity passed):
 - **`iso`**: `UKI_EFI_DIR` → `EFI/live`; Safe Graphics & normal entries keep full `options <cmdline>`; Secure Boot signs `BOOTX64.EFI` via `/usr/lib/systemd/systemd-sbsign`; `ukify` passes `--config=/dev/null` and `--signtool=systemd-sbsign --sign-kernel`; `stage_file` calls `Fs.resolve` before `link(2)` and unlinks before `--extra-file` copy; stale `.sha512` removed before `rename`; `mkdtemp` work dir; removed dropped `--live-payload-layout`; added `--flag=value` and combined short flags.
 - **`fstab`**: bind-mount detection/emission (field 3 of `mountinfo`, plain-mode warnings); path-prefix O(N) overmount hiding; escaped `options`; `blkid` `device_of` swap conflict detection; `backing_info` single-pass lookup (failing `E027` on missing `slaves/`); propagated `fsync`/`chmod`/`unlink`/`open` errors; `u32` `unescape_octal`; `"run strap"` wording; combined short flags & `--`.
-- **`guest`, `power`, `release-key`**: lossy UTF-8 + `EINTR` retries + strict trailing-garbage rejection + reused 4 KiB buffer in `guest`; `EINTR`-safe `u64` delay sleep + UTF-8 flag error in `power`; `defer close` + `EINTR` retries + trailing-slash basename + leading-zero `log_n` rejection in `release-key` (still **DO NOT USE** until `std.crypto` is audited).
+- **`guest`, `power`, `release-key`**: lossy UTF-8 + `EINTR` retries + strict trailing-garbage rejection + reused 4 KiB buffer in `guest`; `EINTR`-safe `u64` delay sleep + UTF-8 flag error in `power`; `defer close` + `EINTR` retries + trailing-slash basename + leading-zero `log_n` rejection in `release-key` (migrated to OpenSSL `libcrypto.so.3` in Section 8; still **DO NOT USE** for real keys).
 - **`init` ↔ `boot`**: aligned handoff to `/usr/sbin/init-boot` and all 37 `INIT_BOOT_*` env vars; parallelized `loadkeys` across CPU cores with `std.Map`/`std.Set` dedup; replaced byte-by-byte copies with `push_bytes` and eliminated full-archive clones; added `fsync` on tailored ESP writes & `mkostemp`; validated zstd streams frame-by-frame (note: `std.compress.gzip.decompress` consumes the whole slice without reporting trailing bytes); inherited host `PATH` for `readelf`; fixed `init-boot` multi-console LUKS fault hang, `O_CLOEXEC` exec-error pipes, persistent `/dev/kmsg` fd across `switch_root`, dynamic `rb_run_cmd` buffers, `unescape_octal`, `dm/name` fallback, `env_str` empty-string preservation, and `boot help` exit codes.
 - **`part` & `strap`**: dynamic `rp_read_stdin_all` fixing `--layout -` multi-chunk/>4 KiB stdin; dynamic heap subprocess capture + RFC 3629 lossy UTF-8 + strict RFC 8259 `jval_parse` in both; `chroot <dir> -- <cmd>` separator fix + direct `chroot(2)`/`execvp` eliminating self-recursion; `setup help` & `x11-keyboard --help`; batched `archive_locales()` from ~3,000–5,000 `pread` calls down to **3**; removed O(N²) cloning & 50 ms non-`--json` tail sleep; aligned `/run/part` and `/usr/lib/setup` (with `/usr/lib/recsetup` fallback); fixed `mount_holding`, `unescape_octal`, `sync_dir`, and `remove_if_symlink`.
 - **`firewall`**: fixed `a1[16]` stack overflow in `rf_unshare_nft_expected_dyn`; dynamic heap buffers for `nft`, `v6only_set`, `own_addresses`, and `fwd_interfaces`; `service.lock` `0644 → 0600`; inline-table array `file_with`/`file_without` + comment ownership + invalid UTF-8 line reporting; `xt` target `REJECT`; `hold_ensure_running` wait + non-fatal `state_dir`; `done_path` before `left_path`; `fwd_ssh_ports()` + non-root SSH preview warning; full rich-rule tie-breaking key; sorted `JVal.Obj` keys + cached comparator keys; sorted binary search in `sockets.blood`.
@@ -250,10 +250,11 @@ All three Blood fix waves (A, B, C) and three Rust performance backports (`insta
 | `install_split_smoke` | **505.6 ms** | 506.4 ms | Tied (Rust cut from 605.5 ms) |
 | `update_check_empty_keys` | 1.229 ms | **1.216 ms** | Tied |
 
-### Remaining Honest Caveats (Not Changed / Verified Offline)
-- `release-key` remains **DO NOT USE** until Blood's `std.crypto` is independently audited (`Copy` stack arrays `[u8; 32]`/`[u8; 16]` and immutable `str` temporaries cannot all be zeroized in Blood `v0.0.25`; `COMMIT` remains `"blood-v0.0.25"`).
-- `update` uses system `curl` for HTTPS/TLS (audited) and `dlopen("libzstd.so.1")` for streaming zstd, but pre-alpha unaudited `std.crypto` for Ed25519/SHA-256 (**do not trust in production until audited**); if `libzstd.so.1` is absent, fallback uses `EncodeOptions.standard()`.
-- `mcp` uses Blood's pre-alpha unaudited `std.crypto` for HMAC-SHA256 / SHA-256, keeps internal state paths under `/var/lib/mcp*` / `/var/log/mcp.log` / `/run/mcp-{allow,record}.lock`, and uses cooperative single-threaded `in_fd` polling (Blood `v0.0.25` stdlib has no OS threads, so `events/stream` validates event names and returns `-32601` pointing to `events/list` / `mcp events`).
+### Historical Caveats at 2026-12-28 (Superseded by Section 8)
+- At 2026-12-28 `release-key`, `update`, and `mcp` still used Blood's `std.crypto`. As of 2026-12-29 (Section 8), **zero** Blood packages call `std.crypto` or `std.hash` — all use system OpenSSL `libcrypto.so.3` via lazy `dlopen()` (plus spec-exact pure-C streaming BLAKE3 in `recipe/sys_shim.c`).
+- `release-key` remains **DO NOT USE** for real keys because `Copy` stack arrays `[u8; 32]`/`[u8; 16]` and immutable `str` temporaries cannot all be zeroized in Blood `v0.0.25` and the ownership checker is unaudited (`COMMIT` remains `"blood-v0.0.25"`).
+- `update` uses system `curl` for HTTPS/TLS and `dlopen("libzstd.so.1")` for streaming zstd; if `libzstd.so.1` is absent, fallback uses `EncodeOptions.standard()`.
+- `mcp` keeps internal state paths under `/var/lib/mcp*` / `/var/log/mcp.log` / `/run/mcp-{allow,record}.lock`, and uses cooperative single-threaded `in_fd` polling (Blood `v0.0.25` stdlib has no OS threads, so `events/stream` validates event names and returns `-32601` pointing to `events/list` / `mcp events`).
 - `init` uses `dlopen("libz.so.1")` for strict gzip trailing-byte rejection; without `libz.so.1`, fallback `std.compress.gzip.decompress` cannot report trailing bytes.
 - `boot`: `init-boot` links dynamically against glibc (not static musl like Rust) and uses standard `main` rather than `#![no_main]` + `catch_unwind`. AcornOS uses musl, so AcornOS promotion stays on `Backend::Rust` until Blood supports static/musl linking.
 - Root-only live hardware paths (destructive `part apply`, real `nft` apply/hold, PID 1 `init-boot` `switch_root`, live `agent run`/`look` walls, `setup apply`, live A/B `sync`/`tailor_initramfs_for_host`/vfat ESP, live `update` resume & 3-way `fetch-parts`, live systemd `services.states`, interactive `install-split` PTY) are compile-verified and smoke-checked only — not executed as root or in a VM.
@@ -376,6 +377,104 @@ and TLS are not in it. Memory of `web` after the heavy pages: 15.1 MiB in Rust, 
 | `login-page` | 6,646 KiB | 1,087 KiB | 0.63 ms | 0.49 ms |
 | `web` | 5,513 KiB | 3,391 KiB | 0.63 ms | 0.46 ms |
 
-The size of `recipe` does not compare yet: the Blood one does not run a recipe's own steps (see `recipe/README.md`). The
-login programs draw with the system's Cairo and Pango in Blood; in Rust the drawing is inside the program.
-The 684.6 ms for `recipe list` in `recipe/README.md` was Rust 0.4.0 on another computer.
+*(Note: in 2026-12-28 `recipe` did not yet run a recipe's own steps. As of 2026-12-29 in Section 8, `blood/recipe` implements the full Rhai evaluator, Ginux worker, RPM/DEB/APK extractors, sources/updates, `--system` A/B journal/recovery, per-system `SOURCES`, and single-pass streaming `hash`.)* The login programs draw with the system's Cairo and Pango in Blood; in Rust the drawing is inside the program. The 684.6 ms for `recipe list` in `recipe/README.md` was Rust 0.4.0 on another computer.
+
+## 8. Full 18-Package (27-Binary) Re-Benchmark on Xeon (2026-12-29)
+
+Measured on `levitate-dev` (Xeon E3-1230 v5) via `bench/compare.py` against
+Rust release binaries built from today's tree (`reclogind` and
+`reclogin-greeter` could not link on `levitate-dev` due to missing `-lpam` /
+`-linput` devel packages; Blood's `login` loads them lazily with `dlopen()`).
+Peak RSS is true Linux kernel `ru_maxrss` via a minimal `fork`+`execvp`+`wait4`
+C wrapper (no inherited Python RSS).
+
+Parity: **233 / 238** passed. All 5 diffs are concurrent upstream Rust bumps
+landed after those Blood ports: `recmcp 0.10.0` (`3f7a099`: `--version`,
+`initialize`, `tools/list` adding `logs_change`) and `recupdate 0.5.0`
+(`76d1aac`: `--version`, `check --help` adding `--offline`).
+
+### Binary Sizes (stripped, KiB) & Cold Startup (`--version`, 100x)
+
+| Binary | Rust KiB | Blood KiB | Rust ms (RSS KiB) | Blood ms (RSS KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| `power` | 348.1 | **266.8** | 0.948 (1,628) | **0.852** (1,552) |
+| `guest` | **430.9** | 758.8 | 0.935 (1,868) | **0.837** (1,992) |
+| `levitate-release-key` | 1,038.3 | **458.9** | 0.979 (2,224) | **0.829** (1,832) |
+| `fstab` | 832.5 | **730.8** | 0.996 (2,384) | **0.835** (2,140) |
+| `iso` | 922.7 | **842.8** | 1.013 (2,532) | **0.860** (2,184) |
+| `agent` | **761.3** | 982.9 | 0.967 (2,104) | **0.887** (2,300) |
+| `agent-launcher` | **1,319.1** | 1,374.9 | 0.957 (2,032) | **0.867** (2,352) |
+| `agent-start` | **430.3** | 466.9 | 0.932 (1,720) | **0.855** (1,940) |
+| `agent-check` | **630.3** | 714.9 | 0.943 (1,816) | **0.859** (2,120) |
+| `firewall` | 2,058.5 | **1,370.9** | 1.052 (2,892) | **0.856** (2,000) |
+| `init` | 2,188.1 | **1,358.9** | 1.026 | **0.875** |
+| `part` | 1,667.4 | **1,002.9** | 1.045 | **0.837** |
+| `boot` | 946.7 | **554.9** | 0.989 | **0.838** |
+| `init-boot` | **541.8** | 546.9 | **0.837** | 0.849 |
+| `strap` | 898.2 | **482.9** | 0.993 | **0.845** |
+| `chroot` | 410.1 | **378.9** | 0.940 | **0.828** |
+| `setup` | 1,571.9 | **934.9** | 1.077 | **0.863** |
+| `ab` | 4,457.6 | **2,494.9** | 1.175 | **0.888** |
+| `mcp` | 5,666.6 | **3,850.9** | 1.124 | **0.896** |
+| `install-split` | 787.8 | **414.9** | 0.972 | **0.842** |
+| `update` | 4,459.3 | **1,378.9** | 1.106 | **0.866** |
+| `recipe` (streaming) | 12,973.0 | **1,574.9** | 2.614 (5,984) | **0.760** (2,228) |
+| `recipe-ginux-guard` | 695.0 | **502.9** | 1.420 (1,880) | **1.012** (1,740) |
+| `logind` | unbuilt | 634.9 | unbuilt | 0.973 (2,368) |
+| `login-greeter` | unbuilt | 1,142.9 | unbuilt | 0.956 (2,120) |
+| `login-page` | 6,331.2 | **1,274.9** | 1.182 (2,812) | **0.949** (2,552) |
+| `web` | 5,522.6 | **3,418.9** | 1.080 (3,228) | **0.877** (1,956) |
+
+### Workload Benchmarks (2026-12-29)
+
+| Workload | Rust | Blood |
+| --- | ---: | ---: |
+| `power shutdown -r +5` (100x) | 0.941 ms | **0.851 ms** |
+| `guest QMP 20k reqs` | **6,104 req/s** (1,976 KiB) | 6,100 req/s (2,108 KiB) |
+| `release-key sign 64 MiB` (*do not use*) | 616.6 ms (67,936 KiB) | **380.3 ms** (71,484 KiB) |
+| `release-key verify 64 MiB` (*do not use*) | 449.1 ms | **271.9 ms** |
+| `release-key verify 1 MiB` (*do not use*) | 8.30 ms | **7.74 ms** |
+| `release-key age encrypt (N=2^18)` (*do not use*) | **0.727 s** | 0.814 s |
+| `release-key age decrypt (N=2^18)` (*do not use*) | **0.677 s** | 0.774 s |
+| `fstab / plain` (20x) | 28.68 ms (3,592 KiB) | **28.55 ms** (3,576 KiB) |
+| `fstab / --json` (20x) | **28.55 ms** | 28.65 ms |
+| `reciso 32 MiB + 2 UKIs` (3x) | 1.980 s (110,352 KiB) | 1.980 s (110,464 KiB) |
+| `agent_check_auth` (100x) | 0.975 ms (1,972 KiB) | **0.889 ms** (2,180 KiB) |
+| `agent_check_session` (100x) | 0.961 ms (1,984 KiB) | **0.907 ms** (2,008 KiB) |
+| `agent_start_find_sh` (100x) | 0.964 ms (1,952 KiB) | **0.960 ms** (2,012 KiB) |
+| `agent_start_find_missing` (100x) | **0.963 ms** (1,992 KiB) | 0.981 ms (1,972 KiB) |
+| `agent_list_json` (50x) | 5.187 ms (6,920 KiB) | **5.150 ms** (7,052 KiB) |
+| `firewall_state_shipped` (50x) | 25.502 ms | **25.232 ms** |
+| `firewall_change_preview_100` (50x) | 26.151 ms | **25.325 ms** |
+| `firewall_check_8096` (50x) | 25.413 ms | **25.142 ms** |
+| `init_build_tiny` (30x) | 79.623 ms | **75.802 ms** |
+| `part_list_disks_json` (50x) | **107.252 ms** | 109.296 ms |
+| `boot_status` (50x) | **4.312 ms** | 4.783 ms |
+| `setup_inspect_missing_json` (50x) | 1.121 ms | **0.944 ms** |
+| `ab_status_json` (50x) | 1.249 ms | **1.116 ms** |
+| `mcp_init_and_list_tools` (50x) | 3.859 ms | **3.461 ms** |
+| `install_split_smoke` (10x) | **505.5 ms** | 506.8 ms |
+| `update_check_empty_keys` (50x) | 1.245 ms | **1.083 ms** |
+| `recipe_list_json` (10x, streaming build) | 52.368 ms (13,668 KiB) | **22.500 ms (9,180 KiB)** |
+| `recipe_info_ripgrep` (30x, streaming build) | 4.102 ms (8,964 KiB) | **2.968 ms (6,428 KiB)** |
+| `recipe_installed_json` (30x, streaming build) | 2.810 ms (7,016 KiB) | **0.968 ms (2,716 KiB)** |
+| **`recipe_hash_64m` (10x, streaming build)** | 463.104 ms (7,876 KiB) | **418.469 ms (6,292 KiB)** |
+| `login_check` (10x, `0.7.0`) | **13.982 ms** (5,272 KiB) | 21.569 ms (**3,016 KiB**) |
+| `login_preview_1080p` (6x, `0.7.0`) | **383.743 ms** (58,636 KiB) | 689.947 ms (**48,940 KiB**) |
+| `login_guide` (40x, `0.7.0`) | 1.425 ms (3,852 KiB) | **1.192 ms (2,700 KiB)** |
+| `greeter_render_1080p` (6x, `0.7.0`) | unbuilt | 549.511 ms (49,380 KiB) |
+| `web_ui_ping` (500x) | **0.141 ms** | 0.159 ms |
+| `web_style.css` (300x) | 0.209 ms | **0.197 ms** |
+| `web_firewall` (15x) | **0.936 ms** | 1.456 ms |
+| `web_roots` (8x) | **6.294 ms** | 7.082 ms |
+| `web_logs` (15x) | **29.755 ms** | 33.111 ms |
+| `web_storage` (5x) | **0.716 ms** | 1.848 ms |
+| `web_network` (5x) | 636.423 ms | **582.474 ms** |
+| `web_services` (5x) | 1,627.963 ms | **1,616.396 ms** |
+| `web_rss_kib` | 11,804 KiB | **9,888 KiB** |
+
+Switching `blood/recipe` `hash` from whole-file read to single-pass 64 KiB
+streaming (`rr_hash_file_all` / `rr_sha256_file` in `recipe/sys_shim.c`) cut
+`recipe_hash_64m` peak RSS from **71,672 KiB → 6,292 KiB** (20% less memory
+and 9.6% faster than Rust's 7,876 KiB / 463.104 ms).
+

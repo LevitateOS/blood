@@ -25,19 +25,24 @@ survives real use. To try one tool, [build it yourself](#get-and-build-it).
 
 ## Before you rely on these tools
 
-Blood `v0.0.25` is early pre-alpha software with known ownership-checker gaps
-and unaudited standard-library cryptography (`std.crypto`, `std.hash`). These
-ports are for evaluation, parity checks, and benchmarking; LevitateOS, EmberOS,
-and AcornOS ship the Rust tools.
+Blood `v0.0.25` is early pre-alpha software with known ownership-checker gaps.
+Cryptographic digests, HMAC, Ed25519, scrypt, and ChaCha20-Poly1305 are
+delegated at runtime to the system OpenSSL library (`libcrypto.so.3` via lazy
+`dlopen`, fallback `libcrypto.so`; `recipe` uses a spec-exact pure-C BLAKE3
+implementation because OpenSSL 3.5 has no BLAKE3). None of the Blood packages
+call Blood's `std.crypto` or `std.hash`.
 
-### Do not use `release-key` yet
+See [`docs/parity.md`](docs/parity.md) for the per-tool feature, security,
+benchmark, and verification matrix.
 
-`release-key/` (`levitate-release-key`) is kept strictly for parity checks and
-benchmarking. **Do not use it to generate, store, encrypt, sign, or verify real
-release keys** until Blood's `std.crypto` primitives (`ed25519`, `sha256`,
-`scrypt`, `hkdf`, `hmac`, `chacha20_poly1305`) pass an independent security
-audit and Blood's ownership checker reaches audited stability. Use the Rust
-`tools/release-key` binary instead.
+### Do not use `release-key` for real release keys
+
+`release-key/` (`levitate-release-key`) uses OpenSSL `libcrypto.so.3` and
+passes cross-tool Ed25519 and `age` roundtrip tests against Rust, but it is
+kept strictly for parity checks and benchmarking. **Do not use it to generate,
+store, encrypt, sign, or verify real release keys** until Blood's ownership
+checker reaches audited stability and immutable `str` temporaries can be
+zeroized in place. Use the Rust `tools/release-key` binary instead.
 
 ## What is in this repository
 
@@ -54,19 +59,20 @@ audit and Blood's ownership checker reaches audited stability. Use the Rust
 | `init/` | `init` | `0.3.1` | `recinit` | Rootless initramfs builder (`build-tiny`, `build-install`) |
 | `install-split/` | `install-split` | `0.1.0` | `install-split-pane` | Live-ISO split-pane terminal host |
 | `iso/` | `iso` | `0.3.0` | `reciso`, `recuki` | Multi-UKI UEFI ISO builder |
-| [`login/`](login/README.md) | `logind`, `login-greeter`, `login-page` | `0.5.0` | `reclogin` (`0.5.0`) | KMS/DRM display manager, Agent Page Standard `0.1` validator/renderer/MCP, and BLOODLOSS login screen (`assets/bloodloss/`) |
-| `mcp/` | `mcp` | `0.9.0` | `recmcp` (`0.9.0`) | Stdio JSON-RPC 2.0 MCP server (26 base + conditional `login_page_*` and `kde_*` tools) |
+| [`login/`](login/README.md) | `logind`, `login-greeter`, `login-page` | `0.7.0` | `reclogin` (`0.7.0`) | KMS/DRM display manager, Agent Page Standard `0.1` validator/renderer/MCP (tables, folds, animations, RTL/CJK/emoji), and BLOODLOSS login screen (`assets/bloodloss/`) |
+| `mcp/` | `mcp` | `0.9.0` | `recmcp` (`0.10.0`) | Stdio JSON-RPC 2.0 MCP server (26 base + conditional `login_page_*` and `kde_*` tools; see [docs/parity.md](docs/parity.md)) |
 | `part/` | `part` | `0.3.2` | `recpart` | Disk inspection, A/B layout planning, LUKS, and parallel `mkfs` |
 | `power/` | `power` | `0.3.3` | `rec-power` | OpenRC fast `poweroff`/`reboot`/`halt`/`shutdown` helper |
-| [`recipe/`](recipe/README.md) | `recipe`, `recipe-ginux-guard` | `0.5.1` | `levitate-recipe` (`0.5.1`) | Recipe package manager (host-mode subset; see [recipe/README.md](recipe/README.md)) and full `recipe-ginux-guard` |
-| `release-key/` | `levitate-release-key` | `0.3.0` | `release-key` | Offline Ed25519 + `age` key tool (**benchmarking only — do not use**) |
+| [`recipe/`](recipe/README.md) | `recipe`, `recipe-ginux-guard` | `0.5.1` | `levitate-recipe` (`0.5.1`) | Full Recipe package manager (Rhai evaluation, Ginux worker, RPM/DEB extraction, sources/updates, `--system` A/B journal/recovery, per-system `SOURCES`) and `recipe-ginux-guard` |
+| `release-key/` | `levitate-release-key` | `0.3.0` | `release-key` | Offline Ed25519 + `age` key tool backed by OpenSSL `libcrypto.so.3` (**parity/benchmarking only — do not use for real keys**) |
 | `strap/` | `strap`, `chroot`, `setup` | `0.3.3` | `recstrap` | EROFS rootfs extractor, bind-mounted `chroot`, and system configurator |
-| `update/` | `update` | `0.4.0` | `recupdate` (`0.4.0`) | Signed release checker, downloader, `fetch-parts`, and single-root updater |
+| `update/` | `update` | `0.4.0` | `recupdate` (`0.5.0`) | Signed release checker, downloader, `fetch-parts`, and single-root updater (OpenSSL Ed25519/SHA-256 + manual HTTPS-latched redirect loop) |
 | [`web/`](web/README.md) | `web` | `0.7.0` | `recweb` (`0.7.0`) | HTMX-native server-rendered web console with TLS, SSE runs, and WebSocket terminal |
 | [`desktop/`](desktop/README.md) | — | — | — | The BLOODLOSS look for KDE Plasma 6 (theme, lock screen, welcome/leave screens, icons, wallpapers, Konsole, fontconfig) |
 
 Also at the root:
 
+- [`docs/parity.md`](docs/parity.md) — per-tool parity, Rust history (`git log -p`) security/speed mapping, fresh benchmarks, and verification status.
 - [`docs/how-it-works.md`](docs/how-it-works.md) — workspace architecture, `sys_shim.c` FFI boundary, lazy `dlopen` libraries, canonical `rec*` contracts, and promotion pipeline.
 - [`docs/perf-comparison.md`](docs/perf-comparison.md) — parity checks and Rust-vs-Blood measurements.
 - `bench/` — `compare.py`, `on_levitateos.py`, and `on_levitateos_software.py`.
@@ -155,11 +161,12 @@ cargo xtask prebuilt get blood ab
 cargo xtask prebuilt publish blood ab
 ```
 
-12 of 12 `TOOLS` entries are wired under `Family::Blood`: `part`, `strap`
-(bundles `strap/` + `fstab/`), `ab`, `boot` (bundles `boot/` + `power/`),
-`guest`, `update`, `mcp`, `firewall`, `agent`, `recipe`, `install-split`, and
-`web`. `release-key` is intentionally excluded. `init`, `iso`, `login`, and
-`desktop` are not wired into `Family::Blood` yet.
+All 17 shippable packages are wired into the `LevitateOS` builder: 12 `TOOLS`
+entries under `Family::Blood` (`part`, `strap` [bundling `strap/` + `fstab/`],
+`ab`, `boot` [bundling `boot/` + `power/`], `guest`, `update`, `mcp`,
+`firewall`, `agent`, `recipe`, `install-split`, and `web`), plus standalone
+`init`, `iso`, `login`, and `desktop` (`blood_desktop.rs` / `login_screen.rs` /
+`BLOOD_STANDALONE`). `release-key` is intentionally excluded.
 
 A Blood port replaces its Rust tool only after four stages:
 
@@ -173,18 +180,23 @@ A Blood port replaces its Rust tool only after four stages:
 ## Status and limits
 
 - **Pre-alpha compiler and crypto:** Blood `v0.0.25` is early pre-alpha.
-  `release-key/`, `update/`, `mcp/`, `recipe/`, and `login/` call unaudited
-  `std.crypto` / `std.hash`. `Copy` stack arrays and immutable `str`
-  temporaries cannot all be zeroized in place.
-- **`recipe/`:** full imperative Rhai evaluation, the Ginux in-domain worker
-  (`--__recipe-worker`), native RPM/DEB extraction, remote source registries,
-  and `--system` A/B journal/recovery are deferred; see
-  [recipe/README.md](recipe/README.md).
-- **`login/` and `web/`:** live VT7/KMS/libinput/PAM/login1 D-Bus/guest
-  cleanup (`login/`) and live `su`/`sudo` PAM escalation and root TLS paths
-  (`web/`) are compile-verified only and have not been tested on real hardware
-  or as root; see [login/README.md](login/README.md) and
-  [web/README.md](web/README.md).
+  All cryptographic primitives (digests, HMAC, Ed25519, scrypt, ChaCha20-Poly1305,
+  `OPENSSL_cleanse`, `CRYPTO_memcmp`) call system OpenSSL `libcrypto.so.3` via
+  lazy `dlopen()` (plus spec-exact pure-C BLAKE3 in `recipe/sys_shim.c`). Zero
+  packages call `std.crypto` or `std.hash`. `Copy` stack arrays and immutable
+  `str` temporaries cannot all be zeroized in place.
+- **`recipe/`:** full Rhai evaluation, Ginux worker, native RPM/DEB extraction,
+  remote source registries, `--system` A/B journal/recovery, and per-system
+  `SOURCES` selection (`os`/`systems`/`HOST_OS_ID`) are implemented; see
+  [recipe/README.md](recipe/README.md) and [docs/parity.md](docs/parity.md).
+  Rust `tools/recipe/` and `recipes/` do not yet have per-system `SOURCES`
+  because they are frozen during a release.
+- **Upstream concurrent bumps:** `tools/recmcp` moved to `0.10.0` (`logs_change`
+  tool) and `tools/recupdate` moved to `0.5.0` (`76d1aac`, explicit states and
+  `--offline`) after those Blood ports; see [docs/parity.md](docs/parity.md).
+- **`login/` and `web/`:** `login` is at `0.7.0` (`fc1ede5` + `5bc4fc4`) and
+  `web` is at `0.7.0`. Live VT7/KMS/libinput/PAM/login1/guest cleanup and root
+  TLS/PAM console checks are tracked in [docs/parity.md](docs/parity.md).
 - **`mcp/`:** keeps internal state paths under `/var/lib/mcp*`,
   `/var/log/mcp.log`, and `/run/mcp-{allow,record}.lock`, and uses
   single-threaded cooperative polling (`events/stream` returns `-32601`).

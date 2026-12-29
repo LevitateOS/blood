@@ -31,25 +31,36 @@ Out of scope:
 
 ## Pre-alpha and cryptography warning
 
-Blood `v0.0.25` is early pre-alpha software with known ownership-checker gaps
-and unaudited standard-library cryptography (`std.crypto` and `std.hash`).
+Blood `v0.0.25` is early pre-alpha software with known ownership-checker gaps.
+All Blood packages have removed Blood's `std.crypto` and `std.hash` and any
+hand-rolled SHA-256: digests, HMAC, Ed25519, scrypt, ChaCha20-Poly1305,
+constant-time comparison (`CRYPTO_memcmp`), and memory cleansing
+(`OPENSSL_cleanse`) call the system OpenSSL library (`libcrypto.so.3` via lazy
+`dlopen()`, fallback `libcrypto.so`).
 
 - **Do not use `release-key/` (`levitate-release-key`) for real keys, tokens,
-  or release signatures** until Blood's `std.crypto` (`ed25519`, `sha256`,
-  `scrypt`, `hkdf`, `hmac`, `chacha20_poly1305`) passes an independent security
-  audit and Blood's ownership checker reaches audited stability. Use the Rust
-  `tools/release-key` binary instead.
-- Other packages that call Blood's unaudited `std.crypto` or `std.hash` are:
-  - `update/` (`ed25519`, `sha256`)
-  - `mcp/` (`hmac-sha256`, `sha256`)
-  - `recipe/` (`sha256`, `sha512`, `blake3`)
-  - `login/` (`sha256` for Agent Page content digests)
+  or release signatures** until Blood's ownership checker reaches audited
+  stability and immutable `str` temporaries can be zeroized in place. Use the
+  Rust `tools/release-key` binary instead.
+- Packages calling system OpenSSL `libcrypto.so.3` via `sys_shim.c`:
+  - `update/` (`EVP_Digest*`, `Ed25519` verify, `OPENSSL_cleanse`)
+  - `ab/` (`EVP_Digest*` SHA-256, including internal C workers)
+  - `recipe/` (`EVP_Digest*` SHA-256/SHA-512; pure-C spec-exact streaming
+    BLAKE3 because OpenSSL 3.5 does not ship BLAKE3)
+  - `mcp/` (`EVP_Digest*` SHA-256, HMAC-SHA256, `CRYPTO_memcmp`, `OPENSSL_cleanse`)
+  - `web/` (`libssl.so.3` / `libcrypto.so.3` TLS, SHA-256, `OPENSSL_cleanse`)
+  - `login/` (`EVP_Digest*` SHA-256 for Agent Page content digests, `OPENSSL_cleanse`)
+  - `agent/`, `boot/`, `init/` (`EVP_Digest*` SHA-256)
+  - `release-key/` (`EVP_Digest*`, `Ed25519`, HMAC-SHA256, `EVP_PBE_scrypt`,
+    ChaCha20-Poly1305, `RAND_bytes`, `OPENSSL_cleanse`)
+  - `part/`, `strap/` (`OPENSSL_cleanse`, fallback `explicit_bzero`)
 - Known limitation in Blood `v0.0.25`: `Copy` stack arrays (`[u8; 32]`,
   `[u8; 16]`) and immutable `str` temporaries cannot all be reliably zeroized
   in place after use.
 
-These ports are for evaluation, parity testing, and benchmarking and do not
-replace the Rust tools shipped in LevitateOS, EmberOS, or AcornOS releases.
+BLOODLOSS `1.0` ships the Blood tools (excluding `release-key`). LevitateOS,
+EmberOS, and AcornOS ship the Rust tools until each port is promoted to
+`Backend::Blood`. See [docs/parity.md](docs/parity.md).
 
 ## Reporting a vulnerability
 

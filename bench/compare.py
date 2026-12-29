@@ -43,11 +43,19 @@ RUST_BIN = {
     "mcp": "recmcp",
     "install-split": "install-split",
     "update": "recupdate",
+    "recipe": "recipe",
+    "recipe-ginux-guard": "recipe-ginux-guard",
+    "logind": "reclogind",
+    "login-greeter": "reclogin-greeter",
+    "login-page": "reclogin-page",
+    "web": "recweb",
 }
 AGENT_BINS = ["agent", "agent-launcher", "agent-start", "agent-check"]
 BOOT_BINS = ["boot", "init-boot"]
 STRAP_BINS = ["strap", "chroot", "setup"]
-ALL_TOOLS = [*TOOLS, "agent", "firewall", "init", "part", "boot", "strap", "ab", "mcp", "install-split", "update"]
+RECIPE_BINS = ["recipe", "recipe-ginux-guard"]
+LOGIN_BINS = ["logind", "login-greeter", "login-page"]
+ALL_TOOLS = [*TOOLS, "agent", "firewall", "init", "part", "boot", "strap", "ab", "mcp", "install-split", "update", "recipe", "login", "web"]
 
 EFI_BOOT = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 EFI_STUB = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
@@ -59,6 +67,19 @@ def get_peak_rss_kib(cmd):
         t0 = time.perf_counter_ns()
         p = subprocess.run(
             ["/usr/bin/time", "-f", "%M", *cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        dt_ms = (time.perf_counter_ns() - t0) / 1e6
+        lines = [l.strip() for l in p.stderr.splitlines() if l.strip()]
+        rss = int(lines[-1]) if lines and lines[-1].isdigit() else 0
+        return p.returncode, dt_ms, rss
+    rss_wrap = os.environ.get("RSS_WRAP", "/tmp/blood-rss-wrap")
+    if os.path.isfile(rss_wrap) and os.access(rss_wrap, os.X_OK):
+        t0 = time.perf_counter_ns()
+        p = subprocess.run(
+            [rss_wrap, *cmd],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -1309,6 +1330,255 @@ def run_wave3_benchmarks(work, results, stripped_dir, selected):
         print(f"  {'update_check_empty_keys':32s} ( 50x): rust={rm:.3f}ms (p95 {rp95:.3f}ms) | blood={bm:.3f}ms (p95 {bp95:.3f}ms)")
 
 
+def run_software_parity(work, record, selected):
+    import http.client, re
+    if "recipe" in selected:
+        rec_r = os.path.join(RUST_DIR, "recipe")
+        rec_b = os.path.join(BLOOD_DIR, "recipe")
+        rg_r = os.path.join(RUST_DIR, "recipe-ginux-guard")
+        rg_b = os.path.join(BLOOD_DIR, "recipe-ginux-guard")
+        for label, rb, bb in [("recipe --version", rec_r, rec_b), ("recipe-ginux-guard --version", rg_r, rg_b)]:
+            rr = subprocess.run([rb, "--version"], capture_output=True, text=True)
+            br = subprocess.run([bb, "--version"], capture_output=True, text=True)
+            record(rr.returncode == br.returncode == 0 and bool(rr.stdout.strip()) and bool(br.stdout.strip()),
+                   label, f"rust=({rr.returncode},{rr.stdout!r}) blood=({br.returncode},{br.stdout!r})")
+        # 64 KiB hash check matches rust digests
+        hf = f"{work}/recipe-hash-check.bin"
+        open(hf, "wb").write(os.urandom(65536))
+        hr = subprocess.run([rec_r, "hash", hf], capture_output=True, text=True)
+        hb = subprocess.run([rec_b, "hash", hf], capture_output=True, text=True)
+        record(hr.returncode == hb.returncode == 0 and hr.stdout.strip() == hb.stdout.strip(),
+               "recipe hash 64KiB matches rust", f"rust={hr.stdout!r} blood={hb.stdout!r}")
+    if "login" in selected:
+        assets = os.path.join(ROOT, "tools", "reclogin", "assets", "levitateos")
+        pg = ["--brand-dir", assets, "--html", f"{assets}/page/page.html", "--css", f"{assets}/page/page.css"]
+        for name in LOGIN_BINS:
+            r_path = os.path.join(RUST_DIR, RUST_BIN[name])
+            br = subprocess.run([os.path.join(BLOOD_DIR, name), "--version"], capture_output=True, text=True)
+            if os.path.isfile(r_path):
+                rr = subprocess.run([r_path, "--version"], capture_output=True, text=True)
+                record(rr.returncode == br.returncode == 0 and bool(br.stdout.strip()), f"{name} --version",
+                       f"rust={rr.returncode} blood={br.returncode}")
+            else:
+                record(br.returncode == 0 and bool(br.stdout.strip()), f"{name} --version (blood only; rust unbuilt)",
+                       f"blood={br.returncode}")
+        lr = subprocess.run([os.path.join(RUST_DIR, "reclogin-page"), "check", *pg, "--json"], capture_output=True, text=True)
+        lb = subprocess.run([os.path.join(BLOOD_DIR, "login-page"), "check", *pg, "--json"], capture_output=True, text=True)
+        record(lr.returncode == lb.returncode == 0, "login-page check levitateos matches rust",
+               f"rust={lr.returncode} blood={lb.returncode}")
+    if "web" in selected:
+        rr = subprocess.run([os.path.join(RUST_DIR, "recweb"), "--version"], capture_output=True, text=True)
+        br = subprocess.run([os.path.join(BLOOD_DIR, "web"), "--version"], capture_output=True, text=True)
+        record(rr.returncode == br.returncode == 0 and bool(br.stdout.strip()), "web --version",
+               f"rust={rr.returncode} blood={br.returncode}")
+
+
+def run_software_benchmarks(work, results, stripped_dir, selected):
+    import http.client, re
+    bins = []
+    if "recipe" in selected:
+        bins.extend(RECIPE_BINS)
+    if "login" in selected:
+        bins.extend(LOGIN_BINS)
+    if "web" in selected:
+        bins.append("web")
+    if not bins:
+        return
+    print("\n=== SOFTWARE (RECIPE/LOGIN/WEB) BINARY SIZES ===")
+    for name in bins:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
+        b_bin = os.path.join(BLOOD_DIR, name)
+        b_strip = os.path.join(stripped_dir, name)
+        shutil.copy2(b_bin, b_strip)
+        subprocess.run(["strip", b_strip], check=True)
+        b_sz, bs_sz = os.path.getsize(b_bin), os.path.getsize(b_strip)
+        if os.path.isfile(r_bin):
+            r_sz = os.path.getsize(r_bin)
+            results["binaries"][name] = {"rust_bytes": r_sz, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
+            print(f"  {name:22s} rust={r_sz/1024:7.1f} KiB | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
+        else:
+            results["binaries"][name] = {"rust_bytes": None, "blood_raw_bytes": b_sz, "blood_stripped_bytes": bs_sz}
+            print(f"  {name:22s} rust=(unbuilt)  | blood_raw={b_sz/1024:7.1f} KiB | blood_stripped={bs_sz/1024:7.1f} KiB")
+
+    print("\n=== SOFTWARE COLD STARTUP (--version, 100 runs) & PEAK RSS ===")
+    for name in bins:
+        r_bin = os.path.join(RUST_DIR, RUST_BIN[name])
+        b_bin = os.path.join(BLOOD_DIR, name)
+        bm, bp95 = time_cmd_runs([b_bin, "--version"], warmup=5, runs=100)
+        _, _, b_rss = get_peak_rss_kib([b_bin, "--version"])
+        if os.path.isfile(r_bin):
+            rm, rp95 = time_cmd_runs([r_bin, "--version"], warmup=5, runs=100)
+            _, _, r_rss = get_peak_rss_kib([r_bin, "--version"])
+            results["startup"][name] = {
+                "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3), "rust_rss_kib": r_rss,
+                "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3), "blood_rss_kib": b_rss,
+            }
+            print(f"  {name:22s} rust={rm:.3f}ms (p95 {rp95:.3f}ms, {r_rss} KiB) | blood={bm:.3f}ms (p95 {bp95:.3f}ms, {b_rss} KiB)")
+        else:
+            results["startup"][name] = {
+                "rust_median_ms": None, "rust_p95_ms": None, "rust_rss_kib": None,
+                "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3), "blood_rss_kib": b_rss,
+            }
+            print(f"  {name:22s} rust=(unbuilt)              | blood={bm:.3f}ms (p95 {bp95:.3f}ms, {b_rss} KiB)")
+
+    print("\n=== SOFTWARE WORKLOAD BENCHMARKS ===")
+    def time_env_rss(cmd, env, warmup=2, runs=15):
+        for _ in range(warmup):
+            subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ts = []
+        for _ in range(runs):
+            t0 = time.perf_counter_ns()
+            subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ts.append((time.perf_counter_ns() - t0) / 1e6)
+        rss = 0
+        rss_cmd = None
+        if shutil.which("/usr/bin/time"):
+            rss_cmd = ["/usr/bin/time", "-f", "%M", *cmd]
+        else:
+            rw = os.environ.get("RSS_WRAP", "/tmp/blood-rss-wrap")
+            if os.path.isfile(rw) and os.access(rw, os.X_OK):
+                rss_cmd = [rw, *cmd]
+        if rss_cmd:
+            p = subprocess.run(rss_cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            lines = [l.strip() for l in p.stderr.splitlines() if l.strip()]
+            rss = int(lines[-1]) if lines and lines[-1].isdigit() else 0
+        return statistics.median(ts), pct(ts, 95), rss
+
+    def iso_env(tag):
+        h = f"{work}/sw-home-{tag}"
+        os.makedirs(h, exist_ok=True)
+        return {**{k: v for k, v in os.environ.items() if not k.startswith("RECIPE")},
+                "HOME": h, "XDG_STATE_HOME": h+"/s", "XDG_CONFIG_HOME": h+"/c",
+                "XDG_DATA_HOME": h+"/d", "XDG_CACHE_HOME": h+"/k"}
+
+    if "recipe" in selected:
+        cat = ["-r", os.path.join(ROOT, "recipes")]
+        big = f"{work}/recipe-big-64m.bin"
+        with open(big, "wb") as f:
+            blk = os.urandom(1 << 20)
+            for _ in range(64):
+                f.write(blk)
+        er, eb = iso_env("rr"), iso_env("rb")
+        for label, args, runs in [
+            ("recipe_list_json", [*cat, "list", "--json"], 10),
+            ("recipe_info_ripgrep", [*cat, "info", "ripgrep", "--json"], 30),
+            ("recipe_installed_json", [*cat, "installed", "--json"], 30),
+            ("recipe_hash_64m", ["hash", big], 10),
+        ]:
+            rm, rp95, rrss = time_env_rss([os.path.join(RUST_DIR, "recipe"), *args], er, warmup=2, runs=runs)
+            bm, bp95, brss = time_env_rss([os.path.join(BLOOD_DIR, "recipe"), *args], eb, warmup=2, runs=runs)
+            results["workloads"][label] = {
+                "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3), "rust_rss_kib": rrss,
+                "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3), "blood_rss_kib": brss,
+            }
+            print(f"  {label:30s} ({runs:2d}x): rust={rm:.3f}ms ({rrss} KiB) | blood={bm:.3f}ms ({brss} KiB)")
+
+    if "login" in selected:
+        assets = os.path.join(ROOT, "tools", "reclogin", "assets", "levitateos")
+        pg = ["--brand-dir", assets, "--html", f"{assets}/page/page.html", "--css", f"{assets}/page/page.css"]
+        er, eb = iso_env("lr"), iso_env("lb")
+        for label, bin_name, args, runs in [
+            ("login_check", "login-page", ["check", *pg], 10),
+            ("login_preview_1080p", "login-page", ["preview", *pg, "--preset", "login", "--size", "1920x1080"], 6),
+            ("login_guide", "login-page", ["guide"], 40),
+            ("greeter_render_1080p", "login-greeter", ["--render-png", f"{work}/greeter-bench.png", "--brand-dir", assets, "--size", "1920x1080"], 6),
+        ]:
+            r_bin = os.path.join(RUST_DIR, RUST_BIN[bin_name])
+            bm, bp95, brss = time_env_rss([os.path.join(BLOOD_DIR, bin_name), *args], eb, warmup=1, runs=runs)
+            if os.path.isfile(r_bin):
+                rm, rp95, rrss = time_env_rss([r_bin, *args], er, warmup=1, runs=runs)
+                results["workloads"][label] = {
+                    "rust_median_ms": round(rm, 3), "rust_p95_ms": round(rp95, 3), "rust_rss_kib": rrss,
+                    "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3), "blood_rss_kib": brss,
+                }
+                print(f"  {label:30s} ({runs:2d}x): rust={rm:.3f}ms ({rrss} KiB) | blood={bm:.3f}ms ({brss} KiB)")
+            else:
+                results["workloads"][label] = {
+                    "rust_median_ms": None, "rust_p95_ms": None, "rust_rss_kib": None,
+                    "blood_median_ms": round(bm, 3), "blood_p95_ms": round(bp95, 3), "blood_rss_kib": brss,
+                }
+                print(f"  {label:30s} ({runs:2d}x): rust=(unbuilt)            | blood={bm:.3f}ms ({brss} KiB)")
+
+    if "web" in selected:
+        ports = {"R": 19391, "B": 19392}
+        procs, conns, cks, logs = {}, {}, {}, {}
+        try:
+            for k, bp in [("R", os.path.join(RUST_DIR, "recweb")), ("B", os.path.join(BLOOD_DIR, "web"))]:
+                lgp = f"{work}/web-{k}.log"
+                lg = open(lgp, "w+")
+                logs[k] = lg
+                procs[k] = subprocess.Popen([bp, "--dev", "--bind", f"127.0.0.1:{ports[k]}"],
+                                            env=iso_env(f"w{k}"), stdin=subprocess.DEVNULL, stdout=lg, stderr=lg)
+                t0 = time.perf_counter()
+                tok = None
+                while time.perf_counter() - t0 < 10:
+                    m = re.search(r"\?token=(\S+)", open(lgp).read())
+                    if m:
+                        tok = m.group(1)
+                        break
+                    if procs[k].poll() is not None:
+                        break
+                    time.sleep(0.005)
+                if not tok:
+                    print(f"  web {k} failed to start")
+                    return
+                c = http.client.HTTPConnection("127.0.0.1", ports[k], timeout=10)
+                c.request("GET", f"/?token={tok}")
+                r = c.getresponse(); r.read()
+                cks[k] = (r.getheader("Set-Cookie") or "").split(";")[0]
+                c.close()
+                conns[k] = http.client.HTTPConnection("127.0.0.1", ports[k], timeout=10)
+
+            def wget(k, u):
+                t0 = time.perf_counter_ns()
+                conns[k].request("GET", u, headers={"Cookie": cks[k]})
+                r = conns[k].getresponse(); b = r.read()
+                return (time.perf_counter_ns() - t0) / 1e6, r.status, len(b)
+
+            _, _, _ = wget("R", "/roots")
+            conns["R"].request("GET", "/roots", headers={"Cookie": cks["R"]})
+            body = conns["R"].getresponse().read()
+            m_css = re.search(rb'href="([^"]*\.css[^"]*)"', body)
+            css = m_css.group(1).decode() if m_css else "/ui/style.css"
+            for u, runs in [("/ui/ping", 500), (css, 300), ("/firewall", 15), ("/roots", 8), ("/logs", 15), ("/storage", 5), ("/network", 5), ("/services", 5)]:
+                T = {"R": [], "B": []}
+                try:
+                    for k in "RB":
+                        for _ in range(2): wget(k, u)
+                    for i in range(runs):
+                        for k in ("RB" if i % 2 else "BR"):
+                            ms, _, _ = wget(k, u)
+                            T[k].append(ms)
+                    rm, bm = statistics.median(T["R"]), statistics.median(T["B"])
+                    lbl = f"web_{u.strip('/').replace('/', '_') or 'root'}"
+                    results["workloads"][lbl] = {"rust_median_ms": round(rm, 3), "blood_median_ms": round(bm, 3)}
+                    print(f"  {lbl:30s} ({runs:3d}x): rust={rm:.3f}ms | blood={bm:.3f}ms")
+                except Exception as ex:
+                    print(f"  web {u} error: {ex!r}")
+            def rss_tree(pid):
+                kids = [pid] + [int(x) for x in subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()]
+                tot = 0
+                for q in kids:
+                    try:
+                        tot += sum(int(l.split()[1]) for l in open(f"/proc/{q}/status") if l.startswith("VmRSS:"))
+                    except OSError:
+                        pass
+                return tot
+            rrss, brss = rss_tree(procs["R"].pid), rss_tree(procs["B"].pid)
+            results["workloads"]["web_rss_kib"] = {"rust_rss_kib": rrss, "blood_rss_kib": brss}
+            print(f"  {'web_rss_kib':30s}: rust={rrss} KiB | blood={brss} KiB")
+        finally:
+            for c in conns.values():
+                try: c.close()
+                except Exception: pass
+            for p in procs.values():
+                p.terminate()
+                try: p.wait(timeout=3)
+                except Exception: p.kill()
+            for lg in logs.values():
+                lg.close()
+
+
 def run_parity(work, selected):
     passed = 0
     failed = 0
@@ -1593,6 +1863,8 @@ def run_parity(work, selected):
     if "update" in selected:
         run_update_parity(work, record, eq_cli)
 
+    run_software_parity(work, record, selected)
+
     print(f"Parity total: {passed} passed, {failed} failed\n")
     return passed, failed
 
@@ -1826,12 +2098,15 @@ def run_benchmarks(work, selected):
 
     run_wave3_benchmarks(work, results, stripped_dir, selected)
 
+    run_software_benchmarks(work, results, stripped_dir, selected)
+
     return results
 
 
 def main():
     parser = argparse.ArgumentParser(description="Parity + Rust vs Blood benchmarks")
     parser.add_argument("--only", help="Comma-separated list of tools to run", default="")
+    parser.add_argument("--allow-fail", action="store_true", help="Proceed to benchmarks even if parity checks fail (e.g. upstream version drift)")
     args = parser.parse_args()
     if args.only:
         selected = {t.strip() for t in args.only.split(",") if t.strip()}
@@ -1839,7 +2114,7 @@ def main():
         selected = set(ALL_TOOLS)
     with tempfile.TemporaryDirectory(prefix="blood-bench-") as work:
         passed, failed = run_parity(work, selected)
-        if failed > 0:
+        if failed > 0 and not args.allow_fail:
             print(f"Aborting benchmark: {failed} parity check(s) failed.")
             sys.exit(1)
         results = run_benchmarks(work, selected)
