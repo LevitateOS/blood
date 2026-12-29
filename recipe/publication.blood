@@ -1,0 +1,264 @@
+/// Export archive validation and safe extraction for Ginux domain publication.
+/// Mirrors tools/recipe/src/publication.rs and tools/recipe/src/domain.rs,
+/// with real Linux path limits (4096-byte path, 255-byte component) so deep
+/// compiler outputs (such as Blood packages) publish cleanly.
+namespace recipe
+
+pub const PUB_MAX_PATH: u64 = 4096u64
+pub const PUB_MAX_COMPONENT: u64 = 255u64
+pub const PUB_MAX_LONG_NAME: u64 = 4096u64
+
+pub fn pub_is_valid_name(name: str) -> bool {
+    if (name.is_empty() || name.len() > 64u64) { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if (!ok) { return false }
+    }
+    true
+}
+
+/// Validate a published export path relative to the domain root:
+/// - Total path length: 1..=4096 bytes
+/// - Each component length: 1..=255 bytes
+/// - No NUL bytes, no empty components, no `.` or `..`
+/// - First component must be `work` or `out`
+pub fn pub_validate_export_path(path: str) -> Result<(), str> {
+    if (path.is_empty() || path.len() > PUB_MAX_PATH || has_nul(path)) {
+        return .Err("invalid export path length or NUL byte: '$path'")
+    }
+    if (path.starts_with("/")) {
+        return .Err("invalid absolute export path: '$path'")
+    }
+    let parts = path.split("/")
+    let first = ""
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        if (part.is_empty() || part == "." || part == ".." || part.len() > PUB_MAX_COMPONENT) {
+            return .Err("invalid export path component '$part' in '$path'")
+        }
+        if (i == 0u64) { first = part.clone() }
+    }
+    if (first != "work" && first != "out") {
+        return .Err("export path is outside writable domain filesystem (work/out): '$path'")
+    }
+    .Ok(())
+}
+
+priv fn tar_field_str(hdr: [u8], start: u64, len: u64) -> str {
+    let end = start
+    let limit = start + len
+    while (end < limit && hdr[end] != 0u8) {
+        end += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    for i in start..end { out.push(hdr[i]) }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn tar_field_octal(hdr: [u8], start: u64, len: u64) -> Result<u64, str> {
+    let raw = tar_field_str(hdr, start, len).trim()
+    if (raw.is_empty()) { return .Ok(0u64) }
+    let val: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if (b < 48u8 || b > 55u8) {
+            return .Err("invalid octal tar field: '$raw'")
+        }
+        val = (val << 3u64) | (b - 48u8).to_u64()
+    }
+    .Ok(val)
+}
+
+priv fn is_zero_block(data: [u8], off: u64) -> bool {
+    for i in 0u64..512u64 {
+        if (data[off + i] != 0u8) { return false }
+    }
+    true
+}
+
+priv fn parse_pax_kv(body: [u8], mut out_path: Option<str>, mut out_link: Option<str>) -> Result<(), str> {
+    let off: u64 = 0u64
+    while (off < body.len) {
+        // Format: "<len> <key>=<value>\n"
+        let sp = off
+        while (sp < body.len && body[sp] != 32u8) { sp += 1u64 }
+        if (sp >= body.len) { break }
+        let len_bytes: Vec<u8> = Vec.with_capacity<u8>(sp - off)
+        for i in off..sp { len_bytes.push(body[i]) }
+        let len_s = (try std.text.from_utf8(len_bytes)).ok() ?? ""
+        let rec_len = std.num.parse_u64(len_s) catch { _ => return .Err("invalid PAX record length '$len_s'") }
+        if (rec_len == 0u64 || off + rec_len > body.len) {
+            return .Err("truncated PAX record")
+        }
+        let rec_end = off + rec_len
+        let kv_start = sp + 1u64
+        let kv_end = if (rec_end > kv_start && body[rec_end - 1u64] == 10u8) { rec_end - 1u64 } else { rec_end }
+        let kv_bytes: Vec<u8> = Vec.with_capacity<u8>(kv_end - kv_start)
+        for i in kv_start..kv_end { kv_bytes.push(body[i]) }
+        let kv = (try std.text.from_utf8(kv_bytes)).ok() ?? ""
+        if (split_once(kv, "=") is .Some(pair)) {
+            if (pair.0 == "path") {
+                if (pair.1.len() > PUB_MAX_LONG_NAME || has_nul(pair.1)) {
+                    return .Err("invalid PAX path length")
+                }
+                out_path = .Some(pair.1.clone())
+            } else if (pair.0 == "linkpath") {
+                if (pair.1.len() > PUB_MAX_LONG_NAME || has_nul(pair.1)) {
+                    return .Err("invalid PAX linkpath length")
+                }
+                out_link = .Some(pair.1.clone())
+            }
+        }
+        off = rec_end
+    }
+    .Ok(())
+}
+
+/// Safely unpack a tar export archive (supports GNU longname `L`, GNU longlink `K`,
+/// and PAX `x` headers up to 4096 bytes; enforces 4096-byte path / 255-byte component
+/// limits, rejects duplicate entries, non-dir parent/child conflicts, and traversal).
+pub fn pub_unpack_export_tar(tar_path: str, dest_dir: str, max_entries: u64) -> Result<u64, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let raw = read_file_bytes(tar_path)?
+    mkdir_p(dest_dir, 0o755u32)?
+    let off: u64 = 0u64
+    let long_name: Option<str> = .None
+    let long_link: Option<str> = .None
+    let seen_paths: Vec<str> = []
+    let seen_is_dir: Vec<bool> = []
+    let extracted: u64 = 0u64
+
+    while (off + 512u64 <= raw.len()) {
+        let rv = raw.view_of()
+        if (is_zero_block(rv, off)) {
+            break
+        }
+        let typeflag = rv[off + 156u64]
+        let size = tar_field_octal(rv, off + 124u64, 12u64)?
+        let mode = tar_field_octal(rv, off + 100u64, 8u64)?
+        let body_start = off + 512u64
+        let body_end = body_start + size
+        let padded = ((size + 511u64) / 512u64) * 512u64
+        let next_off = body_start + padded
+        if (body_end > raw.len() || next_off > raw.len()) {
+            return .Err("truncated tar export archive")
+        }
+        off = next_off
+
+        // GNU longname ('L') and longlink ('K') — allow up to 4096 + NUL.
+        if (typeflag == 76u8 || typeflag == 75u8) {
+            if (size < 2u64 || size > PUB_MAX_LONG_NAME + 1u64) {
+                return .Err("invalid long export name length: $size")
+            }
+            if (raw[body_end - 1u64] != 0u8) {
+                return .Err("unterminated long export name")
+            }
+            let nbytes: Vec<u8> = Vec.with_capacity<u8>(size - 1u64)
+            for i in body_start..(body_end - 1u64) {
+                if (raw[i] == 0u8) { return .Err("NUL inside long export name") }
+                nbytes.push(raw[i])
+            }
+            let nstr = match (try std.text.from_utf8(nbytes)) {
+                .Ok(s) => s
+                .Err(_) => return .Err("export long name is not UTF-8")
+            }
+            if (typeflag == 76u8) {
+                if (long_name.is_some()) { return .Err("duplicate GNU longname header") }
+                long_name = .Some(nstr)
+            } else {
+                if (long_link.is_some()) { return .Err("duplicate GNU longlink header") }
+                long_link = .Some(nstr)
+            }
+            continue
+        }
+
+        // PAX extended header ('x')
+        if (typeflag == 120u8) {
+            if (size > 65536u64) { return .Err("PAX header too large") }
+            let pbody: Vec<u8> = Vec.with_capacity<u8>(size)
+            for i in body_start..body_end { pbody.push(raw[i]) }
+            parse_pax_kv(pbody.view_of(), mut long_name, mut long_link)?
+            continue
+        }
+
+        // Skip global PAX header ('g')
+        if (typeflag == 103u8) {
+            continue
+        }
+
+        let name = match long_name {
+            .Some(ln) => { let c = ln.clone(); long_name = .None; c }
+            .None => {
+                let prefix = tar_field_str(rv, off - padded - 512u64 + 345u64, 155u64)
+                let base = tar_field_str(rv, off - padded - 512u64, 100u64)
+                if (prefix.is_empty()) { base } else { "$prefix/$base" }
+            }
+        }
+        let linkname = match long_link {
+            .Some(ll) => { let c = ll.clone(); long_link = .None; c }
+            .None => tar_field_str(rv, off - padded - 512u64 + 157u64, 100u64)
+        }
+        while (name.ends_with("/")) {
+            name = name[0u64..(name.len() - 1u64)].clone()
+        }
+        if (name == "." || name.is_empty()) { continue }
+        pub_validate_export_path(name)?
+
+        if (max_entries > 0u64 && seen_paths.len() >= max_entries) {
+            return .Err("export exceeds max_entries limit ($max_entries)")
+        }
+        // Reject duplicates and non-directory parent/child conflicts.
+        let is_dir = typeflag == 53u8 // '5'
+        for i in 0u64..seen_paths.len() {
+            let sp = seen_paths[i]
+            if (sp == name) {
+                return .Err("duplicate export entry: '$name'")
+            }
+            if (!seen_is_dir[i] && name.starts_with("$sp/")) {
+                return .Err("export traverses a non-directory parent: '$sp' for '$name'")
+            }
+            if (!is_dir && sp.starts_with("$name/")) {
+                return .Err("export has child under non-directory entry: '$name'")
+            }
+        }
+        seen_paths.push(name.clone())
+        seen_is_dir.push(is_dir)
+
+        let dst = path_join(dest_dir, name)
+        if (is_dir) {
+            mkdir_p(dst, if (mode == 0u64) { 0o755u32 } else { (mode & 0o7777u64).to_u32() })?
+        } else if (typeflag == 48u8 || typeflag == 0u8) { // regular file ('0' or '\0')
+            mkdir_p(path_parent(dst), 0o755u32)?
+            let fbytes: Vec<u8> = Vec.with_capacity<u8>(size)
+            for i in body_start..body_end { fbytes.push(raw[i]) }
+            write_file_mode_nofollow(dst, fbytes.view_of(), (mode & 0o7777u64).to_u32())?
+        } else if (typeflag == 50u8) { // symlink ('2')
+            if (linkname.is_empty() || linkname.len() > PUB_MAX_LONG_NAME || has_nul(linkname)) {
+                return .Err("invalid symlink target for '$name'")
+            }
+            mkdir_p(path_parent(dst), 0o755u32)?
+            if (cstr_of(dst) is .Some(dc)) { let _ = RecipeSys.rr_unlink(dc) }
+            let .Some(tc) = cstr_of(linkname) else { return .Err("symlink target has NUL") }
+            let .Some(dc2) = cstr_of(dst) else { return .Err("symlink path has NUL") }
+            let rc = RecipeSys.rr_symlink(tc, dc2)
+            if (rc != 0i32) { return .Err("cannot create symlink '$dst': ${errno_str(rc)}") }
+        } else if (typeflag == 49u8) { // hardlink ('1')
+            pub_validate_export_path(linkname)?
+            let src = path_join(dest_dir, linkname)
+            mkdir_p(path_parent(dst), 0o755u32)?
+            if (cstr_of(dst) is .Some(dc)) { let _ = RecipeSys.rr_unlink(dc) }
+            let .Some(sc) = cstr_of(src) else { return .Err("invalid hardlink source") }
+            let .Some(dc2) = cstr_of(dst) else { return .Err("invalid hardlink dest") }
+            let rc = RecipeSys.rr_link(sc, dc2)
+            if (rc != 0i32) { return .Err("cannot create hardlink '$dst' -> '$src': ${errno_str(rc)}") }
+        } else {
+            return .Err("unsupported export entry kind ($typeflag) at '$name'")
+        }
+        extracted += 1u64
+    }
+    .Ok(extracted)
+}

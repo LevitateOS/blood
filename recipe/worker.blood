@@ -1,0 +1,404 @@
+/// In-domain worker (--__recipe-worker) and Ginux coordinator launch path.
+/// Mirrors tools/recipe/src/worker/{records,run}.rs and src/launch/.
+namespace recipe
+
+pub const RECORDS_VERSION: u32 = 15u32
+pub const MAX_REQUEST_BYTES: u64 = 4194304u64
+pub const MAX_RESULT_BYTES: u64 = 4194304u64
+pub const MAX_LINE_BYTES: u64 = 8192u64
+pub const ENV_HOST_ROOT: str = "RECIPE_HOST_ROOT"
+pub const DOMAIN_INPUTS: str = "/inputs"
+pub const DOMAIN_MAIN_RECIPE: str = "/inputs/main.rhai"
+pub const DOMAIN_REQUEST: str = "/inputs/.recipe-request.json"
+pub const DOMAIN_WORK: str = "/work/build"
+pub const DOMAIN_TOOLS: str = "/work/tools"
+pub const DOMAIN_OUT: str = "/out"
+pub const DOMAIN_RESULT_DIR: str = "/work/.recipe"
+pub const DOMAIN_RESULT: str = "/work/.recipe/result.json"
+pub const DOMAIN_RESULT_STAGING: str = "/work/.recipe/result.json.partial"
+
+pub struct WorkerRequest {
+    pub version: u32,
+    pub invocation_id: str,
+    pub recipe_name: str,
+    pub operation: str,
+    pub host_mode: bool,
+    pub system_root: bool,
+    pub has_network: bool,
+    pub cache_dir: Option<str>,
+    pub dep_names: Vec<str>,
+}
+
+pub fn worker_emit_diagnostic(msg: str) needs { std.sys.Stdio } {
+    let clipped = if (msg.len() > 768u64) { msg[0u64..768u64].clone() } else { msg.clone() }
+    let line = "{\"diagnostic\":${json_quote(clipped)},\"version\":$RECORDS_VERSION}"
+    if (line.len() + 1u64 <= MAX_LINE_BYTES) {
+        write_stdout_line(line)
+    }
+}
+
+pub fn worker_emit_progress(done: u64, total: u64, what: str) needs { std.sys.Stdio } {
+    let clipped = if (what.len() > 256u64) { what[0u64..256u64].clone() } else { what.clone() }
+    let line = "{\"progress\":{\"done\":$done,\"total\":$total,\"what\":${json_quote(clipped)}},\"version\":$RECORDS_VERSION}"
+    if (line.len() + 1u64 <= MAX_LINE_BYTES) {
+        write_stdout_line(line)
+    }
+}
+
+priv fn json_find_str(src: str, key: str) -> Option<str> {
+    let needle = "\"$key\""
+    let nl = needle.len()
+    let n = src.len()
+    let i: u64 = 0u64
+    while (i + nl < n) {
+        if (src[i..(i + nl)] == needle) {
+            let p = i + nl
+            while (p < n && (src.byte(p) == 32u8 || src.byte(p) == 9u8 || src.byte(p) == 10u8 || src.byte(p) == 58u8)) {
+                p += 1u64
+            }
+            if (p < n && src.byte(p) == 34u8) {
+                p += 1u64
+                let buf = std.bytes.Bytes.new()
+                while (p < n) {
+                    let c = src.byte(p)
+                    p += 1u64
+                    if (c == 34u8) { return .Some(buf.to_str() ?? "") }
+                    if (c == 92u8 && p < n) {
+                        let e = src.byte(p)
+                        p += 1u64
+                        if (e == 110u8) { buf.push_byte(10u8) }
+                        else if (e == 114u8) { buf.push_byte(13u8) }
+                        else if (e == 116u8) { buf.push_byte(9u8) }
+                        else { buf.push_byte(e) }
+                    } else {
+                        buf.push_byte(c)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn json_find_u64(src: str, key: str) -> Option<u64> {
+    let needle = "\"$key\""
+    let nl = needle.len()
+    let n = src.len()
+    let i: u64 = 0u64
+    while (i + nl < n) {
+        if (src[i..(i + nl)] == needle) {
+            let p = i + nl
+            while (p < n && (src.byte(p) == 32u8 || src.byte(p) == 9u8 || src.byte(p) == 10u8 || src.byte(p) == 58u8)) {
+                p += 1u64
+            }
+            let st = p
+            while (p < n && src.byte(p) >= 48u8 && src.byte(p) <= 57u8) { p += 1u64 }
+            if (p > st) {
+                let ns = src[st..p].clone()
+                let v = std.num.parse_u64(ns) catch { _ => return .None }
+                return .Some(v)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn json_has_obj_key(src: str, key: str) -> bool {
+    let needle = "\"$key\""
+    let nl = needle.len()
+    let n = src.len()
+    let i: u64 = 0u64
+    while (i + nl < n) {
+        if (src[i..(i + nl)] == needle) {
+            let p = i + nl
+            while (p < n && (src.byte(p) == 32u8 || src.byte(p) == 9u8 || src.byte(p) == 10u8 || src.byte(p) == 58u8)) {
+                p += 1u64
+            }
+            if (p < n && src.byte(p) == 123u8) { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn decode_worker_request(json: str) -> Result<WorkerRequest, str> {
+    if (json.len() > MAX_REQUEST_BYTES) {
+        return .Err("request exceeds MAX_REQUEST_BYTES")
+    }
+    let .Some(ver) = json_find_u64(json, "version") else {
+        return .Err("request missing 'version'")
+    }
+    if (ver.to_u32() != RECORDS_VERSION) {
+        return .Err("request version $ver, want $RECORDS_VERSION")
+    }
+    let .Some(inv_id) = json_find_str(json, "invocation_id") else {
+        return .Err("request missing 'invocation_id'")
+    }
+    if (!pub_is_valid_name(inv_id)) {
+        return .Err("request invalid invocation_id '$inv_id'")
+    }
+    let .Some(rname) = json_find_str(json, "recipe_name") else {
+        return .Err("request missing 'recipe_name'")
+    }
+    if (rname.is_empty() || rname.contains("/") || rname.len() > 247u64) {
+        return .Err("request invalid recipe_name '$rname'")
+    }
+    let .Some(op) = json_find_str(json, "operation") else {
+        return .Err("request missing 'operation'")
+    }
+    if (op != "download" && op != "build" && op != "install" && op != "cleanup" && op != "latest") {
+        return .Err("request invalid operation '$op'")
+    }
+    let host_mode = json_has_obj_key(json, "host")
+    let sys_root = json.contains("\"system_root\":true") || json.contains("\"system_root\": true")
+    let has_net = json_has_obj_key(json, "network")
+    let cache = json_find_str(json, "cache")
+    .Ok(WorkerRequest {
+        version: RECORDS_VERSION,
+        invocation_id: inv_id,
+        recipe_name: rname,
+        operation: op,
+        host_mode: host_mode,
+        system_root: sys_root,
+        has_network: has_net,
+        cache_dir: cache,
+        dep_names: [],
+    })
+}
+
+priv fn write_worker_result_atomic(
+    result_path: str,
+    staging_path: str,
+    inv_id: str,
+    ok: bool,
+    fail_kind: str,
+    fail_phase: Option<str>,
+    fail_msg: str,
+    outputs: Vec<(str, str)>,
+    steps: Vec<(str, str)>,
+    latest: Option<str>,
+) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    mkdir_p(path_parent(result_path), 0o755u32)?
+    let out_j: str = "{"
+    for i in 0u64..outputs.len() {
+        if (i > 0u64) { out_j.push(",") }
+        out_j.push("${json_quote(outputs[i].0)}:${json_quote(outputs[i].1)}")
+    }
+    out_j.push("}")
+    let step_j: str = "["
+    for i in 0u64..steps.len() {
+        if (i > 0u64) { step_j.push(",") }
+        step_j.push("{\"status\":${json_quote(steps[i].1)},\"step\":${json_quote(steps[i].0)}}")
+    }
+    step_j.push("]")
+    let fail_j = if (ok) {
+        "null"
+    } else {
+        "{\"kind\":${json_quote(fail_kind)},\"message\":${json_quote(fail_msg)},\"phase\":${json_opt_str(fail_phase)}}"
+    }
+    let body = "{\"failure\":$fail_j,\"invocation_id\":${json_quote(inv_id)},\"ok\":${if (ok) { "true" } else { "false" }},\"outputs\":$out_j,\"steps\":$step_j,\"version\":$RECORDS_VERSION"
+    if (latest is .Some(lv)) {
+        body.push(",\"latest\":${json_quote(lv)}")
+    }
+    body.push("}")
+    if (body.len() > MAX_RESULT_BYTES) {
+        return .Err("worker result exceeds MAX_RESULT_BYTES")
+    }
+    write_file_str(staging_path, body)?
+    let .Some(sc) = cstr_of(staging_path) else { return .Err("invalid staging result path") }
+    let .Some(rc_p) = cstr_of(result_path) else { return .Err("invalid result path") }
+    let rc = RecipeSys.rr_rename(sc, rc_p)
+    if (rc != 0i32) {
+        return .Err("cannot rename worker result into place: ${errno_str(rc)}")
+    }
+    .Ok(())
+}
+
+priv fn domain_local(host_root: Option<str>, domain_path: str) -> str {
+    match host_root {
+        .Some(hr) => {
+            let rel = if (domain_path.starts_with("/")) { domain_path[1u64..domain_path.len()].clone() } else { domain_path.clone() }
+            path_join(hr, rel)
+        }
+        .None => domain_path.clone()
+    }
+}
+
+/// Entry point for `--__recipe-worker` (both Ginux in-domain mode and `--host`).
+pub fn run_worker_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let host_flag = args.len >= 2u64 && args[1] == "--host"
+    let host_root: Option<str> = if (host_flag) {
+        match env_get(ENV_HOST_ROOT) {
+            .Some(hr) if hr.starts_with("/") => .Some(hr)
+            _ => {
+                write_stderr("Error: --__recipe-worker --host requires absolute $ENV_HOST_ROOT")
+                return 2u8
+            }
+        }
+    } else {
+        .None
+    }
+    let req_path = domain_local(host_root, DOMAIN_REQUEST)
+    let res_path = domain_local(host_root, DOMAIN_RESULT)
+    let res_stage = domain_local(host_root, DOMAIN_RESULT_STAGING)
+    let inputs_dir = domain_local(host_root, DOMAIN_INPUTS)
+    let work_dir = domain_local(host_root, DOMAIN_WORK)
+    let out_dir = domain_local(host_root, DOMAIN_OUT)
+    let recipe_file = domain_local(host_root, DOMAIN_MAIN_RECIPE)
+
+    let req_text = match read_file_str(req_path) {
+        .Ok(t) => t
+        .Err(e) => {
+            write_stderr("Error: cannot read worker request: $e")
+            return 1u8
+        }
+    }
+    let req = match decode_worker_request(req_text) {
+        .Ok(r) => r
+        .Err(e) => {
+            write_stderr("Error: invalid worker request: $e")
+            return 1u8
+        }
+    }
+    let _ = mkdir_p(work_dir, 0o755u32)
+    let _ = mkdir_p(out_dir, 0o755u32)
+
+    let d = match read_declaration(recipe_file, .Some(inputs_dir.clone())) {
+        .Ok(decl) => decl
+        .Err(e) => {
+            let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "recipe", .None, e, [], [], .None)
+            return 0u8
+        }
+    }
+    let prog = match rhai_load_program(recipe_file, .Some(inputs_dir.clone())) {
+        .Ok(p) => p
+        .Err(e) => {
+            let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "recipe", .None, e, [], [], .None)
+            return 0u8
+        }
+    }
+    let allow_programs = !host_flag
+    let ctx = if (host_flag) {
+        let .Some(hr) = host_root else {
+            let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "request", .None, "missing host root", [], [], .None)
+            return 0u8
+        }
+        host_ctx_confined(hr, inputs_dir, work_dir, out_dir, inputs_dir, false, !req.has_network)
+    } else {
+        host_ctx_unconfined(inputs_dir, allow_programs, !req.has_network)
+    }
+    let env = rhai_env_new(move prog, move ctx)
+    rhai_env_set_global(mut env, "WORK", .Str(work_dir.clone()))
+    rhai_env_set_global(mut env, "INPUTS", .Str(inputs_dir.clone()))
+    rhai_env_set_global(mut env, "OUT", .Str(out_dir.clone()))
+    rhai_env_set_global(mut env, "DEPS", .Arr([]))
+    rhai_env_set_global(mut env, "NAME", .Str(req.recipe_name.clone()))
+    rhai_env_set_global(mut env, "VERSION", .Str((d.version ?? "0.0.0").clone()))
+
+    if (rhai_exec_toplevel(mut env) is .Err(e)) {
+        let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "recipe", .None, e, [], [], .None)
+        return 0u8
+    }
+
+    let op = req.operation
+    let steps: Vec<(str, str)> = []
+    if (op == "latest") {
+        if (!d.has_latest) {
+            let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "recipe", .None, "recipe has no latest() function", [], [], .None)
+            return 0u8
+        }
+        match rhai_call_fn(mut env, "", "latest", []) {
+            .Ok(v) => {
+                let lv = rhai_val_to_display(v)
+                let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, true, "", .None, "", [], [], .Some(lv))
+            }
+            .Err(e) => {
+                let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "recipe", .None, e, [], [], .None)
+            }
+        }
+        return 0u8
+    }
+
+    if (op == "cleanup") {
+        if (d.has_cleanup) {
+            let _ = rhai_call_fn(mut env, "", "cleanup", [.Str("manual")])
+        }
+        steps.push(("cleanup", "done"))
+        let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, true, "", .None, "", [], steps, .None)
+        return 0u8
+    }
+
+    // Build / Install / Download phases
+    worker_emit_progress(0u64, 1u64, req.recipe_name)
+    if (d.has_configure && (op == "build" || op == "install")) {
+        if (rhai_call_fn(mut env, "", "configure", [.Str(work_dir.clone()), .Str(out_dir.clone())]) is .Err(e)) {
+            steps.push(("build", "failed"))
+            let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "phase", .Some("build"), e, [], steps, .None)
+            return 0u8
+        }
+    }
+    if (d.has_build && (op == "build" || op == "install")) {
+        if (rhai_call_fn(mut env, "", "build", [.Str(work_dir.clone()), .Str(out_dir.clone())]) is .Err(e)) {
+            steps.push(("build", "failed"))
+            let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "phase", .Some("build"), e, [], steps, .None)
+            return 0u8
+        }
+    }
+    if (d.has_verify && (op == "build" || op == "install")) {
+        if (rhai_call_fn(mut env, "", "verify", [.Str(out_dir.clone())]) is .Err(e)) {
+            steps.push(("build", "failed"))
+            let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, false, "phase", .Some("build"), e, [], steps, .None)
+            return 0u8
+        }
+    }
+    steps.push((if (op == "download") { "download" } else { op.clone() }, "done"))
+
+    let outputs: Vec<(str, str)> = []
+    if (op == "build" || op == "install") {
+        d.needs.outputs.for_each { k, _ =>
+            outputs.push((k.clone(), "$DOMAIN_OUT/$k"))
+        }
+        if (outputs.is_empty()) {
+            outputs.push(("out", "$DOMAIN_OUT/out"))
+        }
+    }
+    let _ = write_worker_result_atomic(res_path, res_stage, req.invocation_id, true, "", .None, "", outputs, steps, .None)
+    0u8
+}
+
+/// Coordinator-side launcher for Ginux-domain recipes (uses `recipe-ginux-guard`
+/// and extracts only `/out` and `/work/.recipe` matching tools/recipe `8c13f26`).
+pub fn run_ginux_operation(d: Declaration, op: str, state_dir: str, out_dir: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let guard = env_get("RECIPE_GINUX_GUARD") ?? "/usr/libexec/recipe/recipe-ginux-guard"
+    if (!path_is_file(guard)) {
+        return .Err("${d.name} runs in Ginux, and recipe-ginux-guard was not found at $guard")
+    }
+    let stage = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.ginux")
+    remove_tree(stage)
+    let in_dir = path_join(stage, "inputs")
+    mkdir_p(in_dir, 0o755u32)?
+    copy_file_bytes(d.recipe_path, path_join(in_dir, "main.rhai"), 0o644u32)?
+    let inv_id = "${d.name}-${RecipeSys.rr_now_unix_secs()}"
+    let req_json = "{\"dependencies\":{},\"invocation_id\":${json_quote(inv_id)},\"operation\":${json_quote(op)},\"options\":{\"defines\":[],\"execution\":{}},\"recipe_name\":${json_quote(d.name)},\"version\":$RECORDS_VERSION}"
+    write_file_str(path_join(in_dir, ".recipe-request.json"), req_json)?
+    let export_tar = path_join(stage, "export.tar")
+    let res = run_capture(guard, ["start", "--name", inv_id, "--inputs", in_dir, "--export", export_tar.clone(), "--only", "out", "--only", "work/.recipe"], ".")?
+    if (res.code != 0i32) {
+        return .Err("Ginux domain failed for ${d.name}: ${res.stderr.trim()}")
+    }
+    if (!path_is_file(export_tar)) {
+        return .Err("Ginux domain produced no export archive for ${d.name}")
+    }
+    let unpacked = path_join(stage, "unpacked")
+    let max_obj = if (d.needs.storage_max_objects > 0u64) { d.needs.storage_max_objects } else { 131072u64 }
+    let _ = pub_unpack_export_tar(export_tar, unpacked, max_obj)?
+    let exp_out = path_join(unpacked, "out")
+    if (path_is_dir(exp_out)) {
+        remove_tree(out_dir)
+        copy_tree_recursive(exp_out, out_dir)?
+    }
+    remove_tree(stage)
+    .Ok(())
+}

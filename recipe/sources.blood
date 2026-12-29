@@ -1,0 +1,319 @@
+/// Recipe source registry (`source`, `refresh`, `index`, `SOURCE:NAME` lookup).
+/// Mirrors tools/recipe/src/sources.rs.
+namespace recipe
+
+pub const SOURCES_SHIPPED_DEFAULT: str = "/usr/share/recipe/sources"
+pub const SOURCES_INDEX_FILE: str = "index.json"
+
+pub struct SourceDef {
+    pub name: str,
+    pub path: Option<str>,
+    pub files: Option<str>,
+    pub branch: str,
+    pub shipped: bool,
+    pub copy_dir: Option<str>,
+}
+
+pub fn shipped_sources_dir() -> str needs { RecipeSys, std.mem.Arena } {
+    match env_get("RECIPE_SHIPPED_SOURCES") {
+        .Some(p) if !p.is_empty() => p
+        _ => SOURCES_SHIPPED_DEFAULT.clone()
+    }
+}
+
+pub fn user_sources_dir(pkg_root: str) -> str {
+    path_join(pkg_root, "sources")
+}
+
+pub fn state_sources_dir(state_dir: str) -> str {
+    path_join(state_dir, "sources")
+}
+
+priv fn is_valid_source_name(name: str) -> bool {
+    if (name.is_empty() || name.len() > 64u64 || name == "local" || name == "system") {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8
+        if (!ok) { return false }
+    }
+    true
+}
+
+priv fn parse_source_toml(path: str, name: str, shipped: bool) -> Result<SourceDef, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let text = read_file_str(path)?
+    let doc = toml_parse(text)?
+    let path_v: Option<str> = toml_get_str(doc, "path")
+    let files_v: Option<str> = toml_get_str(doc, "files")
+    let branch_v: str = toml_get_str(doc, "branch") ?? "main"
+    let copy_cand = path_join(path_parent(path), name)
+    let copy_dir: Option<str> = if (path_is_dir(copy_cand)) { .Some(copy_cand) } else { .None }
+    .Ok(SourceDef {
+        name: name.clone(),
+        path: path_v,
+        files: files_v,
+        branch: branch_v,
+        shipped: shipped,
+        copy_dir: copy_dir,
+    })
+}
+
+priv fn toml_get_str(doc: Map<str, TomlVal>, key: str) -> Option<str> {
+    match doc.get_view(key) {
+        .Some(.Str(s)) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn load_all_sources(pkg_root: str) -> Vec<SourceDef> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let out: Vec<SourceDef> = []
+    let sdir = shipped_sources_dir()
+    if (path_is_dir(sdir)) {
+        for f in listdir(sdir) {
+            if (!f.ends_with(".toml")) { continue }
+            let name = f[0u64..(f.len() - 5u64)].clone()
+            if (parse_source_toml(path_join(sdir, f), name, true) is .Ok(sd)) {
+                out.push(move sd)
+            }
+        }
+    }
+    let udir = user_sources_dir(pkg_root)
+    if (path_is_dir(udir)) {
+        for f in listdir(udir) {
+            if (!f.ends_with(".toml")) { continue }
+            let name = f[0u64..(f.len() - 5u64)].clone()
+            if (parse_source_toml(path_join(udir, f), name, false) is .Ok(sd)) {
+                let replace_idx: Option<u64> = .None
+                for i in 0u64..out.len() {
+                    if (out[i].name == sd.name) {
+                        replace_idx = .Some(i)
+                        break
+                    }
+                }
+                match replace_idx {
+                    .Some(idx) => { out[idx] = move sd }
+                    .None => out.push(move sd)
+                }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if (a.name < b.name) { .Less } else if (a.name > b.name) { .Greater } else { .Equal }
+    }
+    out
+}
+
+pub fn sources_list_json(pkg_root: str) -> str needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let list = load_all_sources(pkg_root)
+    let out: str = "{\"schema_version\":1,\"sources\":["
+    for i in 0u64..list.len() {
+        if (i > 0u64) { out.push(",") }
+        let s = list[i]
+        out.push("{\"branch\":${json_quote(s.branch)},\"files\":${json_opt_str(s.files)},\"name\":${json_quote(s.name)},\"path\":${json_opt_str(s.path)},\"shipped\":${if (s.shipped) { "true" } else { "false" }}}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn source_add(pkg_root: str, name: str, url_or_path: str, is_path: bool, branch: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (!is_valid_source_name(name)) {
+        return .Err("invalid source name '$name' (use [a-zA-Z0-9_-], not 'local' or 'system')")
+    }
+    let udir = user_sources_dir(pkg_root)
+    mkdir_p(udir, 0o755u32)?
+    let body = if (is_path) {
+        let abs = path_abs(url_or_path)
+        if (!path_is_dir(abs)) {
+            return .Err("source folder does not exist: $abs")
+        }
+        "path = ${json_quote(abs)}\n"
+    } else {
+        "files = ${json_quote(url_or_path)}\nbranch = ${json_quote(branch)}\n"
+    }
+    write_file_str(path_join(udir, "$name.toml"), body)
+}
+
+pub fn source_remove(pkg_root: str, name: str) -> Result<(), str> needs { RecipeSys, std.mem.Arena } {
+    let p = path_join(user_sources_dir(pkg_root), "$name.toml")
+    if (!path_is_file(p)) {
+        return .Err("user source '$name' not found")
+    }
+    let .Some(cs) = cstr_of(p) else { return .Err("invalid source path") }
+    let rc = RecipeSys.rr_unlink(cs)
+    if (rc != 0i32) {
+        return .Err("cannot remove source '$name': ${errno_str(rc)}")
+    }
+    .Ok(())
+}
+
+/// Build a deterministic `index.json` for a recipes directory.
+pub fn source_build_index(recipes_dir: str) -> Result<str, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (!path_is_dir(recipes_dir)) {
+        return .Err("recipes directory not found: $recipes_dir")
+    }
+    let files = listdir(recipes_dir)
+    files.sort_by { a, b =>
+        if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+    }
+    let entries: Vec<str> = []
+    for f in files {
+        if (!f.ends_with(".rhai")) { continue }
+        let full = path_join(recipes_dir, f)
+        if (!path_is_file(full) || is_module_file(full)) { continue }
+        if (read_declaration(full, .Some(recipes_dir.clone())) is .Ok(d)) {
+            let desc = json_opt_str(d.description)
+            entries.push("{\"description\":$desc,\"file\":${json_quote(f)},\"name\":${json_quote(d.name)},\"sha256\":${json_quote(d.file_sha256)},\"version\":${json_opt_str(d.version)}}")
+        }
+    }
+    let out: str = "{\"recipes\":["
+    for i in 0u64..entries.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(entries[i])
+    }
+    out.push("],\"schema_version\":1}\n")
+    .Ok(out)
+}
+
+pub fn source_refresh(pkg_root: str, state_dir: str, only_name: Option<str>, no_network: bool) -> Result<u64, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let all = load_all_sources(pkg_root)
+    let count: u64 = 0u64
+    for s in all {
+        if (only_name is .Some(want) && s.name != want) { continue }
+        if (s.path is .Some(p)) {
+            if (!path_is_dir(p)) {
+                return .Err("source '${s.name}' folder missing: $p")
+            }
+            let idx = source_build_index(p)?
+            let dest = path_join(state_sources_dir(state_dir), s.name)
+            mkdir_p(dest, 0o755u32)?
+            write_file_str(path_join(dest, SOURCES_INDEX_FILE), idx)?
+            count += 1u64
+        } else if (s.files is .Some(base_url)) {
+            if (no_network) {
+                return .Err("network disabled: cannot refresh remote source '${s.name}'")
+            }
+            let url = if (base_url.ends_with("/")) { "$base_url$SOURCES_INDEX_FILE" } else { "$base_url/$SOURCES_INDEX_FILE" }
+            let dest = path_join(state_sources_dir(state_dir), s.name)
+            mkdir_p(dest, 0o755u32)?
+            let tmp = path_join(dest, "$SOURCES_INDEX_FILE.part")
+            let res = run_capture("curl", ["--fail", "--silent", "--show-error", "--location", "--proto", "=https,http,file", "--max-time", "60", "-o", tmp.clone(), url], ".")?
+            if (res.code != 0i32) {
+                remove_tree(tmp)
+                return .Err("failed to fetch index for '${s.name}': ${res.stderr.trim()}")
+            }
+            let .Some(tc) = cstr_of(tmp) else { return .Err("invalid temp path") }
+            let .Some(dc) = cstr_of(path_join(dest, SOURCES_INDEX_FILE)) else { return .Err("invalid index path") }
+            let rc = RecipeSys.rr_rename(tc, dc)
+            if (rc != 0i32) { return .Err("cannot save index for '${s.name}': ${errno_str(rc)}") }
+            count += 1u64
+        }
+    }
+    .Ok(count)
+}
+
+/// Resolve `SOURCE:NAME` to a local `.rhai` file path (downloading into state cache if remote).
+pub fn source_resolve_recipe(pkg_root: str, state_dir: str, src_name: str, recipe_name: str, no_network: bool) -> Result<str, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (!is_file_name(recipe_name)) {
+        return .Err("invalid recipe name '$recipe_name'")
+    }
+    let fname = if (recipe_name.ends_with(".rhai")) { recipe_name.clone() } else { "$recipe_name.rhai" }
+    let all = load_all_sources(pkg_root)
+    let found_idx: Option<u64> = .None
+    for i in 0u64..all.len() {
+        if (all[i].name == src_name) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(si) = found_idx else {
+        return .Err("unknown recipe source '$src_name'")
+    }
+    let s = all[si]
+    if (s.path is .Some(p)) {
+        let cand = path_join(p, fname)
+        if (path_is_file(cand)) { return .Ok(path_abs(cand)) }
+        return .Err("recipe '$recipe_name' not found in source '$src_name' ($p)")
+    }
+    if (s.copy_dir is .Some(cd)) {
+        let cand = path_join(cd, fname)
+        if (path_is_file(cand)) { return .Ok(path_abs(cand)) }
+    }
+    let cached = path_join(path_join(state_sources_dir(state_dir), s.name), "recipes/$fname")
+    if (path_is_file(cached)) {
+        return .Ok(cached)
+    }
+    if (s.files is .Some(base_url)) {
+        if (no_network) {
+            return .Err("network disabled: recipe '$src_name:$recipe_name' not cached")
+        }
+        mkdir_p(path_parent(cached), 0o755u32)?
+        let url = if (base_url.ends_with("/")) { "$base_url$fname" } else { "$base_url/$fname" }
+        let res = run_capture("curl", ["--fail", "--silent", "--show-error", "--location", "--proto", "=https,http,file", "--max-time", "60", "-o", cached.clone(), url], ".")?
+        if (res.code != 0i32) {
+            remove_tree(cached)
+            return .Err("failed to fetch '$src_name:$recipe_name': ${res.stderr.trim()}")
+        }
+        return .Ok(cached)
+    }
+    .Err("recipe '$src_name:$recipe_name' not found")
+}
+
+pub fn run_source_cmd(opts: CliOpts, pkg_root: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let sub = if (opts.subcommand.is_empty()) { "list" } else { opts.subcommand }
+    if (sub == "list") {
+        let j = sources_list_json(pkg_root)
+        if (want_json(opts)) {
+            return emit_json_out(j, opts)
+        }
+        let all = load_all_sources(pkg_root)
+        if (all.is_empty()) {
+            write_stdout_line("No sources configured")
+        } else {
+            for s in all {
+                let target = s.path ?? (s.files ?? "")
+                let tag = if (s.shipped) { " (shipped)" } else { "" }
+                write_stdout_line("  ${s.name}: $target$tag")
+            }
+        }
+        return .Ok(())
+    }
+    if (sub == "add") {
+        let name = if (opts.source_name is .Some(sn)) { sn }
+            else if (!opts.positionals.is_empty()) { opts.positionals[0].clone() }
+            else { return .Err("usage: recipe source add <NAME> <URL|--path DIR>") }
+        let is_path = opts.source_path.is_some()
+        let target = match opts.source_path {
+            .Some(p) => p
+            .None => if (opts.source_name.is_some() && !opts.positionals.is_empty()) {
+                opts.positionals[0].clone()
+            } else if (opts.positionals.len() >= 2u64) {
+                opts.positionals[1].clone()
+            } else {
+                return .Err("usage: recipe source add <NAME> <URL|--path DIR>")
+            }
+        }
+        source_add(pkg_root, name, target, is_path, opts.source_branch)?
+        if (want_json(opts)) {
+            return emit_json_out("{\"added\":${json_quote(name)},\"schema_version\":1}", opts)
+        }
+        write_stdout_line("Added source '$name'")
+        return .Ok(())
+    }
+    if (sub == "remove") {
+        if (opts.positionals.is_empty()) {
+            return .Err("usage: recipe source remove <NAME>")
+        }
+        let name = opts.positionals[0]
+        source_remove(pkg_root, name)?
+        if (want_json(opts)) {
+            return emit_json_out("{\"removed\":${json_quote(name)},\"schema_version\":1}", opts)
+        }
+        write_stdout_line("Removed source '$name'")
+        return .Ok(())
+    }
+    .Err("usage: recipe source <list|add|remove>")
+}

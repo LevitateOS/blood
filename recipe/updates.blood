@@ -1,0 +1,158 @@
+/// Local + upstream update checks (`updates --upstream`) and `recipe update`.
+/// Mirrors tools/recipe/src/updates.rs and update flow in src/bin/recipe/commands.rs.
+namespace recipe
+
+priv fn eval_recipe_latest(d: Declaration, recipes_path: str, no_network: bool) -> Result<Option<str>, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (d.has_latest) {
+        let prog = rhai_load_program(d.recipe_path, .Some(recipes_path.clone()))?
+        let ctx = host_ctx_unconfined(path_parent(d.recipe_path), false, no_network)
+        let env = rhai_env_new(move prog, move ctx)
+        rhai_env_set_global(mut env, "NAME", .Str(d.name.clone()))
+        rhai_env_set_global(mut env, "VERSION", .Str((d.version ?? "0.0.0").clone()))
+        rhai_exec_toplevel(mut env)?
+        let v = rhai_call_fn(mut env, "", "latest", [])?
+        let s = rhai_val_to_display(v).trim()
+        if (!s.is_empty()) {
+            return .Ok(.Some(s))
+        }
+        return .Ok(.None)
+    }
+    if (!no_network && d.upstream_github is .Some(repo)) {
+        let ctx = host_ctx_unconfined(path_parent(d.recipe_path), false, false)
+        if (call_recipe_helper(ctx, "github_latest_release", [.Str(repo.clone())])? is .Some(.Str(ver))) {
+            return .Ok(.Some(ver))
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn build_updates_json_full(
+    pkg_root: str,
+    state_dir: str,
+    recipes_path: str,
+    check_upstream: bool,
+    no_network: bool,
+) -> Result<str, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let installed = store_read_installed(pkg_root)?
+    let updates: Vec<str> = []
+    let problems: Vec<str> = []
+    let all_sources = load_all_sources(pkg_root)
+
+    for p in installed {
+        let rp = path_join(recipes_path, "${p.name}.rhai")
+        let src_label = "local"
+        if (!path_is_file(rp)) {
+            for s in all_sources {
+                if (s.path is .Some(sp)) {
+                    let cand = path_join(sp, "${p.name}.rhai")
+                    if (path_is_file(cand)) {
+                        rp = cand
+                        src_label = s.name.clone()
+                        break
+                    }
+                }
+            }
+        }
+        if (!path_is_file(rp)) { continue }
+        let d = match read_declaration(rp, .Some(path_parent(rp))) {
+            .Ok(decl) => decl
+            .Err(e) => {
+                problems.push("{\"error\":${json_quote(e)},\"name\":${json_quote(p.name)}}")
+                continue
+            }
+        }
+        let upstream_ver: Option<str> = if (check_upstream) {
+            match eval_recipe_latest(d, path_parent(d.recipe_path), no_network) {
+                .Ok(uv) => uv
+                .Err(e) => {
+                    problems.push("{\"error\":${json_quote(e)},\"name\":${json_quote(p.name)}}")
+                    .None
+                }
+            }
+        } else {
+            .None
+        }
+        let local_diff = match d.version {
+            .Some(nv) => nv != p.version
+            .None => false
+        }
+        let up_diff = match upstream_ver {
+            .Some(uv) => uv != p.version
+            .None => false
+        }
+        if (local_diff || up_diff) {
+            let target_ver = if (local_diff) { (d.version ?? p.version).clone() } else { (upstream_ver ?? p.version).clone() }
+            let reason = if (local_diff) { "version" } else { "upstream" }
+            updates.push("{\"changes\":null,\"changes_known\":false,\"from\":${json_quote(p.version)},\"name\":${json_quote(p.name)},\"reason\":${json_quote(reason)},\"source\":${json_quote(src_label)},\"to\":${json_quote(target_ver)},\"upstream_version\":${json_opt_str(upstream_ver)}}")
+        }
+    }
+    let out: str = "{\"problems\":["
+    for i in 0u64..problems.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(problems[i])
+    }
+    out.push("],\"schema_version\":1,\"updates\":[")
+    for i in 0u64..updates.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(updates[i])
+    }
+    out.push("],\"upstream_checked\":${if (check_upstream) { "true" } else { "false" }}}")
+    .Ok(out)
+}
+
+pub fn run_update_cmd(opts: CliOpts, recipes_path: str, pkg_root: str, state_dir: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let installed = store_read_installed(pkg_root)?
+    let to_update: Vec<str> = []
+    for p in installed {
+        if (!opts.positionals.is_empty()) {
+            let want = false
+            for arg in opts.positionals {
+                if (arg == p.name) { want = true; break }
+            }
+            if (!want) { continue }
+        }
+        let rp = path_join(recipes_path, "${p.name}.rhai")
+        if (!path_is_file(rp)) { continue }
+        if (read_declaration(rp, .Some(recipes_path.clone())) is .Ok(d)) {
+            if (d.version is .Some(nv)) {
+                if (nv != p.version || opts.reinstall) {
+                    to_update.push(p.name.clone())
+                }
+            }
+        }
+    }
+    let outcomes: Vec<str> = []
+    for name in to_update {
+        let sub_opts = cli_default_opts()
+        sub_opts.recipes_path = .Some(recipes_path.clone())
+        sub_opts.package_root = .Some(pkg_root.clone())
+        sub_opts.state_dir = .Some(state_dir.clone())
+        sub_opts.json = opts.json
+        sub_opts.no_network = opts.no_network
+        sub_opts.keep = opts.keep
+        sub_opts.positionals = [name.clone()]
+        for ap in opts.approvals {
+            sub_opts.approvals.push((ap.0.clone(), ap.1.clone()))
+        }
+        run_install_host(sub_opts, recipes_path, pkg_root, state_dir)?
+        outcomes.push("{\"changed\":true,\"name\":${json_quote(name)},\"ok\":true}")
+    }
+    if (to_update.is_empty()) {
+        if (want_json(opts)) {
+            return emit_json_out("{\"operation\":\"update\",\"outcomes\":[],\"schema_version\":1,\"updated\":0}", opts)
+        }
+        write_stdout_line("Everything is up to date")
+        return .Ok(())
+    }
+    if (want_json(opts)) {
+        let oj = "["
+        for i in 0u64..outcomes.len() {
+            if (i > 0u64) { oj.push(",") }
+            oj.push(outcomes[i])
+        }
+        oj.push("]")
+        return emit_json_out("{\"operation\":\"update\",\"outcomes\":$oj,\"schema_version\":1,\"updated\":${to_update.len()}}", opts)
+    }
+    write_stdout_line("Updated ${to_update.len()} package(s)")
+    .Ok(())
+}
