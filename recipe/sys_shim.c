@@ -25,6 +25,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -156,6 +157,107 @@ int32_t rr_setenv(const char *name, const char *value) {
         return -EINVAL;
     }
     return setenv(name, value, 1);
+}
+
+
+
+int32_t rr_copy_file(const char *src, const char *dst, uint32_t mode) {
+    if (!src || !dst) return -EINVAL;
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return -errno;
+    struct stat st;
+    if (fstat(in, &st) != 0) { int e = errno; close(in); return -e; }
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) { int e = errno; close(in); return -e; }
+    char buf[262144];
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0) { if (errno == EINTR) continue; int e = errno; close(in); close(out); return -e; }
+        if (n == 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w < 0) { if (errno == EINTR) continue; int e = errno; close(in); close(out); return -e; }
+            off += w;
+        }
+    }
+    if (fchmod(out, (mode_t)(mode & 07777)) != 0) { int e = errno; close(in); close(out); return -e; }
+    struct timespec ts[2];
+    ts[0] = st.st_atim;
+    ts[1] = st.st_mtim;
+    (void)futimens(out, ts);
+    close(in);
+    if (close(out) != 0) return -errno;
+    return 0;
+}
+
+int32_t rr_pread_dyn(const char *path, uint64_t offset, uint64_t size) {
+    if (!path) return -EINVAL;
+    if (size > (64ULL << 20)) return -EFBIG;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    uint8_t *buf = (uint8_t *)malloc(size > 0 ? (size_t)size : 1);
+    if (!buf) { close(fd); return -ENOMEM; }
+    uint64_t done = 0;
+    while (done < size) {
+        ssize_t n = pread(fd, buf + done, (size_t)(size - done), (off_t)(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno; close(fd); free(buf); return -e;
+        }
+        if (n == 0) { close(fd); free(buf); return -EIO; }
+        done += (uint64_t)n;
+    }
+    close(fd);
+    return rr_buf_alloc_take(buf, size);
+}
+
+int32_t rr_lgetxattr_dyn(const char *path, const char *name) {
+    if (!path || !name) return -EINVAL;
+    size_t cap = 65536;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return -ENOMEM;
+    ssize_t n = lgetxattr(path, name, buf, cap);
+    if (n < 0) { int e = errno; free(buf); return -e; }
+    return rr_buf_alloc_take(buf, (uint64_t)n);
+}
+
+int32_t rr_llistxattr_dyn(const char *path) {
+    if (!path) return -EINVAL;
+    ssize_t n = llistxattr(path, NULL, 0);
+    if (n < 0) return -errno;
+    uint8_t *buf = (uint8_t *)malloc((size_t)n > 0 ? (size_t)n : 1);
+    if (!buf) return -ENOMEM;
+    if (n > 0) {
+        ssize_t m = llistxattr(path, (char *)buf, (size_t)n);
+        if (m < 0) { int e = errno; free(buf); return -e; }
+        n = m;
+    }
+    return rr_buf_alloc_take(buf, (uint64_t)n);
+}
+
+int32_t rr_lsetxattr(const char *path, const char *name, const uint8_t *value, uint64_t len) {
+    if (!path || !name) return -EINVAL;
+    return lsetxattr(path, name, value, (size_t)len, 0) == 0 ? 0 : -errno;
+}
+
+int32_t rr_lchown(const char *path, uint32_t uid, uint32_t gid) {
+    if (!path) return -EINVAL;
+    return lchown(path, (uid_t)uid, (gid_t)gid) == 0 ? 0 : -errno;
+}
+
+int32_t rr_syncfs_dir(const char *path) {
+    if (!path) return -EINVAL;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+#ifdef SYS_syncfs
+    int r = (int)syscall(SYS_syncfs, fd);
+#else
+    int r = fsync(fd);
+#endif
+    int e = errno;
+    close(fd);
+    return r == 0 ? 0 : -e;
 }
 
 int32_t rr_getenv_dyn(const char *name) {

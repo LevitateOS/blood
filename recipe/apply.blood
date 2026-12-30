@@ -1,0 +1,2660 @@
+/// System changes that are journalled and recoverable (base replacement from
+/// apply-release, effects package) plus the apply-release command. Mirrors
+/// tools/recipe/src/system/journal.rs, src/bin/recipe/release_route.rs and
+/// the update path of src/system.rs.
+namespace recipe
+
+pub const AP_JOURNAL_REL: str = "usr/lib/recipe/change.json"
+pub const AP_EFFECTS_DUE_REL: str = "usr/lib/recipe/effects-due"
+pub const AP_LDCONFIG_DUE_REL: str = "usr/lib/recipe/ldconfig-due"
+pub const AP_MODES_CHECKED_REL: str = "usr/lib/recipe/modes-checked"
+pub const AP_STAGING_DIR: str = ".recipe-apply-release"
+pub const AP_RECEIPT_NEW_REL: str = "usr/lib/recipe/system.json.new"
+
+pub struct ApWrite {
+    pub dest: str,
+    pub temp: str,
+    pub entry: SysFileEntry,
+    pub source: str,
+}
+
+pub struct ApHist {
+    pub what: str,
+    pub package: str,
+    pub from: Option<str>,
+    pub to: Option<str>,
+    pub source: Option<str>,
+    pub root: str,
+}
+
+pub struct ApJournal {
+    pub operation: str,
+    pub started_at: u64,
+    pub phase: str,
+    pub receipt_before: Option<str>,
+    pub receipt_after: str,
+    pub wanted: Vec<(str, SysFileEntry)>,
+    pub removals: Vec<str>,
+    pub dirs: Vec<str>,
+    pub stale: Vec<(str, str)>,
+    pub accounts: Vec<str>,
+    pub seeds: Vec<(str, SysFileEntry)>,
+    pub new_dirs: Vec<str>,
+    pub histories: Vec<ApHist>,
+    pub recipe_records: Vec<SysRecipeRecord>,
+    pub records_dir: str,
+    pub effects_due: bool,
+    pub ldconfig_due: bool,
+}
+
+pub struct ApPlan {
+    pub writes: Vec<ApWrite>,
+    pub removals: Vec<str>,
+    pub dirs: Vec<str>,
+    pub stale: Vec<(str, str)>,
+    pub accounts: Vec<(str, str)>, // path, text
+    pub account_modes: Vec<u32>,
+    pub seeds: Vec<ApWrite>,
+    pub new_dirs: Vec<str>,
+    pub kept: Vec<str>,
+    pub beside: Vec<str>,
+    pub untouched: Vec<str>,
+    pub adopted: Vec<str>,
+    pub left_to_others: Vec<(str, str)>,
+    pub created: Vec<AcctCreated>,
+    pub seeded: Vec<str>,
+}
+
+pub fn ap_temp_of(dest_rel: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let parent = path_parent(dest_rel)
+    let base = path_basename(dest_rel)
+    if (parent.is_empty() || parent == ".") {
+        ".recipe-write-$base".clone()
+    } else {
+        "$parent/.recipe-write-$base"
+    }
+}
+
+pub fn ap_old_of(dest_rel: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let parent = path_parent(dest_rel)
+    let base = path_basename(dest_rel)
+    if (parent.is_empty() || parent == ".") {
+        ".recipe-old-$base".clone()
+    } else {
+        "$parent/.recipe-old-$base".clone()
+    }
+}
+
+pub fn ap_entry_json(e: SysFileEntry) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: str = "{\"kind\":${json_quote(e.kind)},\"mode\":${e.mode},\"uid\":${e.uid},\"gid\":${e.gid}"
+    if (e.user is .Some(u)) { out.push(",\"user\":${json_quote(u)}") }
+    if (e.group is .Some(g)) { out.push(",\"group\":${json_quote(g)}") }
+    if (!e.xattrs.is_empty()) {
+        out.push(",\"xattrs\":{")
+        for i in 0u64..e.xattrs.len() {
+            if (i > 0u64) { out.push(",") }
+            out.push("${json_quote(e.xattrs[i].0)}:${json_quote(e.xattrs[i].1)}")
+        }
+        out.push("}")
+    }
+    if (e.link is .Some(l)) { out.push(",\"link\":${json_quote(l)}") }
+    if (e.sha256 is .Some(s)) { out.push(",\"sha256\":${json_quote(s)}") }
+    out.push("}")
+    out
+}
+
+pub fn ap_entry_from_json(v: std.json.Value) -> SysFileEntry needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let kind = json_v_str(v.clone(), "kind") ?? "file".clone()
+    let mode = (json_v_u64(v.clone(), "mode") ?? 0o644u64).to_u32()
+    let uid = (json_v_u64(v.clone(), "uid") ?? 0u64).to_u32()
+    let gid = (json_v_u64(v.clone(), "gid") ?? 0u64).to_u32()
+    let user = json_v_str(v.clone(), "user")
+    let group = json_v_str(v.clone(), "group")
+    let link = json_v_str(v.clone(), "link")
+    let sha = json_v_str(v.clone(), "sha256")
+    let xs: Vec<(str, str)> = []
+    if (v.get_view("xattrs") is .Some(.Object { keys, values })) {
+        for i in 0u64..keys.len() {
+            if (json_value_str(values.get(i)) is .Some(val)) { xs.push((keys.get(i).clone(), val)) }
+        }
+        xs.sort_by { a, b => if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else { .Equal } }
+    }
+    SysFileEntry { path: "".clone(), kind: kind, mode: mode, uid: uid, gid: gid, user: user, group: group, xattrs: xs, link: link, sha256: sha }
+}
+
+pub fn ap_entries_equal(a: SysFileEntry, b: SysFileEntry) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (a.kind != b.kind || a.mode != b.mode || a.uid != b.uid || a.gid != b.gid || a.link != b.link || a.sha256 != b.sha256) {
+        return false
+    }
+    let ax: Vec<(str, str)> = []
+    let bx: Vec<(str, str)> = []
+    for i in 0u64..a.xattrs.len() {
+        if (a.xattrs[i].0 != "security.selinux") { ax.push(a.xattrs[i].clone()) }
+    }
+    for i in 0u64..b.xattrs.len() {
+        if (b.xattrs[i].0 != "security.selinux") { bx.push(b.xattrs[i].clone()) }
+    }
+    if (ax.len() != bx.len()) { return false }
+    for i in 0u64..ax.len() {
+        if (ax[i].0 != bx[i].0 || ax[i].1 != bx[i].1) { return false }
+    }
+    true
+}
+
+pub fn ap_entries_exact(a: SysFileEntry, b: SysFileEntry) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (!ap_entries_equal(a.clone(), b.clone())) { return false }
+    if (a.user != b.user || a.group != b.group) { return false }
+    let ax = a.xattrs
+    let bx = b.xattrs
+    if (ax.len() != bx.len()) { return false }
+    for i in 0u64..ax.len() {
+        if (ax[i].0 != bx[i].0 || ax[i].1 != bx[i].1) { return false }
+    }
+    true
+}
+
+fn ap_histories_json(items: Vec<ApHist>) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if (i > 0u64) { out.push(",") }
+        let h = items[i]
+        out.push("{\"what\":${json_quote(h.what)},\"package\":${json_quote(h.package)},\"from\":${json_opt_str(h.from)},\"to\":${json_opt_str(h.to)},\"source\":${json_opt_str(h.source)},\"root\":${json_quote(h.root)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn ap_histories_from(doc: std.json.Value) -> Vec<ApHist> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<ApHist> = []
+    if (doc.get_view("histories") is .Some(.List { items })) {
+        for i in 0u64..items.len() {
+            let e = items.get(i)
+            out.push(ApHist {
+                what: json_v_str(e.clone(), "what") ?? "".clone(),
+                package: json_v_str(e.clone(), "package") ?? "".clone(),
+                from: json_v_str(e.clone(), "from"),
+                to: json_v_str(e.clone(), "to"),
+                source: json_v_str(e.clone(), "source"),
+                root: json_v_str(e, "root") ?? "".clone(),
+            })
+        }
+    }
+    out
+}
+
+fn ap_recipe_records_json(items: Vec<SysRecipeRecord>) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if (i > 0u64) { out.push(",") }
+        let r = items[i]
+        out.push("{\"digest\":${json_quote(r.digest)},\"file_sha256\":${json_quote(r.file_sha256)},\"needs_pretty\":${json_quote(r.needs_pretty)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn ap_recipe_records_from(doc: std.json.Value) -> Vec<SysRecipeRecord> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<SysRecipeRecord> = []
+    if (doc.get_view("recipe_records") is .Some(.List { items })) {
+        for i in 0u64..items.len() {
+            let e = items.get(i)
+            out.push(SysRecipeRecord {
+                digest: json_v_str(e.clone(), "digest") ?? "".clone(),
+                file_sha256: json_v_str(e.clone(), "file_sha256") ?? "".clone(),
+                needs_pretty: json_v_str(e, "needs_pretty") ?? "{}".clone(),
+            })
+        }
+    }
+    out
+}
+
+fn ap_str_list_json(items: [str]) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(json_quote(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+fn ap_stale_json(items: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push("[${json_quote(items[i].0)},${json_quote(items[i].1)}]")
+    }
+    out.push("]")
+    out
+}
+
+fn ap_entries_map_json(items: Vec<(str, SysFileEntry)>) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: str = "{"
+    for i in 0u64..items.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push("${json_quote(items[i].0)}:${ap_entry_json(items[i].1)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn ap_journal_json(j: ApJournal) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: str = "{\"schema_version\":1"
+    out.push(",\"operation\":${json_quote(j.operation)}")
+    out.push(",\"started_at\":${j.started_at}")
+    out.push(",\"phase\":${json_quote(j.phase)}")
+    if (j.receipt_before is .Some(b)) { out.push(",\"receipt_before_sha256\":${json_quote(b)}") }
+    else { out.push(",\"receipt_before_sha256\":null") }
+    out.push(",\"receipt_after_sha256\":${json_quote(j.receipt_after)}")
+    out.push(",\"wanted\":${ap_entries_map_json(j.wanted.clone())}")
+    out.push(",\"removals\":${ap_str_list_json(j.removals.view_of())}")
+    out.push(",\"dirs\":${ap_str_list_json(j.dirs.view_of())}")
+    out.push(",\"stale_new\":${ap_stale_json(j.stale.view_of())}")
+    out.push(",\"accounts\":${ap_str_list_json(j.accounts.view_of())}")
+    out.push(",\"seeds\":${ap_entries_map_json(j.seeds.clone())}")
+    out.push(",\"new_dirs\":${ap_str_list_json(j.new_dirs.view_of())}")
+    out.push(",\"records_dir\":${json_quote(j.records_dir)}")
+    out.push(",\"recipe_records\":${ap_recipe_records_json(j.recipe_records)}")
+    out.push(",\"effects_due\":${if (j.effects_due) { "true" } else { "false" }}")
+    out.push(",\"ldconfig_due\":${if (j.ldconfig_due) { "true" } else { "false" }}")
+    out.push(",\"histories\":${ap_histories_json(j.histories)}")
+    out.push("}")
+    out
+}
+
+fn ap_list_of_str(doc: std.json.Value, key: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<str> = []
+    if (doc.get_view(key) is .Some(.List { items })) {
+        for i in 0u64..items.len() {
+            if (json_value_str(items.get(i)) is .Some(s)) { out.push(s) }
+        }
+    }
+    out
+}
+
+fn ap_entries_of(doc: std.json.Value, key: str) -> Vec<(str, SysFileEntry)> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<(str, SysFileEntry)> = []
+    if (doc.get_view(key) is .Some(.Object { keys, values })) {
+        for i in 0u64..keys.len() {
+            let e = ap_entry_from_json(values.get(i).clone())
+            out.push((keys.get(i).clone(), e))
+        }
+    }
+    out
+}
+
+pub fn ap_journal_from_json(text: str) -> Result<ApJournal, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let doc = match (try std.json.decode<std.json.Value>(text.clone())) {
+        .Ok(v) => v
+        .Err(e) => return .Err("reading journal: $e")
+    }
+    let phase = json_v_str(doc.clone(), "phase") ?? "staging".clone()
+    let operation = json_v_str(doc.clone(), "operation") ?? "system change".clone()
+    let started_at = json_v_u64(doc.clone(), "started_at") ?? 0u64
+    let before = json_v_str(doc.clone(), "receipt_before_sha256")
+    let after = json_v_str(doc.clone(), "receipt_after_sha256") ?? "".clone()
+    let wanted = ap_entries_of(doc.clone(), "wanted")
+    let removals = ap_list_of_str(doc.clone(), "removals")
+    let dirs = ap_list_of_str(doc.clone(), "dirs")
+    let accounts = ap_list_of_str(doc.clone(), "accounts")
+    let seeds = ap_entries_of(doc.clone(), "seeds")
+    let new_dirs = ap_list_of_str(doc.clone(), "new_dirs")
+    let stale: Vec<(str, str)> = []
+    if (doc.get_view("stale_new") is .Some(.List { items })) {
+        for i in 0u64..items.len() {
+            if (items.get(i) is .List { items: cols }) {
+                if (cols.len() >= 2u64) {
+                    let a = json_value_str(cols.get(0)) ?? "".clone()
+                    let b = json_value_str(cols.get(1)) ?? "".clone()
+                    stale.push((a, b))
+                }
+            }
+        }
+    }
+    let histories = ap_histories_from(doc.clone())
+    let records_dir = json_v_str(doc.clone(), "records_dir") ?? "".clone()
+    let recipe_records = ap_recipe_records_from(doc.clone())
+    let effects_due = match doc.get_view("effects_due") {
+        .Some(.Bool(b)) => b
+        _ => true
+    }
+    let ldconfig_due = match doc.get_view("ldconfig_due") {
+        .Some(.Bool(b)) => b
+        _ => true
+    }
+    .Ok(ApJournal {
+        operation: operation, started_at: started_at, phase: phase,
+        receipt_before: before, receipt_after: after,
+        wanted: wanted, removals: removals, dirs: dirs, stale: stale,
+        accounts: accounts, seeds: seeds, new_dirs: new_dirs,
+        histories: histories,
+        records_dir: records_dir,
+        recipe_records: recipe_records.clone(),
+        effects_due: effects_due,
+        ldconfig_due: ldconfig_due,
+    })
+}
+
+pub fn ap_journal_path(root: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    path_join(root, AP_JOURNAL_REL)
+}
+
+pub fn ap_write_journal(root: str, j: ApJournal) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let p = ap_journal_path(root.clone())
+    mkdir_p(path_parent(p.clone()), 0o755u32)?
+    write_atomic_mode(p, std.bytes.of_str(ap_journal_json(j)).view_of(), 0o644u32)?;
+    sync_directory(path_parent(ap_journal_path(root)))
+    .Ok(())
+}
+
+pub fn ap_read_journal(root: str) -> Result<Option<ApJournal>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let p = ap_journal_path(root)
+    if (!lstat_path(p.clone()).is_some()) { return .Ok(.None) }
+    let text = read_file_str(p)?
+    .Ok(.Some(ap_journal_from_json(text)?))
+}
+
+pub fn ap_remove_journal(root: str) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let p = ap_journal_path(root.clone())
+    if (cstr_of(p.clone()) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+    let t = path_join(path_parent(p.clone()), ".recipe-write-change.json")
+    if (cstr_of(t) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+    sync_directory(path_parent(p))
+}
+
+pub fn ap_sha_of_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (!path_is_file(path.clone())) { return .None }
+    match sha256_file(path) {
+        .Ok(h) => .Some(h)
+        .Err(_) => .None
+    }
+}
+
+pub fn ap_remove_any(path: str) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match lstat_path(path.clone()) {
+        .Some(st) => {
+            if (st.is_dir()) { remove_tree(path) }
+            else if (cstr_of(path) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+        }
+        .None => {}
+    }
+}
+
+fn ap_entry_kind_ok(entry: SysFileEntry, actual: str) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match lstat_path(actual.clone()) {
+        .Some(st) => {
+            if (entry.kind == "dir") { return st.is_dir() }
+            if (entry.kind == "symlink") {
+                if (!st.is_symlink()) { return false }
+                return readlink_opt(actual) == entry.link
+            }
+            return st.is_file()
+        }
+        .None => false
+    }
+}
+
+fn ap_dress(path: str, root_user: bool, entry: SysFileEntry) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path.clone()) else { return }
+    if (entry.kind != "symlink") {
+        let _ = RecipeSys.rr_chmod(cs, entry.mode)
+    }
+    if (root_user) {
+        let _ = RecipeSys.rr_lchown(cs, entry.uid, entry.gid)
+        for i in 0u64..entry.xattrs.len() {
+            let name = entry.xattrs[i].0.clone()
+            let hex = entry.xattrs[i].1.clone()
+            let bytes = hex_decode_bytes(hex) ?? []
+            if (cstr_of(name) is .Some(ncs)) {
+                if (cstr_of(path.clone()) is .Some(pcs)) {
+                    let _ = RecipeSys.rr_lsetxattr(pcs, ncs, bytes.view_of(), bytes.len())
+                }
+            }
+        }
+    }
+}
+
+fn ap_nib(b: u8) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (b >= 48u8 && b <= 57u8) { return .Some(b - 48u8) }
+    if (b >= 97u8 && b <= 102u8) { return .Some(b - 87u8) }
+    if (b >= 65u8 && b <= 70u8) { return .Some(b - 55u8) }
+    .None
+}
+
+fn ap_slash_count(s: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let n: u64 = 0u64
+    for i in 0u64..s.len() {
+        if (s.byte(i) == 47u8) { n += 1u64 }
+    }
+    n
+}
+
+pub fn ap_dec_hex(hex: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (hex.len() % 2u64 != 0u64) { return .None }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while (i < hex.len()) {
+        let hi = ap_nib(hex.byte(i))?
+        let lo = ap_nib(hex.byte(i + 1u64))?
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(out)
+}
+
+fn hex_decode_bytes(hex: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    ap_dec_hex(hex)
+}
+
+fn ap_ensure_dirs(root: str, rel_path: str, mut new_dirs: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let parent = path_parent(rel_path)
+    if (parent.is_empty() || parent == ".") { return .Ok(()) }
+    let parts = parent.split("/")
+    let sofar: str = ""
+    for part in parts {
+        if (part.is_empty()) { continue }
+        let next = if (sofar.is_empty()) { part.clone() } else { "$sofar/$part" }
+        let full = path_join(root.clone(), next.clone())
+        match lstat_path(full.clone()) {
+            .Some(st) if st.is_dir() => {}
+            .Some(_) => return .Err("${full} in the target root is not a plain directory, so $rel_path cannot be written there")
+            .None => {
+                mkdir_p(full.clone(), 0o755u32)?
+                if (!str_list_has(new_dirs.view_of(), next.clone())) { new_dirs.push(next.clone()) }
+            }
+        }
+        sofar = next
+    }
+    .Ok(())
+}
+
+fn ap_stage_one(root: str, root_user: bool, w: ApWrite, mut new_dirs: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let dest_abs = path_join(root.clone(), w.dest.clone())
+    let temp_rel = w.temp.clone()
+    if (w.entry.kind == "dir") {
+        ap_ensure_dirs(root.clone(), w.dest.clone(), mut new_dirs)?
+        if (lstat_path(dest_abs.clone()) is .Some(st)) {
+            if (!st.is_dir()) { return .Err("$dest_abs is not a directory") }
+        } else {
+            mkdir_p(dest_abs.clone(), 0o755u32)?
+            if (!str_list_has(new_dirs.view_of(), w.dest.clone())) { new_dirs.push(w.dest.clone()) }
+            ap_dress(dest_abs, root_user, w.entry)
+        }
+        return .Ok(())
+    }
+    ap_ensure_dirs(root.clone(), w.dest.clone(), mut new_dirs)?
+    let temp_abs = path_join(root.clone(), temp_rel.clone())
+    if (w.entry.kind == "hardlink") {
+        return .Ok(())
+    }
+    ap_remove_any(temp_abs.clone())
+    if (w.entry.kind == "symlink") {
+        let target = w.entry.link ?? "".clone()
+        let .Some(tc) = cstr_of(target) else { return .Err("invalid symlink target for ${w.dest}") }
+        let .Some(dc) = cstr_of(temp_abs.clone()) else { return .Err("invalid symlink path for ${w.dest}") }
+        let rc = RecipeSys.rr_symlink(tc, dc)
+        if (rc != 0i32) { return .Err("writing $temp_abs: ${errno_str(rc)}") }
+        ap_dress(temp_abs, root_user, w.entry)
+        return .Ok(())
+    }
+    if (w.entry.kind == "file") {
+        let src_abs = w.source
+        if (w.entry.sha256 is .Some(want_sha)) {
+            let got_src = ap_sha_of_file(src_abs.clone()) ?? "".clone()
+            if (got_src != want_sha) {
+                return .Err("${w.dest} changed after the recipe published it")
+            }
+        }
+        let .Some(sc) = cstr_of(src_abs.clone()) else { return .Err("invalid source path $src_abs") }
+        let .Some(dc) = cstr_of(temp_abs.clone()) else { return .Err("invalid destination path $temp_abs") }
+        let rc = RecipeSys.rr_copy_file(sc, dc, w.entry.mode)
+        if (rc != 0i32) { return .Err("writing $temp_abs: ${errno_str(rc)}") }
+        ap_dress(temp_abs, root_user, w.entry)
+        return .Ok(())
+    }
+    .Err("unsupported file kind ${w.entry.kind} for ${w.dest}")
+}
+
+fn ap_stage_receipt(root: str, receipt_json: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let p = path_join(root.clone(), AP_RECEIPT_NEW_REL.clone())
+    mkdir_p(path_parent(p.clone()), 0o755u32)?
+    ap_remove_any(p.clone())
+    write_file_mode_nofollow(p.clone(), std.bytes.of_str(receipt_json).view_of(), 0o644u32)?
+    .Ok(ap_sha_of_file(p) ?? "".clone())
+}
+
+pub fn ap_commit(root: str, j: ApJournal) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let root_user = RecipeSys.rr_geteuid() == 0u32
+    // Normal files and symlinks first (hardlinks after their targets).
+    for wi in 0u64..j.wanted.len() {
+        let dest = j.wanted[wi].0.clone()
+        let entry = j.wanted[wi].1.clone()
+        if (entry.kind == "dir" || entry.kind == "hardlink") { continue }
+        let temp_rel = ap_temp_of(dest.clone())
+        let temp_abs = path_join(root.clone(), temp_rel.clone())
+        let dest_abs = path_join(root.clone(), dest.clone())
+        if (lstat_path(temp_abs.clone()).is_some()) {
+            if (lstat_path(dest_abs.clone()).is_some()) {
+                match lstat_path(dest_abs.clone()) {
+                    .Some(st) if st.is_dir() => {
+                        let old_abs = path_join(root.clone(), ap_old_of(dest.clone()))
+                        ap_remove_any(old_abs.clone())
+                        let _ = cstr_of(dest_abs.clone())
+                        if (cstr_of(dest_abs.clone()) is .Some(dc) && cstr_of(old_abs.clone()) is .Some(oc)) {
+                            let _ = RecipeSys.rr_rename(dc, oc)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let .Some(tc) = cstr_of(temp_abs.clone()) else { return .Err("invalid temp path $temp_abs") }
+            let .Some(dc) = cstr_of(dest_abs.clone()) else { return .Err("invalid destination path $dest_abs") }
+            let rc = RecipeSys.rr_rename(tc, dc)
+            if (rc != 0i32) { return .Err("putting $dest_abs in place: ${errno_str(rc)}") }
+        }
+    }
+    for wi in 0u64..j.wanted.len() {
+        let dest = j.wanted[wi].0.clone()
+        let entry = j.wanted[wi].1.clone()
+        if (entry.kind != "hardlink") { continue }
+        let dest_abs = path_join(root.clone(), dest.clone())
+        let temp_rel = ap_temp_of(dest.clone())
+        let temp_abs = path_join(root.clone(), temp_rel.clone())
+        if (!lstat_path(temp_abs.clone()).is_some()) {
+            let target_rel = entry.link ?? "".clone()
+            let target_abs = path_join(root.clone(), target_rel)
+            if (!lstat_path(target_abs.clone()).is_some()) { return .Err("hard link target $target_abs is missing") }
+            if (cstr_of(target_abs.clone()) is .Some(tc) && cstr_of(temp_abs.clone()) is .Some(dc)) {
+                let rc = RecipeSys.rr_link(tc, dc)
+                if (rc != 0i32) { return .Err("linking $dest_abs: ${errno_str(rc)}") }
+            }
+        }
+        if (lstat_path(temp_abs.clone()).is_some()) {
+            if (lstat_path(dest_abs.clone()).is_some()) {
+                if (cstr_of(dest_abs.clone()) is .Some(dc0)) { let _ = RecipeSys.rr_unlink(dc0) }
+            }
+            let .Some(tc) = cstr_of(temp_abs.clone()) else { return .Err("invalid temp path") }
+            let .Some(dc) = cstr_of(dest_abs.clone()) else { return .Err("invalid destination path") }
+            let rc = RecipeSys.rr_rename(tc, dc)
+            if (rc != 0i32) { return .Err("putting $dest_abs in place: ${errno_str(rc)}") }
+        }
+    }
+    for wi in 0u64..j.wanted.len() {
+        let dest = j.wanted[wi].0.clone()
+        let entry = j.wanted[wi].1.clone()
+        if (entry.kind != "dir") { continue }
+        let dest_abs = path_join(root.clone(), dest.clone())
+        if (lstat_path(dest_abs.clone()) is .Some(st)) {
+            if (st.is_dir()) { ap_dress(dest_abs, root_user, entry) }
+        }
+    }
+    for ai in 0u64..j.accounts.len() {
+        let dest = j.accounts[ai].clone()
+        let temp_rel = ap_temp_of(dest.clone())
+        let temp_abs = path_join(root.clone(), temp_rel)
+        let dest_abs = path_join(root.clone(), dest.clone())
+        if (lstat_path(temp_abs.clone()).is_some()) {
+            if (cstr_of(temp_abs.clone()) is .Some(tc) && cstr_of(dest_abs.clone()) is .Some(dc)) {
+                let rc = RecipeSys.rr_rename(tc, dc)
+                if (rc != 0i32) { return .Err("putting $dest_abs in place: ${errno_str(rc)}") }
+            }
+        }
+    }
+    for si in 0u64..j.seeds.len() {
+        let dest = j.seeds[si].0.clone()
+        let temp_rel = ap_temp_of(dest.clone())
+        let temp_abs = path_join(root.clone(), temp_rel)
+        let dest_abs = path_join(root.clone(), dest.clone())
+        if (lstat_path(temp_abs.clone()).is_some()) {
+            if (lstat_path(dest_abs.clone()).is_some()) {
+                ap_remove_any(temp_abs.clone())
+            } else if (cstr_of(temp_abs.clone()) is .Some(tc) && cstr_of(dest_abs.clone()) is .Some(dc)) {
+                let _ = RecipeSys.rr_rename(tc, dc)
+            }
+        }
+    }
+    for ri in 0u64..j.removals.len() {
+        let p = path_join(root.clone(), j.removals[ri].clone())
+        match lstat_path(p.clone()) {
+            .Some(st) => {
+                if (!st.is_dir()) {
+                    if (cstr_of(p.clone()) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+                }
+            }
+            .None => {}
+        }
+    }
+    for si in 0u64..j.stale.len() {
+        let p = path_join(root.clone(), j.stale[si].0.clone())
+        if (lstat_path(p.clone()) is .Some(st)) {
+            if (st.is_file()) {
+                if (ap_sha_of_file(p.clone()) == .Some(j.stale[si].1.clone())) {
+                    if (cstr_of(p.clone()) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+                }
+            }
+        }
+    }
+    let sorted_dirs: Vec<str> = []
+    for i in 0u64..j.dirs.len() { sorted_dirs.push(j.dirs[i].clone()) }
+    let dn = sorted_dirs.len()
+    let si = 0u64
+    while (si < dn) {
+        let best_idx = si
+        let sj = si + 1u64
+        while (sj < dn) {
+            if (ap_slash_count(sorted_dirs[sj].clone()) > ap_slash_count(sorted_dirs[best_idx].clone())) { best_idx = sj }
+            sj += 1u64
+        }
+        if (best_idx != si) {
+            let tmp = sorted_dirs[si].clone()
+            sorted_dirs[si] = sorted_dirs[best_idx].clone()
+            sorted_dirs[best_idx] = tmp
+        }
+        si += 1u64
+    }
+    for di in 0u64..sorted_dirs.len() {
+        let p = path_join(root.clone(), sorted_dirs[di].clone())
+        if (lstat_path(p.clone()) is .Some(st) && st.is_dir()) {
+            if (cstr_of(p.clone()) is .Some(cs)) { let _ = RecipeSys.rr_rmdir(cs) }
+        }
+    }
+    let staged = path_join(root.clone(), AP_RECEIPT_NEW_REL.clone())
+    let rec_path = path_join(root.clone(), SYS_RECEIPT_REL.clone())
+    if (lstat_path(staged.clone()).is_some()) {
+        if (cstr_of(staged.clone()) is .Some(tc) && cstr_of(rec_path.clone()) is .Some(dc)) {
+            let rc = RecipeSys.rr_rename(tc, dc)
+            if (rc != 0i32) { return .Err("putting the receipt in place: ${errno_str(rc)}") }
+        }
+    }
+    .Ok(())
+}
+
+fn ap_stage_all(root: str, j: ApJournal, writes: Vec<ApWrite>, seeds: Vec<ApWrite>, account_paths: Vec<str>, account_texts: Vec<str>, account_modes: Vec<u32>, receipt_json: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let root_user = RecipeSys.rr_geteuid() == 0u32
+    let new_dirs: Vec<str> = []
+    for wi in 0u64..writes.len() {
+        ap_stage_one(root.clone(), root_user, writes[wi].clone(), mut new_dirs)?
+    }
+    for si in 0u64..seeds.len() {
+        let dest_rel = seeds[si].dest.clone()
+        let dest_abs = path_join(root.clone(), dest_rel.clone())
+        if (lstat_path(dest_abs).is_some()) { continue }
+        ap_stage_one(root.clone(), root_user, seeds[si].clone(), mut new_dirs)?
+    }
+    for ai in 0u64..account_texts.len() {
+        let dest_rel = account_paths[ai].clone()
+        ap_ensure_dirs(root.clone(), dest_rel.clone(), mut new_dirs)?
+        let temp_rel = ap_temp_of(dest_rel.clone())
+        let temp_abs = path_join(root.clone(), temp_rel)
+        ap_remove_any(temp_abs.clone())
+        let mode = account_modes[ai]
+        write_file_mode_nofollow(temp_abs.clone(), std.bytes.of_str(account_texts[ai]).view_of(), mode)?
+        if (cstr_of(temp_abs.clone()) is .Some(cs)) { let _ = RecipeSys.rr_chmod(cs, mode) }
+    }
+    let after = ap_stage_receipt(root.clone(), receipt_json)?
+    .Ok(after)
+}
+
+fn ap_cleanup_temps(root: str, j: ApJournal) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for wi in 0u64..j.wanted.len() {
+        let dest = j.wanted[wi].0.clone()
+        ap_remove_any(path_join(root.clone(), ap_temp_of(dest)))
+    }
+    for ai in 0u64..j.accounts.len() {
+        ap_remove_any(path_join(root.clone(), ap_temp_of(j.accounts[ai].clone())))
+    }
+    for si in 0u64..j.seeds.len() {
+        ap_remove_any(path_join(root.clone(), ap_temp_of(j.seeds[si].0.clone())))
+    }
+    ap_remove_any(path_join(root.clone(), AP_RECEIPT_NEW_REL.clone()))
+}
+
+fn ap_remove_new_dirs(root: str, new_dirs: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let sorted: Vec<str> = []
+    for i in 0u64..new_dirs.len() { sorted.push(new_dirs[i].clone()) }
+    let dn = sorted.len()
+    let si = 0u64
+    while (si < dn) {
+        let best_idx = si
+        let sj = si + 1u64
+        while (sj < dn) {
+            if (ap_slash_count(sorted[sj].clone()) > ap_slash_count(sorted[best_idx].clone())) { best_idx = sj }
+            sj += 1u64
+        }
+        if (best_idx != si) {
+            let tmp = sorted[si].clone()
+            sorted[si] = sorted[best_idx].clone()
+            sorted[best_idx] = tmp
+        }
+        si += 1u64
+    }
+    for i in 0u64..sorted.len() {
+        let p = path_join(root.clone(), sorted[i].clone())
+        if (lstat_path(p.clone()) is .Some(st) && st.is_dir()) {
+            if (cstr_of(p.clone()) is .Some(cs)) { let _ = RecipeSys.rr_rmdir(cs) }
+        }
+    }
+}
+
+pub fn ap_apply_journal(root: str, op: str, plan: ApPlan, receipt_json: str, histories: Vec<ApHist>, records_dir: str, recipe_records: Vec<SysRecipeRecord>, effects_due: bool, ldconfig_due: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (ap_read_journal(root.clone())? is .Some(pj)) {
+        return .Err("A system change (${pj.operation}) was interrupted in $root and is not recovered yet. Run 'recipe --system recover' to undo or finish it, then run this change again.")
+    }
+    let wanted: Vec<(str, SysFileEntry)> = []
+    for wi in 0u64..plan.writes.len() {
+        if (plan.writes[wi].entry.kind == "hardlink") {
+            // hardlinks are not staged as files but committed after their targets
+        }
+        wanted.push((plan.writes[wi].dest.clone(), plan.writes[wi].entry.clone()))
+    }
+    // Ensure all parent directories are known as new dirs before the journal.
+    let new_dirs: Vec<str> = []
+    for nd in plan.new_dirs { new_dirs.push(nd.clone()) }
+    for wi in 0u64..plan.writes.len() {
+        let dest = plan.writes[wi].dest.clone()
+        ap_ensure_dirs(root.clone(), dest.clone(), mut new_dirs)?
+        if (plan.writes[wi].entry.kind == "dir") {
+            let full = path_join(root.clone(), dest.clone())
+            if (lstat_path(full.clone()).is_none()) {
+                mkdir_p(full.clone(), 0o755u32)?
+                if (!str_list_has(new_dirs.view_of(), dest.clone())) { new_dirs.push(dest.clone()) }
+            }
+        }
+    }
+    for ai in 0u64..plan.accounts.len() {
+        ap_ensure_dirs(root.clone(), plan.accounts[ai].0.clone(), mut new_dirs)?
+    }
+    ap_ensure_dirs(root.clone(), AP_RECEIPT_NEW_REL.clone(), mut new_dirs)?
+    for si in 0u64..plan.seeds.len() {
+        let dest_abs = path_join(root.clone(), plan.seeds[si].dest.clone())
+        if (!lstat_path(dest_abs).is_some()) {
+            ap_ensure_dirs(root.clone(), plan.seeds[si].dest.clone(), mut new_dirs)?
+        }
+    }
+    let before = ap_sha_of_file(path_join(root.clone(), SYS_RECEIPT_REL.clone()))
+    let account_paths: Vec<str> = []
+    let account_texts: Vec<str> = []
+    let account_modes: Vec<u32> = []
+    for ai in 0u64..plan.accounts.len() {
+        account_paths.push(plan.accounts[ai].0.clone())
+        account_texts.push(plan.accounts[ai].1.clone())
+        account_modes.push(plan.account_modes[ai])
+    }
+    let seed_entries: Vec<(str, SysFileEntry)> = []
+    for si in 0u64..plan.seeds.len() {
+        seed_entries.push((plan.seeds[si].dest.clone(), plan.seeds[si].entry.clone()))
+    }
+    let j = ApJournal {
+        operation: op.clone(), started_at: RecipeSys.rr_now_unix_secs().to_u64(), phase: "staging".clone(),
+        receipt_before: before, receipt_after: "".clone(),
+        wanted: wanted, removals: plan.removals.clone(), dirs: plan.dirs.clone(), stale: plan.stale.clone(),
+        accounts: account_paths.clone(), seeds: seed_entries, new_dirs: new_dirs.clone(),
+        histories: histories.clone(),
+        records_dir: records_dir.clone(),
+        recipe_records: recipe_records.clone(),
+        effects_due: effects_due,
+        ldconfig_due: ldconfig_due,
+    }
+    ap_write_journal(root.clone(), j.clone())?
+    let staged = ap_stage_all(root.clone(), j.clone(), plan.writes.clone(), plan.seeds.clone(), account_paths, account_texts, account_modes, receipt_json)
+    let after = match staged {
+        .Ok(a) => a
+        .Err(e) => {
+            if (ap_read_journal(root.clone()) is .Ok(.Some(cj))) {
+                ap_cleanup_temps(root.clone(), cj.clone())
+                ap_remove_journal(root.clone())
+                ap_remove_new_dirs(root.clone(), cj.new_dirs.clone())
+            }
+            return .Err(e)
+        }
+    }
+    let j2 = j
+    j2.receipt_after = after
+    j2.phase = "committing".clone()
+    ap_write_journal(root.clone(), j2.clone())?
+    let commit = ap_commit(root.clone(), j2)
+    if (commit is .Err(e)) {
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+pub fn ap_written(root: str, effects_due: bool, ldconfig_due: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (effects_due) {
+        let p = path_join(root.clone(), AP_EFFECTS_DUE_REL.clone())
+        mkdir_p(path_parent(p.clone()), 0o755u32)?
+        write_file_atomic(p, std.bytes.of_str("").view_of(), 0o644u32)?
+    }
+    if (ldconfig_due) {
+        let p = path_join(root.clone(), AP_LDCONFIG_DUE_REL.clone())
+        mkdir_p(path_parent(p.clone()), 0o755u32)?
+        write_file_atomic(p, std.bytes.of_str("").view_of(), 0o644u32)?
+    }
+    let mc = path_join(root.clone(), AP_MODES_CHECKED_REL.clone())
+    if (!lstat_path(mc.clone()).is_some()) {
+        mkdir_p(path_parent(mc.clone()), 0o755u32)?
+        write_file_atomic(mc, std.bytes.of_str("").view_of(), 0o644u32)?
+    }
+    ap_remove_journal(root)
+    .Ok(())
+}
+
+pub fn ap_append_history_entry(root: str, records_dir: str, h: ApHist) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (h.what.is_empty()) { return }
+    let dir = if (records_dir.is_empty()) { path_join(root.clone(), "var/lib/recipe".clone()) } else { records_dir.clone() }
+    if (mkdir_p(dir.clone(), 0o755u32) is .Err(_)) { return }
+    let path = path_join(dir, "system-history.jsonl".clone())
+    let now = RecipeSys.rr_now_unix_secs().to_u64()
+    let line = "{\"at\":$now,\"what\":${json_quote(h.what)},\"package\":${json_quote(h.package)},\"from\":${json_opt_str(h.from)},\"to\":${json_opt_str(h.to)},\"source\":${json_opt_str(h.source)},\"root\":${json_quote(h.root)}}\n"
+    let old = if (path_is_file(path.clone())) { read_file_str(path.clone()).ok() ?? "" } else { "".clone() }
+    let out = old.clone()
+    if (!out.is_empty() && !out.ends_with("\n")) { out.push("\n") }
+    out.push(line)
+    let _ = write_file_atomic(path, std.bytes.of_str(out).view_of(), 0o644u32)
+}
+
+pub fn ap_write_histories(root: str, records_dir: str, histories: Vec<ApHist>) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..histories.len() { ap_append_history_entry(root.clone(), records_dir.clone(), histories[i].clone()) }
+}
+
+pub fn ap_append_history(root: str, records_dir: str, what: str, from: Option<str>, to: Option<str>, root_label: str) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    ap_append_history_entry(root, records_dir, ApHist { what: what.clone(), package: "base".clone(), from: from.clone(), to: to.clone(), source: .Some("system".clone()), root: root_label.clone() })
+}
+
+pub fn ap_record_history(root: str, j: ApJournal) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    ap_write_histories(root, j.records_dir.clone(), j.histories)
+}
+
+pub fn ap_pending(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match ap_read_journal(root) {
+        .Ok(.Some(j)) => .Some(j.operation.clone())
+        _ => .None
+    }
+}
+
+pub fn ap_pending_line(op: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    "A system change ($op) was interrupted. Run 'recipe --system recover' to undo or finish it; the next system change does this too."
+}
+
+fn ap_receipt_sha(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    ap_sha_of_file(path_join(root, SYS_RECEIPT_REL.clone()))
+}
+
+pub fn ap_recover_run(root: str, state_root: str, abandon: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let jp = ap_journal_path(root.clone())
+    let j_opt = match ap_read_journal(root.clone()) {
+        .Ok(v) => v
+        .Err(e) => {
+            if (abandon) {
+                ap_remove_journal(root.clone())
+                return .Ok("abandoned".clone())
+            }
+            return .Err("$jp holds an interrupted system change that cannot be read ($e); 'recipe --system recover --abandon' deletes the journal and keeps the root as it is")
+        }
+    }
+    let .Some(j) = j_opt else { return .Ok("none".clone()) }
+    let now = ap_receipt_sha(root.clone())
+    if (!j.receipt_after.is_empty() && now == .Some(j.receipt_after.clone())) {
+        // Already written: clean leftovers and finish the bookkeeping.
+        ap_cleanup_temps(root.clone(), j.clone())
+        ap_record_history(root.clone(), j.clone())
+        let rp_check = path_join(j.records_dir.clone(), "system-recipes.json".clone())
+        if (!j.recipe_records.is_empty() || path_is_file(rp_check)) {
+            if (sys_read_receipt_full(root.clone()) is .Ok(ra)) {
+                sp_recipes_write(root.clone(), j.records_dir.clone(), j.recipe_records.clone(), ra)
+            }
+        }
+        ap_written(root.clone(), j.effects_due, j.ldconfig_due)?
+        return .Ok("done".clone())
+    }
+    if (abandon) {
+        ap_cleanup_temps(root.clone(), j.clone())
+        if (j.phase == "committing") {
+            let _ = ap_written(root.clone(), j.effects_due, j.ldconfig_due)
+        } else {
+            ap_remove_journal(root.clone())
+            ap_remove_new_dirs(root.clone(), j.new_dirs.clone())
+        }
+        return .Ok("abandoned".clone())
+    }
+    if (now != j.receipt_before) {
+        return .Err("The interrupted system change (${j.operation}) cannot be recovered: the receipt ${path_join(root.clone(), SYS_RECEIPT_REL.clone())} changed since the change started (it is neither the receipt from before the change nor the one the change wrote), so something else wrote the root since. Run 'recipe --system recover --abandon' to delete the journal and its staged files and keep the root as it is, then 'recipe --system ${j.operation}' again.")
+    }
+    if (j.phase == "staging") {
+        ap_cleanup_temps(root.clone(), j.clone())
+        ap_remove_journal(root.clone())
+        ap_remove_new_dirs(root.clone(), j.new_dirs.clone())
+        sync_directory(root)
+        return .Ok("undone".clone())
+    }
+    if (j.phase == "committing") {
+        ap_commit(root.clone(), j.clone())?
+        ap_record_history(root.clone(), j.clone())
+        let rp_check = path_join(j.records_dir.clone(), "system-recipes.json".clone())
+        if (!j.recipe_records.is_empty() || path_is_file(rp_check)) {
+            if (sys_read_receipt_full(root.clone()) is .Ok(ra)) {
+                sp_recipes_write(root.clone(), j.records_dir.clone(), j.recipe_records.clone(), ra)
+            }
+        }
+        ap_written(root.clone(), j.effects_due, j.ldconfig_due)?
+        return .Ok("finished".clone())
+    }
+    .Err("$jp names the phase \"${j.phase}\", which this Recipe does not know; 'recipe --system recover --abandon' deletes the journal and keeps the root as it is")
+}
+
+// ---------------- base tree ingest ----------------
+
+pub struct ApBaseTree {
+    pub entries: Vec<(str, SysFileEntry)>,
+    pub seeds: Vec<(str, SysFileEntry)>,
+    pub passwd: str,
+    pub group: str,
+    pub own: Option<SysOwnList>,
+    pub left_out: u64,
+}
+
+fn ap_entry_lookup(entries: Vec<(str, SysFileEntry)>, path: str) -> Option<SysFileEntry> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u64
+        let p = entries[mid].0.clone()
+        if (p < path) { lo = mid + 1u64 } else { hi = mid }
+    }
+    if (lo < entries.len() && entries[lo].0 == path) { return .Some(entries[lo].1.clone()) }
+    .None
+}
+
+fn ap_entry_lookup_ref(entries: [(str, SysFileEntry)], path: str) -> Option<SysFileEntry> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u64
+        let p = entries[mid].0.clone()
+        if (p < path) { lo = mid + 1u64 } else { hi = mid }
+    }
+    if (lo < entries.len() && entries[lo].0 == path) { return .Some(entries[lo].1.clone()) }
+    .None
+}
+
+fn ap_sort_entries(mut entries: Vec<(str, SysFileEntry)>) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    entries.sort_by { a, b =>
+        if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else { .Equal }
+    }
+}
+
+fn ap_xattr_read(path: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path.clone()) else { return .None }
+    let .Some(ns) = cstr_of(name.clone()) else { return .None }
+    let slot = RecipeSys.rr_lgetxattr_dyn(cs, ns)
+    if (slot < 0i32) { return .None }
+    let bytes = take_buf_bytes(slot)
+    .Some(hex_encode(bytes.view_of()))
+}
+
+fn ap_read_xattrs(path: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<(str, str)> = []
+    let .Some(cs) = cstr_of(path.clone()) else { return out }
+    let slot = RecipeSys.rr_llistxattr_dyn(cs)
+    if (slot < 0i32) { return out }
+    let list = take_buf_bytes(slot)
+    let start: u64 = 0u64
+    let i = 0u64
+    while (i <= list.len()) {
+        if (i == list.len() || list[i] == 0u8) {
+            if (i > start) {
+                let piece: Vec<u8> = []
+                for j in start..i { piece.push(list[j]) }
+                let name = match (try std.text.from_utf8(piece)) { .Ok(s) => s, .Err(_) => "".clone() }
+                if (!name.is_empty() && name != "security.selinux") {
+                    if (ap_xattr_read(path.clone(), name.clone()) is .Some(v)) { out.push((name, v)) }
+                }
+            }
+            if (i == list.len()) { break }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.sort_by { a, b => if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else { .Equal } }
+    out
+}
+
+fn ap_parse_metadata_entry(path: str, v: std.json.Value) -> SysFileEntry needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let kind = json_v_str(v.clone(), "kind") ?? "file".clone()
+    let mode = (json_v_u64(v.clone(), "mode") ?? 0o644u64).to_u32()
+    let uid = (json_v_u64(v.clone(), "uid") ?? 0u64).to_u32()
+    let gid = (json_v_u64(v.clone(), "gid") ?? 0u64).to_u32()
+    let link = json_v_str(v.clone(), "link")
+    let sha = json_v_str(v.clone(), "sha256")
+    let xs: Vec<(str, str)> = []
+    if (v.get_view("xattrs") is .Some(.Object { keys, values })) {
+        for i in 0u64..keys.len() {
+            if (json_value_str(values.get(i)) is .Some(val)) {
+                let nm = keys.get(i).clone()
+                if (nm != "security.selinux") { xs.push((nm, val)) }
+            }
+        }
+        xs.sort_by { a, b => if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else { .Equal } }
+    }
+    SysFileEntry { path: path.clone(), kind: kind, mode: mode, uid: uid, gid: gid, user: .None, group: .None, xattrs: xs, link: link, sha256: sha }
+}
+
+fn ap_collect_fallback(dir: str, rel_prefix: str, mask: str, mut out: Vec<(str, SysFileEntry)>) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for name in listdir(dir.clone()) {
+        let full = path_join(dir.clone(), name.clone())
+        let rel = if (rel_prefix.is_empty()) { name.clone() } else { "$rel_prefix/$name" }
+        let .Some(st) = lstat_path(full.clone()) else { continue }
+        let keep = if (mask == "seed") { rel.starts_with("var/") } else { sys_is_base_path(rel.clone()) && !rel.starts_with("var/") }
+        let kind = if (st.is_symlink()) { "symlink".clone() } else if (st.is_dir()) { "dir".clone() } else if (st.is_file()) { "file".clone() } else { "".clone() }
+        if (kind.is_empty()) { continue }
+        if (keep) {
+            let link: Option<str> = if (kind == "symlink") { readlink_opt(full.clone()) } else { .None }
+            let sha: Option<str> = if (kind == "file") {
+                match sha256_file(full.clone()) { .Ok(h) => .Some(h), .Err(_) => .None }
+            } else { .None }
+            let xs: Vec<(str, str)> = if (RecipeSys.rr_geteuid() == 0u32) { ap_read_xattrs(full.clone()) } else { [] }
+            let mode = if (kind == "symlink") { 0o777u32 } else { st.perm().to_u32() }
+            out.push((rel.clone(), SysFileEntry {
+                path: rel.clone(), kind: kind.clone(), mode: mode, uid: st.uid.to_u32(), gid: st.gid.to_u32(),
+                user: .None, group: .None, xattrs: xs, link: link, sha256: sha,
+            }))
+        }
+        if (st.is_dir()) {
+            ap_collect_fallback(full, rel, mask, mut out)
+        }
+    }
+}
+
+fn ap_map_name(ids: Vec<(str, u32)>, id: u32) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..ids.len() {
+        if (ids[i].1 == id) { return .Some(ids[i].0.clone()) }
+    }
+    .None
+}
+
+fn ap_resolve_hardlinks(entries_in: Vec<(str, SysFileEntry)>, seeds_in: Vec<(str, SysFileEntry)>) -> Result<(Vec<(str, SysFileEntry)>, Vec<(str, SysFileEntry)>), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let entries = entries_in.clone()
+    let seeds = seeds_in.clone()
+    for i in 0u64..entries.len() {
+        let e = entries[i].1.clone()
+        if (e.kind != "hardlink") { continue }
+        let target = e.link ?? return .Err("a hard link names no target")
+        let .Some(first) = ap_entry_lookup_ref(entries.view_of(), target.clone()) else {
+            return .Err("the hard link ${entries[i].0} names $target, which is not an earlier regular file")
+        }
+        if (first.kind != "file") { return .Err("the hard link ${entries[i].0} names $target, which is not an earlier regular file") }
+        let fixed = SysFileEntry {
+            path: entries[i].0.clone(), kind: "hardlink".clone(), mode: first.mode, uid: first.uid, gid: first.gid,
+            user: first.user, group: first.group, xattrs: first.xattrs, link: .Some(target.clone()), sha256: first.sha256,
+        }
+        entries[i] = (entries[i].0.clone(), fixed)
+    }
+    for i in 0u64..seeds.len() {
+        let e = seeds[i].1.clone()
+        if (e.kind != "hardlink") { continue }
+        let target = e.link ?? return .Err("a hard link names no target")
+        let first_e = ap_entry_lookup_ref(entries.view_of(), target.clone())
+        let first_s = if (first_e is .None) { ap_entry_lookup_ref(seeds.view_of(), target.clone()) } else { first_e }
+        let .Some(first) = first_s else {
+            return .Err("the hard link ${seeds[i].0} names $target, which is not an earlier regular file")
+        }
+        let fixed = SysFileEntry {
+            path: seeds[i].0.clone(), kind: "file".clone(), mode: first.mode, uid: first.uid, gid: first.gid,
+            user: first.user, group: first.group, xattrs: first.xattrs, link: .None, sha256: first.sha256,
+        }
+        seeds[i] = (seeds[i].0.clone(), fixed)
+    }
+    .Ok((entries, seeds))
+}
+
+fn ap_base_extract_list(meta_text: str, rec_before: SysReceipt) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let doc = match (try std.json.decode<std.json.Value>(meta_text)) {
+        .Ok(v) => v
+        .Err(e) => return .Err("reading metadata: $e")
+    }
+    let old_base = sys_receipt_find(rec_before, SYS_BASE_PACKAGE.clone())
+    let old_files: Vec<(str, SysFileEntry)> = match old_base {
+        .Some(b) => {
+            let v: Vec<(str, SysFileEntry)> = []
+            for i in 0u64..b.files.len() { v.push((b.files[i].path.clone(), b.files[i].clone())) }
+            ap_sort_entries(mut v)
+            v
+        }
+        .None => []
+    }
+    let out: Vec<str> = []
+    if (doc.get_view("entries") is .Some(.Object { keys, values })) {
+        for i in 0u64..keys.len() {
+            let p = keys.get(i).clone()
+            if (p.is_empty()) { continue }
+            let v = values.get(i)
+            let kind = json_v_str(v, "kind") ?? "file".clone()
+            let add = false
+            if (p == "etc/passwd" || p == "etc/group") { add = true }
+            else if (p == ".recipe-target-metadata.json") { add = true }
+            else if (p == "usr/lib/recipe/own-programs.json") { add = true }
+            else if (p.starts_with("usr/lib/sysusers.d/") && p.ends_with(".conf")) { add = true }
+            else if (p.starts_with("usr/share/levitate/release-keys/") && kind == "file") { add = true }
+            else if (kind == "file") {
+                let e = ap_parse_metadata_entry(p.clone(), v.clone())
+                match ap_entry_lookup_ref(old_files.view_of(), p.clone()) {
+                    .Some(old_e) => { if (!ap_entries_equal(old_e, e)) { add = true } }
+                    .None => { add = true }
+                }
+            }
+            if (add) { out.push(p) }
+        }
+    }
+    out.push("etc/passwd".clone())
+    out.push("etc/group".clone())
+    out.push(".recipe-target-metadata.json".clone())
+    out.sort()
+    let uniq: Vec<str> = []
+    for i in 0u64..out.len() {
+        if (uniq.is_empty() || uniq[uniq.len() - 1u64] != out[i]) { uniq.push(out[i].clone()) }
+    }
+    .Ok(uniq)
+}
+
+pub fn ap_load_base_tree(staging: str, manifest_bytes: Vec<u8>, manifest_sha: str) -> Result<ApBaseTree, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let entries: Vec<(str, SysFileEntry)> = []
+    let seeds: Vec<(str, SysFileEntry)> = []
+    let left_out: u64 = 1u64
+    let meta_path = path_join(staging.clone(), ".recipe-target-metadata.json".clone())
+    if (path_is_file(meta_path.clone())) {
+        let text = read_file_str(meta_path.clone())?
+        let doc = match (try std.json.decode<std.json.Value>(text)) {
+            .Ok(v) => v
+            .Err(e) => return .Err("reading $meta_path: $e")
+        }
+        if (doc.get_view("entries") is .Some(.Object { keys, values })) {
+            for i in 0u64..keys.len() {
+                let p = keys.get(i).clone()
+                if (p.is_empty()) { continue }
+                if (p.starts_with("var/")) {
+                    let e = ap_parse_metadata_entry(p.clone(), values.get(i).clone())
+                    seeds.push((p, e))
+                    continue
+                }
+                let is_base_place = p != SYS_INSTALLED_REL && sys_is_base_path(p.clone())
+                if (!is_base_place) { left_out += 1u64; continue }
+                let e = ap_parse_metadata_entry(p.clone(), values.get(i).clone())
+                entries.push((p, e))
+            }
+        }
+    } else {
+        ap_collect_fallback(staging.clone(), "".clone(), "base".clone(), mut entries)
+        ap_collect_fallback(staging.clone(), "".clone(), "seed".clone(), mut seeds)
+    }
+    // The manifest itself is written into the base by Recipe from release.json.
+    let inst_path = path_join(staging.clone(), SYS_INSTALLED_REL.clone())
+    mkdir_p(path_parent(inst_path.clone()), 0o755u32)?
+    ap_remove_any(inst_path.clone())
+    write_file_mode_nofollow(inst_path.clone(), manifest_bytes.view_of(), 0o644u32)?
+    entries.push((SYS_INSTALLED_REL.clone(), SysFileEntry {
+        path: SYS_INSTALLED_REL.clone(), kind: "file".clone(), mode: 0o644u32, uid: 0u32, gid: 0u32,
+        user: .None, group: .None, xattrs: [], link: .None, sha256: .Some(manifest_sha.clone()),
+    }))
+    ap_sort_entries(mut entries)
+    ap_sort_entries(mut seeds)
+    let (entries2, seeds2) = ap_resolve_hardlinks(entries, seeds)?
+    let entries_sorted = entries2
+    let seeds_sorted = seeds2
+    ap_sort_entries(mut entries_sorted)
+    ap_sort_entries(mut seeds_sorted)
+    let passwd = read_file_str(path_join(staging.clone(), "etc/passwd".clone())).ok() ?? ""
+    let group = read_file_str(path_join(staging.clone(), "etc/group".clone())).ok() ?? ""
+    let users = acct_ids(passwd.clone())
+    let groups = acct_ids(group.clone())
+    for i in 0u64..entries_sorted.len() {
+        let e = entries_sorted[i].1.clone()
+        if (e.kind == "hardlink") { continue }
+        if (e.uid != 0u32) {
+            if (ap_map_name(users.clone(), e.uid) is .Some(n)) { e.user = .Some(n) }
+        }
+        if (e.gid != 0u32) {
+            if (ap_map_name(groups.clone(), e.gid) is .Some(g)) { e.group = .Some(g) }
+        }
+        entries_sorted[i].1 = e
+    }
+    for i in 0u64..seeds_sorted.len() {
+        let e = seeds_sorted[i].1.clone()
+        if (e.kind == "hardlink") { continue }
+        if (e.uid != 0u32) {
+            if (ap_map_name(users.clone(), e.uid) is .Some(n)) { e.user = .Some(n) }
+        }
+        if (e.gid != 0u32) {
+            if (ap_map_name(groups.clone(), e.gid) is .Some(g)) { e.group = .Some(g) }
+        }
+        seeds_sorted[i].1 = e
+    }
+    let own_path = path_join(staging.clone(), OWN_LIST_PATH.clone())
+    let own: Option<SysOwnList> = if (path_is_file(own_path.clone())) {
+        let txt = read_file_str(own_path)?
+        match own_list_parse(txt) {
+            .Ok(l) => .Some(l)
+            .Err(e) => return .Err("/$OWN_LIST_PATH: $e")
+        }
+    } else { .None }
+    .Ok(ApBaseTree { entries: entries_sorted, seeds: seeds_sorted, passwd: passwd, group: group, own: own, left_out: left_out })
+}
+
+// ---------------- observe and plan base ----------------
+
+pub struct ApPlannedBase {
+    pub plan: ApPlan,
+    pub receipt_packages: Vec<SysPkg>,
+    pub base_package: SysPkg,
+    pub old_version: Option<str>,
+    pub own: Option<SysOwnList>,
+    pub previous_kernel: Option<(str, u64)>,
+}
+
+fn ap_observe(root: str, rel: str, prior: Option<SysFileEntry>, root_user: bool) -> Option<SysFileEntry> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let parts = rel.split("/")
+    let cur: str = root.clone()
+    let pi = 0u64
+    while (pi < parts.len()) {
+        let part = parts[pi]
+        if (part.is_empty()) { pi += 1u64; continue }
+        let is_last = pi + 1u64 >= parts.len()
+        let next = path_join(cur.clone(), part.clone())
+        if (!is_last) {
+            let .Some(st) = lstat_path(next.clone()) else { return .None }
+            if (!st.is_dir()) { return .None }
+            cur = next
+            pi += 1u64
+            continue
+        }
+        let .Some(st) = lstat_path(next.clone()) else { return .None }
+        let kind = if (st.is_dir()) { "dir".clone() } else if (st.is_symlink()) { "symlink".clone() } else if (st.is_file()) { "file".clone() } else { return .None }
+        let link: Option<str> = if (kind == "symlink") { readlink_opt(next.clone()) } else { .None }
+        let sha: Option<str> = if (kind == "file") {
+            match sha256_file(next.clone()) { .Ok(h) => .Some(h), .Err(_) => .None }
+        } else { .None }
+                let uid: u32 = if (root_user) { st.uid.to_u32() } else {
+            match prior { .Some(pr) => pr.uid, .None => 0u32 }
+        }
+        let gid: u32 = if (root_user) { st.gid.to_u32() } else {
+            match prior { .Some(pr) => pr.gid, .None => 0u32 }
+        }
+        let xs: Vec<(str, str)> = if (root_user) {
+            let xs0: Vec<(str, str)> = []
+            if (prior is .Some(pr)) {
+                for i in 0u64..pr.xattrs.len() {
+                    let nm = pr.xattrs[i].0.clone()
+                    if (ap_xattr_read(next.clone(), nm.clone()) is .Some(v)) { xs0.push((nm, v)) }
+                }
+            }
+            xs0
+        } else {
+            match prior {
+                .Some(pr) => pr.xattrs.clone(),
+                .None => []
+            }
+        }
+        let mode = if (kind == "symlink") { 0o777u32 } else { st.perm().to_u32() }
+        let out_kind = kind.clone()
+        let out_link = link.clone()
+        if (prior is .Some(pr) && pr.kind == "hardlink" && kind == "file" && sha == pr.sha256) {
+            out_kind = "hardlink".clone()
+            out_link = pr.link.clone()
+        }
+        return .Some(SysFileEntry { path: rel.clone(), kind: out_kind, mode: mode, uid: uid, gid: gid, user: .None, group: .None, xattrs: xs, link: out_link, sha256: sha })
+    }
+    .None
+}
+
+fn ap_obs_index(paths: [str], p: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let lo: u64 = 0u64
+    let hi: u64 = paths.len()
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u64
+        if (paths[mid] < p) { lo = mid + 1u64 } else { hi = mid }
+    }
+    if (lo < paths.len() && paths[lo] == p) { return .Some(lo) }
+    .None
+}
+
+fn ap_obs_at(paths: [str], vals: [Option<SysFileEntry>], p: str) -> Option<SysFileEntry> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match ap_obs_index(paths, p) {
+        .Some(idx) => vals[idx].clone()
+        .None => .None
+    }
+}
+
+fn ap_pkg_find_file(rec: SysReceipt, path: str) -> Option<(str, SysFileEntry)> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for pi in 0u64..rec.packages.len() {
+        let p = rec.packages[pi]
+        if (p.name == SYS_BASE_PACKAGE) { continue }
+        for fi in 0u64..p.files.len() {
+            if (p.files[fi].path == path) {
+                return .Some((p.name.clone(), p.files[fi].clone()))
+            }
+        }
+    }
+    .None
+}
+
+fn ap_acct_eq(a: AcctFiles, b: AcctFiles) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    a.passwd == b.passwd && a.group == b.group && a.shadow == b.shadow && a.gshadow == b.gshadow
+}
+
+fn ap_unfinished_by_1_0(root: str, rec: SysReceipt, base: SysPkg) -> Result<bool, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let has = false
+    for f in base.files {
+        if (f.path == RELEASE_RECIPES_1_0_DIR) { has = true; break }
+    }
+    if (!has) { return .Ok(false) }
+    let unf = sys_unfinished(root, rec)?
+    .Ok(!unf.is_empty())
+}
+
+pub fn ap_plan_base(root: str, staging: str, tree: ApBaseTree, old_in: SysReceipt, m_os: str, m_version: str, m_serial: u64, manifest_sha: str, keys_dir: str, kernel_release: Option<str>) -> Result<ApPlannedBase, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let old_base_opt = sys_receipt_find(old_in.clone(), SYS_BASE_PACKAGE.clone())
+    let .Some(old_base0) = old_base_opt else { return .Err("no base package") }
+    let old_version: Option<str> = .Some(old_base0.version.clone())
+    let same_release = old_base0.recipe_digest == manifest_sha
+    let old_base = old_base0
+    let tree_own: Option<SysOwnList> = match tree.own {
+        .Some(l) => .Some(own_list_clone(l))
+        .None => .None
+    }
+    let stay = pu_staying(root.clone(), old_in.clone(), tree_own.clone(), keys_dir, m_os.clone(), m_serial)?
+    let old = own_return_to_base(old_in.clone(), stay.view_of())
+    let old = match tree_own.clone() {
+        .Some(nl) => own_return_updates_of_1_3(old, own_list_clone(nl)),
+        .None => old
+    }
+    // The kept modules of an earlier kernel go back to the base before this
+    // change, then the running kernel's modules that the new base lacks are
+    // kept again under previous-kernel.
+    let prev_carried_files: Vec<SysFileEntry> = []
+    if (!same_release) {
+        let old_pkgs_wo_prev: Vec<SysPkg> = []
+        for pi in 0u64..old.packages.len() {
+            let op = old.packages[pi]
+            if (op.name == SYS_PREVIOUS_KERNEL_PACKAGE) {
+                for fi in 0u64..op.files.len() { prev_carried_files.push(op.files[fi].clone()) }
+                continue
+            }
+            old_pkgs_wo_prev.push(sys_pkg_clone(op))
+        }
+        old = SysReceipt { schema_version: old.schema_version, packages: old_pkgs_wo_prev, own: old.own }
+    }
+    let old_base_idx: Option<u64> = .None
+    for pi in 0u64..old.packages.len() {
+        if (old.packages[pi].name == SYS_BASE_PACKAGE) { old_base_idx = .Some(pi); break }
+    }
+    let old_base_now = match old_base_idx { .Some(i) => sys_pkg_clone(old.packages[i]), .None => sys_pkg_clone(old_base.clone()) }
+    if (!prev_carried_files.is_empty()) {
+        for fi in 0u64..prev_carried_files.len() {
+            let pe = prev_carried_files[fi].clone()
+            let has = false
+            for ofi in 0u64..old_base_now.files.len() {
+                if (old_base_now.files[ofi].path == pe.path) { has = true; break }
+            }
+            if (!has) { old_base_now.files.push(pe) }
+        }
+        if (old_base_idx is .Some(bi)) {
+            old.packages[bi].files = old_base_now.files.clone()
+        }
+    }
+    let old_files: Vec<(str, SysFileEntry)> = []
+    for fi in 0u64..old_base_now.files.len() {
+        let e = old_base_now.files[fi].clone()
+        if (sys_is_base_path(e.path.clone())) { old_files.push((e.path.clone(), e)) }
+    }
+    ap_sort_entries(mut old_files)
+    let payload: Vec<(str, SysFileEntry)> = []
+    for ei in 0u64..tree.entries.len() {
+        let p = tree.entries[ei].0.clone()
+        if (p == RELEASE_RECIPES_1_0_DIR || p.starts_with("$RELEASE_RECIPES_1_0_DIR/")) { continue }
+        payload.push((p, tree.entries[ei].1.clone()))
+    }
+    // Own programs that stay newer keep their files.
+    if (tree_own is .Some(l)) {
+        for pi in 0u64..l.programs.len() {
+            let program = l.programs[pi]
+            if (str_list_has(stay.view_of(), program.name.clone())) {
+                let keptp: Vec<(str, SysFileEntry)> = []
+                for ei in 0u64..payload.len() {
+                    if (!str_list_has(program.files.view_of(), payload[ei].0.clone())) {
+                        keptp.push(payload[ei].clone())
+                    }
+                }
+                payload = keptp
+            }
+        }
+    }
+    // Entries another unchanged package owns with other contents stay that package's.
+    let left_to_others: Vec<(str, str)> = []
+    let reduced: Vec<(str, SysFileEntry)> = []
+    for ei in 0u64..payload.len() {
+        let path = payload[ei].0.clone()
+        let entry = payload[ei].1.clone()
+        let left = false
+        if (entry.kind != "dir") {
+            if (ap_pkg_find_file(old, path.clone()) is .Some(owned)) {
+                if (!ap_entries_equal(owned.1.clone(), entry.clone())) {
+                    left_to_others.push((path.clone(), owned.0.clone()))
+                    left = true
+                }
+            }
+        }
+        if (!left) { reduced.push(payload[ei].clone()) }
+    }
+    payload = reduced
+    // Hard links whose first name is gone go too.
+    let hk_kept: Vec<(str, SysFileEntry)> = []
+    for ei in 0u64..payload.len() {
+        let path = payload[ei].0.clone()
+        let entry = payload[ei].1.clone()
+        if (entry.kind == "hardlink") {
+            let target = entry.link ?? "".clone()
+            if (ap_entry_lookup_ref(payload.view_of(), target).is_none()) { continue }
+        }
+        hk_kept.push((path, entry))
+    }
+    payload = hk_kept
+    ap_sort_entries(mut payload)
+
+    // The running kernel's modules stay as previous-kernel when the new base
+    // does not carry them.
+    let previous_kernel: Option<(str, u64)> = .None
+    let prev_pkg_files: Vec<SysFileEntry> = []
+    if (kernel_release is .Some(kr)) {
+        if (!kr.is_empty() && !kr.contains("/")) {
+            let dir = "usr/lib/modules/$kr"
+            let prefix = "$dir/"
+            for ofi in 0u64..old_files.len() {
+                let path = old_files[ofi].0.clone()
+                let is_mod = path == dir || path.starts_with(prefix.clone())
+                if (!is_mod) { continue }
+                if (ap_entry_lookup_ref(payload.view_of(), path.clone()).is_some()) { continue }
+                prev_pkg_files.push(old_files[ofi].1.clone())
+            }
+            if (prev_pkg_files.len() > 0u64) {
+                previous_kernel = .Some((kr.clone(), prev_pkg_files.len()))
+            }
+        }
+    }
+    let old_files2: Vec<(str, SysFileEntry)> = []
+    for ofi in 0u64..old_files.len() {
+        let path = old_files[ofi].0.clone()
+        let keep = false
+        for pi in 0u64..prev_pkg_files.len() {
+            if (prev_pkg_files[pi].path == path) { keep = true; break }
+        }
+        if (!keep) { old_files2.push(old_files[ofi].clone()) }
+    }
+    old_files = old_files2
+
+    // Accounts.
+    let old_accounts = AcctFiles {
+        passwd: read_file_str(path_join(root.clone(), "etc/passwd".clone())).ok() ?? "",
+        group: read_file_str(path_join(root.clone(), "etc/group".clone())).ok() ?? "",
+        shadow: read_file_str(path_join(root.clone(), "etc/shadow".clone())).ok() ?? "",
+        gshadow: read_file_str(path_join(root.clone(), "etc/gshadow".clone())).ok() ?? "",
+    }
+    let acct_lines: Vec<(u64, str)> = []
+    let base_lines = acct_base_lines(root.clone(), tree.passwd.clone(), tree.group.clone())?
+    for bi in 0u64..base_lines.len() { acct_lines.push((0u64, base_lines[bi].clone())) }
+    let sysusers: Vec<(str, str)> = []
+    for ei in 0u64..payload.len() {
+        let path = payload[ei].0.clone()
+        if (!path.starts_with("usr/lib/sysusers.d/")) { continue }
+        let rest = path["usr/lib/sysusers.d/".len()..path.len()].clone()
+        if (rest.contains("/") || !rest.ends_with(".conf")) { continue }
+        let entry = payload[ei].1.clone()
+        if (entry.kind != "file" && entry.kind != "hardlink") { continue }
+        let src = path_join(staging.clone(), path.clone())
+        if (path_is_file(src.clone())) {
+            sysusers.push((rest, read_file_str(src).ok() ?? ""))
+        }
+    }
+    sysusers.sort_by { a, b => if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else { .Equal } }
+    for su in sysusers {
+        for line in su.1.split("\n") {
+            acct_lines.push((0u64, line.clone()))
+        }
+    }
+    let named = false
+    for ei in 0u64..payload.len() {
+        let e = payload[ei].1
+        if (e.user.is_some() || e.group.is_some()) { named = true }
+    }
+    for si in 0u64..tree.seeds.len() {
+        let e = tree.seeds[si].1
+        if (e.user.is_some() || e.group.is_some()) { named = true }
+    }
+    let accounts_opt: Option<AcctFiles> = .None
+    let created0: Vec<AcctCreated> = []
+    let accounts_after = AcctFiles { passwd: old_accounts.passwd.clone(), group: old_accounts.group.clone(), shadow: old_accounts.shadow.clone(), gshadow: old_accounts.gshadow.clone() }
+    if (!acct_lines.is_empty() || named) {
+        let (after, created) = acct_create_avoiding(old_accounts.clone(), acct_lines.clone(), [])?
+        for c in created {
+            if (c.0 == 0u64) {
+                for a in c.1 { created0.push(a.clone()) }
+            }
+        }
+        if (!ap_acct_eq(after.clone(), old_accounts.clone())) { accounts_opt = .Some(after.clone()) }
+        accounts_after = after
+    }
+    let users_after = acct_ids(accounts_after.passwd.clone())
+    let groups_after = acct_ids(accounts_after.group.clone())
+    for ei in 0u64..payload.len() {
+        let e = payload[ei].1.clone()
+        if (e.user is .Some(un)) {
+            let uid = match acct_map_get_pub(users_after.clone(), un.clone()) {
+                .Some(u) => u
+                .None => return .Err("${e.path} of base belongs to user $un, which $root does not have and which no sysusers.d file of the change creates")
+            }
+            e.uid = uid
+            e.user = .None
+        }
+        if (e.group is .Some(gn)) {
+            let gid = match acct_map_get_pub(groups_after.clone(), gn.clone()) {
+                .Some(g) => g
+                .None => return .Err("${e.path} of base belongs to group $gn, which $root does not have and which no sysusers.d file of the change creates")
+            }
+            e.gid = gid
+            e.group = .None
+        }
+        payload[ei].1 = e
+    }
+    let seeds_resolved: Vec<(str, SysFileEntry)> = []
+    for si in 0u64..tree.seeds.len() {
+        let e = tree.seeds[si].1.clone()
+        if (e.user is .Some(un)) {
+            let uid = match acct_map_get_pub(users_after.clone(), un.clone()) {
+                .Some(u) => u
+                .None => return .Err("${e.path} of base belongs to user $un, which $root does not have and which no sysusers.d file of the change creates")
+            }
+            e.uid = uid
+            e.user = .None
+        }
+        if (e.group is .Some(gn)) {
+            let gid = match acct_map_get_pub(groups_after.clone(), gn.clone()) {
+                .Some(g) => g
+                .None => return .Err("${e.path} of base belongs to group $gn, which $root does not have and which no sysusers.d file of the change creates")
+            }
+            e.gid = gid
+            e.group = .None
+        }
+        seeds_resolved.push((tree.seeds[si].0.clone(), e))
+    }
+
+    // Observe all affected paths.
+    let root_user = RecipeSys.rr_geteuid() == 0u32
+    let union_paths: Vec<str> = []
+    for oi in 0u64..old_files.len() { union_paths.push(old_files[oi].0.clone()) }
+    for pi in 0u64..payload.len() { union_paths.push(payload[pi].0.clone()) }
+    union_paths.sort()
+    let uniq: Vec<str> = []
+    for ui in 0u64..union_paths.len() {
+        let p = union_paths[ui].clone()
+        if (uniq.is_empty() || uniq[uniq.len() - 1u64] != p) { uniq.push(p) }
+    }
+    let obs_vals: Vec<Option<SysFileEntry>> = []
+    for ui in 0u64..uniq.len() {
+        let p = uniq[ui].clone()
+        let prior = ap_entry_lookup_ref(old_files.view_of(), p.clone())
+        obs_vals.push(ap_observe(root.clone(), p, prior, root_user))
+    }
+
+    let kept: Vec<str> = []
+    let beside: Vec<str> = []
+    let untouched: Vec<str> = []
+    let adopted: Vec<str> = []
+    let removals: Vec<str> = []
+    let dirs_rm: Vec<str> = []
+    let kept_s: Set<str> = Set.new()
+    let beside_s: Set<str> = Set.new()
+    let untouched_s: Set<str> = Set.new()
+    let drop_s: Set<str> = Set.new()
+
+    // Old base files: detect edits and removals.
+    for ofi in 0u64..old_files.len() {
+        let path = old_files[ofi].0.clone()
+        let prior = old_files[ofi].1.clone()
+        let cur_opt = ap_obs_at(uniq.view_of(), obs_vals.view_of(), path.clone())
+        let want_opt = ap_entry_lookup_ref(payload.view_of(), path.clone())
+        match cur_opt {
+            .None => {
+                if (want_opt is .None) {
+                    // Already removed.
+                } else if (path.starts_with("etc/") && prior.kind != "dir") {
+                    if (kept_s.insert(path.clone())) { kept.push(path.clone()) }
+                } else {
+                    return .Err("administrator edit or damaged owned file at $path; refusing to overwrite/remove it. If a change of base was cut short, run it again with the recipe it ran: files already as that recipe makes them count as done")
+                }
+            }
+            .Some(cur) => {
+                if (ap_entries_equal(cur.clone(), prior.clone())) {
+                    if (want_opt is .None) {
+                        if (prior.kind == "dir") { dirs_rm.push(path.clone()) }
+                        else { removals.push(path.clone()) }
+                    }
+                } else if (want_opt is .Some(want) && ap_entries_equal(cur.clone(), want.clone())) {
+                    untouched.push(path.clone())
+                } else if (path.starts_with("etc/") && prior.kind != "dir" && cur.kind != "dir") {
+                    if (kept_s.insert(path.clone())) { kept.push(path.clone()) }
+                } else {
+                    return .Err("administrator edit or damaged owned file at $path; refusing to overwrite/remove it. If a change of base was cut short, run it again with the recipe it ran: files already as that recipe makes them count as done")
+                }
+            }
+        }
+    }
+
+    // Files an interrupted earlier apply already brought to the new release
+    // count as adopted done (as Rust's adopt_written does).
+    for ofi in 0u64..old_files.len() {
+        let path = old_files[ofi].0.clone()
+        let prior = old_files[ofi].1.clone()
+        if (prior.kind == "dir") { continue }
+        if (ap_entry_lookup_ref(payload.view_of(), path.clone()).is_some()) { continue }
+        let cur_opt = ap_obs_at(uniq.view_of(), obs_vals.view_of(), path.clone())
+        if (cur_opt is .None) { adopted.push(path.clone()) }
+    }
+    for pi in 0u64..payload.len() {
+        let path = payload[pi].0.clone()
+        let want = payload[pi].1.clone()
+        if (want.kind == "dir") { continue }
+        let prior_old = ap_entry_lookup_ref(old_files.view_of(), path.clone())
+        let changed = match prior_old {
+            .Some(pe) => !ap_entries_exact(pe.clone(), want.clone())
+            .None => true
+        }
+        if (!changed) { continue }
+        let cur_opt = ap_obs_at(uniq.view_of(), obs_vals.view_of(), path.clone())
+        if (cur_opt is .Some(cur)) {
+            let probe = cur.clone()
+            if (!root_user) {
+                probe.uid = want.uid
+                probe.gid = want.gid
+                probe.xattrs = want.xattrs.clone()
+                probe.user = want.user.clone()
+                probe.group = want.group.clone()
+            }
+            if (probe.kind != "dir" && ap_entries_exact(probe.clone(), want.clone())) {
+                adopted.push(path.clone())
+            }
+        }
+    }
+    // New base files against what the root now holds.
+    let writes: Vec<ApWrite> = []
+    let drop_paths: Vec<str> = []
+    for pi in 0u64..payload.len() {
+        let path = payload[pi].0.clone()
+        let want = payload[pi].1.clone()
+        let prior_opt = ap_entry_lookup_ref(old_files.view_of(), path.clone())
+        let cur_opt = ap_obs_at(uniq.view_of(), obs_vals.view_of(), path.clone())
+        if (want.kind == "dir" && cur_opt is .Some(curd) && curd.kind == "dir") {
+            let owned_old = prior_opt is .Some(_) || ap_old_any_owns(old, path.clone())
+            if (!owned_old) {
+                if (drop_s.insert(path.clone())) { drop_paths.push(path.clone()) }
+                if (untouched_s.insert(path.clone())) { untouched.push(path.clone()) }
+                continue
+            }
+            let is_plain = (want.mode & 0o7777u32) == 0o755u32 && want.uid == 0u32 && want.gid == 0u32 && want.user.is_none() && want.group.is_none() && want.xattrs.is_empty()
+            let other_owns = ap_other_owns(old, path.clone())
+            if (is_plain || ap_entries_equal(curd.clone(), want.clone()) || other_owns) {
+                payload[pi].1 = curd.clone()
+                if (untouched_s.insert(path.clone())) { untouched.push(path.clone()) }
+                continue
+            }
+        }
+        let is_kept = kept_s.contains(path.clone())
+        if (is_kept) {
+            let same_as_old = prior_opt is .Some(pr) && ap_entries_equal(pr, want.clone())
+            if (same_as_old) {
+                if (untouched_s.insert(path.clone())) { untouched.push(path.clone()) }
+            } else {
+                if (beside_s.insert(path.clone())) { beside.push(path.clone()) }
+            }
+        } else if (cur_opt is .Some(cur) && ap_entries_equal(cur.clone(), want.clone()) && (want.kind == "file" || want.kind == "symlink" || want.kind == "dir" || want.kind == "hardlink")) {
+            if (untouched_s.insert(path.clone())) { untouched.push(path.clone()) }
+        }
+        if (is_kept && !beside_s.contains(path.clone())) { continue }
+        if (untouched_s.contains(path.clone())) { continue }
+        // A new base file where an unowned /etc file exists with other contents goes beside it.
+        if (!is_kept && cur_opt is .Some(cur) && prior_opt is .None && path.starts_with("etc/") && want.kind != "dir" && !ap_entries_equal(cur.clone(), want.clone())) {
+            if (kept_s.insert(path.clone())) { kept.push(path.clone()) }
+            if (beside_s.insert(path.clone())) { beside.push(path.clone()) }
+        }
+        let actual = if (beside_s.contains(path.clone())) { "$path.recipe-new".clone() } else { path.clone() }
+        let src = path_join(staging.clone(), path.clone())
+        writes.push(ApWrite { dest: actual.clone(), temp: ap_temp_of(actual), entry: want, source: src })
+    }
+    // If an unowned existing directory conflicts with a wanted non-directory, refuse.
+    for wi in 0u64..writes.len() {
+        let dest = writes[wi].dest.clone()
+        if (str_list_has(beside.view_of(), dest.clone())) { continue }
+        if (lstat_path(path_join(root.clone(), dest.clone())) is .Some(st)) {
+            if (st.is_dir() && writes[wi].entry.kind != "dir") {
+                return .Err("/$dest is a folder in this root and the new version needs a file there. Move it away and run the change again.")
+            }
+        }
+    }
+    // Accounts plan entries.
+    let account_entries: Vec<(str, str)> = []
+    let account_modes: Vec<u32> = []
+    if (accounts_opt is .Some(af)) {
+        let paths: Vec<(str, str, u32)> = [
+            ("etc/group".clone(), af.group.clone(), 0o644u32),
+            ("etc/gshadow".clone(), af.gshadow.clone(), 0o600u32),
+            ("etc/passwd".clone(), af.passwd.clone(), 0o644u32),
+            ("etc/shadow".clone(), af.shadow.clone(), 0o600u32),
+        ]
+        for pp in paths {
+            let abs = path_join(root.clone(), pp.0.clone())
+            let mode = match lstat_path(abs) { .Some(st) => st.perm().to_u32(), .None => pp.2 }
+            account_entries.push((pp.0.clone(), pp.1.clone()))
+            account_modes.push(mode)
+        }
+    }
+    // Seeds plan (only missing ones staged).
+    let seed_writes: Vec<ApWrite> = []
+    for si in 0u64..seeds_resolved.len() {
+        let dest = seeds_resolved[si].0.clone()
+        if (lstat_path(path_join(root.clone(), dest.clone())).is_some()) { continue }
+        let src = path_join(staging.clone(), dest.clone())
+        seed_writes.push(ApWrite { dest: dest.clone(), temp: ap_temp_of(dest.clone()), entry: seeds_resolved[si].1.clone(), source: src })
+    }
+    let new_dirs: Vec<str> = []
+    // Receipt packages: old packages without base, then the new base package.
+    let base_accounts: Vec<SysAccount> = []
+    for ac in created0 {
+        base_accounts.push(SysAccount { kind: ac.kind.clone(), name: ac.name.clone(), id: ac.id, group: ac.group.clone() })
+    }
+    let base_pkg = SysPkg {
+        name: SYS_BASE_PACKAGE.clone(), version: m_version.clone(),
+        recipe: "/$SYS_INSTALLED_REL".clone(), recipe_digest: manifest_sha.clone(),
+        architecture: "x86_64".clone(), target: "release".clone(), deps: [],
+        files: payload_files_only_filtered(payload.clone(), drop_paths.clone()), accounts: base_accounts,
+    }
+    let pkgs: Vec<SysPkg> = []
+    for pi in 0u64..old.packages.len() {
+        let p = old.packages[pi]
+        if (p.name == SYS_BASE_PACKAGE) { continue }
+        if (p.name == SYS_PREVIOUS_KERNEL_PACKAGE && previous_kernel is .Some(_)) { continue }
+        pkgs.push(sys_pkg_clone(p))
+    }
+    if (previous_kernel is .Some(pk)) {
+        pkgs.push(SysPkg {
+            name: SYS_PREVIOUS_KERNEL_PACKAGE.clone(), version: pk.0.clone(),
+            recipe: old_base.recipe.clone(), recipe_digest: old_base.recipe_digest.clone(),
+            architecture: old_base.architecture.clone(), target: "release".clone(), deps: [],
+            files: prev_pkg_files.clone(), accounts: [],
+        })
+    }
+    pkgs.push(sys_pkg_clone(base_pkg.clone()))
+    let plan = ApPlan {
+        writes: writes, removals: removals, dirs: dirs_rm, stale: [],
+        accounts: account_entries, account_modes: account_modes, seeds: seed_writes,
+        new_dirs: new_dirs, kept: kept, beside: beside, untouched: untouched,
+        adopted: adopted, left_to_others: left_to_others, created: created0, seeded: [],
+    }
+    .Ok(ApPlannedBase { plan: plan, receipt_packages: pkgs, base_package: base_pkg, old_version: old_version, own: tree_own, previous_kernel: previous_kernel })
+}
+
+fn ap_old_any_owns(old: SysReceipt, path: str) -> bool {
+    for pi in 0u64..old.packages.len() {
+        let p = old.packages[pi]
+        for fi in 0u64..p.files.len() {
+            if (p.files[fi].path == path) { return true }
+        }
+    }
+    false
+}
+
+fn ap_other_owns(old: SysReceipt, path: str) -> bool {
+    for pi in 0u64..old.packages.len() {
+        let p = old.packages[pi]
+        if (p.name == SYS_BASE_PACKAGE) { continue }
+        for fi in 0u64..p.files.len() {
+            if (p.files[fi].path == path) { return true }
+        }
+    }
+    false
+}
+
+fn payload_files_only_filtered(payload: Vec<(str, SysFileEntry)>, drop_paths: Vec<str>) -> Vec<SysFileEntry> {
+    let out: Vec<SysFileEntry> = []
+    for pi in 0u64..payload.len() {
+        if (str_list_has(drop_paths.view_of(), payload[pi].0.clone())) { continue }
+        out.push(payload[pi].1.clone())
+    }
+    out
+}
+
+fn payload_files_only(payload: Vec<(str, SysFileEntry)>) -> Vec<SysFileEntry> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<SysFileEntry> = []
+    for pi in 0u64..payload.len() { out.push(payload[pi].1.clone()) }
+    out
+}
+
+pub fn acct_map_get_pub(m: Vec<(str, u32)>, name: str) -> Option<u32> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..m.len() {
+        if (m[i].0 == name) { return .Some(m[i].1) }
+    }
+    .None
+}
+
+// ---------------- effects ----------------
+
+pub fn ap_effects_json_simple(status: str, cache_status: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    "{\"library_cache\":{\"status\":${json_quote(cache_status)}},\"status\":${json_quote(status)}}"
+}
+
+fn ap_effect_failed_json(error: str, cache_status: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    "{\"error\":${json_quote(error)},\"library_cache\":{\"status\":${json_quote(cache_status)}},\"status\":\"failed\"}"
+}
+
+fn ap_cache_json(status: str, error: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (status == "failed") {
+        "{\"error\":${json_quote(error)},\"path\":\"etc/ld.so.cache\",\"status\":\"failed\"}"
+    } else if (status == "done") {
+        "{\"path\":\"etc/ld.so.cache\",\"status\":\"done\"}"
+    } else {
+        "{\"status\":${json_quote(status)}}"
+    }
+}
+
+pub struct ApEffectsResult {
+    pub json: str,
+    pub failed: str,
+}
+
+fn ap_remove_file_quiet(path: str) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (cstr_of(path) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+}
+
+pub fn ap_run_effects(root: str, no_effects: bool) -> ApEffectsResult needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let due_recipe = lstat_path(path_join(root.clone(), AP_EFFECTS_DUE_REL.clone())).is_some()
+    let due_cache = lstat_path(path_join(root.clone(), AP_LDCONFIG_DUE_REL.clone())).is_some()
+    let recipe_path = path_join(root.clone(), SYS_EFFECTS_RECIPE_REL.clone())
+    let recipe_status: str = "unchanged".clone()
+    let recipe_error: str = "".clone()
+    let recipe_files: u64 = 0u64
+    let recipe_json: str = "{\"status\":\"unchanged\"}".clone()
+    if (due_recipe) {
+        if (no_effects) {
+            recipe_status = "skipped".clone()
+            recipe_json = "{\"status\":\"skipped\"}".clone()
+        } else if (!path_is_file(recipe_path.clone())) {
+            recipe_status = "none".clone()
+            recipe_json = "{\"recipe\":\"${SYS_EFFECTS_RECIPE_REL}\",\"status\":\"none\"}".clone()
+            ap_remove_file_quiet(path_join(root.clone(), AP_EFFECTS_DUE_REL.clone()))
+        } else if (RecipeSys.rr_geteuid() != 0u32) {
+            recipe_status = "failed".clone()
+            recipe_error = "only root can run the effects recipe of a system root: its programs need a user of their own, which cannot change the root".clone()
+            recipe_json = "{\"error\":${json_quote(recipe_error)},\"recipe\":\"${SYS_EFFECTS_RECIPE_REL}\",\"status\":\"failed\"}".clone()
+        } else {
+            // Running the root's effects recipe is done by the host recipe
+            // runner below when supported; otherwise report its failure.
+            let run = ap_run_effects_recipe(root.clone());
+            match run {
+                .Ok(files) => {
+                    recipe_status = "done".clone()
+                    recipe_files = files
+                    recipe_json = "{\"files\":$files,\"package\":\"${SYS_EFFECTS_PACKAGE}\",\"recipe\":\"${SYS_EFFECTS_RECIPE_REL}\",\"status\":\"done\"}".clone()
+                    ap_remove_file_quiet(path_join(root.clone(), AP_EFFECTS_DUE_REL.clone()))
+                }
+                .Err(e) => {
+                    recipe_status = "failed".clone()
+                    recipe_error = e.clone()
+                    recipe_json = "{\"error\":${json_quote(e)},\"recipe\":\"${SYS_EFFECTS_RECIPE_REL}\",\"status\":\"failed\"}".clone()
+                }
+            }
+        }
+    }
+    let cache_status: str = "unchanged".clone()
+    let cache_error: str = "".clone()
+    let cache_due = due_cache || !path_is_file(path_join(root.clone(), "etc/ld.so.cache".clone()))
+    if (cache_due) {
+        let has_glibc = path_is_file(path_join(root.clone(), "usr/lib64/ld-linux-x86-64.so.2".clone()))
+        let has_musl = path_is_file(path_join(root.clone(), "lib/ld-musl-x86_64.so.1".clone()))
+        let has_conf = path_is_file(path_join(root.clone(), "etc/ld.so.conf".clone()))
+        if (!has_glibc || has_musl || !has_conf) {
+            cache_status = "none".clone()
+            ap_remove_file_quiet(path_join(root.clone(), AP_LDCONFIG_DUE_REL.clone()))
+        } else {
+            let candidates = ["usr/sbin/ldconfig", "usr/bin/ldconfig"]
+            let program: Option<str> = .None
+            let root_real = realpath_opt(root.clone()) ?? root.clone()
+            for c in candidates {
+                let p = path_join(root.clone(), c.clone())
+                match lstat_path(p.clone()) {
+                    .Some(_) => {}
+                    .None => { continue }
+                }
+                let resolved = realpath_opt(p.clone()) ?? p.clone()
+                if (!resolved.starts_with(root_real.clone())) { continue }
+                let is_exec = match lstat_path(resolved.clone()) {
+                    .Some(st) => st.is_file() && (st.perm() & 0o111u64) != 0u64
+                    .None => false
+                }
+                if (is_exec) { program = .Some(resolved.clone()); break }
+            }
+            match program {
+                .None => {
+                    cache_status = "none".clone()
+                    ap_remove_file_quiet(path_join(root.clone(), AP_LDCONFIG_DUE_REL.clone()))
+                }
+                .Some(prog) => {
+                    let res = run_capture(prog.clone(), ["-X","-i","-r",root.clone()], "/")
+                    match res {
+                        .Ok(r) if r.code == 0i32 => {
+                            cache_status = "done".clone()
+                            ap_remove_file_quiet(path_join(root.clone(), AP_LDCONFIG_DUE_REL.clone()))
+                        }
+                        .Ok(r) => {
+                            cache_status = "failed".clone()
+                            cache_error = "${prog} -X -i -r $root ended with exit status: ${r.code}: ${r.stderr.trim()}".clone()
+                        }
+                        .Err(e) => {
+                            cache_status = "failed".clone()
+                            cache_error = "running ${prog} -X -i -r $root: $e".clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cache_j = ap_cache_json(cache_status.clone(), cache_error.clone())
+    let json: str = ""
+    if (recipe_status == "failed") {
+        json = "{\"error\":${json_quote(recipe_error)},\"library_cache\":$cache_j,\"recipe\":\"${SYS_EFFECTS_RECIPE_REL}\",\"status\":\"failed\"}"
+    } else if (recipe_status == "done") {
+        json = "{\"files\":${recipe_files},\"library_cache\":$cache_j,\"package\":\"${SYS_EFFECTS_PACKAGE}\",\"recipe\":\"${SYS_EFFECTS_RECIPE_REL}\",\"status\":\"done\"}"
+    } else if (recipe_status == "none") {
+        json = "{\"library_cache\":$cache_j,\"recipe\":\"${SYS_EFFECTS_RECIPE_REL}\",\"status\":\"none\"}"
+    } else {
+        json = "{\"library_cache\":$cache_j,\"status\":${json_quote(recipe_status)}}"
+    }
+    let failed: str = ""
+    if (recipe_status == "failed") {
+        failed = "rebuilding the root's caches with /${SYS_EFFECTS_RECIPE_REL} failed: $recipe_error"
+    }
+    if (cache_status == "failed") {
+        if (!failed.is_empty()) { failed.push("; and ") }
+        failed.push("rebuilding the root's library cache (/etc/ld.so.cache) with its own ldconfig failed: $cache_error")
+    }
+    ApEffectsResult { json: json, failed: failed }
+}
+
+fn ap_run_effects_recipe(root: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    // The full root effects recipe runs as root. Port the call through the host
+    // Rhai runner with the root as read-only input.
+    let recipe = path_join(root.clone(), SYS_EFFECTS_RECIPE_REL.clone())
+    let d = read_declaration(recipe.clone(), .None)?
+    let eff_version = d.version ?? "1".clone()
+    let eff_recipe_path = d.recipe_path.clone()
+    let eff_digest = decl_producer_digest(d)?
+    let state_dir = env_get("RECIPE_STATE_DIR") ?? "/var/lib/recipe".clone()
+    let work = path_join(state_dir.clone(), "effects-work".clone())
+    let out_pkg = path_join(state_dir.clone(), "effects-out".clone())
+    remove_tree(work.clone())
+    remove_tree(out_pkg.clone())
+    mkdir_p(work.clone(), 0o755u32)?
+    mkdir_p(out_pkg.clone(), 0o755u32)?
+    let prog = rhai_load_program(recipe.clone(), .None)?
+    let ctx0 = host_ctx_confined(root.clone(), root.clone(), work.clone(), out_pkg.clone(), path_join(root.clone(), "usr/lib/recipe".clone()), true, false)
+    ctx0.root_programs_only = true
+    ctx0.system_root = .Some(root.clone())
+    let env = rhai_env_new(move prog, move ctx0)
+    let inputs_map: Vec<(str, RhaiVal)> = [("root".clone(), .Str(root.clone()))]
+    rhai_env_set_global(mut env, "INPUTS", .MapVal(inputs_map))
+    rhai_env_set_global(mut env, "WORK", .Str(work.clone()))
+    rhai_env_set_global(mut env, "OUT", .Str(out_pkg.clone()))
+    rhai_env_set_global(mut env, "DEPS", .Arr([]))
+    rhai_env_set_global(mut env, "PREFIX", .Unit)
+    rhai_exec_toplevel(mut env)?
+    let _ = rhai_call_fn(mut env, "".clone(), "build".clone(), [.Str(work.clone()), .Str(out_pkg.clone())])?
+    // Write the output into the root as system-effects.
+    let files = 0u64
+    let held = sys_read_receipt_full(root.clone())?
+    let root_user = RecipeSys.rr_geteuid() == 0u32
+    let entries: Vec<(str, SysFileEntry)> = []
+    ap_collect_fallback(out_pkg.clone(), "".clone(), "base".clone(), mut entries)
+    let wanted: Vec<ApWrite> = []
+    let old_effects: Vec<SysFileEntry> = []
+    for p in held.packages {
+        if (p.name == SYS_EFFECTS_PACKAGE) {
+            for f in p.files { old_effects.push(f.clone()) }
+        }
+    }
+    let old_paths: Vec<str> = []
+    for f in old_effects.clone() { old_paths.push(f.path.clone()) }
+    let new_paths: Vec<str> = []
+    let new_set: Set<str> = Set.new()
+    for e in entries.clone() { new_paths.push(e.0.clone()); let _ = new_set.insert(e.0.clone()) }
+    let removals: Vec<str> = []
+    for oldp in old_paths.clone() {
+        if (!new_set.contains(oldp.clone())) { removals.push(oldp.clone()) }
+    }
+    for i in 0u64..entries.len() {
+        let path = entries[i].0.clone()
+        let src = path_join(out_pkg.clone(), path.clone())
+        wanted.push(ApWrite { dest: path.clone(), temp: ap_temp_of(path.clone()), entry: entries[i].1.clone(), source: src })
+    }
+    let pkgs: Vec<SysPkg> = []
+    let files_eff: Vec<SysFileEntry> = []
+    for e in entries.clone() { files_eff.push(e.1.clone()) }
+    for p in held.packages {
+        if (p.name == SYS_EFFECTS_PACKAGE) { continue }
+        pkgs.push(sys_pkg_clone(p))
+    }
+    pkgs.push(SysPkg {
+        name: SYS_EFFECTS_PACKAGE.clone(), version: eff_version.clone(), recipe: eff_recipe_path.clone(),
+        recipe_digest: eff_digest.clone(), architecture: "x86_64".clone(),
+        target: "effects".clone(), deps: [], files: files_eff, accounts: [],
+    })
+    let rec = SysReceipt { schema_version: SYS_SCHEMA_VERSION, packages: pkgs, own: held.own }
+    let rec_json = sys_receipt_to_json(rec)?
+    let plan = ApPlan {
+        writes: wanted, removals: removals, dirs: [], stale: [], accounts: [], account_modes: [],
+        seeds: [], new_dirs: [], kept: [], beside: [], untouched: [], adopted: [], left_to_others: [],
+        created: [], seeded: [],
+    }
+    ap_apply_journal(root.clone(), "effects".clone(), plan, rec_json, [], "".clone(), [], false, false)?
+    ap_written(root.clone(), true, false)?
+    files = new_paths.len()
+    remove_tree(work)
+    remove_tree(out_pkg)
+    .Ok(files)
+}
+
+// ---------------- apply-release and recover commands ----------------
+
+struct ApTarget {
+    root: str,
+    state_root: str,
+    label: str,
+    place: str,
+    route: str,
+    other_name: str,
+    other_mount: str,
+    running_root: str,
+    booted: Option<str>,
+}
+
+fn ap_target_of(opts: CliOpts) -> Result<ApTarget, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (opts.root is .Some(dir)) {
+        if (!path_is_dir(dir.clone())) {
+            return .Err("the root $dir does not exist")
+        }
+        let abs = realpath_opt(dir.clone()) ?? path_abs(dir.clone())
+        if (sys_is_ab()) {
+            let booted = realpath_opt(sys_booted_root()) ?? path_abs(sys_booted_root())
+            if (abs == booted) {
+                return .Err("$abs is the booted root of this A/B system, which is locked; `recipe --system apply-release` without --root writes into the other root")
+            }
+        }
+        return .Ok(ApTarget {
+            root: abs.clone(), state_root: abs.clone(), label: abs.clone(),
+            place: "the target root $abs".clone(), route: "target".clone(),
+            other_name: "".clone(), other_mount: "".clone(), running_root: "".clone(), booted: .None,
+        })
+    }
+    if (!sys_is_ab()) {
+        let root = realpath_opt(sys_booted_root()) ?? path_abs(sys_booted_root())
+        return .Ok(ApTarget {
+            root: root.clone(), state_root: root.clone(), label: root.clone(),
+            place: "this system's root".clone(), route: "running".clone(),
+            other_name: "".clone(), other_mount: "".clone(), running_root: "".clone(), booted: .None,
+        })
+    }
+    let rs = sys_roots()?
+    .Ok(ApTarget {
+        root: rs.other.clone(), state_root: rs.booted.clone(), label: rs.other_name.clone(),
+        place: "the other root (${rs.other_name}, ${rs.other})".clone(), route: "other-root".clone(),
+        other_name: rs.other_name.clone(), other_mount: rs.other.clone(), running_root: rs.booted_name.clone(),
+        booted: .Some(rs.booted.clone()),
+    })
+}
+
+struct ApManifest {
+    m_os: str,
+    m_version: str,
+    m_serial: u64,
+    base_sha: str,
+    base_size: u64,
+    recipes_sha: str,
+    recipes_size: u64,
+    mtext: str,
+    mbytes: Vec<u8>,
+    mdigest: str,
+}
+
+fn ap_read_manifest(folder: str) -> Result<ApManifest, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let path = path_join(folder.clone(), "release.json".clone())
+    if (!path_is_file(path.clone())) {
+        return .Err("reading $path: no such file or directory")
+    }
+    let bytes = read_file_bytes(path.clone())?
+    if (bytes.len() > 1048576u64) {
+        return .Err("$path is larger than a release manifest can be")
+    }
+    let text = match (try std.text.from_utf8(bytes.clone())) {
+        .Ok(s) => s
+        .Err(_) => return .Err("$path is not a release manifest")
+    }
+    let doc = match (try std.json.decode<std.json.Value>(text.clone())) {
+        .Ok(v) => v
+        .Err(_) => return .Err("$path is not a release manifest")
+    }
+    let schema = json_v_u64(doc.clone(), "schema") ?? 0u64
+    if (schema != 1u64) {
+        return .Err("$path has release schema $schema; this Recipe reads schema 1")
+    }
+    let m_os = json_v_str(doc.clone(), "os") ?? "".clone()
+    let m_version = json_v_str(doc.clone(), "version") ?? "".clone()
+    if (m_os.is_empty() || m_version.is_empty()) {
+        return .Err("$path names no os or version")
+    }
+    let m_serial = match json_v_u64(doc.clone(), "serial") {
+        .Some(v) => v
+        .None => return .Err("$path is not a release manifest")
+    }
+    let .Some(base_v) = json_v_get(doc.clone(), "base".clone()) else {
+        return .Err("$path is not a release manifest")
+    }
+    let base_sha = json_v_str(base_v.clone(), "sha256") ?? return .Err("$path is not a release manifest")
+    let base_size = json_v_u64(base_v.clone(), "size") ?? return .Err("$path is not a release manifest")
+    let .Some(recipes_v) = json_v_get(doc.clone(), "recipes".clone()) else {
+        return .Err("$path is not a release manifest")
+    }
+    let recipes_sha = json_v_str(recipes_v.clone(), "sha256") ?? return .Err("$path is not a release manifest")
+    let recipes_size = json_v_u64(recipes_v.clone(), "size") ?? return .Err("$path is not a release manifest")
+    let mdigest = sha256_hex_bytes(bytes.view_of())?
+    .Ok(ApManifest {
+        m_os: m_os, m_version: m_version, m_serial: m_serial,
+        base_sha: base_sha, base_size: base_size,
+        recipes_sha: recipes_sha, recipes_size: recipes_size,
+        mtext: text, mbytes: bytes, mdigest: mdigest,
+    })
+}
+
+fn ap_check_archive(folder: str, name: str, size_want: u64, sha_want: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let path = path_join(folder.clone(), name.clone())
+    let .Some(st) = lstat_path(path.clone()) else {
+        return .Err("$folder has no $name; `recupdate fetch` downloads the release into its folder")
+    }
+    if (!st.is_file() || st.size != size_want) {
+        return .Err("$path is ${st.size} bytes; the release manifest says $size_want. Fetch the release again.")
+    }
+    if (sha_want is .Some(want)) {
+        let have = sha256_file(path.clone())?
+        if (have != want) {
+            return .Err("$name in $folder does not have the SHA-256 the release manifest names ($have instead of $want). Fetch the release again.")
+        }
+    }
+    .Ok(path)
+}
+
+fn ap_json_bool(b: bool) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (b) { "true".clone() } else { "false".clone() }
+}
+
+fn ap_json_str_array(items: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if (i > 0u64) { out.push(",") }
+        out.push(json_quote(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+fn ap_running_kernel() -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match env_get("RECIPE_KERNEL_RELEASE") {
+        .Some(v) if !v.is_empty() => return .Some(v)
+        _ => {}
+    }
+    match run_capture("uname", ["-r"], ".") {
+        .Ok(r) if r.code == 0i32 => {
+            let lines = r.stdout.lines()
+            if (lines.len() > 0u64) { return .Some(lines[0].trim().clone()) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+fn ap_progress_started(path: str, folder: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (!path_is_file(path.clone())) { return .None }
+    let txt = read_file_str(path).ok() ?? ""
+    let doc = match (try std.json.decode<std.json.Value>(txt)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let f = json_v_str(doc.clone(), "folder") ?? "".clone()
+    if (f != folder) { return .None }
+    json_v_u64(doc, "started_at")
+}
+
+fn ap_progress_save(path: str, root: str, folder: str, os: str, ver: str, serial: u64, step: str, started_at: u64) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let body = "{\n  \"schema\": 1,\n  \"root\": ${json_quote(root)},\n  \"folder\": ${json_quote(folder)},\n  \"os\": ${json_quote(os)},\n  \"version\": ${json_quote(ver)},\n  \"serial\": $serial,\n  \"step\": ${json_quote(step)},\n  \"started_at\": $started_at\n}"
+    mkdir_p(path_parent(path.clone()), 0o755u32)
+    let _ = write_file_atomic(path, std.bytes.of_str(body).view_of(), 0o644u32)
+}
+
+pub fn ap_apply_release_command(opts: CliOpts) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (opts.positionals.len() == 0u64 && opts.release_file is .None) {
+        return .Err("usage: recipe --system apply-release FOLDER")
+    }
+    let folder_in = if (opts.positionals.len() > 0u64) { opts.positionals[0].clone() } else { opts.release_file ?? "".clone() }
+    let folder = realpath_opt(folder_in.clone()) ?? path_abs(folder_in)
+    if (!path_is_dir(folder.clone())) {
+        return .Err("the release folder $folder does not exist")
+    }
+    let m = ap_read_manifest(folder.clone())?
+    let target = ap_target_of(opts.clone())?
+    let root = target.root.clone()
+    let reinstall = opts.reinstall
+    // Recover an interrupted change in this root first.
+    if (ap_read_journal(root.clone()) is .Ok(.Some(_))) {
+        let w = ap_recover_run(root.clone(), target.state_root.clone(), false)?
+        if (w == "undone" || w == "finished" || w == "done") {}
+    }
+    let staging = path_join(root.clone(), AP_STAGING_DIR.clone())
+    if (lstat_path(staging.clone()).is_some()) { ap_remove_any(staging.clone()) }
+    let host_os = detect_host_os_id_in(root.clone())
+    if (host_os != .Some(m.m_os.clone())) {
+        let found = host_os ?? "of no known system".clone()
+        return .Err("this is a release of ${m.m_os}, and ${target.place} is $found")
+    }
+    let rec_before = sys_read_receipt_full(root.clone())?
+    let previous = sys_release_installed(root.clone())?
+    if (previous is .Some(prev)) {
+        let backwards = if (m.m_serial < prev.serial) { true } else if (m.m_serial == prev.serial && !reinstall) {
+            let unf = sys_unfinished(root.clone(), rec_before.clone())?
+            let incomplete = !unf.is_empty()
+                || path_is_file(path_join(root.clone(), AP_EFFECTS_DUE_REL.clone()))
+                || path_is_file(path_join(root.clone(), AP_LDCONFIG_DUE_REL.clone()))
+            !incomplete
+        } else { false }
+        if (backwards) {
+            let suffix = if (reinstall) { "" } else { " (pass --reinstall to apply the installed release again)" }
+            return .Err("${target.place} runs ${prev.os} ${prev.version} (serial ${prev.serial}), which is not older than this release, ${m.m_version} (serial ${m.m_serial}); releases are not applied backwards$suffix")
+        }
+    }
+    let base_before = sys_receipt_find(rec_before.clone(), SYS_BASE_PACKAGE.clone())
+    if (base_before is .None) {
+        return .Err("${target.place} has no entry `base` in /$SYS_RECEIPT_REL: it was installed from an image made before releases could be applied, so nothing records which of its files are the release's and which were added since. Updating it is not possible; install ${m.m_os} ${m.m_version} from its ISO instead (the data in /home and /var can be kept with a backup).")
+    }
+    let base_file = ap_check_archive(folder.clone(), "base.tar.zst".clone(), m.base_size, .Some(m.base_sha.clone()))?
+    let recipes_file = ap_check_archive(folder.clone(), "recipes.tar.zst".clone(), m.recipes_size, .Some(m.recipes_sha.clone()))?
+    // The base SHA-256 is checked before it is unpacked into staging.
+    let .Some(got) = ap_sha_of_file(base_file.clone()) else {
+        return .Err("base.tar.zst in $folder does not have the SHA-256 the release manifest names (missing instead of ${m.base_sha}). Fetch the release again.")
+    }
+    if (got != m.base_sha) {
+        return .Err("base.tar.zst in $folder does not have the SHA-256 the release manifest names ($got instead of ${m.base_sha}). Fetch the release again.")
+    }
+    let records_dir = if (opts.root.is_some()) { path_join(root.clone(), "var/lib/recipe".clone()) } else { default_package_root() }
+    let op = "apply-release $folder".clone()
+    let progress_path = if (target.route == "running") { path_join(default_package_root(), "apply-release.json".clone()) } else { "".clone() }
+    let now_prog = RecipeSys.rr_now_unix_secs().to_u64()
+    let progress_started = if (progress_path.is_empty()) { now_prog } else { ap_progress_started(progress_path.clone(), folder.clone()) ?? now_prog }
+    let base_skip = if (base_before is .Some(bb)) {
+        bb.recipe_digest == m.mdigest && !ap_unfinished_by_1_0(root.clone(), rec_before.clone(), bb)?
+    } else { false }
+    let left_to_others: Vec<(str, str)> = []
+    let kept_cfg: Vec<str> = []
+    let beside_cfg: Vec<str> = []
+    let created_accts: Vec<AcctCreated> = []
+    let seeded_list: Vec<str> = []
+    let base_files_count: u64 = 0u64
+    let removed_count: u64 = 0u64
+    let adopted_count: u64 = 0u64
+    let left_out_count: u64 = 0u64
+    let base_status: str = "already".clone()
+    let previous_kernel_j: str = "null".clone()
+    if (!progress_path.is_empty()) {
+        ap_progress_save(progress_path.clone(), root.clone(), folder.clone(), m.m_os.clone(), m.m_version.clone(), m.m_serial, "base".clone(), progress_started)
+    }
+    if (base_skip) {
+        write_stderr("The base of ${target.place} is ${m.m_os} ${m.m_version} already.\n")
+        ap_written(root.clone(), true, true)?
+    } else {
+    mkdir_p(staging.clone(), 0o755u32)?
+    if (cstr_of(staging.clone()) is .Some(cs)) { let _ = RecipeSys.rr_chmod(cs, 0o700u32) }
+    let meta_text_res: str = ""
+    let have_meta = match run_capture("tar", ["--zstd","-xOf",base_file.clone(),".recipe-target-metadata.json"], ".") {
+        .Ok(r) => {
+            if (r.code == 0i32 && !r.stdout.is_empty()) { meta_text_res = r.stdout; true } else { false }
+        }
+        .Err(_) => false
+    }
+    if (have_meta) {
+        let meta_text = meta_text_res.clone()
+        let meta_path = path_join(staging.clone(), ".recipe-target-metadata.json".clone())
+        write_file_mode_nofollow(meta_path, std.bytes.of_str(meta_text.clone()).view_of(), 0o644u32)?
+        let files_list = match ap_base_extract_list(meta_text, rec_before.clone()) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        let list_path = path_join(staging.clone(), ".tar-extract-list".clone())
+        let list_text: str = ""
+        for i in 0u64..files_list.len() {
+            list_text.push(files_list[i])
+            list_text.push("\n")
+        }
+        write_file_mode_nofollow(list_path.clone(), std.bytes.of_str(list_text).view_of(), 0o644u32)?
+        let xres = run_capture("tar", ["--zstd","-xf",base_file.clone(),"-C",staging.clone(),"--no-same-owner","--same-permissions","-T",list_path.clone()], ".")?
+        if (cstr_of(list_path.clone()) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+        if (xres.code != 0i32) {
+            ap_remove_any(staging.clone())
+            return .Err("reading ${folder}/base.tar.zst: ${xres.stderr.trim()}")
+        }
+        let _ = run_capture("chmod", ["-R","u+rwX",staging.clone()], ".")
+    } else {
+        let xres = run_capture("tar", ["--zstd","-xf",base_file,"-C",staging.clone(),"--no-same-owner","--same-permissions"], ".")?
+        if (xres.code != 0i32) {
+            ap_remove_any(staging.clone())
+            return .Err("reading ${folder}/base.tar.zst: ${xres.stderr.trim()}")
+        }
+    }
+    let tree = match ap_load_base_tree(staging.clone(), m.mbytes.clone(), m.mdigest.clone()) {
+        .Ok(t) => t
+        .Err(e) => { ap_remove_any(staging.clone()); return .Err(e) }
+    }
+    let keys_dir = path_join(staging.clone(), "usr/share/levitate/release-keys".clone())
+    let tree_left_out = tree.left_out
+    let kernel_keep: Option<str> = if (target.route == "running") { ap_running_kernel() } else { .None }
+    let planned = match ap_plan_base(root.clone(), staging.clone(), tree, rec_before.clone(), m.m_os.clone(), m.m_version.clone(), m.m_serial, m.mdigest.clone(), keys_dir, kernel_keep) {
+        .Ok(p) => p
+        .Err(e) => { ap_remove_any(staging.clone()); return .Err(e) }
+    }
+    let old_base_version = planned.old_version.clone()
+    let planned_plan = planned.plan
+    base_files_count = planned.base_package.files.len()
+    removed_count = planned_plan.removals.len()
+    adopted_count = planned_plan.adopted.len()
+    left_to_others = planned_plan.left_to_others.clone()
+    kept_cfg = planned_plan.kept.clone()
+    beside_cfg = planned_plan.beside.clone()
+    created_accts = planned_plan.created.clone()
+    seeded_list = planned_plan.seeded.clone()
+    left_out_count = tree_left_out
+    base_status = "applied".clone()
+    if (planned.previous_kernel is .Some(pk)) {
+        previous_kernel_j = "{\"files\":${pk.1},\"package\":\"previous-kernel\",\"release\":${json_quote(pk.0)}}"
+        write_stderr("Kept the modules of the running kernel ${pk.0} (${pk.1} paths) as previous-kernel: it stays as the second boot entry.")
+    }
+    let rec_final = SysReceipt { schema_version: SYS_SCHEMA_VERSION, packages: planned.receipt_packages, own: planned.own }
+    let receipt_json = match sys_receipt_to_json(rec_final) {
+        .Ok(j) => j
+        .Err(e) => { ap_remove_any(staging.clone()); return .Err(e) }
+    }
+    let hist_what = if (old_base_version is .Some(_)) { "update".clone() } else { "install".clone() }
+    let histories: Vec<ApHist> = [ApHist {
+        what: hist_what.clone(), package: "base".clone(), from: old_base_version.clone(),
+        to: .Some(m.m_version.clone()), source: .Some("system".clone()), root: target.label.clone(),
+    }]
+    let applied = ap_apply_journal(root.clone(), op.clone(), planned_plan, receipt_json, histories.clone(), records_dir.clone(), [], true, true)
+    ap_remove_any(staging.clone())
+    applied?
+    ap_write_histories(root.clone(), records_dir.clone(), histories)
+    ap_written(root.clone(), true, true)?
+    }
+    // The groups: every package the root holds that the release has a recipe
+    // for is installed from the release's recipes, with its runtime deps, in
+    // one batch. Same recipe digest is skipped; no recipe stays.
+    if (!progress_path.is_empty()) {
+        ap_progress_save(progress_path.clone(), root.clone(), folder.clone(), m.m_os.clone(), m.m_version.clone(), m.m_serial, "groups".clone(), progress_started)
+    }
+    let rec_after_base = sys_read_receipt_full(root.clone())?
+    let groups_updated: Vec<str> = []
+    let groups_present: Vec<str> = []
+    let groups_not_in_release: Vec<str> = []
+    let groups_failed: Vec<(str, str)> = []
+    let groups_kept: Vec<str> = []
+    let groups_beside: Vec<str> = []
+    let groups_freed: u64 = 0u64
+    let recipes_dir1 = path_join(root.clone(), "usr/lib/recipe/system-recipes".clone())
+    let recipes_dir2 = path_join(root.clone(), "usr/lib/recipe/release-recipes".clone())
+    let recipes_dir = if (path_is_dir(recipes_dir1.clone())) { recipes_dir1.clone() }
+        else if (path_is_dir(recipes_dir2.clone())) { recipes_dir2.clone() }
+        else { "".clone() }
+    let unpacked_recipes = ""
+    if (recipes_dir.is_empty()) {
+        let store_rel = path_join(path_join(default_package_root(), "release".clone()), "${m.m_serial}")
+        remove_tree(store_rel.clone())
+        mkdir_p(store_rel.clone(), 0o755u32)?
+        let xr = run_capture("tar", ["--zstd","-xf",recipes_file.clone(),"-C",store_rel.clone()], ".")?
+        if (xr.code != 0i32) {
+            remove_tree(store_rel.clone())
+            return .Err("unpacking recipes.tar.zst: ${xr.stderr.trim()}")
+        }
+        unpacked_recipes = store_rel.clone()
+        // recipes_dir variable is immutable name; use local mutable copy
+    }
+    let g_recipes = if (recipes_dir.is_empty()) { unpacked_recipes.clone() } else { recipes_dir.clone() }
+    let keys_dir_groups = path_join(root.clone(), "usr/share/levitate/release-keys".clone())
+    let rec_own_for_stay: Option<SysOwnList> = match rec_after_base.own {
+        .Some(l) => .Some(own_list_clone(l))
+        .None => .None
+    }
+    let stay_groups: Vec<str> = match pu_staying(root.clone(), rec_after_base.clone(), rec_own_for_stay, keys_dir_groups, m.m_os.clone(), m.m_serial) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let again = match previous {
+        .Some(pv) => pv.serial == m.m_serial
+        .None => false
+    }
+    let group_names: Vec<str> = []
+    for pi in 0u64..rec_after_base.packages.len() {
+        let nm = rec_after_base.packages[pi].name.clone()
+        if (nm == SYS_BASE_PACKAGE || nm == SYS_EFFECTS_PACKAGE || nm == SYS_PREVIOUS_KERNEL_PACKAGE) { continue }
+        group_names.push(nm)
+    }
+    group_names.sort()
+    let seen_groups: Set<str> = Set.new()
+    let group_batch: Vec<SysProducedItem> = []
+    let group_batch_view = rec_after_base.clone()
+    let group_state_dir = default_state_dir()
+    for gi in 0u64..group_names.len() {
+        let name = group_names[gi].clone()
+        if (seen_groups.contains(name.clone())) { continue }
+        if (str_list_has(stay_groups.view_of(), name.clone())) {
+            write_stderr("${name} came with a signed update that is newer; it stays as it is.")
+            let _ = seen_groups.insert(name.clone())
+            continue
+        }
+        let .Some(pkg_now) = sys_receipt_find(rec_after_base.clone(), name.clone()) else { continue }
+        let own_prog = match rec_after_base.own {
+            .Some(l) => own_list_find(l, name.clone()) is .Some(_)
+            .None => false
+        }
+        if (again && !own_prog && (pu_number(pkg_now.recipe.clone()) is .Some(_))) {
+            // A signed update that is not older than this release stays.
+            let _ = seen_groups.insert(name.clone())
+            continue
+        }
+        let path = path_join(g_recipes.clone(), "${name}.rhai".clone())
+        if (!path_is_file(path.clone())) {
+            groups_not_in_release.push(name.clone())
+            continue
+        }
+        let canonical = realpath_opt(path.clone()) ?? path_abs(path.clone())
+        let pre_skip = false
+        match read_declaration(canonical.clone(), .Some(g_recipes.clone())) {
+            .Ok(d) => {
+                match decl_producer_digest(d) {
+                    .Ok(dig) => { if (dig == pkg_now.recipe_digest) { pre_skip = true } }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        if (pre_skip) {
+            let _ = seen_groups.insert(name.clone())
+            continue
+        }
+        write_stderr("Installing ${name} from the release's recipes...")
+        let produced = sys_produce_item(name.clone(), canonical.clone(), g_recipes.clone(), group_batch_view.clone(), group_state_dir.clone(), .Some(root.clone()), opts.no_network, opts.approvals.view_of(), "root".clone())
+        match produced {
+            .Ok(item) => {
+                for pi in 0u64..item.present.len() {
+                    let _ = seen_groups.insert(item.present[pi].clone())
+                }
+                for pi in 0u64..item.payloads.len() {
+                    let _ = seen_groups.insert(item.payloads[pi].pkg.name.clone())
+                }
+                let _ = seen_groups.insert(name.clone())
+                group_batch_view = sys_view_enter(group_batch_view.clone(), item.clone())
+                group_batch.push(item)
+            }
+            .Err(e) => {
+                groups_failed.push((name.clone(), e))
+            }
+        }
+    }
+    // group_batch_view is updated through group_batch_view2 below.
+    if (group_batch.len() > 0u64) {
+        let batch_names: Vec<str> = []
+        for bi in 0u64..group_batch.len() { batch_names.push(group_batch[bi].named.clone()) }
+        match sys_write_batch(root.clone(), rec_after_base.clone(), group_batch, op.clone(), target.label.clone(), g_recipes.clone(), records_dir.clone()) {
+            .Ok((outs, rec_new)) => {
+                let first_w = true
+                for oi in 0u64..outs.len() {
+                    let w = outs[oi].1
+                    groups_freed += w.freed
+                    for ei in 0u64..w.expects.len() {
+                        if (!str_list_has(groups_updated.view_of(), w.expects[ei].0.clone())) { groups_updated.push(w.expects[ei].0.clone()) }
+                    }
+                    for pi in 0u64..w.present.len() {
+                        if (!str_list_has(groups_present.view_of(), w.present[pi].clone())) { groups_present.push(w.present[pi].clone()) }
+                    }
+                    if (first_w) {
+                        for k in w.kept { if (!str_list_has(groups_kept.view_of(), k.clone())) { groups_kept.push(k.clone()) } }
+                        for b in w.beside { if (!str_list_has(groups_beside.view_of(), b.clone())) { groups_beside.push(b.clone()) } }
+                    }
+                    first_w = false
+                }
+            }
+            .Err(e) => {
+                for bi in 0u64..batch_names.len() { groups_failed.push((batch_names[bi].clone(), e.clone())) }
+            }
+        }
+    }
+    groups_updated.sort()
+    let groups_present2: Vec<str> = []
+    for pi in 0u64..groups_present.len() {
+        if (!str_list_has(groups_updated.view_of(), groups_present[pi].clone())) { groups_present2.push(groups_present[pi].clone()) }
+    }
+    if (!unpacked_recipes.is_empty()) { remove_tree(unpacked_recipes.clone()) }
+    if (!progress_path.is_empty()) {
+        ap_progress_save(progress_path.clone(), root.clone(), folder.clone(), m.m_os.clone(), m.m_version.clone(), m.m_serial, "effects".clone(), progress_started)
+    }
+    let effects = ap_run_effects(root.clone(), opts.no_effects)
+    // Output.
+    let prev_j = "null".clone()
+    if (previous is .Some(pv)) {
+        prev_j = "{\"serial\":${pv.serial},\"version\":${json_quote(pv.version)}}".clone()
+    }
+    let lj = "["
+    for i in 0u64..left_to_others.len() {
+        if (i > 0u64) { lj.push(",") }
+        lj.push("{\"package\":${json_quote(left_to_others[i].1)},\"path\":${json_quote(left_to_others[i].0)}}")
+    }
+    lj.push("]")
+    let bj = "["
+    for i in 0u64..beside_cfg.len() {
+        if (i > 0u64) { bj.push(",") }
+        bj.push(json_quote("${beside_cfg[i]}.recipe-new"))
+    }
+    bj.push("]")
+    let aj = "["
+    for i in 0u64..created_accts.len() {
+        if (i > 0u64) { aj.push(",") }
+        let a = created_accts[i]
+        aj.push("{\"group\":${json_opt_str(a.group)},\"id\":${a.id},\"kind\":${json_quote(a.kind)},\"name\":${json_quote(a.name)},\"package\":\"base\"}")
+    }
+    aj.push("]")
+    let base_j = "{\"accounts_created\":$aj,\"adopted\":$adopted_count,\"files\":$base_files_count,\"kept_config\":${ap_json_str_array(kept_cfg)},\"left_out\":$left_out_count,\"left_to_others\":$lj,\"new_config_beside\":$bj,\"previous_kernel\":$previous_kernel_j,\"removed\":$removed_count,\"status\":${json_quote(base_status)},\"var_seeded\":${ap_json_str_array(seeded_list)}}"
+    let gfailed_j = "["
+    for i in 0u64..groups_failed.len() {
+        if (i > 0u64) { gfailed_j.push(",") }
+        gfailed_j.push("{\"error\":${json_quote(groups_failed[i].1)},\"package\":${json_quote(groups_failed[i].0)}}")
+    }
+    gfailed_j.push("]")
+    let gbeside_j = "["
+    for i in 0u64..groups_beside.len() {
+        if (i > 0u64) { gbeside_j.push(",") }
+        gbeside_j.push(json_quote("${groups_beside[i]}.recipe-new"))
+    }
+    gbeside_j.push("]")
+    let groups_j = "{\"failed\":$gfailed_j,\"kept_config\":${ap_json_str_array(groups_kept)},\"new_config_beside\":$gbeside_j,\"not_in_release\":${ap_json_str_array(groups_not_in_release)},\"present\":${ap_json_str_array(groups_present2)},\"updated\":${ap_json_str_array(groups_updated)},\"var_seeded\":[]}"
+    let progress_j = if (target.route == "running") { ",\"progress_record\":${json_quote(progress_path.clone())}" } else { "" }
+    let j = "{\"action\":\"apply-release\",\"active_now\":false,\"base\":$base_j,\"effects\":${effects.json},\"freed_bytes\":$groups_freed,\"groups\":$groups_j,\"os\":${json_quote(m.m_os)},\"previous\":$prev_j$progress_j,\"receipt\":${json_quote(path_join(root.clone(), SYS_RECEIPT_REL.clone()))},\"restart_needed\":${ap_json_bool(target.route == "running")},\"root\":${json_quote(root)},\"route\":${json_quote(target.route)},\"schema_version\":1,\"serial\":${m.m_serial},\"version\":${json_quote(m.m_version)}}"
+    if (target.route == "other-root") {
+        j = "{\"action\":\"apply-release\",\"active_now\":false,\"base\":$base_j,\"effects\":${effects.json},\"freed_bytes\":$groups_freed,\"groups\":$groups_j,\"os\":${json_quote(m.m_os)},\"other_mount\":${json_quote(target.other_mount)},\"other_root\":${json_quote(target.other_name)},\"previous\":$prev_j,\"receipt\":${json_quote(path_join(root.clone(), SYS_RECEIPT_REL.clone()))},\"restart_needed\":false,\"root\":${json_quote(root)},\"route\":\"other-root\",\"running_root\":${json_quote(target.running_root)},\"schema_version\":1,\"serial\":${m.m_serial},\"version\":${json_quote(m.m_version)}}"
+    }
+    if (want_json(opts.clone())) {
+        let _ = emit_json_out(j, opts.clone())
+    } else {
+        write_stdout_line("Applied ${m.m_os} ${m.m_version} (serial ${m.m_serial}) to ${target.place}. Base: $base_files_count paths, $removed_count removed.")
+    }
+    if (!progress_path.is_empty() && groups_failed.is_empty() && effects.failed.is_empty()) {
+        ap_remove_any(progress_path.clone())
+    }
+    if (!groups_failed.is_empty()) {
+        let list = ""
+        for i in 0u64..groups_failed.len() {
+            if (i > 0u64) { list.push("\n") }
+            list.push("${groups_failed[i].0}: ${groups_failed[i].1}")
+        }
+        return .Err("the release's base is written, and installing these from its recipes failed:\n$list\nRunning the same command again finishes the update.")
+    }
+    if (!effects.failed.is_empty()) {
+        return .Err("the system change is written, but ${effects.failed}\nThe next system change runs it again.")
+    }
+    .Ok(())
+}
+
+pub fn ap_recover_command(opts: CliOpts) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let target = ap_target_of(opts.clone())?
+    let root = target.root.clone()
+    let op_before = ap_pending(root.clone())
+    let word = ap_recover_run(root.clone(), target.state_root.clone(), opts.abandon)?
+    let effects_json: str = "{\"library_cache\":{\"status\":\"unchanged\"},\"status\":\"unchanged\"}".clone()
+    let effects_failed = "".clone()
+    let ejson = effects_json
+    let effects_due = path_is_file(path_join(root.clone(), AP_EFFECTS_DUE_REL.clone()))
+        || path_is_file(path_join(root.clone(), AP_LDCONFIG_DUE_REL.clone()))
+    if (word == "finished" || word == "done" || effects_due) {
+        let er = ap_run_effects(root.clone(), opts.no_effects)
+        ejson = er.json
+        effects_failed = er.failed
+    }
+    let op_j = json_opt_str(op_before)
+    let message = "".clone()
+    if (word == "none") {
+        message = "No system change was interrupted in $root; there is nothing to recover.".clone()
+    } else if (word == "undone") {
+        message = "An interrupted system change (${op_before ?? "system change"}) was undone. Nothing of it had been put in place.".clone()
+    } else if (word == "finished") {
+        message = "An interrupted system change (${op_before ?? "system change"}) was finished.".clone()
+    } else if (word == "done") {
+        message = "The system change (${op_before ?? "system change"}) had been written in $root; what it left behind was deleted.".clone()
+    } else if (word == "abandoned") {
+        message = "The interrupted system change (${op_before ?? "system change"}) was abandoned: its staged files are deleted and the receipt records what it recorded before the change. Run 'recipe --system ${op_before ?? "system change"}' again; files the change already put in place as the new version are taken as done.".clone()
+    }
+    let j = "{\"effects\":$ejson,\"message\":${json_quote(message)},\"operation\":$op_j,\"recovered\":${json_quote(word)},\"root\":${json_quote(root)},\"schema_version\":1}"
+    if (want_json(opts.clone())) {
+        let _ = emit_json_out(j, opts)
+    } else {
+        write_stdout_line(message)
+    }
+    if (!effects_failed.is_empty()) {
+        return .Err("the system change is written, but $effects_failed\nThe next system change runs it again.")
+    }
+    .Ok(())
+}

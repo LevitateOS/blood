@@ -1,0 +1,584 @@
+/// In-root library check (`recipe --system check-libraries`): reads installed
+/// 64-bit ELF files and the root's loader configuration without running
+/// anything. Mirrors tools/recipe/src/libraries.rs.
+namespace recipe
+
+pub struct LibDynamic {
+    pub needed: Vec<str>,
+    pub rpath: Vec<str>,
+    pub runpath: Vec<str>,
+}
+
+pub struct LibBroken {
+    pub package: str,
+    pub file: str,
+    pub missing: Vec<str>,
+    pub way_forward: str,
+}
+
+priv fn lib_u16(b: [u8], at: u64) -> Option<u16> {
+    if (at + 2u64 > b.len()) { return .None }
+    .Some(b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16))
+}
+
+priv fn lib_u32(b: [u8], at: u64) -> Option<u32> {
+    if (at + 4u64 > b.len()) { return .None }
+    .Some(b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32))
+}
+
+priv fn lib_u64(b: [u8], at: u64) -> Option<u64> {
+    if (at + 8u64 > b.len()) { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (b[at + i].to_u64() << (i * 8u64))
+    }
+    .Some(v)
+}
+
+priv fn lib_pread(path: str, offset: u64, size: u64) -> Option<Vec<u8>> needs { RecipeSys, std.mem.Arena } {
+    if (size > 16777216u64) { return .None }
+    let .Some(cs) = cstr_of(path) else { return .None }
+    let slot = RecipeSys.rr_pread_dyn(cs, offset, size)
+    if (slot < 0i32) { return .None }
+    .Some(take_buf_bytes(slot))
+}
+
+priv fn lib_join(a: str, b: str) -> str {
+    if (a.is_empty()) { return b.clone() }
+    if (b.is_empty()) { return a.clone() }
+    "$a/$b"
+}
+
+priv fn lib_strip_slashes(s: str) -> str {
+    let i: u64 = 0u64
+    while (i < s.len() && s.byte(i) == 47u8) { i += 1u64 }
+    s[i..s.len()].clone()
+}
+
+priv fn lib_normalize(path: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        if (p.is_empty() || p == ".") { continue }
+        if (p == "..") {
+            if (parts.is_empty()) { return .None }
+            let n = parts.len() - 1u64
+            let kept: Vec<str> = []
+            for i in 0u64..n { kept.push(parts[i].clone()) }
+            parts.clear()
+            for i in 0u64..kept.len() { parts.push(kept[i].clone()) }
+            continue
+        }
+        parts.push(p.clone())
+    }
+    let out: str = ""
+    for i in 0u64..parts.len() {
+        if (i > 0u64) { out.push("/") }
+        out.push(parts[i])
+    }
+    .Some(out)
+}
+
+priv fn lib_parent(rel: str) -> str {
+    let pos: Option<u64> = .None
+    for i in 0u64..rel.len() {
+        if (rel.byte(i) == 47u8) { pos = .Some(i) }
+    }
+    match pos {
+        .Some(p) => rel[0u64..p].clone()
+        .None => "".clone()
+    }
+}
+
+priv fn lib_basename(rel: str) -> str {
+    let pos: Option<u64> = .None
+    for i in 0u64..rel.len() {
+        if (rel.byte(i) == 47u8) { pos = .Some(i) }
+    }
+    match pos {
+        .Some(p) => rel[(p + 1u64)..rel.len()].clone()
+        .None => rel.clone()
+    }
+}
+
+priv fn lib_resolve_in(root: str, rel: str) -> Option<str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let cur_opt = lib_normalize(rel)
+    let .Some(cur0) = cur_opt else { return .None }
+    let current = cur0
+    for _ in 0u64..40u64 {
+        let parts = current.split("/")
+        let resolved: str = ""
+        let relinked: Option<str> = .None
+        let pi: u64 = 0u64
+        while (pi < parts.len()) {
+            let part = parts[pi]
+            if (part.is_empty()) { pi += 1u64; continue }
+            let next = lib_join(resolved.clone(), part)
+            let full = path_join(root.clone(), next.clone())
+            let st_opt = lstat_path(full.clone())
+            if (st_opt is .Some(st)) {
+                if (st.is_symlink()) {
+                    let .Some(target) = readlink_opt(full) else { return .None }
+                    let base = if (target.starts_with("/")) { "".clone() } else { resolved.clone() }
+                    let target_rel = if (target.starts_with("/")) { lib_strip_slashes(target) } else { target }
+                    let joined = if (base.is_empty()) { target_rel } else if (target_rel.is_empty()) { base.clone() } else { "$base/$target_rel" }
+                    let ri = pi + 1u64
+                    while (ri < parts.len()) {
+                        if (!parts[ri].is_empty()) {
+                            if (!joined.is_empty()) { joined.push("/") }
+                            joined.push(parts[ri])
+                        }
+                        ri += 1u64
+                    }
+                    relinked = .Some(joined)
+                    break
+                }
+            }
+            resolved = next
+            pi += 1u64
+        }
+        if (relinked is .Some(nxt)) {
+            let norm_opt = lib_normalize(nxt)
+            let .Some(norm) = norm_opt else { return .None }
+            current = norm
+        } else {
+            return .Some(resolved)
+        }
+    }
+    .None
+}
+
+priv fn lib_read_in(root: str, rel: str) -> Option<str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let found = lib_resolve_in(root.clone(), rel)?
+    let p = path_join(root, found)
+    match read_file_str(p) {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+priv fn lib_exists_in(root: str, rel: str) -> bool needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let found_opt = lib_resolve_in(root.clone(), rel)
+    let .Some(found) = found_opt else { return false }
+    let st_opt = stat_path(path_join(root, found))
+    match st_opt {
+        .Some(st) => st.is_file()
+        .None => false
+    }
+}
+
+priv fn lib_value_of(tags: [u64], vals: [u64], wanted: u64) -> Option<u64> {
+    for i in 0u64..tags.len() {
+        if (tags[i] == wanted) { return .Some(vals[i]) }
+    }
+    .None
+}
+
+priv fn lib_find_opt(s: str, needle: str) -> Option<u64> {
+    match (try s.find(needle)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn lib_text_at(strings: [u8], offset: u64) -> Option<str> {
+    if (offset >= strings.len()) { return .None }
+    let end: Option<u64> = .None
+    let i = offset
+    while (i < strings.len()) {
+        if (strings[i] == 0u8) { end = .Some(i); break }
+        i += 1u64
+    }
+    let .Some(e) = end else { return .None }
+    let piece: Vec<u8> = []
+    for j in offset..e { piece.push(strings[j]) }
+    match (try std.text.from_utf8_slice(piece.view_of())) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn lib_read_dynamic(root: str, rel: str) -> Option<LibDynamic> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let r_opt = lib_resolve_in(root.clone(), rel)
+    let .Some(resolved) = r_opt else { return .None }
+    let path = path_join(root, resolved)
+    let st_opt = stat_path(path.clone())
+    let .Some(st) = st_opt else { return .None }
+    let length = st.size
+    let hdr_opt = lib_pread(path.clone(), 0u64, 64u64)
+    let .Some(hdr) = hdr_opt else { return .None }
+    if (hdr.len() < 6u64 || hdr[0] != 127u8 || hdr[1] != 69u8 || hdr[2] != 76u8 || hdr[3] != 70u8 || hdr[4] != 2u8 || hdr[5] != 1u8) {
+        return .None
+    }
+    let table_opt = lib_u64(hdr.view_of(), 32u64)
+    let size_opt = lib_u16(hdr.view_of(), 54u64)
+    let count_opt = lib_u16(hdr.view_of(), 56u64)
+    let .Some(table) = table_opt else { return .None }
+    let .Some(hsize_raw) = size_opt else { return .None }
+    let .Some(count_raw) = count_opt else { return .None }
+    let hsize = hsize_raw.to_u64()
+    let count = count_raw.to_u64()
+    if (hsize < 56u64) { return .None }
+    if (hsize > 1024u64 || count > 65535u64) { return .None }
+    let total_opt = lib_pread(path.clone(), table, hsize * count)
+    let .Some(headers) = total_opt else { return .None }
+    let loads: Vec<(u64, u64, u64)> = []
+    let dyn_off: Option<u64> = .None
+    let dyn_size: Option<u64> = .None
+    let idx = 0u64
+    while (idx < count) {
+        let at = idx * hsize
+        let ptype_opt = lib_u32(headers.view_of(), at)
+        let off_opt = lib_u64(headers.view_of(), at + 8u64)
+        let addr_opt = lib_u64(headers.view_of(), at + 16u64)
+        let filesz_opt = lib_u64(headers.view_of(), at + 32u64)
+        let .Some(ptype) = ptype_opt else { return .None }
+        let .Some(off) = off_opt else { return .None }
+        let .Some(addr) = addr_opt else { return .None }
+        let .Some(filesz) = filesz_opt else { return .None }
+        if (ptype == 1u32) { loads.push((addr, filesz, off)) }
+        else if (ptype == 2u32) { dyn_off = .Some(off); dyn_size = .Some(filesz) }
+        idx += 1u64
+    }
+    let .Some(doff) = dyn_off else { return .None }
+    let .Some(dsz) = dyn_size else { return .None }
+    if (dsz > length) { return .None }
+    let sec_opt = lib_pread(path.clone(), doff, dsz)
+    let .Some(section) = sec_opt else { return .None }
+    let tags: Vec<u64> = []
+    let vals: Vec<u64> = []
+    let at_d = 0u64
+    while (at_d + 16u64 <= section.len()) {
+        let tag_opt = lib_u64(section.view_of(), at_d)
+        let val_opt = lib_u64(section.view_of(), at_d + 8u64)
+        let .Some(tag) = tag_opt else { break }
+        let .Some(val) = val_opt else { break }
+        if (tag == 0u64) { break }
+        tags.push(tag)
+        vals.push(val)
+        at_d += 16u64
+    }
+    let str_addr_opt = lib_value_of(tags.view_of(), vals.view_of(), 5u64)
+    let str_sz_opt = lib_value_of(tags.view_of(), vals.view_of(), 10u64)
+    let .Some(strings_address) = str_addr_opt else { return .None }
+    let .Some(strsz) = str_sz_opt else { return .None }
+    let seg_opt: Option<(u64, u64, u64)> = .None
+    for li in 0u64..loads.len() {
+        let seg = loads[li]
+        if (strings_address >= seg.0 && strings_address < seg.0 + seg.1) {
+            seg_opt = .Some(seg)
+            break
+        }
+    }
+    let .Some(seg) = seg_opt else { return .None }
+    let strings_offset = (strings_address - seg.0) + seg.2
+    let remain = if (length > strings_offset) { length - strings_offset } else { 0u64 }
+    let strings_size = if (strsz < remain) { strsz } else { remain }
+    let strs_opt = lib_pread(path.clone(), strings_offset, strings_size)
+    let .Some(strings) = strs_opt else { return .None }
+    let needed: Vec<str> = []
+    let rpath: Vec<str> = []
+    let runpath: Vec<str> = []
+    for i in 0u64..tags.len() {
+        let tag = tags[i]
+        if (tag == 1u64) {
+            if (lib_text_at(strings.view_of(), vals[i]) is .Some(t)) { needed.push(t) }
+        } else if (tag == 15u64) {
+            if (lib_text_at(strings.view_of(), vals[i]) is .Some(t)) { rpath.push(t) }
+        } else if (tag == 29u64) {
+            if (lib_text_at(strings.view_of(), vals[i]) is .Some(t)) { runpath.push(t) }
+        }
+    }
+    .Some(LibDynamic { needed: needed, rpath: rpath, runpath: runpath })
+}
+
+priv fn lib_expand_include(root: str, from: str, pattern: str) -> Vec<str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let full = if (pattern.starts_with("/")) { pattern.clone() } else {
+        let base = lib_parent(from)
+        lib_join(base, pattern)
+    }
+    let folder0 = lib_parent(full.clone())
+    let name = lib_basename(full)
+    let norm_opt = lib_normalize(folder0)
+    let .Some(folder_norm) = norm_opt else { return [] }
+    let res_opt = lib_resolve_in(root.clone(), folder_norm)
+    let .Some(folder) = res_opt else { return [] }
+    let dir_path = if (folder.is_empty()) { root.clone() } else { path_join(root, folder.clone()) }
+    let whole = !name.contains("*")
+    let star = lib_find_opt(name.clone(), "*".clone())
+    let prefix = match star {
+        .Some(p) => name[0u64..p].clone()
+        .None => name.clone()
+    }
+    let suffix = match star {
+        .Some(p) => name[(p + 1u64)..name.len()].clone()
+        .None => "".clone()
+    }
+    let found: Vec<str> = []
+    for n in listdir(dir_path) {
+        let ok = if (whole) { n == name } else { n.starts_with(prefix.clone()) && n.ends_with(suffix.clone()) }
+        if (ok) { found.push(lib_join(folder.clone(), n)) }
+    }
+    found.sort()
+    found
+}
+
+priv fn lib_read_conf(root: str, file: str, mut folders: Vec<str>, mut seen: Set<str>, depth: u64) needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (depth > 8u64) { return }
+    if (!seen.insert(file.clone())) { return }
+    let text = match lib_read_in(root.clone(), file.clone()) {
+        .Some(t) => t
+        .None => return
+    }
+    for raw_line in text.lines() {
+        let line = raw_line.trim().clone()
+        let hash_pos: Option<u64> = match (try line.find("#")) { .Ok(v) => .Some(v), .Err(_) => .None }
+        if (hash_pos is .Some(hp)) { line = line[0u64..hp].trim().clone() }
+        if (line.starts_with("include")) {
+            let pattern = if (line.len() > 7u64) { line[7u64..line.len()].trim().clone() } else { "" }
+            for inc in lib_expand_include(root.clone(), file.clone(), pattern) {
+                lib_read_conf(root.clone(), inc, mut folders, mut seen, depth + 1u64)
+            }
+        } else if (line.starts_with("/")) {
+            let n_opt = lib_normalize(line)
+            let .Some(n) = n_opt else { continue }
+            folders.push(n)
+        }
+    }
+}
+
+priv fn lib_loader_folders(root: str) -> Vec<str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let folders: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    lib_read_conf(root.clone(), "etc/ld.so.conf".clone(), mut folders, mut seen, 0u64)
+    let etc_opt = lib_resolve_in(root.clone(), "etc")
+    if (etc_opt is .Some(etc)) {
+        let etc_path = if (etc.is_empty()) { root.clone() } else { path_join(root.clone(), etc.clone()) }
+        let musl: Vec<str> = []
+        for n in listdir(etc_path) {
+            if (n.starts_with("ld-musl-") && n.ends_with(".path")) { musl.push(n.clone()) }
+        }
+        musl.sort()
+        for n in musl {
+            let rp = lib_join(etc.clone(), n)
+            let text_opt = lib_read_in(root.clone(), rp)
+            if (text_opt is .Some(text)) {
+                let tok: Vec<u8> = []
+                let ti = 0u64
+                while (ti <= text.len()) {
+                    let sep = if (ti == text.len()) { true } else {
+                        let b = text.byte(ti)
+                        b == 58u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+                    }
+                    if (sep) {
+                        if (!tok.is_empty()) {
+                            let token = match (try std.text.from_utf8(tok.clone())) { .Ok(v) => v, .Err(_) => "".clone() }
+                            tok.clear()
+                            if (token.starts_with("/")) {
+                                let nn = lib_normalize(token.clone())
+                                if (nn is .Some(x)) { folders.push(x) }
+                            }
+                        }
+                    } else {
+                        tok.push(text.byte(ti))
+                    }
+                    ti += 1u64
+                }
+            }
+        }
+    }
+    for d in ["lib64", "usr/lib64", "lib", "usr/lib", "usr/local/lib"] { folders.push(d.clone()) }
+    let unique: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for f in folders {
+        if (unique.insert(f.clone())) { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn lib_own_lookup(pairs: [(str, str)], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lo: u64 = 0u64
+    let hi: u64 = pairs.len()
+    let start = hi
+    let found: u64 = 0u64
+    let l = lo
+    let h = hi
+    while (l < h) {
+        let mid = (l + h) / 2u64
+        if (pairs[mid].0 < name) { l = mid + 1u64 } else { h = mid }
+    }
+    let i = l
+    while (i < pairs.len() && pairs[i].0 == name) {
+        out.push(pairs[i].1.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn lib_expand_run(origin: str, entries: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in entries {
+        for entry in list.split(":") {
+            if (entry.is_empty()) { continue }
+            let expanded = entry.replace("$${ORIGIN}", "$$ORIGIN")
+            if (expanded.starts_with("$$ORIGIN")) {
+                let rest0 = expanded[7u64..expanded.len()].clone()
+                let rest = lib_strip_slashes(rest0)
+                let joined = lib_join(origin.clone(), rest)
+                let n = lib_normalize(joined)
+                if (n is .Some(v)) { out.push(v) }
+            } else {
+                let rest = lib_strip_slashes(expanded)
+                let n = lib_normalize(rest)
+                if (n is .Some(v)) { out.push(v) }
+            }
+        }
+    }
+    out
+}
+
+priv fn lib_missing_for(root: str, rel: str, folders: [str], pairs: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let dyn_opt = lib_read_dynamic(root.clone(), rel.clone())
+    let .Some(d) = dyn_opt else { return .None }
+    if (d.needed.is_empty()) { return .None }
+    let origin = lib_parent(rel.clone())
+    let chosen = if (d.runpath.is_empty()) { d.rpath.clone() } else { d.runpath.clone() }
+    let own = lib_expand_run(origin.clone(), chosen.view_of())
+    let missing: Vec<str> = []
+    for name in d.needed {
+        let found = if (name.contains("/")) {
+            let wanted_opt = if (name.starts_with("/")) { lib_normalize(name.clone()) } else { lib_normalize(lib_join(origin.clone(), name.clone())) }
+            match wanted_opt {
+                .Some(w) => lib_exists_in(root.clone(), w)
+                .None => false
+            }
+        } else {
+            let hit = false
+            for oi in 0u64..own.len() {
+                if (lib_exists_in(root.clone(), lib_join(own[oi].clone(), name.clone()))) { hit = true; break }
+            }
+            if (!hit) {
+                if (lib_exists_in(root.clone(), lib_join(origin.clone(), name.clone()))) { hit = true }
+            }
+            if (!hit) {
+                let pfs = lib_own_lookup(pairs, name.clone())
+                for f in pfs {
+                    if (lib_exists_in(root.clone(), lib_join(f.clone(), name.clone()))) { hit = true; break }
+                }
+            }
+            if (!hit) {
+                for fi in 0u64..folders.len() {
+                    if (lib_exists_in(root.clone(), lib_join(folders[fi].clone(), name.clone()))) { hit = true; break }
+                }
+            }
+            hit
+        }
+        if (!found) { missing.push(name.clone()) }
+    }
+    if (missing.is_empty()) { return .None }
+    missing.sort()
+    .Some(missing)
+}
+
+pub fn libraries_check(root: str, rec: SysReceipt) -> Vec<LibBroken> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let folders = lib_loader_folders(root.clone())
+    let unfinished: Vec<str> = match sys_unfinished(root.clone(), rec.clone()) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let release: Option<SysRelease> = match sys_release_of(root.clone()) { .Ok(v) => v, .Err(_) => .None }
+    let broken: Vec<LibBroken> = []
+    for p in rec.packages {
+        if (p.name == SYS_BASE_PACKAGE || p.name == SYS_EFFECTS_PACKAGE || p.name == SYS_PREVIOUS_KERNEL_PACKAGE) { continue }
+        let release_group = match release.clone() {
+            .Some(rel) => path_is_file(path_join(rel.path.clone(), "${p.name}.rhai"))
+            .None => false
+        }
+        let pairs: Vec<(str, str)> = []
+        for f in p.files {
+            let bn = lib_basename(f.path.clone())
+            let dn = lib_parent(f.path.clone())
+            pairs.push((bn, dn))
+        }
+        pairs.sort_by { a, b =>
+            if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else if (a.1 < b.1) { .Less } else if (a.1 > b.1) { .Greater } else { .Equal }
+        }
+        for f in p.files {
+            if (f.kind != "file" && f.kind != "hardlink") { continue }
+            let miss_opt = lib_missing_for(root.clone(), f.path.clone(), folders.view_of(), pairs.view_of())
+            if (miss_opt is .Some(missing)) {
+                let way = if (str_list_has(unfinished.view_of(), p.name.clone())) {
+                    "this system's release is only partly installed; updating the system again finishes it".clone()
+                } else if (release_group) {
+                    "the next release fixes this; reinstalling the same pins changes nothing".clone()
+                } else {
+                    "recipe --system remove ${p.name} && recipe --system install ${p.name}".clone()
+                }
+                broken.push(LibBroken { package: p.name.clone(), file: f.path.clone(), missing: missing, way_forward: way })
+            }
+        }
+    }
+    broken
+}
+
+pub fn libraries_recorded(root: str) -> Option<Vec<LibBroken>> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let p = path_join(root.clone(), "var/lib/recupdate/after-update.json")
+    if (!path_is_file(p.clone())) { return .None }
+    let text = match read_file_str(p) {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    let doc = match (try std.json.decode<std.json.Value>(text)) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let serial = json_v_u64(doc.clone(), "serial") ?? return .None
+    let installed_opt = match sys_release_installed(root) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let .Some(installed) = installed_opt else { return .None }
+    if (serial != installed.serial) { return .None }
+    if (doc.get_view("error") is .Some(_)) { return .None }
+    let .Some(.List { items }) = doc.get_view("entries") else { return .None }
+    let out: Vec<LibBroken> = []
+    for i in 0u64..items.len() {
+        let e = items.get(i)
+        let pkg = json_v_str(e, "package") ?? return .None
+        let libs_arr: Vec<str> = []
+        if (e.get_view("libraries") is .Some(.List { items: litems })) {
+            for j in 0u64..litems.len() {
+                if (json_value_str(litems.get(j)) is .Some(s)) { libs_arr.push(s) }
+            }
+        }
+        let files: Vec<str> = []
+        if (e.get_view("files") is .Some(.List { items: fitems })) {
+            for j in 0u64..fitems.len() {
+                if (json_value_str(fitems.get(j)) is .Some(s)) { files.push(s) }
+            }
+        }
+        let way = json_v_str(e, "way_forward") ?? "".clone()
+        for f in files {
+            out.push(LibBroken { package: pkg.clone(), file: f, missing: libs_arr.clone(), way_forward: way.clone() })
+        }
+    }
+    .Some(out)
+}
+
+pub fn libraries_message(b: LibBroken) -> str {
+    let libs = ""
+    for i in 0u64..b.missing.len() {
+        if (i > 0u64) { libs.push(", ") }
+        libs.push(b.missing[i])
+    }
+    "'${b.package}' needs $libs for /${b.file}, which the system no longer has. Way forward: ${b.way_forward}"
+}
+
+pub fn libraries_records_message(r: LibBroken) -> str {
+    let libs = ""
+    for i in 0u64..r.missing.len() {
+        if (i > 0u64) { libs.push(", ") }
+        libs.push(r.missing[i])
+    }
+    "'${r.package}' needs $libs, which the system no longer has. Way forward: ${r.way_forward}"
+}
