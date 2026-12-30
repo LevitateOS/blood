@@ -52,8 +52,31 @@ priv const RT_ENV_CONF: str = """
 XDG_DATA_DIRS=$${XDG_DATA_HOME:-$$HOME/.local/share}/recipe/profile/share:/usr/lib/recipe/profile/share:$${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
 """
 
+priv const RT_OFFICIAL_SOURCE: str = "files = \"https://raw.githubusercontent.com/LevitateOS/recipes/{rev}/{path}\"\nbranch = \"master\"\n"
+
 priv const RT_SUDOERS_TMPL: str = """
 # Recipe runs every build that starts a program inside a Ginux instance.
+# Ginux's privileged helper runs as root. This rule does not name the helper:
+# it names Recipe's guard, /usr/libexec/recipe/recipe-ginux-guard, a root-owned
+# program that runs the helper only for Recipe's own instance verbs (import,
+# inject, start, status, stop, delete, extract), on instances named
+# recipe-<uid>-* of the caller's own uid (uid 0 may use any uid's), after it
+# has re-rendered the instance config Recipe imports from validated fields and
+# cleared the environment. For a caller other than root the config's image must
+# be listed in the root-owned allowlist /usr/libexec/recipe/runtime-images.
+# Every other helper verb (prepare-root, run-runtime, ...; also import-image,
+# which root runs through 'sudo recipe runtime fetch') and every other instance
+# name is refused before anything is touched.
+# The members of @GROUP@ (the administrators, who may become root anyway) may
+# run the guard without a password, so Recipe can create, start and delete its
+# instances from trusted images. The rule names the guard and its protocol; the
+# guard itself refuses any state and run root but Recipe's own. That
+# is a passwordless sandbox for Recipe-shaped instances: the workloads of all
+# users run under one host account and there are no limits per user. Give this
+# rule only to people you would also trust with root
+# (docs/runtime-limits.md, "Privileges").
+# Other users cannot run Ginux; recipes that start no program still run on the
+# host for them.
 # Written by 'recipe runtime stage --sudoers @GROUP@'.
 %@GROUP@ ALL=(root) NOPASSWD: /usr/libexec/recipe/recipe-ginux-guard --protocol 1 *
 """
@@ -147,51 +170,66 @@ pub fn runtime_stage(opts: StageOpts) -> Result<(), str> needs { std.sys.Fs, Rec
     if (!pfx.starts_with("/")) {
         return .Err("--prefix must be absolute: $pfx")
     }
+    if (!path_is_file(path_join(opts.catalog, "index.json"))) {
+        return .Err("${opts.catalog} has no index.json; run 'recipe index' in that catalog and commit it")
+    }
     let rel_pfx = pfx[1u64..pfx.len()].clone()
     let base_pfx = path_join(opts.root, rel_pfx)
-    let libexec_recipe = path_join(base_pfx, "libexec/recipe")
-    let libexec_ginux = path_join(opts.root, "usr/libexec/ginux")
-    let lib64_ginux = path_join(opts.root, "usr/lib64/ginux")
-    let share_rt = path_join(opts.root, "usr/share/recipe/runtime")
-    let share_src = path_join(opts.root, "usr/share/recipe/sources")
-    mkdir_p(libexec_recipe, 0o755u32)?
-    mkdir_p(libexec_ginux, 0o755u32)?
-    mkdir_p(lib64_ginux, 0o755u32)?
+    // The guard, the helper and the tools it runs as root have fixed paths, whatever the prefix.
+    let share_rt = path_join(base_pfx, "share/recipe/runtime")
+    let sources = path_join(base_pfx, "share/recipe/sources")
+    let programs: Vec<(str, str)> = [
+        (opts.recipe_guard.clone(), path_join(opts.root, "usr/libexec/recipe/recipe-ginux-guard")),
+        (opts.ginux_cli.clone(), path_join(base_pfx, "libexec/recipe/ginux")),
+        (opts.ginux_helper.clone(), path_join(opts.root, "usr/libexec/ginux/ginux-helper")),
+        (opts.ginux_image.clone(), path_join(opts.root, "usr/libexec/ginux/ginux-image")),
+        (opts.ginux_runtime.clone(), path_join(opts.root, "usr/libexec/ginux/ginux-runtime")),
+        (opts.ginux_allocator.clone(), path_join(opts.root, "usr/lib64/ginux/libginux_allocator.so")),
+    ]
+    for (from, to) in programs {
+        mkdir_p(path_parent(to), 0o755u32)?
+        copy_file_bytes(from, to, 0o755u32)?
+    }
     mkdir_p(share_rt, 0o755u32)?
-    mkdir_p(share_src, 0o755u32)?
     mkdir_p(path_join(opts.root, "etc/profile.d"), 0o755u32)?
-    mkdir_p(path_join(opts.root, "etc/environment.d"), 0o755u32)?
-
-    copy_file_bytes(opts.ginux_cli, path_join(libexec_recipe, "ginux"), 0o755u32)?
-    copy_file_bytes(opts.recipe_guard, path_join(libexec_recipe, "recipe-ginux-guard"), 0o755u32)?
-    copy_file_bytes(opts.ginux_helper, path_join(libexec_ginux, "ginux-helper"), 0o755u32)?
-    copy_file_bytes(opts.ginux_image, path_join(libexec_ginux, "ginux-image"), 0o755u32)?
-    copy_file_bytes(opts.ginux_runtime, path_join(libexec_ginux, "ginux-runtime"), 0o755u32)?
-    copy_file_bytes(opts.ginux_allocator, path_join(lib64_ginux, "libginux_allocator.so"), 0o755u32)?
+    mkdir_p(path_join(base_pfx, "lib/environment.d"), 0o755u32)?
 
     let allowlist = "${opts.reference}\n"
     write_file_str(path_join(share_rt, "root-reference"), "${opts.reference}\n")?
-    if (opts.image is .Some(img)) {
-        copy_file_bytes(img, path_join(share_rt, "compiler.oci.tar"), 0o644u32)?
+    match opts.image {
+        .Some(img) => copy_file_bytes(img, path_join(share_rt, "compiler.oci.tar"), 0o644u32)?
+        .None => remove_tree(path_join(share_rt, "compiler.oci.tar"))
     }
+    remove_tree(path_join(share_rt, "minimal-reference"))
+    remove_tree(path_join(share_rt, "minimal.oci.tar"))
     if (opts.minimal_reference is .Some(mref)) {
         let _ = guard_check_image(mref).map_err { move f => f.line }?
-        allowlist.push("$mref\n")
+        if (mref != opts.reference) { allowlist.push("$mref\n") }
         write_file_str(path_join(share_rt, "minimal-reference"), "$mref\n")?
         if (opts.minimal_image is .Some(mimg)) {
             copy_file_bytes(mimg, path_join(share_rt, "minimal.oci.tar"), 0o644u32)?
         }
     }
-    write_file_str(path_join(libexec_recipe, "runtime-images"), allowlist)?
-    copy_tree_recursive(opts.catalog, path_join(share_src, "official"))?
-    write_file_str(path_join(opts.root, "etc/profile.d/recipe.sh"), RT_PROFILE_SH)?
-    write_file_str(path_join(opts.root, "etc/environment.d/50-recipe.conf"), RT_ENV_CONF)?
+    write_file_str(path_join(opts.root, "usr/libexec/recipe/runtime-images"), allowlist)?
+    let catalog = path_join(sources, "levitate")
+    copy_tree_recursive(opts.catalog, catalog)?
+    remove_tree(path_join(catalog, ".git"))
+    write_file_str(path_join(sources, "levitate.toml"), RT_OFFICIAL_SOURCE)?
+    let profile = RT_PROFILE_SH.clone()
+    let bare = if (pfx.ends_with("/")) { pfx[0u64..(pfx.len() - 1u64)].clone() } else { pfx.clone() }
+    if (bare != "/usr") {
+        let bin = "$bare/bin"
+        profile = profile.replace("export PATH\n",
+            "case \":$$PATH:\" in *:$bin:*) ;; *) PATH=\"$bin:$$PATH\" ;; esac\nexport PATH\n")
+    }
+    write_file_str(path_join(opts.root, "etc/profile.d/recipe.sh"), "$profile\n")?
+    write_file_str(path_join(base_pfx, "lib/environment.d/50-recipe.conf"), "$RT_ENV_CONF\n")?
+    let sudoers = path_join(opts.root, "etc/sudoers.d/recipe-ginux")
+    remove_tree(sudoers)
     if (opts.sudoers is .Some(grp)) {
-        mkdir_p(path_join(opts.root, "etc/sudoers.d"), 0o750u32)?
-        let rules = RT_SUDOERS_TMPL.replace("@GROUP@", grp)
-        let sp = path_join(opts.root, "etc/sudoers.d/recipe-ginux")
-        write_file_str(sp, rules)?
-        if (cstr_of(sp) is .Some(cs)) {
+        mkdir_p(path_parent(sudoers), 0o755u32)?
+        write_file_str(sudoers, "${RT_SUDOERS_TMPL.replace("@GROUP@", grp)}\n")?
+        if (cstr_of(sudoers) is .Some(cs)) {
             let _ = RecipeSys.rr_chmod(cs, 0o440u32)
         }
     }

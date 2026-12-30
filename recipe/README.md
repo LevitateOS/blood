@@ -52,7 +52,7 @@ Earlier 0.5.1 checks against `target/release/recipe` and `target/release/recipe-
 - `info --json` (`ripgrep`, `btop`, `firefox`, `cmake`, `python`): exact `approval` digest and top-level key parity.
 - `state`, `installed`, `history`, `storage`, `updates` JSON shapes: exact exit-code and top-level key parity.
 - Host-mode end-to-end (`file://` tarball): `install` -> execute installed binary -> `installed` -> `state` -> `history` -> SHA-256 mismatch refused -> `--approve` mismatch refused -> `remove` -> `cleanup`.
-- `runtime status` gone-env-var refusal (`GINUX_BIN`) and `runtime stage` (sudoers, `profile.sh`, `environment.conf`, `runtime-images`, `official` catalog).
+- `runtime status` gone-env-var refusal (`GINUX_BIN`) and `runtime stage` (sudoers, `profile.sh`, `environment.conf`, `runtime-images`, `levitate` catalog).
 - `recipe-ginux-guard`: exact exit codes and byte-identical stderr messages on no args, bad protocol, bad state root, disallowed verb (`import-image`), bad instance name, valid `stop` non-root (77), `--check-config` valid/invalid (`ptrace-native`, `shared`, unsorted ports 65), untrusted allowlist refusal (65), plus `0.5.1` `kernel` backend and `work_overcommit` support.
 
 ## New Modules (Full Parity Pass)
