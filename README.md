@@ -50,7 +50,7 @@ zeroized in place. Use the Rust `tools/release-key` binary instead.
 
 | Path | Binaries | Version | Rust counterpart | What it does |
 | --- | --- | --- | --- | --- |
-| [`ab/`](ab/) | `ab` | `0.5.0` | `recab` (`0.5.0`) | Two-root A/B partition and update manager so an AI's root changes can be undone |
+| [`ab/`](ab/) | `ab` | `0.5.1` | `recab` (`0.5.0`) | Two-root A/B partition and update manager so an AI's root changes can be undone |
 | `agent/` | `agent`, `agent-launcher`, `agent-start`, `agent-check` | `0.6.1` | `recagent` | Run an AI agent in a mark with one password prompt, list/stop/resume it, rule watcher, and PAM check helper |
 | `boot/` | `boot`, `init-boot` | `0.3.3` | `recboot` | systemd-boot ESP manager (`boot`) and PID 1 installed initramfs runner (`init-boot`) |
 | `firewall/` | `firewall` | `0.1.0` | `recfirewall` | nftables firewall configured by one TOML file, with firewalld migration |
@@ -65,8 +65,8 @@ zeroized in place. Use the Rust `tools/release-key` binary instead.
 | `power/` | `power` | `0.3.3` | `rec-power` | OpenRC fast `poweroff`/`reboot`/`halt`/`shutdown` helper |
 | [`recipe/`](recipe/README.md) | `recipe`, `recipe-ginux-guard` | `0.5.1` | `levitate-recipe` (`0.5.1`) | Full Recipe package manager (Rhai evaluation, Ginux worker, RPM/DEB extraction, sources/updates, `--system` A/B journal/recovery, per-system `SOURCES`) and `recipe-ginux-guard` |
 | `release-key/` | `levitate-release-key` | `0.3.0` | `release-key` | Offline Ed25519 + `age` key tool backed by OpenSSL `libcrypto.so.3` (**parity/benchmarking only — do not use for real keys**) |
-| `strap/` | `strap`, `chroot`, `setup` | `0.3.3` | `recstrap` | EROFS rootfs extractor, bind-mounted `chroot`, and system configurator |
-| `update/` | `update` | `0.4.0` | `recupdate` (`0.5.0`) | Signed release checker, downloader, `fetch-parts`, and single-root updater (OpenSSL Ed25519/SHA-256 + manual HTTPS-latched redirect loop) |
+| `strap/` | `strap`, `chroot`, `setup` | `0.3.4` | `recstrap` (0.3.3) | EROFS rootfs extractor, bind-mounted `chroot`, and system configurator |
+| `update/` | `update` | `0.5.0` | `recupdate` (`0.5.0`) | Signed release checker, downloader, `fetch-parts`, and single-root updater (OpenSSL Ed25519/SHA-256 + manual HTTPS-latched redirect loop) |
 | [`web/`](web/README.md) | `web` | `0.8.1` | `recweb` (`0.8.1`) | HTMX-native server-rendered web console with TLS, SSE runs, and WebSocket terminal |
 | [`desktop/`](desktop/README.md) | — | — | — | The BLOODLOSS look for KDE Plasma 6 (theme, lock screen, welcome/leave screens, icons, wallpapers, Konsole, fontconfig) |
 
@@ -192,9 +192,8 @@ A Blood port replaces its Rust tool only after four stages:
   Rust `tools/recipe/` and `recipes/` do not yet have per-system `SOURCES`
   because they are frozen during a release.
 - **Upstream concurrent bumps:** `tools/recmcp` `0.11.1` and `tools/recweb`
-  `0.8.1` are ported here. `tools/recupdate` moved to `0.5.0` (`76d1aac`,
-  explicit states and `--offline`) after its Blood port; see
-  [docs/parity.md](docs/parity.md).
+  `0.8.1` are ported here; see [docs/parity.md](docs/parity.md). `update` now
+  carries `recupdate 0.5.0` and `edb51dd`.
 - **`login/` and `web/`:** `login` is at `0.7.0` (`fc1ede5` + `5bc4fc4`) and
   `web` is at `0.8.1`. Live VT7/KMS/libinput/PAM/login1/guest cleanup and root
   TLS/PAM console checks are tracked in [docs/parity.md](docs/parity.md).
