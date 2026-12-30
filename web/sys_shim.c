@@ -2059,13 +2059,14 @@ static int rw_crypto_load(void) {
     if (g_ossl.crypto_loaded) return g_ossl.crypto_ok;
     g_ossl.crypto_loaded = 1;
     if (!g_ossl.libcrypto) {
-        g_ossl.libcrypto = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_GLOBAL);
+        g_ossl.libcrypto = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_GLOBAL);
+        if (!g_ossl.libcrypto) g_ossl.libcrypto = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_GLOBAL);
         if (!g_ossl.libcrypto) {
             g_ossl.libcrypto = dlopen("libcrypto.so", RTLD_LAZY | RTLD_GLOBAL);
         }
     }
     if (!g_ossl.libcrypto) {
-        fprintf(stderr, "recweb: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fprintf(stderr, "recweb: failed to load libcrypto: %s\n", dlerror());
         fflush(stderr);
         return 0;
     }
@@ -2106,14 +2107,20 @@ static int rw_ossl_load(void) {
     if (g_ossl.loaded) return g_ossl.ok;
     g_ossl.loaded = 1;
     if (!g_ossl.libcrypto) {
-        g_ossl.libcrypto = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_GLOBAL);
+        g_ossl.libcrypto = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_GLOBAL);
+        if (!g_ossl.libcrypto) g_ossl.libcrypto = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_GLOBAL);
         if (!g_ossl.libcrypto) {
             g_ossl.libcrypto = dlopen("libcrypto.so", RTLD_LAZY | RTLD_GLOBAL);
         }
     }
-    g_ossl.libssl = dlopen("libssl.so.3", RTLD_LAZY);
+    /* The libssl of the same version as the libcrypto loaded above. */
+    if (g_ossl.libcrypto) {
+        unsigned int (*major)(void);
+        *(void **)(&major) = dlsym(g_ossl.libcrypto, "OPENSSL_version_major");
+        g_ossl.libssl = dlopen(major && major() >= 4 ? "libssl.so.4" : "libssl.so.3", RTLD_LAZY);
+    }
     if (!g_ossl.libcrypto || !g_ossl.libssl) {
-        rw_tls_set_err("could not load libssl.so.3 / libcrypto.so.3");
+        rw_tls_set_err("could not load libssl / libcrypto");
         return 0;
     }
 #define LOAD_S(sym) do { *(void **)(&g_ossl.sym) = dlsym(g_ossl.libssl, #sym); if (!g_ossl.sym) { rw_tls_set_err("missing " #sym); return 0; } } while (0)

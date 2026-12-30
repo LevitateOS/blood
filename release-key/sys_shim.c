@@ -1,7 +1,7 @@
 /*
- * Thin OpenSSL 3 (libcrypto.so.3) runtime dlopen shim for blood/release-key.
+ * Thin OpenSSL (libcrypto) runtime dlopen shim for blood/release-key.
  * Avoids linking -lcrypto or depending on -devel headers; resolves symbols
- * lazily via dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL) with fallback
+ * lazily via dlopen("libcrypto", RTLD_LAZY | RTLD_LOCAL) with fallback
  * to "libcrypto.so". Uses legacy HMAC() and EVP_* APIs with no OSSL_PARAM
  * struct layouts.
  */
@@ -79,7 +79,8 @@ static void rk_fallback_wipe(void *ptr, size_t len) {
 static int rk_ossl_load(void) {
     if (g_ossl.loaded) return g_ossl.ok;
     g_ossl.loaded = 1;
-    g_ossl.lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    g_ossl.lib = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_ossl.lib) g_ossl.lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
     if (!g_ossl.lib) {
         g_ossl.lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
     }

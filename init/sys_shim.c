@@ -1254,7 +1254,7 @@ int32_t ri_gzip_decompress_strict(const uint8_t *input, uint64_t in_len, uint64_
     return 0;
 }
 
-/* ---- Inline ABI-stable libcrypto.so.3 (OpenSSL) SHA-256 via dlopen ---- */
+/* ---- Inline ABI-stable libcrypto (OpenSSL) SHA-256 via dlopen ---- */
 
 typedef struct evp_md_ctx_st EVP_MD_CTX;
 
@@ -1277,10 +1277,11 @@ static EVP_MD_CTX *g_ri_hash[64];
 static int ri_crypto_load(void) {
     if (g_ri_crypto.loaded) return g_ri_crypto.ok;
     g_ri_crypto.loaded = 1;
-    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
-        fprintf(stderr, "recinit: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fprintf(stderr, "recinit: failed to load libcrypto: %s\n", dlerror());
         fflush(stderr);
         return 0;
     }

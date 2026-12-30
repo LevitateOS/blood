@@ -81,7 +81,8 @@ void rs_zeroize(uint8_t *buf, uint64_t len) {
     if (!buf || len == 0) return;
     if (!g_rs_cleanse_loaded) {
         g_rs_cleanse_loaded = 1;
-        void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+        void *lib = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
         if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
         if (lib) {
             *(void **)(&g_rs_openssl_cleanse) = dlsym(lib, "OPENSSL_cleanse");

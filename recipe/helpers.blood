@@ -16,6 +16,8 @@ pub struct HostCtx {
     pub timeout_secs: u64,
     pub recipe_dir: str,
     pub env_overrides: Vec<(str, str)>,
+    /// PACKAGE_FORMAT of the recipe that runs (`rpm`, `apk`); `enable_service` chooses by it.
+    pub package_format: Option<str>,
 }
 
 pub fn host_ctx_unconfined(recipe_dir: str, programs: bool, network_disabled: bool) -> HostCtx {
@@ -33,6 +35,7 @@ pub fn host_ctx_unconfined(recipe_dir: str, programs: bool, network_disabled: bo
         timeout_secs: 600u64,
         recipe_dir: recipe_dir.clone(),
         env_overrides: [],
+        package_format: .None,
     }
 }
 
@@ -51,6 +54,7 @@ pub fn host_ctx_confined(host_root: str, inputs: str, work: str, out: str, recip
         timeout_secs: 600u64,
         recipe_dir: recipe_dir.clone(),
         env_overrides: [],
+        package_format: .None,
     }
 }
 
@@ -280,6 +284,19 @@ pub fn expand_glob(pattern: str) -> Vec<str> needs { RecipeSys, std.mem.Arena } 
         if (cur.is_empty()) { break }
     }
     cur
+}
+
+/// A symbolic link at `rel` in `tree` to `target`, replacing a file or link that is there.
+priv fn tree_link(tree: str, rel: str, target: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (path_has_dotdot(rel)) { return .Err("refused '..' in '$rel'") }
+    let full = path_join(tree, rel)
+    mkdir_p(path_parent(full), 0o755u32)?
+    let .Some(tc) = cstr_of(target) else { return .Err("invalid symlink target") }
+    let .Some(fc) = cstr_of(full) else { return .Err("invalid symlink path") }
+    let _ = RecipeSys.rr_unlink(fc)
+    let rc = RecipeSys.rr_symlink(tc, fc)
+    if (rc != 0i32) { return .Err("cannot link $rel: ${errno_str(rc)}") }
+    .Ok(())
 }
 
 priv fn arg_str(args: [RhaiVal], idx: u64, fn_name: str) -> Result<str, str> {
@@ -864,30 +881,52 @@ pub fn call_recipe_helper(ctx: HostCtx, name: str, args: [RhaiVal]) -> Result<Op
         let full = path_join(tree, if (rel.starts_with("/")) { rel[1u64..rel.len()].clone() } else { rel })
         return .Ok(.Some(.Str(read_file_str(full)?)))
     }
-    if (name == "enable_service") {
+    if (name == "enable_service" || name == "enable_dbus_alias") {
         let tree = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
         let unit = arg_str(args, 1u64, name)?
-        let target = arg_str(args, 2u64, name)?
-        let wants = path_join(tree, "etc/systemd/system/$target.wants")
-        mkdir_p(wants, 0o755u32)?
-        let link = path_join(wants, unit)
-        if (cstr_of(link) is .Some(lc)) { let _ = RecipeSys.rr_unlink(lc) }
-        let .Some(tc) = cstr_of("/usr/lib/systemd/system/$unit") else { return .Err("invalid unit") }
-        let .Some(lc2) = cstr_of(link) else { return .Err("invalid link path") }
-        let rc = RecipeSys.rr_symlink(tc, lc2)
-        if (rc != 0i32) { return .Err("enable_service failed: ${errno_str(rc)}") }
-        return .Ok(.Some(.Unit))
-    }
-    if (name == "enable_dbus_alias") {
-        let tree = confine_path(ctx, arg_str(args, 0u64, name)?, .Write)?
-        let unit = arg_str(args, 1u64, name)?
-        let link = path_join(tree, "etc/systemd/system/dbus-org.freedesktop.network1.service")
-        mkdir_p(path_parent(link), 0o755u32)?
-        if (cstr_of(link) is .Some(lc)) { let _ = RecipeSys.rr_unlink(lc) }
-        let .Some(tc) = cstr_of("/usr/lib/systemd/system/$unit") else { return .Err("invalid unit") }
-        let .Some(lc2) = cstr_of(link) else { return .Err("invalid link") }
-        let rc = RecipeSys.rr_symlink(tc, lc2)
-        if (rc != 0i32) { return .Err("enable_dbus_alias failed: ${errno_str(rc)}") }
+        let format = match ctx.package_format {
+            .Some(f) => f.clone()
+            .None => return .Err("$name chooses systemd or OpenRC by PACKAGE_FORMAT, which only a recipe with PACKAGES has; write the links with put_link instead")
+        }
+        if (format == "apk") {
+            if (name == "enable_dbus_alias") { return .Ok(.Some(.Unit)) }
+            let service = arg_str(args, 2u64, name)?
+            if (service.is_empty()) { return .Ok(.Some(.Unit)) }
+            if (!path_is_file(path_join(tree, "etc/init.d/$service"))) {
+                return .Err("its packages no longer ship the OpenRC service $service")
+            }
+            tree_link(tree, "etc/runlevels/default/$service", "/etc/init.d/$service")?
+            return .Ok(.Some(.Unit))
+        }
+        if (unit.is_empty()) { return .Ok(.Some(.Unit)) }
+        let file = "usr/lib/systemd/system/$unit"
+        let full = path_join(tree, file)
+        if (!path_is_file(full)) { return .Err("its packages no longer ship /$file") }
+        let text = read_file_str(full)?
+        let target = "/$file"
+        let linked = false
+        for line in text.lines() {
+            if (line.starts_with("Alias=")) {
+                for alias in line[6u64..line.len()].split_whitespace() {
+                    tree_link(tree, "etc/systemd/system/$alias", target)?
+                    if (name == "enable_dbus_alias") { linked = true }
+                }
+            }
+            if (name == "enable_dbus_alias") { continue }
+            for pair in [("WantedBy=", "wants"), ("RequiredBy=", "requires")] {
+                if (!line.starts_with(pair.0)) { continue }
+                for wanted_by in line[pair.0.len()..line.len()].split_whitespace() {
+                    tree_link(tree, "etc/systemd/system/${wanted_by}.${pair.1}/$unit", target)?
+                    linked = true
+                }
+            }
+        }
+        if (!linked) {
+            if (name == "enable_dbus_alias") {
+                return .Err("/$file declares no Alias= line for D-Bus activation")
+            }
+            tree_link(tree, "etc/systemd/system/multi-user.target.wants/$unit", target)?
+        }
         return .Ok(.Some(.Unit))
     }
 

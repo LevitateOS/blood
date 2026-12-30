@@ -2402,7 +2402,7 @@ int64_t rab_buf_copy_u64(int32_t slot, uint64_t off_u64, uint64_t *dst, uint64_t
     return bytes / 8;
 }
 
-/* ---- Dynamic libcrypto.so.3 SHA-256 loader (no -lcrypto link dependency) ---- */
+/* ---- Dynamic libcrypto SHA-256 loader (no -lcrypto link dependency) ---- */
 
 typedef struct evp_md_ctx_st EVP_MD_CTX;
 typedef struct evp_md_st EVP_MD;
@@ -2422,7 +2422,8 @@ static RabCryptoApi g_crypto;
 static pthread_once_t g_crypto_once = PTHREAD_ONCE_INIT;
 
 static void rab_crypto_load_impl(void) {
-    void *h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    void *h = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
     if (!h) h = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
     if (!h) return;
     g_crypto.handle = h;

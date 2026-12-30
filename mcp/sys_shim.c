@@ -1551,7 +1551,7 @@ void rm_cache_set_other_program(
     }
 }
 
-/* -------------------- dlopen: libcrypto.so.3 (OpenSSL) -------------------- */
+/* -------------------- dlopen: libcrypto (OpenSSL) -------------------- */
 
 typedef struct {
     int loaded;
@@ -1569,10 +1569,11 @@ static rm_crypto_t g_rm_crypto;
 static int rm_crypto_load(void) {
     if (g_rm_crypto.loaded) return g_rm_crypto.ok;
     g_rm_crypto.loaded = 1;
-    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
-        fprintf(stderr, "mcp: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fprintf(stderr, "mcp: failed to load libcrypto: %s\n", dlerror());
         fflush(stderr);
         return 0;
     }

@@ -3173,7 +3173,7 @@ double rl_abs_f64(double x) { return fabs(x); }
 double rl_cos_f64(double x) { return cos(x); }
 double rl_sin_f64(double x) { return sin(x); }
 
-/* -------------------- dlopen: libcrypto.so.3 (OpenSSL) -------------------- */
+/* -------------------- dlopen: libcrypto (OpenSSL) -------------------- */
 
 typedef struct {
     int loaded;
@@ -3189,10 +3189,11 @@ static rl_crypto_t g_rl_crypto;
 static int rl_crypto_load(void) {
     if (g_rl_crypto.loaded) return g_rl_crypto.ok;
     g_rl_crypto.loaded = 1;
-    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
-        fprintf(stderr, "reclogin: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fprintf(stderr, "reclogin: failed to load libcrypto: %s\n", dlerror());
         fflush(stderr);
         return 0;
     }

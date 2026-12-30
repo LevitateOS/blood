@@ -1278,7 +1278,7 @@ int32_t ra_broadcast_blocked(void) {
     return rc == 0 ? 0 : 1;
 }
 
-/* -------------------- dlopen: libcrypto.so.3 (OpenSSL) -------------------- */
+/* -------------------- dlopen: libcrypto (OpenSSL) -------------------- */
 
 typedef struct {
     int loaded;
@@ -1293,10 +1293,11 @@ static ra_crypto_t g_ra_crypto;
 static int ra_crypto_load(void) {
     if (g_ra_crypto.loaded) return g_ra_crypto.ok;
     g_ra_crypto.loaded = 1;
-    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
-        fprintf(stderr, "recagent: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fprintf(stderr, "recagent: failed to load libcrypto: %s\n", dlerror());
         fflush(stderr);
         return 0;
     }

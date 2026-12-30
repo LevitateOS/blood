@@ -1131,7 +1131,8 @@ static int rr_crypto_try_load(const char *soname, RrCryptoApi *out) {
 static int rr_crypto_ensure(void) {
     pthread_mutex_lock(&g_crypto_mu);
     if (g_crypto_state == 0) {
-        if (rr_crypto_try_load("libcrypto.so.3", &g_crypto)
+        if (rr_crypto_try_load("libcrypto.so.4", &g_crypto)
+            || rr_crypto_try_load("libcrypto.so.3", &g_crypto)
             || rr_crypto_try_load("libcrypto.so", &g_crypto)) {
             g_crypto_state = 1;
         } else {

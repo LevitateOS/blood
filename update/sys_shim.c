@@ -1707,9 +1707,13 @@ static pthread_mutex_t g_crypto_mu = PTHREAD_MUTEX_INITIALIZER;
 static int ru_crypto_load_locked(void) {
     if (g_crypto.initialized) return g_crypto.available;
     g_crypto.initialized = 1;
-    void *h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    void *h = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
     if (!h) h = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return 0;
+    if (!h) {
+        fprintf(stderr, "recupdate: failed to load libcrypto: %s\n", dlerror());
+        return 0;
+    }
 
     g_crypto.handle = h;
     *(void **)(&g_crypto.evp_sha256) = dlsym(h, "EVP_sha256");

@@ -1191,7 +1191,7 @@ int32_t rb_execve_sh(void) {
     return -errno;
 }
 
-/* -------------------- dlopen: libcrypto.so.3 (OpenSSL) -------------------- */
+/* -------------------- dlopen: libcrypto (OpenSSL) -------------------- */
 
 typedef struct {
     int loaded;
@@ -1206,10 +1206,11 @@ static rb_crypto_t g_rb_crypto;
 static int rb_crypto_load(void) {
     if (g_rb_crypto.loaded) return g_rb_crypto.ok;
     g_rb_crypto.loaded = 1;
-    void *lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
+    void *lib = dlopen("libcrypto.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) lib = dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
-        fprintf(stderr, "recboot: failed to load libcrypto.so.3 (or libcrypto.so): %s\n", dlerror());
+        fprintf(stderr, "recboot: failed to load libcrypto: %s\n", dlerror());
         fflush(stderr);
         return 0;
     }
