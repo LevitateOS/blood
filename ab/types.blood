@@ -114,6 +114,7 @@ pub struct AbErr {
     message: str,
     destination: Option<DestinationCause>,
     plan: Option<CopyPlan>,
+    loss: Option<CopyLoss>,
     os_errno: Option<i32>,
     is_unavailable: bool,
     is_refused: bool,
@@ -125,6 +126,7 @@ pub fn err_generic(msg: str) -> AbErr {
         message: msg.clone(),
         destination: .None,
         plan: .None,
+        loss: .None,
         os_errno: .None,
         is_unavailable: false,
         is_refused: false,
@@ -138,6 +140,7 @@ pub fn err_io(msg: str, code: i32) -> AbErr needs { AbSys } {
         message: "$msg: ${errno_text(code)}",
         destination: .None,
         plan: .None,
+        loss: .None,
         os_errno: .Some(code),
         is_unavailable: false,
         is_refused: false,
@@ -150,6 +153,7 @@ pub fn err_io_plain(msg: str, code: i32) -> AbErr {
         message: msg.clone(),
         destination: .None,
         plan: .None,
+        loss: .None,
         os_errno: .Some(code),
         is_unavailable: false,
         is_refused: false,
@@ -162,6 +166,7 @@ pub fn err_classified(class: ErrorClass, msg: str) -> AbErr {
         message: msg.clone(),
         destination: .None,
         plan: .None,
+        loss: .None,
         os_errno: .None,
         is_unavailable: class is .BackendUnavailable,
         is_refused: class is .StateOrDetection,
@@ -178,6 +183,7 @@ pub fn err_refuse_destination(cause: DestinationCause, msg: str) -> AbErr {
         message: msg.clone(),
         destination: .Some(cause),
         plan: .None,
+        loss: .None,
         os_errno: .None,
         is_unavailable: false,
         is_refused: true,
@@ -190,6 +196,20 @@ pub fn err_refuse_clashes(msg: str, plan: CopyPlan) -> AbErr {
         message: msg.clone(),
         destination: .None,
         plan: .Some(plan.clone()),
+        loss: .None,
+        os_errno: .None,
+        is_unavailable: false,
+        is_refused: true,
+    }
+}
+
+pub fn err_refuse_loss(msg: str, loss: CopyLoss) -> AbErr {
+    AbErr {
+        class: .Some(.StateOrDetection),
+        message: msg.clone(),
+        destination: .None,
+        plan: .None,
+        loss: .Some(loss.clone()),
         os_errno: .None,
         is_unavailable: false,
         is_refused: true,
@@ -198,7 +218,7 @@ pub fn err_refuse_clashes(msg: str, plan: CopyPlan) -> AbErr {
 
 pub fn err_or_class(e: AbErr, class: ErrorClass) -> AbErr {
     if e.class is .Some(_) { e.clone() } else {
-        AbErr { class: .Some(class), message: e.message.clone(), destination: e.destination, plan: e.plan.clone(), os_errno: e.os_errno, is_unavailable: e.is_unavailable, is_refused: e.is_refused }
+        AbErr { class: .Some(class), message: e.message.clone(), destination: e.destination, plan: e.plan.clone(), loss: e.loss.clone(), os_errno: e.os_errno, is_unavailable: e.is_unavailable, is_refused: e.is_refused }
     }
 }
 
@@ -208,6 +228,7 @@ pub fn err_context(e: AbErr, ctx: str) -> AbErr {
         message: "$ctx: ${e.message}",
         destination: e.destination,
         plan: e.plan.clone(),
+        loss: e.loss.clone(),
         os_errno: e.os_errno,
         is_unavailable: e.is_unavailable,
         is_refused: e.is_refused,
@@ -220,6 +241,7 @@ pub fn err_unavailable(msg: str) -> AbErr {
         message: msg.clone(),
         destination: .None,
         plan: .None,
+        loss: .None,
         os_errno: .None,
         is_unavailable: true,
         is_refused: false,
@@ -265,10 +287,14 @@ pub fn error_payload_to_json(e: AbErr) -> str {
         .Some(p) => fields.push(("plan", copy_plan_to_json(p))),
         .None => (),
     }
+    match e.loss {
+        .Some(l) => fields.push(("loss", copy_loss_to_json(l))),
+        .None => (),
+    }
     jval_to_compact(.Obj(move fields))
 }
 
-pub fn event_to_json(kind: str, operation: str, message: str, code: Option<u8>, plan: Option<CopyPlan>) -> str {
+pub fn event_to_json(kind: str, operation: str, message: str, code: Option<u8>, plan: Option<CopyPlan>, loss: Option<CopyLoss>) -> str {
     let fields: Vec<(str, JVal)> = [
         ("schema_version", .Num("1")),
         ("event", .Str(kind.clone())),
@@ -278,6 +304,10 @@ pub fn event_to_json(kind: str, operation: str, message: str, code: Option<u8>, 
     ]
     match plan {
         .Some(p) => fields.push(("plan", copy_plan_to_json(p))),
+        .None => (),
+    }
+    match loss {
+        .Some(l) => fields.push(("loss", copy_loss_to_json(l))),
         .None => (),
     }
     jval_to_compact(.Obj(move fields))
@@ -809,6 +839,44 @@ pub fn copy_plan_to_json(p: CopyPlan) -> JVal {
         ("from", .Str(p.from.as_str())),
         ("items", .Arr(move its)),
         ("clashes", .Arr(move cls)),
+    ])
+}
+
+pub struct CopyLoss {
+    schema_version: u32,
+    from: Slot,
+    into: Slot,
+    changes: Vec<Change>,
+    unknown: Option<str>,
+}
+
+pub fn copy_loss_is_nothing(l: CopyLoss) -> bool {
+    l.changes.is_empty() && l.unknown is .None
+}
+
+pub fn CopyLoss.text(l: CopyLoss) -> str {
+    if l.unknown is .Some(why) {
+        return "Copying root ${l.from.as_str()} to root ${l.into.as_str()} erases everything in root ${l.into.as_str()}, and ab cannot tell what it has of its own: $why"
+    }
+    if l.changes.is_empty() {
+        return "Root ${l.into.as_str()} becomes an exact copy of root ${l.from.as_str()}. Nothing is lost."
+    }
+    let lines = std.bytes.Bytes.new()
+    for change in l.changes {
+        lines.push_str("\n  ${change.line()}")
+    }
+    "Copying root ${l.from.as_str()} to root ${l.into.as_str()} erases what only root ${l.into.as_str()} has:${lines.to_str() catch { _ => "" }}"
+}
+
+pub fn copy_loss_to_json(l: CopyLoss) -> JVal {
+    let chs: Vec<JVal> = []
+    for c in l.changes { chs.push(change_to_json(c)) }
+    .Obj([
+        ("schema_version", .Num("${l.schema_version}")),
+        ("from", .Str(l.from.as_str())),
+        ("into", .Str(l.into.as_str())),
+        ("changes", .Arr(move chs)),
+        ("unknown", jval_opt_str(l.unknown)),
     ])
 }
 

@@ -1,5 +1,7 @@
-/// ab copy: copy booted root to other root, keeping the other root's own
-/// packages and hand changes, with clash resolution (--take) and resume.
+/// ab copy makes the other root an exact copy of the booted root. When that
+/// erases something only the other root has, it names it and asks first;
+/// `--yes` answers for a run without a person. ab merge makes the same copy
+/// and gives the other root back what it had of its own.
 /// Ported from tools/recab/src/copy.rs.
 namespace ab
 
@@ -801,7 +803,7 @@ fn copy_require_answers(plan: CopyPlan, taken: std.Map<str, Slot>) -> Result<(),
         let found = false
         for c in plan.clashes { if c.id == k { found = true; break } }
         if !found {
-            return .Err(err_refuse("'$k' is not something both roots changed. 'ab copy --dry-run' lists what is."))
+            return .Err(err_refuse("'$k' is not something both roots changed. 'ab merge --dry-run' lists what is."))
         }
     }
     let open: Vec<Clash> = []
@@ -812,7 +814,7 @@ fn copy_require_answers(plan: CopyPlan, taken: std.Map<str, Slot>) -> Result<(),
     if open[0].id == COPY_ROOT_ID {
         let side = match plan.into { .A => open[0].a.clone(), .B => open[0].b.clone() }
         return .Err(err_refuse_clashes(
-            "What root ${plan.into.as_str()} has of its own cannot be told: ${clash_words(side)}. 'ab copy --take ${plan.from.as_str()} root' overwrites it.",
+            "What root ${plan.into.as_str()} has of its own cannot be told: ${clash_words(side)}. 'ab copy' makes it an exact copy of root ${plan.from.as_str()}.",
             plan,
         ))
     }
@@ -864,13 +866,38 @@ fn drop_waiting_release(mut checked: Checked) -> bool {
     true
 }
 
+/// Look at the other root for a merge (the caller holds the lock). Also says
+/// that a release waits in it, which is no change of its own.
 fn copy_look(r: Running, fresh: bool) -> Result<(CopyLook, Option<str>), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     if fresh { return .Ok((.Nothing, .None)) }
     let rec = other_rec_read(r.target.state_dir, r.booted.other())?
-    match changes_half_written(rec) {
-        .Some(.Copy) => return .Ok((.Nothing, .None)),
-        .Some(.Merge) => return .Ok((.Saved(copy_load(r)?), .None)),
-        .Some(h) => return .Ok((.Unknown(half_text(h, r.booted.other())), .None)),
+    let lk = match changes_half_written(rec) {
+        .Some(.Merge) => CopyLook.Saved(copy_load(r.clone())?),
+        h => copy_look_at(r.clone(), h)?,
+    }
+    let lk2 = lk.clone()
+    let dropped = match lk2 {
+        .Found(chk) => {
+            let chk2 = chk.clone()
+            let d = drop_waiting_release(mut chk2)
+            if d { lk = .Found(chk2) }
+            d
+        },
+        _ => false,
+    }
+    let rel_note: Option<str> = if dropped {
+        .Some("The release waiting in root ${r.booted.other().as_str()} was removed; 'ab update' puts it in again.")
+    } else {
+        .None
+    }
+    .Ok((lk, rel_note))
+}
+
+/// Look at the other root itself. `half`: what is not whole about it.
+fn copy_look_at(r: Running, half: Option<Half>) -> Result<CopyLook, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    match half {
+        .Some(.Copy) => return .Ok(.Nothing),
+        .Some(h) => return .Ok(.Unknown(half_text(h, r.booted.other()))),
         .None => (),
     }
     let other = r.booted.other()
@@ -894,10 +921,10 @@ fn copy_look(r: Running, fresh: bool) -> Result<(CopyLook, Option<str>), AbErr> 
         .Err(_) => false,
     })
     match receipt_read(rec_text) {
-        .Err(e) => { if m is .Some(mm) { mounted_drop(mm) }; return .Ok((.Unknown(e.message), .None)) },
+        .Err(e) => { if m is .Some(mm) { mounted_drop(mm) }; return .Ok(.Unknown(e.message)) },
         .Ok(_) if missing => {
             if m is .Some(mm) { mounted_drop(mm) }
-            return .Ok((.Unknown("/$RECEIPT_PATH, the list of its programs, is gone"), .None))
+            return .Ok(.Unknown("/$RECEIPT_PATH, the list of its programs, is gone"))
         },
         .Ok(_) => (),
     }
@@ -910,14 +937,9 @@ fn copy_look(r: Running, fresh: bool) -> Result<(CopyLook, Option<str>), AbErr> 
     }
     if checked_relation(checked.clone()) is .Unknown {
         checked_release_mount(checked)
-        return .Ok((.Unknown("ab has no record of the last copy".clone()), .None))
+        return .Ok(.Unknown("ab has no record of the last copy".clone()))
     }
-    let rel_note: Option<str> = if drop_waiting_release(mut checked) {
-        .Some("The release waiting in root ${other.as_str()} was removed; 'ab update' puts it in again.")
-    } else {
-        .None
-    }
-    .Ok((.Found(checked), rel_note))
+    .Ok(.Found(checked))
 }
 
 fn copy_plan_of(r: Running, lk: CopyLook, taken: std.Map<str, Slot>) -> CopyPlan needs { AbSys, std.mem.Arena } {
@@ -939,16 +961,65 @@ fn copy_plan_of(r: Running, lk: CopyLook, taken: std.Map<str, Slot>) -> CopyPlan
     }
 }
 
-pub fn copy_plan_cmd(opts: CopyOptions, cmdline: str) -> Result<CopyPlan, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+/// `ab copy --dry-run`: what only the other root has, which an exact copy
+/// erases.
+pub fn copy_loss_cmd(cmdline: str) -> Result<CopyLoss, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     target_require_root("copy")?
     let r = running_read()?
     let lock = target_lock(r.target.clone(), cmdline)?
-    let res = copy_plan_locked(r, opts)
+    let res = copy_loss_locked(r)
     lock_release(lock)
     res
 }
 
-fn copy_plan_locked(r: Running, opts: CopyOptions) -> Result<CopyPlan, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+fn copy_loss_locked(r: Running) -> Result<CopyLoss, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let (loss, checked) = copy_loss_of(r)?
+    if checked is .Some(chk) { checked_release_mount(chk) }
+    .Ok(loss)
+}
+
+/// What an exact copy erases, and the roots it was read from (the caller holds
+/// the lock).
+fn copy_loss_of(r: Running) -> Result<(CopyLoss, Option<Checked>), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    let loss = CopyLoss {
+        schema_version: COPY_SCHEMA_VERSION,
+        from: r.booted,
+        into: r.booted.other(),
+        changes: [],
+        unknown: .None,
+    }
+    let rec = other_rec_read(r.target.state_dir, r.booted.other())?
+    let checked: Option<Checked> = match copy_look_at(r.clone(), changes_half_written(rec))? {
+        .Found(chk) => {
+            let chs = checked_changes(chk.clone())
+            let kept: Vec<Change> = []
+            for c in chs {
+                if c.root == loss.into { kept.push(c.clone()) }
+            }
+            loss.changes = kept
+            .Some(chk)
+        },
+        .Unknown(why) => {
+            loss.unknown = .Some(why)
+            .None
+        },
+        .Nothing | .Saved(_) => .None,
+    }
+    .Ok((loss, checked))
+}
+
+/// `ab merge --dry-run`: what a run would do. An unfinished merge, which has
+/// its answers, is finished without a question.
+pub fn merge_plan_cmd(opts: CopyOptions, cmdline: str) -> Result<CopyPlan, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("merge")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = merge_plan_locked(r, opts)
+    lock_release(lock)
+    res
+}
+
+fn merge_plan_locked(r: Running, opts: CopyOptions) -> Result<CopyPlan, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     let taken = copy_answers(opts.take)?
     let (lk, _) = copy_look(r.clone(), opts.fresh)?
     let plan = copy_plan_of(r, lk.clone(), taken)
@@ -968,6 +1039,10 @@ pub struct CopyPrepared {
 }
 
 pub fn copy_prepared_puts_back(p: CopyPrepared) -> bool { p.saved is .Some(_) }
+
+fn copy_prepared_empty() -> CopyPrepared {
+    CopyPrepared { saved: .None, checked: .None, seen: .None, looked: .None, given_up: [], release: .None }
+}
 
 pub fn copy_prepare(r: Running, opts: CopyOptions) -> Result<CopyPrepared, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     let taken = copy_answers(opts.take)?
@@ -1004,7 +1079,7 @@ pub fn copy_prepare(r: Running, opts: CopyOptions) -> Result<CopyPrepared, AbErr
             }
             let (progs, files, given_up) = sorted_decide(sorted.clone(), taken.clone())
             if !copy_programs_empty(progs.clone()) {
-                if update_resolve("recipe", "ab copy") is .Err(e) {
+                if update_resolve("recipe", "ab merge") is .Err(e) {
                     checked_release_mount(chk)
                     return .Err(e)
                 }
@@ -1063,7 +1138,7 @@ fn copy_load(r: Running) -> Result<SavedCopy, AbErr> needs { AbSys, std.mem.Aren
         },
         .None => (),
     }
-    .Err(err_refuse("The last copy did not finish, and its plan '$p' cannot be read. What it saved of root ${r.booted.other().as_str()} is still in that folder: take what you need from it, then run 'ab copy --fresh'."))
+    .Err(err_refuse("The last merge did not finish, and its plan '$p' cannot be read. What it saved of root ${r.booted.other().as_str()} is still in that folder: take what you need from it, then run 'ab copy --fresh'."))
 }
 
 fn copy_save_files(d: str, root: str, s: SavedCopy) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
@@ -1186,7 +1261,7 @@ fn copy_resume(r: Running, mut s: SavedCopy, taken: std.Map<str, Slot>) -> Resul
             s.programs.remove = nrm
         }
         if s.programs.put_back.len() + s.programs.remove.len() == held {
-            return .Err(err_refuse("The last copy is not finished, and '--take ${slot.as_str()} $id' does not fit what it saved. Run it without that to finish it first."))
+            return .Err(err_refuse("The last merge is not finished, and '--take ${slot.as_str()} $id' does not fit what it saved. Run it without that to finish it first."))
         }
         let npb_ids: Vec<str> = []
         for g in s.put_back { if g != id { npb_ids.push(g.clone()) } }
@@ -1270,7 +1345,7 @@ fn copy_not_put_back_err(s: SavedCopy, e: AbErr) -> AbErr {
 }
 
 fn copy_replay(lock: Lock, folder: str, events: bool) -> Result<(), AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
-    let program = update_resolve("recipe", "ab copy")?
+    let program = update_resolve("recipe", "ab merge")?
     let sslot = match spawn_stream(program, [
         "replay",
         "--receipt", path_join(folder, COPY_RECEIPT_FILE),
@@ -1492,13 +1567,14 @@ pub fn copy_fill(
     quiet: bool,
     events: bool,
     release: Option<NewRelease>,
+    fresh: bool,
 ) -> Result<(Copied, bool, Option<CopyMerge>), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     let rel_note = prep.release.clone()
     let seen = prep.seen.clone()
     let looked = prep.looked.clone()
     let given_up = prep.given_up.clone()
     let .Some(saved) = prep.saved else {
-        let (copied, changed) = copy_locked(r, false, quiet, events, false, release, seen, looked)?
+        let (copied, changed) = copy_locked(r, fresh, quiet, events, false, release, seen, looked)?
         copied.given_up = given_up
         if rel_note is .Some(rn) { copied.notes.push(rn) }
         return .Ok((copied, changed, .None))
@@ -1514,7 +1590,7 @@ pub fn copy_fill(
         if events { stop_step("save", "done") }
     }
     let folder = copy_dir(r.clone())
-    let pb_res = copy_put_back_step(r.clone(), lock, folder, mut saved, quiet, events, release, seen, looked)
+    let pb_res = copy_put_back_step(r.clone(), lock, folder, mut saved, quiet, events, release, seen, looked, fresh)
     let copied = match pb_res {
         .Ok(c) => c,
         .Err(e) => {
@@ -1531,16 +1607,85 @@ pub fn copy_fill(
     .Ok((copied, true, .Some(CopyMerge { folder, saved: saved.clone() })))
 }
 
-pub fn copy_cmd(opts: CopyOptions, quiet: bool, events: bool, cmdline: str) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+/// How `ab copy` runs.
+pub struct ExactCopy {
+    yes: bool,
+    fresh: bool,
+    quiet: bool,
+    events: bool,
+}
+
+/// `ab copy`: the other root becomes exactly the booted root.
+pub fn copy_exact_cmd(how: ExactCopy, cmdline: str) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     target_require_root("copy")?
     let r = running_read()?
     let lock = target_lock(r.target.clone(), cmdline)?
-    let res = copy_locked_cmd(r, lock.clone(), opts, quiet, events)
+    let res = copy_exact_locked(r, lock.clone(), how)
     lock_release(lock)
     res
 }
 
-fn copy_locked_cmd(r: Running, lock: Lock, opts: CopyOptions, quiet: bool, events: bool) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+fn copy_exact_locked(r: Running, lock: Lock, how: ExactCopy) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    if how.events {
+        stop_plan([
+            ("check", "Look at both roots"),
+            ("copy", "Copy the booted root"),
+            ("boot", "Make the copy ready to start"),
+        ])
+    }
+    if how.events { stop_step("check", "running") }
+    let prep = if how.fresh {
+        copy_prepared_empty()
+    } else {
+        let (loss, checked) = copy_loss_of(r.clone())?
+        if !how.yes && !copy_loss_is_nothing(loss.clone()) {
+            if copy_agree(loss.clone(), how.quiet || how.events) is .Err(e) {
+                if checked is .Some(chk) { checked_release_mount(chk) }
+                return .Err(e)
+            }
+        }
+        let p = copy_prepared_empty()
+        for c in loss.changes {
+            p.given_up.push(change_id(c.clone()))
+        }
+        if checked is .Some(chk) {
+            p.seen = .Some(chk.other.files.clone())
+            p.looked = .Some(chk.booted.files.clone())
+            checked_release_mount(chk)
+        }
+        p
+    }
+    copy_finish(r, lock, prep, how.quiet, how.events, how.fresh)
+}
+
+/// Ask whether what `loss` names may be erased. An error: no, or nobody could
+/// be asked; nothing was written.
+fn copy_agree(loss: CopyLoss, quiet: bool) -> Result<(), AbErr> needs { AbSys, std.sys.Stdio, std.mem.Arena } {
+    let text = loss.text()
+    if quiet || AbSys.rab_isatty(0i32) != 1i32 {
+        return .Err(err_refuse_loss(
+            "${text}\nNothing was copied. 'ab copy --yes' copies without asking, and 'ab merge' keeps what root ${loss.into.as_str()} has.",
+            loss.clone(),
+        ))
+    }
+    eprint_err("${text}\n'ab merge' keeps it instead. Copy and erase it? [y/N] ")
+    let out_len: [u64; 1] = [0u64]
+    let slot = AbSys.rab_read_stdin_line_dyn(mut out_len)
+    let answer = if slot >= 0i32 { ascii_lower(read_dyn_buf_lossy(slot, out_len[0]).trim()) } else { "".clone() }
+    if answer == "y" || answer == "yes" { .Ok(()) } else { .Err(err_refuse("Nothing was copied.")) }
+}
+
+/// `ab merge`: the other root becomes the booted root with its own changes.
+pub fn merge_cmd(opts: CopyOptions, quiet: bool, events: bool, cmdline: str) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("merge")?
+    let r = running_read()?
+    let lock = target_lock(r.target.clone(), cmdline)?
+    let res = merge_locked_cmd(r, lock.clone(), opts, quiet, events)
+    lock_release(lock)
+    res
+}
+
+fn merge_locked_cmd(r: Running, lock: Lock, opts: CopyOptions, quiet: bool, events: bool) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     if events {
         stop_plan([
             ("check", "Look at both roots"),
@@ -1550,6 +1695,11 @@ fn copy_locked_cmd(r: Running, lock: Lock, opts: CopyOptions, quiet: bool, event
     }
     if events { stop_step("check", "running") }
     let prep = copy_prepare(r.clone(), opts.clone())?
+    copy_finish(r, lock, prep, quiet, events, opts.fresh)
+}
+
+/// Write the other root as `prep` says, and make it ready to start.
+fn copy_finish(r: Running, lock: Lock, prep: CopyPrepared, quiet: bool, events: bool, fresh: bool) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     if events && copy_prepared_puts_back(prep.clone()) {
         stop_plan([
             ("check", "Look at both roots"),
@@ -1561,14 +1711,14 @@ fn copy_locked_cmd(r: Running, lock: Lock, opts: CopyOptions, quiet: bool, event
         ])
     }
     if events { stop_step("check", "done") }
-    let (copied, changed, merge) = copy_fill(r.clone(), lock, prep, quiet, events, .None)?
+    let (copied, changed, merge) = copy_fill(r.clone(), lock, prep, quiet, events, .None, fresh)?
     if events { stop_step("boot", "running") }
     let from = r.booted
     let into = r.booted.other()
     if merge is .Some(m) { merge_place_all(m)? }
     let boot_res = copy_write_boot(r.esp.clone(), from, into, inst_uuid(r.record.clone(), into))
     if boot_res is .Err(e) {
-        return .Err(err_classified(.PartialUpdate, "root ${into.as_str()} holds the copy, but its boot entries could not be written; run 'ab copy' again: ${e.message}"))
+        return .Err(err_classified(.PartialUpdate, "root ${into.as_str()} holds the copy, but its boot entries could not be written; run the command again: ${e.message}"))
     }
     if other_rec_record_written(r.clone(), .Copy, .None) is .Err(e) {
         return .Err(err_classified(.PartialUpdate, "root ${into.as_str()} holds the copy and its boot entries, but recording it failed: ${e.message}"))
@@ -1600,10 +1750,11 @@ fn copy_put_back_step(
     release: Option<NewRelease>,
     seen: Option<Inventory>,
     looked: Option<Inventory>,
+    fresh: bool,
 ) -> Result<Copied, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
     let copied = copied_new(saved.from)
     if !saved.copied {
-        let (c, _) = copy_locked(r.clone(), false, quiet, events, true, release, seen, looked)?
+        let (c, _) = copy_locked(r.clone(), fresh, quiet, events, true, release, seen, looked)?
         copied = c
         saved.copied = true
         copy_store(folder, saved.clone())?
