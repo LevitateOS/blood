@@ -1215,8 +1215,10 @@ struct rl_drm_mode_info {
 };
 
 struct rl_drm_res {
-    int count_fbs, count_crtcs, count_connectors, count_encoders;
-    uint32_t *fbs, *crtcs, *connectors, *encoders;
+    int count_fbs; uint32_t *fbs;
+    int count_crtcs; uint32_t *crtcs;
+    int count_connectors; uint32_t *connectors;
+    int count_encoders; uint32_t *encoders;
     uint32_t min_width, max_width, min_height, max_height;
 };
 
@@ -1376,6 +1378,18 @@ int32_t rl_drm_has_connected(int32_t fd, int32_t force) {
     return found;
 }
 
+/* What tells one monitor from another: its EDID's content. The blob's number
+ * changes each time the kernel reads the same monitor again. */
+static uint64_t rl_drm_blob_mark(int32_t fd, uint32_t id) {
+    if (!id || !g_drm.get_blob) return 0;
+    struct rl_drm_prop_blob *b = g_drm.get_blob(fd, id);
+    if (!b) return 0;
+    uint64_t mark = 1469598103934665603ULL;
+    for (uint32_t i = 0; i < b->length; i++) mark = (mark ^ ((uint8_t *)b->data)[i]) * 1099511628211ULL;
+    if (g_drm.free_blob) g_drm.free_blob(b);
+    return mark;
+}
+
 /* Pack connectors: id|type|connection|w|h|dpms_prop|edid_blob\n */
 int32_t rl_drm_list_connectors_dyn(int32_t fd, int32_t force, uint64_t *out_handle, uint64_t *out_len) {
     if (rl_drm_load() < 0) return -1;
@@ -1405,7 +1419,7 @@ int32_t rl_drm_list_connectors_dyn(int32_t fd, int32_t force, uint64_t *out_hand
             struct rl_drm_prop *pr = g_drm.get_prop(fd, c->props[p]);
             if (!pr) continue;
             if (strcmp(pr->name, "DPMS") == 0) dpms_prop = pr->prop_id;
-            else if (strcmp(pr->name, "EDID") == 0) edid_blob = c->prop_values[p];
+            else if (strcmp(pr->name, "EDID") == 0) edid_blob = rl_drm_blob_mark(fd, (uint32_t)c->prop_values[p]);
             g_drm.free_prop(pr);
         }
         char line[160];

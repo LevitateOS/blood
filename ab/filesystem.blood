@@ -19,10 +19,12 @@ pub struct XAttr {
 }
 
 pub fn root_open(path: str) -> Result<Root, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cs) = cstr_of(path) else { return .Err(err_generic("invalid root path '$path'")) }
-    let fd = AbSys.rab_open_dir_nofollow(cs)
-    if fd < 0i32 { return .Err(err_io("opening system root '$path'", -fd)) }
-    .Ok(Root { fd })
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(path) else { return .Err(err_generic("invalid root path '$path'")) }
+        let fd = AbSys.rab_open_dir_nofollow(cs)
+        if fd < 0i32 { return .Err(err_io("opening system root '$path'", -fd)) }
+        .Ok(Root { fd })
+    }
 }
 
 pub fn root_close(r: Root) needs { AbSys } {
@@ -34,34 +36,36 @@ pub fn entry_close(e: FsEntry) needs { AbSys } {
 }
 
 pub fn root_entry(r: Root, relative: str, create_parents: bool) -> Result<FsEntry, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(parts) = path_components_normal(relative) else {
-        return .Err(err_generic("system path must be relative without '.' or '..': '$relative'"))
-    }
-    let last_idx = parts.len() - 1u64
-    let name = parts[last_idx].clone()
-    let parent = AbSys.rab_dup_fd(r.fd)
-    if parent < 0i32 { return .Err(err_io("duplicating root fd", -parent)) }
-    for i in 0..last_idx {
-        let part = parts[i].clone()
-        let .Some(c_part) = cstr_of(part) else {
-            let _ = AbSys.rab_close(parent)
-            return .Err(err_generic("invalid path component '$part'"))
+    provide { std.mem.Arena } {
+        let .Some(parts) = path_components_normal(relative) else {
+            return .Err(err_generic("system path must be relative without '.' or '..': '$relative'"))
         }
-        if create_parents {
-            let mk = AbSys.rab_mkdirat(parent, c_part, 0o755u32)
-            if mk < 0i32 && -mk != EEXIST {
+        let last_idx = parts.len() - 1u64
+        let name = parts[last_idx].clone()
+        let parent = AbSys.rab_dup_fd(r.fd)
+        if parent < 0i32 { return .Err(err_io("duplicating root fd", -parent)) }
+        for i in 0..last_idx {
+            let part = parts[i].clone()
+            let .Some(c_part) = cstr_of(part) else {
                 let _ = AbSys.rab_close(parent)
-                return .Err(err_io("creating parent directory for '$relative'", -mk))
+                return .Err(err_generic("invalid path component '$part'"))
             }
+            if create_parents {
+                let mk = AbSys.rab_mkdirat(parent, c_part, 0o755u32)
+                if mk < 0i32 && -mk != EEXIST {
+                    let _ = AbSys.rab_close(parent)
+                    return .Err(err_io("creating parent directory for '$relative'", -mk))
+                }
+            }
+            let next = AbSys.rab_open_dir_at(parent, c_part)
+            let _ = AbSys.rab_close(parent)
+            if next < 0i32 {
+                return .Err(err_io("opening parent of '$relative' without following links", -next))
+            }
+            parent = next
         }
-        let next = AbSys.rab_open_dir_at(parent, c_part)
-        let _ = AbSys.rab_close(parent)
-        if next < 0i32 {
-            return .Err(err_io("opening parent of '$relative' without following links", -next))
-        }
-        parent = next
+        .Ok(FsEntry { parent_fd: parent, name })
     }
-    .Ok(FsEntry { parent_fd: parent, name })
 }
 
 pub fn root_root_entry(r: Root) -> Result<FsEntry, AbErr> needs { AbSys } {
@@ -95,92 +99,106 @@ pub fn entry_file_type(e: FsEntry) -> Result<Option<u32>, AbErr> needs { AbSys, 
 }
 
 pub fn entry_open_ro(e: FsEntry) -> Result<i32, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cs) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
-    let fd = AbSys.rab_open_file_at(e.parent_fd, cs)
-    if fd < 0i32 { return .Err(err_io("opening '${e.name}'", -fd)) }
-    if AbSys.rab_fstat_is_file(fd) == 0i32 {
-        let _ = AbSys.rab_close(fd)
-        return .Err(err_generic("system payload is not a regular file"))
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
+        let fd = AbSys.rab_open_file_at(e.parent_fd, cs)
+        if fd < 0i32 { return .Err(err_io("opening '${e.name}'", -fd)) }
+        if AbSys.rab_fstat_is_file(fd) == 0i32 {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_generic("system payload is not a regular file"))
+        }
+        .Ok(fd)
     }
-    .Ok(fd)
 }
 
 pub fn entry_write(e: FsEntry, data: [u8], mode: u32) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cs) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
-    let fd = AbSys.rab_open_at_nofollow(e.parent_fd, cs, O_WRONLY | O_CREAT | O_NONBLOCK, mode)
-    if fd < 0i32 { return .Err(err_io("opening '${e.name}' for write", -fd)) }
-    let st = match sys_fstat(fd) {
-        .Ok(s) => s,
-        .Err(c) => {
-            let _ = AbSys.rab_close(fd)
-            return .Err(err_io("stat '${e.name}'", c))
-        },
-    }
-    if !st.is_file() || st.nlink != 1u64 {
-        let _ = AbSys.rab_close(fd)
-        return .Err(err_generic("system write target must be a regular file without hardlink aliases"))
-    }
-    let tr = AbSys.rab_ftruncate(fd, 0u64)
-    if tr < 0i32 {
-        let _ = AbSys.rab_close(fd)
-        return .Err(err_io("truncating '${e.name}'", -tr))
-    }
-    if data.len() > 0u64 {
-        let w = AbSys.rab_write_fd(fd, data, data.len())
-        if w < 0i64 {
-            let _ = AbSys.rab_close(fd)
-            return .Err(err_io("writing '${e.name}'", (-w).to_i32()))
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
+        let fd = AbSys.rab_open_at_nofollow(e.parent_fd, cs, O_WRONLY | O_CREAT | O_NONBLOCK, mode)
+        if fd < 0i32 { return .Err(err_io("opening '${e.name}' for write", -fd)) }
+        let st = match sys_fstat(fd) {
+            .Ok(s) => s,
+            .Err(c) => {
+                let _ = AbSys.rab_close(fd)
+                return .Err(err_io("stat '${e.name}'", c))
+            },
         }
+        if !st.is_file() || st.nlink != 1u64 {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_generic("system write target must be a regular file without hardlink aliases"))
+        }
+        let tr = AbSys.rab_ftruncate(fd, 0u64)
+        if tr < 0i32 {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_io("truncating '${e.name}'", -tr))
+        }
+        if data.len() > 0u64 {
+            let w = AbSys.rab_write_fd(fd, data, data.len())
+            if w < 0i64 {
+                let _ = AbSys.rab_close(fd)
+                return .Err(err_io("writing '${e.name}'", (-w).to_i32()))
+            }
+        }
+        let cm = AbSys.rab_fchmod(fd, mode)
+        let _ = AbSys.rab_close(fd)
+        if cm < 0i32 { return .Err(err_io("setting mode of '${e.name}'", -cm)) }
+        .Ok(())
     }
-    let cm = AbSys.rab_fchmod(fd, mode)
-    let _ = AbSys.rab_close(fd)
-    if cm < 0i32 { return .Err(err_io("setting mode of '${e.name}'", -cm)) }
-    .Ok(())
 }
 
 pub fn entry_read_link(e: FsEntry) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cs) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
-    let buf = [0u8; 4096]
-    let n = AbSys.rab_readlinkat(e.parent_fd, cs, mut buf, 4096u64)
-    if n < 0i32 { return .Err(err_io("readlink '${e.name}'", -n)) }
-    .Ok(utf8_lossy(buf[0..n.to_u64()]))
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
+        let buf = [0u8; 4096]
+        let n = AbSys.rab_readlinkat(e.parent_fd, cs, mut buf, 4096u64)
+        if n < 0i32 { return .Err(err_io("readlink '${e.name}'", -n)) }
+        .Ok(utf8_lossy(buf[0..n.to_u64()]))
+    }
 }
 
 pub fn entry_read_link_bytes(e: FsEntry) -> Result<Vec<u8>, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cs) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
-    let buf = [0u8; 4096]
-    let n = AbSys.rab_readlinkat(e.parent_fd, cs, mut buf, 4096u64)
-    if n < 0i32 { return .Err(err_io("readlink '${e.name}'", -n)) }
-    let out = std.bytes.Bytes.with_capacity(n.to_u64())
-    out.push_bytes(buf[0..n.to_u64()])
-    .Ok(std.bytes.Bytes.into_vec(move out))
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
+        let buf = [0u8; 4096]
+        let n = AbSys.rab_readlinkat(e.parent_fd, cs, mut buf, 4096u64)
+        if n < 0i32 { return .Err(err_io("readlink '${e.name}'", -n)) }
+        let out = std.bytes.Bytes.with_capacity(n.to_u64())
+        out.push_bytes(buf[0..n.to_u64()])
+        .Ok(std.bytes.Bytes.into_vec(move out))
+    }
 }
 
 pub fn entry_symlink(e: FsEntry, target: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cn) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
-    let .Some(ct) = cstr_of(target) else { return .Err(err_generic("invalid symlink target")) }
-    let rc = AbSys.rab_symlinkat(ct, e.parent_fd, cn)
-    if rc < 0i32 { return .Err(err_io("symlink '${e.name}' -> '$target'", -rc)) }
-    .Ok(())
+    provide { std.mem.Arena } {
+        let .Some(cn) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
+        let .Some(ct) = cstr_of(target) else { return .Err(err_generic("invalid symlink target")) }
+        let rc = AbSys.rab_symlinkat(ct, e.parent_fd, cn)
+        if rc < 0i32 { return .Err(err_io("symlink '${e.name}' -> '$target'", -rc)) }
+        .Ok(())
+    }
 }
 
 pub fn entry_remove_file(e: FsEntry) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cn) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
-    let rc = AbSys.rab_unlinkat(e.parent_fd, cn, 0i32)
-    if rc < 0i32 { return .Err(err_io("removing '${e.name}'", -rc)) }
-    .Ok(())
+    provide { std.mem.Arena } {
+        let .Some(cn) = cstr_of(e.name) else { return .Err(err_generic("invalid entry name")) }
+        let rc = AbSys.rab_unlinkat(e.parent_fd, cn, 0i32)
+        if rc < 0i32 { return .Err(err_io("removing '${e.name}'", -rc)) }
+        .Ok(())
+    }
 }
 
 pub fn entry_remove(e: FsEntry) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    match entry_metadata(e.clone())? {
-        .Some(m) if m.is_dir() => {
-            let .Some(cs) = cstr_of(entry_path(e.clone())) else { return .Err(err_generic("invalid path")) }
-            let rc = AbSys.rab_remove_dir_all(cs)
-            if rc < 0i32 { return .Err(err_io("removing directory '${e.name}'", -rc)) }
-            .Ok(())
-        },
-        .Some(_) => entry_remove_file(e),
-        .None => .Ok(()),
+    provide { std.mem.Arena } {
+        match entry_metadata(e.clone())? {
+            .Some(m) if m.is_dir() => {
+                let .Some(cs) = cstr_of(entry_path(e.clone())) else { return .Err(err_generic("invalid path")) }
+                let rc = AbSys.rab_remove_dir_all(cs)
+                if rc < 0i32 { return .Err(err_io("removing directory '${e.name}'", -rc)) }
+                .Ok(())
+            },
+            .Some(_) => entry_remove_file(e),
+            .None => .Ok(()),
+        }
     }
 }
 
@@ -204,71 +222,75 @@ pub fn root_file_type(r: Root, relative: str) -> Result<Option<u32>, AbErr> need
 }
 
 pub fn root_names(r: Root, relative: str) -> Result<Vec<str>, AbErr> needs { AbSys, std.mem.Arena } {
-    let dfd: i32 = if relative.is_empty() {
-        let d = AbSys.rab_dup_fd(r.fd)
-        if d < 0i32 { return .Err(err_io("duplicating root fd", -d)) }
-        d
-    } else {
-        let e = root_entry(r, relative, false)?
-        let .Some(cn) = cstr_of(e.name) else {
+    provide { std.mem.Arena } {
+        let dfd: i32 = if relative.is_empty() {
+            let d = AbSys.rab_dup_fd(r.fd)
+            if d < 0i32 { return .Err(err_io("duplicating root fd", -d)) }
+            d
+        } else {
+            let e = root_entry(r, relative, false)?
+            let .Some(cn) = cstr_of(e.name) else {
+                entry_close(e)
+                return .Err(err_generic("invalid path"))
+            }
+            let d = AbSys.rab_open_dir_at(e.parent_fd, cn)
             entry_close(e)
-            return .Err(err_generic("invalid path"))
+            if d < 0i32 { return .Err(err_io("opening directory '$relative'", -d)) }
+            d
         }
-        let d = AbSys.rab_open_dir_at(e.parent_fd, cn)
-        entry_close(e)
-        if d < 0i32 { return .Err(err_io("opening directory '$relative'", -d)) }
-        d
-    }
-    let res = sys_readdir_fd(dfd)
-    let _ = AbSys.rab_close(dfd)
-    match res {
-        .Ok(xs) => .Ok(xs),
-        .Err(c) => .Err(err_io("reading directory '$relative'", c)),
+        let res = sys_readdir_fd(dfd)
+        let _ = AbSys.rab_close(dfd)
+        match res {
+            .Ok(xs) => .Ok(xs),
+            .Err(c) => .Err(err_io("reading directory '$relative'", c)),
+        }
     }
 }
 
 pub fn root_open_resolved(r: Root, relative: str) -> Result<Option<i32>, AbErr> needs { AbSys, std.mem.Arena } {
-    if path_components_normal(relative) is .None {
-        return .Err(err_generic("invalid system path '$relative'"))
+    provide { std.mem.Arena } {
+        if path_components_normal(relative) is .None {
+            return .Err(err_generic("invalid system path '$relative'"))
+        }
+        match root_entry(r.clone(), relative, false) {
+            .Ok(e) => {
+                let ft = entry_file_type(e.clone())
+                match ft {
+                    .Ok(.None) => {
+                        entry_close(e)
+                        return .Ok(.None)
+                    },
+                    .Ok(.Some(kind)) if kind == S_IFREG => {
+                        let fd = entry_open_ro(e.clone())
+                        entry_close(e)
+                        return match fd {
+                            .Ok(f) => .Ok(.Some(f)),
+                            .Err(err) => .Err(err),
+                        }
+                    },
+                    .Ok(_) => entry_close(e),
+                    .Err(err) => {
+                        entry_close(e)
+                        if err_is_missing(err) { return .Ok(.None) }
+                    },
+                }
+            },
+            .Err(err) if err_is_missing(err) => return .Ok(.None),
+            .Err(_) => (),
+        }
+        let .Some(cs) = cstr_of(relative) else { return .Err(err_generic("invalid path '$relative'")) }
+        let fd = AbSys.rab_open_resolved_in_root(r.fd, cs)
+        if fd < 0i32 {
+            let code = -fd
+            if code == ENOENT { return .Ok(.None) }
+            return .Err(err_io("resolving system path '$relative' within its root", code))
+        }
+        if AbSys.rab_fstat_is_file(fd) == 0i32 {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_generic("'$relative' is not a regular system file"))
+        }
+        .Ok(.Some(fd))
     }
-    match root_entry(r.clone(), relative, false) {
-        .Ok(e) => {
-            let ft = entry_file_type(e.clone())
-            match ft {
-                .Ok(.None) => {
-                    entry_close(e)
-                    return .Ok(.None)
-                },
-                .Ok(.Some(kind)) if kind == S_IFREG => {
-                    let fd = entry_open_ro(e.clone())
-                    entry_close(e)
-                    return match fd {
-                        .Ok(f) => .Ok(.Some(f)),
-                        .Err(err) => .Err(err),
-                    }
-                },
-                .Ok(_) => entry_close(e),
-                .Err(err) => {
-                    entry_close(e)
-                    if err_is_missing(err) { return .Ok(.None) }
-                },
-            }
-        },
-        .Err(err) if err_is_missing(err) => return .Ok(.None),
-        .Err(_) => (),
-    }
-    let .Some(cs) = cstr_of(relative) else { return .Err(err_generic("invalid path '$relative'")) }
-    let fd = AbSys.rab_open_resolved_in_root(r.fd, cs)
-    if fd < 0i32 {
-        let code = -fd
-        if code == ENOENT { return .Ok(.None) }
-        return .Err(err_io("resolving system path '$relative' within its root", code))
-    }
-    if AbSys.rab_fstat_is_file(fd) == 0i32 {
-        let _ = AbSys.rab_close(fd)
-        return .Err(err_generic("'$relative' is not a regular system file"))
-    }
-    .Ok(.Some(fd))
 }
 
 pub fn root_optional_text(r: Root, relative: str) -> Result<Option<str>, AbErr> needs { AbSys, std.mem.Arena } {
@@ -311,31 +333,37 @@ pub fn fs_stat_at(dirfd: i32, name: str) -> Result<Option<StatInfo>, AbErr> need
 }
 
 pub fn fs_open_dir_at(dirfd: i32, name: str) -> Result<i32, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cn) = cstr_of(name) else { return .Err(err_generic("invalid dir name")) }
-    let fd = AbSys.rab_open_dir_at(dirfd, cn)
-    if fd < 0i32 { return .Err(err_io("opening directory '$name'", -fd)) }
-    .Ok(fd)
+    provide { std.mem.Arena } {
+        let .Some(cn) = cstr_of(name) else { return .Err(err_generic("invalid dir name")) }
+        let fd = AbSys.rab_open_dir_at(dirfd, cn)
+        if fd < 0i32 { return .Err(err_io("opening directory '$name'", -fd)) }
+        .Ok(fd)
+    }
 }
 
 pub fn fs_open_file_at(dirfd: i32, name: str) -> Result<i32, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cn) = cstr_of(name) else { return .Err(err_generic("invalid file name")) }
-    let fd = AbSys.rab_open_file_at(dirfd, cn)
-    if fd < 0i32 { return .Err(err_io("opening file '$name'", -fd)) }
-    if AbSys.rab_fstat_is_file(fd) == 0i32 {
-        let _ = AbSys.rab_close(fd)
-        return .Err(err_generic("system payload is not a regular file"))
+    provide { std.mem.Arena } {
+        let .Some(cn) = cstr_of(name) else { return .Err(err_generic("invalid file name")) }
+        let fd = AbSys.rab_open_file_at(dirfd, cn)
+        if fd < 0i32 { return .Err(err_io("opening file '$name'", -fd)) }
+        if AbSys.rab_fstat_is_file(fd) == 0i32 {
+            let _ = AbSys.rab_close(fd)
+            return .Err(err_generic("system payload is not a regular file"))
+        }
+        .Ok(fd)
     }
-    .Ok(fd)
 }
 
 pub fn fs_read_link_at(dirfd: i32, name: str) -> Result<Vec<u8>, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cn) = cstr_of(name) else { return .Err(err_generic("invalid link name")) }
-    let buf = [0u8; 4096]
-    let n = AbSys.rab_readlinkat(dirfd, cn, mut buf, 4096u64)
-    if n < 0i32 { return .Err(err_io("readlinkat '$name'", -n)) }
-    let out = std.bytes.Bytes.with_capacity(n.to_u64())
-    out.push_bytes(buf[0..n.to_u64()])
-    .Ok(std.bytes.Bytes.into_vec(move out))
+    provide { std.mem.Arena } {
+        let .Some(cn) = cstr_of(name) else { return .Err(err_generic("invalid link name")) }
+        let buf = [0u8; 4096]
+        let n = AbSys.rab_readlinkat(dirfd, cn, mut buf, 4096u64)
+        if n < 0i32 { return .Err(err_io("readlinkat '$name'", -n)) }
+        let out = std.bytes.Bytes.with_capacity(n.to_u64())
+        out.push_bytes(buf[0..n.to_u64()])
+        .Ok(std.bytes.Bytes.into_vec(move out))
+    }
 }
 
 // ---- Extended attributes (dynamic heap buffers) ----
@@ -383,33 +411,35 @@ pub fn xattrs_sort(mut xs: Vec<XAttr>) -> Vec<XAttr> {
 }
 
 pub fn fs_xattrs(path: str) -> Result<Vec<XAttr>, AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(cp) = cstr_of(path) else { return .Err(err_generic("invalid path '$path'")) }
-    let out_len: [u64; 1] = [0u64]
-    let slot = AbSys.rab_llistxattr_dyn(cp, mut out_len)
-    if slot < 0i32 { return .Err(err_io("llistxattr '$path'", -slot)) }
-    if out_len[0] == 0u64 {
-        AbSys.rab_buf_free(slot)
-        return .Ok([])
-    }
-    let list_bytes = read_dyn_buf_bytes(slot, out_len[0])
-    let names = split_nul_names(list_bytes.view_of())
-    let result: Vec<XAttr> = []
-    for name in names {
-        let .Some(cn) = cstr_of(name) else { continue }
-        let vlen: [u64; 1] = [0u64]
-        let vslot = AbSys.rab_lgetxattr_dyn(cp, cn, mut vlen)
-        if vslot < 0i32 {
-            let code = -vslot
-            if code == ENOTSUP { return .Ok([]) }
-            return .Err(err_io("lgetxattr '$path' '$name'", code))
+    provide { std.mem.Arena } {
+        let .Some(cp) = cstr_of(path) else { return .Err(err_generic("invalid path '$path'")) }
+        let out_len: [u64; 1] = [0u64]
+        let slot = AbSys.rab_llistxattr_dyn(cp, mut out_len)
+        if slot < 0i32 { return .Err(err_io("llistxattr '$path'", -slot)) }
+        if out_len[0] == 0u64 {
+            AbSys.rab_buf_free(slot)
+            return .Ok([])
         }
-        let val_bytes = read_dyn_buf_bytes(vslot, vlen[0])
-        result.push(XAttr {
-            name: vec_u8_from_str(name),
-            value: std.bytes.Bytes.into_vec(move val_bytes),
-        })
+        let list_bytes = read_dyn_buf_bytes(slot, out_len[0])
+        let names = split_nul_names(list_bytes.view_of())
+        let result: Vec<XAttr> = []
+        for name in names {
+            let .Some(cn) = cstr_of(name) else { continue }
+            let vlen: [u64; 1] = [0u64]
+            let vslot = AbSys.rab_lgetxattr_dyn(cp, cn, mut vlen)
+            if vslot < 0i32 {
+                let code = -vslot
+                if code == ENOTSUP { return .Ok([]) }
+                return .Err(err_io("lgetxattr '$path' '$name'", code))
+            }
+            let val_bytes = read_dyn_buf_bytes(vslot, vlen[0])
+            result.push(XAttr {
+                name: vec_u8_from_str(name),
+                value: std.bytes.Bytes.into_vec(move val_bytes),
+            })
+        }
+        .Ok(xattrs_sort(mut result))
     }
-    .Ok(xattrs_sort(mut result))
 }
 
 pub fn fs_xattrs_at(dirfd: i32, name: str) -> Result<Vec<XAttr>, AbErr> needs { AbSys, std.mem.Arena } {
@@ -417,51 +447,55 @@ pub fn fs_xattrs_at(dirfd: i32, name: str) -> Result<Vec<XAttr>, AbErr> needs { 
 }
 
 pub fn fs_set_xattrs_fd(fd: i32, wanted: Vec<XAttr>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    for xa in wanted {
-        let name_s = utf8_lossy(xa.name.view_of())
-        let .Some(cn) = cstr_of(name_s) else { return .Err(err_generic("invalid xattr name")) }
-        let rc = AbSys.rab_fsetxattr(fd, cn, xa.value.view_of(), xa.value.len())
-        if rc < 0i32 { return .Err(err_io("fsetxattr '$name_s'", -rc)) }
+    provide { std.mem.Arena } {
+        for xa in wanted {
+            let name_s = utf8_lossy(xa.name.view_of())
+            let .Some(cn) = cstr_of(name_s) else { return .Err(err_generic("invalid xattr name")) }
+            let rc = AbSys.rab_fsetxattr(fd, cn, xa.value.view_of(), xa.value.len())
+            if rc < 0i32 { return .Err(err_io("fsetxattr '$name_s'", -rc)) }
+        }
+        .Ok(())
     }
-    .Ok(())
 }
 
 pub fn fs_set_xattrs(path: str, wanted: Vec<XAttr>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let existing = fs_xattrs(path)?
-    let .Some(cp) = cstr_of(path) else { return .Err(err_generic("invalid path '$path'")) }
-    for ex in existing {
-        let keep = false
-        for w in wanted {
-            if bytes_eq(w.name.view_of(), ex.name.view_of()) {
-                keep = true
-                break
-            }
-        }
-        if !keep {
-            let name_s = utf8_lossy(ex.name.view_of())
-            if cstr_of(name_s) is .Some(cn) {
-                let rc = AbSys.rab_lremovexattr(cp, cn)
-                if rc < 0i32 { return .Err(err_io("lremovexattr '$path' '$name_s'", -rc)) }
-            }
-        }
-    }
-    for w in wanted {
-        let same = false
+    provide { std.mem.Arena } {
+        let existing = fs_xattrs(path)?
+        let .Some(cp) = cstr_of(path) else { return .Err(err_generic("invalid path '$path'")) }
         for ex in existing {
-            if xattr_eq(ex.clone(), w.clone()) {
-                same = true
-                break
+            let keep = false
+            for w in wanted {
+                if bytes_eq(w.name.view_of(), ex.name.view_of()) {
+                    keep = true
+                    break
+                }
+            }
+            if !keep {
+                let name_s = utf8_lossy(ex.name.view_of())
+                if cstr_of(name_s) is .Some(cn) {
+                    let rc = AbSys.rab_lremovexattr(cp, cn)
+                    if rc < 0i32 { return .Err(err_io("lremovexattr '$path' '$name_s'", -rc)) }
+                }
             }
         }
-        if !same {
-            let name_s = utf8_lossy(w.name.view_of())
-            if cstr_of(name_s) is .Some(cn) {
-                let rc = AbSys.rab_lsetxattr(cp, cn, w.value.view_of(), w.value.len())
-                if rc < 0i32 { return .Err(err_io("lsetxattr '$path' '$name_s'", -rc)) }
+        for w in wanted {
+            let same = false
+            for ex in existing {
+                if xattr_eq(ex.clone(), w.clone()) {
+                    same = true
+                    break
+                }
+            }
+            if !same {
+                let name_s = utf8_lossy(w.name.view_of())
+                if cstr_of(name_s) is .Some(cn) {
+                    let rc = AbSys.rab_lsetxattr(cp, cn, w.value.view_of(), w.value.len())
+                    if rc < 0i32 { return .Err(err_io("lsetxattr '$path' '$name_s'", -rc)) }
+                }
             }
         }
+        .Ok(())
     }
-    .Ok(())
 }
 
 pub fn fs_private_mounts() -> Result<(), AbErr> needs { AbSys } {

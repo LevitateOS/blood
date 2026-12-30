@@ -170,29 +170,31 @@ pub fn settings_state(t: Target) -> Result<SettingsState, AbErr> needs { AbSys, 
 }
 
 pub fn settings_prune_set_aside(t: Target) -> Result<Vec<str>, AbErr> needs { AbSys, std.mem.Arena } {
-    let dir = path_join(settings_dir(t), SETTINGS_SET_ASIDE_DIR)
-    let found = settings_folders(dir)?
-    let i = 1u64
-    while i < found.len() {
-        let cur = found[i].clone()
-        let j = i
-        while j > 0u64 && (found[j - 1u64].1 < cur.1 || (found[j - 1u64].1 == cur.1 && found[j - 1u64].2 < cur.2)) {
-            found[j] = found[j - 1u64].clone()
-            j -= 1u64
+    provide { std.mem.Arena } {
+        let dir = path_join(settings_dir(t), SETTINGS_SET_ASIDE_DIR)
+        let found = settings_folders(dir)?
+        let i = 1u64
+        while i < found.len() {
+            let cur = found[i].clone()
+            let j = i
+            while j > 0u64 && (found[j - 1u64].1 < cur.1 || (found[j - 1u64].1 == cur.1 && found[j - 1u64].2 < cur.2)) {
+                found[j] = found[j - 1u64].clone()
+                j -= 1u64
+            }
+            found[j] = cur
+            i += 1u64
         }
-        found[j] = cur
-        i += 1u64
-    }
-    let removed: Vec<str> = []
-    for k in SET_ASIDE_KEPT..found.len() {
-        let p = path_join(dir, found[k].0)
-        if cstr_of(p) is .Some(cs) {
-            let rc = AbSys.rab_remove_dir_all(cs)
-            if rc < 0i32 { return .Err(err_io("removing '$p'", -rc)) }
+        let removed: Vec<str> = []
+        for k in SET_ASIDE_KEPT..found.len() {
+            let p = path_join(dir, found[k].0)
+            if cstr_of(p) is .Some(cs) {
+                let rc = AbSys.rab_remove_dir_all(cs)
+                if rc < 0i32 { return .Err(err_io("removing '$p'", -rc)) }
+            }
+            removed.push(p)
         }
-        removed.push(p)
+        .Ok(removed)
     }
-    .Ok(removed)
 }
 
 // ---- Hidden settings ----
@@ -331,100 +333,104 @@ pub fn settings_hidden(t: Target, shipped_etc: str) -> Result<Vec<HiddenSetting>
 // ---- Upper snapshot copy ----
 
 fn set_node_attributes(to: str, meta: StatInfo, xas: Vec<XAttr>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path '$to'")) }
-    let rc = AbSys.rab_lchown(ct, meta.uid, meta.gid)
-    if rc < 0i32 { return .Err(err_io("setting the owner of '$to'", -rc)) }
-    if !meta.is_symlink() {
-        let cm = AbSys.rab_chmod(ct, meta.perm())
-        if cm < 0i32 { return .Err(err_io("setting the mode of '$to'", -cm)) }
+    provide { std.mem.Arena } {
+        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path '$to'")) }
+        let rc = AbSys.rab_lchown(ct, meta.uid, meta.gid)
+        if rc < 0i32 { return .Err(err_io("setting the owner of '$to'", -rc)) }
+        if !meta.is_symlink() {
+            let cm = AbSys.rab_chmod(ct, meta.perm())
+            if cm < 0i32 { return .Err(err_io("setting the mode of '$to'", -cm)) }
+        }
+        fs_set_xattrs(to, xas)?
+        let at: [i64; 2] = [0i64; 2]
+        let (asec, ansec) = if AbSys.rab_lstat_atime(ct, mut at) == 0i32 { (at[0], at[1]) } else { (meta.mtime, meta.mtime_nsec) }
+        let ur = AbSys.rab_utimensat_nofollow(ct, asec, ansec, meta.mtime, meta.mtime_nsec)
+        if ur < 0i32 { return .Err(err_io("setting the times of '$to'", -ur)) }
+        .Ok(())
     }
-    fs_set_xattrs(to, xas)?
-    let at: [i64; 2] = [0i64; 2]
-    let (asec, ansec) = if AbSys.rab_lstat_atime(ct, mut at) == 0i32 { (at[0], at[1]) } else { (meta.mtime, meta.mtime_nsec) }
-    let ur = AbSys.rab_utimensat_nofollow(ct, asec, ansec, meta.mtime, meta.mtime_nsec)
-    if ur < 0i32 { return .Err(err_io("setting the times of '$to'", -ur)) }
-    .Ok(())
 }
 
 fn copy_node(from: str, to: str, mut links: std.Map<str, str>, skip: Vec<str>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let meta = match sys_lstat(from) {
-        .Ok(m) => m,
-        .Err(c) => return .Err(err_io("reading '$from'", c)),
-    }
-    let xas = fs_xattrs(from)?
-    if meta.is_dir() {
-        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path '$to'")) }
-        let mk = AbSys.rab_mkdir_mode(ct, 0o700u32)
-        if mk < 0i32 { return .Err(err_io("creating '$to'", -mk)) }
-        let names = match sys_readdir_path(from) {
-            .Ok(ns) => ns,
+    provide { std.mem.Arena } {
+        let meta = match sys_lstat(from) {
+            .Ok(m) => m,
             .Err(c) => return .Err(err_io("reading '$from'", c)),
         }
-        for name in names {
-            if str_vec_contains(skip.clone(), name) { continue }
-            let fsub = path_join(from, name)
-            let tsub = path_join(to, name)
-            if copy_node(fsub, tsub, mut links, []) is .Err(e) {
-                if sys_lstat(fsub) is .Err(ENOENT) {
-                    if cstr_of(tsub) is .Some(cs) {
-                        let _ = AbSys.rab_remove_dir_all(cs)
+        let xas = fs_xattrs(from)?
+        if meta.is_dir() {
+            let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path '$to'")) }
+            let mk = AbSys.rab_mkdir_mode(ct, 0o700u32)
+            if mk < 0i32 { return .Err(err_io("creating '$to'", -mk)) }
+            let names = match sys_readdir_path(from) {
+                .Ok(ns) => ns,
+                .Err(c) => return .Err(err_io("reading '$from'", c)),
+            }
+            for name in names {
+                if str_vec_contains(skip.clone(), name) { continue }
+                let fsub = path_join(from, name)
+                let tsub = path_join(to, name)
+                if copy_node(fsub, tsub, mut links, []) is .Err(e) {
+                    if sys_lstat(fsub) is .Err(ENOENT) {
+                        if cstr_of(tsub) is .Some(cs) {
+                            let _ = AbSys.rab_remove_dir_all(cs)
+                        }
+                    } else {
+                        return .Err(e)
                     }
-                } else {
-                    return .Err(e)
                 }
             }
-        }
-    } else if !meta.is_symlink() && meta.nlink > 1u64 {
-        let lkey = "${meta.dev}:${meta.ino}"
-        match std.Map.get_cloned_str(links, lkey) {
-            .Some(prev) => {
-                let .Some(cp) = cstr_of(prev) else { return .Err(err_generic("invalid path")) }
-                let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
-                let lr = AbSys.rab_hard_link(cp, ct)
-                if lr < 0i32 { return .Err(err_io("linking '$to'", -lr)) }
-                return .Ok(())
-            },
-            .None => {
-                if meta.is_file() {
-                    let .Some(cf) = cstr_of(from) else { return .Err(err_generic("invalid path")) }
+        } else if !meta.is_symlink() && meta.nlink > 1u64 {
+            let lkey = "${meta.dev}:${meta.ino}"
+            match std.Map.get_cloned_str(links, lkey) {
+                .Some(prev) => {
+                    let .Some(cp) = cstr_of(prev) else { return .Err(err_generic("invalid path")) }
                     let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
-                    let sfd = AbSys.rab_open_ro(cf)
-                    if sfd < 0i32 { return .Err(err_io("copying '$from'", -sfd)) }
-                    let dfd = AbSys.rab_open_write_create_new(ct, 0o600u32)
-                    if dfd < 0i32 { let _ = AbSys.rab_close(sfd); return .Err(err_io("creating '$to'", -dfd)) }
-                    let cr = AbSys.rab_copy_file_fd(sfd, dfd)
-                    let _ = AbSys.rab_close(sfd); let _ = AbSys.rab_close(dfd)
-                    if cr < 0i32 { return .Err(err_io("copying '$from' to '$to'", -cr)) }
-                } else {
-                    let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
-                    let mr = AbSys.rab_mknod(ct, meta.mode, meta.rdev)
-                    if mr < 0i32 { return .Err(err_io("creating '$to'", -mr)) }
-                }
-                std.Map.insert(mut links, lkey, to.clone())
-            },
+                    let lr = AbSys.rab_hard_link(cp, ct)
+                    if lr < 0i32 { return .Err(err_io("linking '$to'", -lr)) }
+                    return .Ok(())
+                },
+                .None => {
+                    if meta.is_file() {
+                        let .Some(cf) = cstr_of(from) else { return .Err(err_generic("invalid path")) }
+                        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+                        let sfd = AbSys.rab_open_ro(cf)
+                        if sfd < 0i32 { return .Err(err_io("copying '$from'", -sfd)) }
+                        let dfd = AbSys.rab_open_write_create_new(ct, 0o600u32)
+                        if dfd < 0i32 { let _ = AbSys.rab_close(sfd); return .Err(err_io("creating '$to'", -dfd)) }
+                        let cr = AbSys.rab_copy_file_fd(sfd, dfd)
+                        let _ = AbSys.rab_close(sfd); let _ = AbSys.rab_close(dfd)
+                        if cr < 0i32 { return .Err(err_io("copying '$from' to '$to'", -cr)) }
+                    } else {
+                        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+                        let mr = AbSys.rab_mknod(ct, meta.mode, meta.rdev)
+                        if mr < 0i32 { return .Err(err_io("creating '$to'", -mr)) }
+                    }
+                    std.Map.insert(mut links, lkey, to.clone())
+                },
+            }
+        } else if meta.is_file() {
+            let .Some(cf) = cstr_of(from) else { return .Err(err_generic("invalid path")) }
+            let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+            let sfd = AbSys.rab_open_ro(cf)
+            if sfd < 0i32 { return .Err(err_io("copying '$from'", -sfd)) }
+            let dfd = AbSys.rab_open_write_create_new(ct, 0o600u32)
+            if dfd < 0i32 { let _ = AbSys.rab_close(sfd); return .Err(err_io("creating '$to'", -dfd)) }
+            let cr = AbSys.rab_copy_file_fd(sfd, dfd)
+            let _ = AbSys.rab_close(sfd); let _ = AbSys.rab_close(dfd)
+            if cr < 0i32 { return .Err(err_io("copying '$from' to '$to'", -cr)) }
+        } else if meta.is_symlink() {
+            let tgt = match sys_readlink(from) { .Ok(s) => s, .Err(c) => return .Err(err_io("readlink '$from'", c)) }
+            let .Some(cs_tgt) = cstr_of(tgt) else { return .Err(err_generic("invalid link target")) }
+            let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+            let sr = AbSys.rab_symlink(cs_tgt, ct)
+            if sr < 0i32 { return .Err(err_io("creating symlink '$to'", -sr)) }
+        } else {
+            let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
+            let mr = AbSys.rab_mknod(ct, meta.mode, meta.rdev)
+            if mr < 0i32 { return .Err(err_io("creating '$to'", -mr)) }
         }
-    } else if meta.is_file() {
-        let .Some(cf) = cstr_of(from) else { return .Err(err_generic("invalid path")) }
-        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
-        let sfd = AbSys.rab_open_ro(cf)
-        if sfd < 0i32 { return .Err(err_io("copying '$from'", -sfd)) }
-        let dfd = AbSys.rab_open_write_create_new(ct, 0o600u32)
-        if dfd < 0i32 { let _ = AbSys.rab_close(sfd); return .Err(err_io("creating '$to'", -dfd)) }
-        let cr = AbSys.rab_copy_file_fd(sfd, dfd)
-        let _ = AbSys.rab_close(sfd); let _ = AbSys.rab_close(dfd)
-        if cr < 0i32 { return .Err(err_io("copying '$from' to '$to'", -cr)) }
-    } else if meta.is_symlink() {
-        let tgt = match sys_readlink(from) { .Ok(s) => s, .Err(c) => return .Err(err_io("readlink '$from'", c)) }
-        let .Some(cs_tgt) = cstr_of(tgt) else { return .Err(err_generic("invalid link target")) }
-        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
-        let sr = AbSys.rab_symlink(cs_tgt, ct)
-        if sr < 0i32 { return .Err(err_io("creating symlink '$to'", -sr)) }
-    } else {
-        let .Some(ct) = cstr_of(to) else { return .Err(err_generic("invalid path")) }
-        let mr = AbSys.rab_mknod(ct, meta.mode, meta.rdev)
-        if mr < 0i32 { return .Err(err_io("creating '$to'", -mr)) }
+        set_node_attributes(to, meta, xas)
     }
-    set_node_attributes(to, meta, xas)
 }
 
 struct AccountLock {
@@ -433,97 +439,103 @@ struct AccountLock {
 }
 
 fn account_lock_release(l: AccountLock) needs { AbSys, std.mem.Arena, std.sys.Stdio } {
-    let i = l.held.len()
-    while i > 0u64 {
-        i -= 1u64
-        let p = l.held[i].clone()
-        if cstr_of(p) is .Some(cs) {
-            let rc = AbSys.rab_remove_file(cs)
-            if rc < 0i32 {
-                eprintln_err("ab: warning: removing '$p' failed (${errno_text(-rc)}); remove it, or busybox's passwd and adduser cannot change the account files")
+    provide { std.mem.Arena } {
+        let i = l.held.len()
+        while i > 0u64 {
+            i -= 1u64
+            let p = l.held[i].clone()
+            if cstr_of(p) is .Some(cs) {
+                let rc = AbSys.rab_remove_file(cs)
+                if rc < 0i32 {
+                    eprintln_err("ab: warning: removing '$p' failed (${errno_text(-rc)}); remove it, or busybox's passwd and adduser cannot change the account files")
+                }
             }
         }
+        let _ = AbSys.rab_close(l.lock_fd)
     }
-    let _ = AbSys.rab_close(l.lock_fd)
 }
 
 fn account_lock_acquire(t: Target) -> Result<Option<AccountLock>, AbErr> needs { AbSys, std.mem.Arena, std.sys.Stdio } {
-    let lock_path = path_join(t.root, ACCOUNT_LOCK_PATH)
-    let .Some(cs) = cstr_of(lock_path) else { return .Err(err_generic("invalid lock path")) }
-    let fd = AbSys.rab_open_account_lock(cs)
-    if fd < 0i32 {
-        if -fd == EROFS { return .Ok(.None) }
-        return .Err(err_io("opening '$lock_path'", -fd))
-    }
-    let dl = AbSys.rab_mono_ms() + ACCOUNT_LOCK_WAIT_MS
-    loop {
-        let rc = AbSys.rab_fcntl_wrlck_nb(fd)
-        if rc == 0i32 { break }
-        let code = -rc
-        if code != EAGAIN && code != EACCES && code != EINTR {
-            let _ = AbSys.rab_close(fd)
-            return .Err(err_io("locking '$lock_path'", code))
+    provide { std.mem.Arena } {
+        let lock_path = path_join(t.root, ACCOUNT_LOCK_PATH)
+        let .Some(cs) = cstr_of(lock_path) else { return .Err(err_generic("invalid lock path")) }
+        let fd = AbSys.rab_open_account_lock(cs)
+        if fd < 0i32 {
+            if -fd == EROFS { return .Ok(.None) }
+            return .Err(err_io("opening '$lock_path'", -fd))
         }
-        if AbSys.rab_mono_ms() >= dl {
-            let _ = AbSys.rab_close(fd)
-            return .Err(err_refuse("another program holds the account lock '$lock_path' for more than 15 seconds (passwd, useradd or adduser); finish it and run the command again"))
-        }
-        AbSys.rab_sleep_ms(200u32)
-    }
-    let held: Vec<str> = []
-    for name in account_edit_files() {
-        let p = path_join(t.root, "etc/$name+")
-        let .Some(cp) = cstr_of(p) else { continue }
-        let edl = AbSys.rab_mono_ms() + ACCOUNT_EDIT_WAIT_MS
+        let dl = AbSys.rab_mono_ms() + ACCOUNT_LOCK_WAIT_MS
         loop {
-            let efd = AbSys.rab_open_write_create_new(cp, 0o600u32)
-            if efd >= 0i32 {
-                let _ = AbSys.rab_close(efd)
-                held.push(p.clone())
-                break
+            let rc = AbSys.rab_fcntl_wrlck_nb(fd)
+            if rc == 0i32 { break }
+            let code = -rc
+            if code != EAGAIN && code != EACCES && code != EINTR {
+                let _ = AbSys.rab_close(fd)
+                return .Err(err_io("locking '$lock_path'", code))
             }
-            if -efd == EEXIST {
-                if AbSys.rab_mono_ms() >= edl {
-                    account_lock_release(AccountLock { lock_fd: fd, held })
-                    return .Err(err_refuse("'$p' exists, so the account files cannot be locked for the copy of the settings: busybox's passwd, adduser, addgroup or deluser is changing them, or one of them stopped and left the file behind. Let it finish and run the command again; if none of them runs, remove '$p' and run the command again"))
+            if AbSys.rab_mono_ms() >= dl {
+                let _ = AbSys.rab_close(fd)
+                return .Err(err_refuse("another program holds the account lock '$lock_path' for more than 15 seconds (passwd, useradd or adduser); finish it and run the command again"))
+            }
+            AbSys.rab_sleep_ms(200u32)
+        }
+        let held: Vec<str> = []
+        for name in account_edit_files() {
+            let p = path_join(t.root, "etc/$name+")
+            let .Some(cp) = cstr_of(p) else { continue }
+            let edl = AbSys.rab_mono_ms() + ACCOUNT_EDIT_WAIT_MS
+            loop {
+                let efd = AbSys.rab_open_write_create_new(cp, 0o600u32)
+                if efd >= 0i32 {
+                    let _ = AbSys.rab_close(efd)
+                    held.push(p.clone())
+                    break
                 }
-                AbSys.rab_sleep_ms(100u32)
-            } else {
-                account_lock_release(AccountLock { lock_fd: fd, held })
-                return .Err(err_io("creating '$p'", -efd))
+                if -efd == EEXIST {
+                    if AbSys.rab_mono_ms() >= edl {
+                        account_lock_release(AccountLock { lock_fd: fd, held })
+                        return .Err(err_refuse("'$p' exists, so the account files cannot be locked for the copy of the settings: busybox's passwd, adduser, addgroup or deluser is changing them, or one of them stopped and left the file behind. Let it finish and run the command again; if none of them runs, remove '$p' and run the command again"))
+                    }
+                    AbSys.rab_sleep_ms(100u32)
+                } else {
+                    account_lock_release(AccountLock { lock_fd: fd, held })
+                    return .Err(err_io("creating '$p'", -efd))
+                }
             }
         }
+        .Ok(.Some(AccountLock { lock_fd: fd, held }))
     }
-    .Ok(.Some(AccountLock { lock_fd: fd, held }))
 }
 
 fn copy_upper(t: Target, name: str) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
-    let dir = settings_dir(t.clone())
-    let upper = settings_upper(t.clone())
-    let done = path_join(dir, name)
-    let saving = path_join(dir, "$SAVING_PREFIX$name")
-    if tr_exists(saving)? {
-        if cstr_of(saving) is .Some(cs) {
-            let rc = AbSys.rab_remove_dir_all(cs)
-            if rc < 0i32 { return .Err(err_io("removing '$saving'", -rc)) }
+    provide { std.mem.Arena } {
+        let dir = settings_dir(t.clone())
+        let upper = settings_upper(t.clone())
+        let done = path_join(dir, name)
+        let saving = path_join(dir, "$SAVING_PREFIX$name")
+        if tr_exists(saving)? {
+            if cstr_of(saving) is .Some(cs) {
+                let rc = AbSys.rab_remove_dir_all(cs)
+                if rc < 0i32 { return .Err(err_io("removing '$saving'", -rc)) }
+            }
         }
+        let links: std.Map<str, str> = std.Map.new()
+        let skip: Vec<str> = []
+        for af in settings_account_files() { skip.push(af.clone()) }
+        copy_node(upper, saving, mut links, skip)?
+        let alock = account_lock_acquire(t)?
+        let acc_res = settings_copy_accounts(upper, saving, mut links)
+        if alock is .Some(l) { account_lock_release(l) }
+        acc_res?
+        if cstr_of(saving) is .Some(cs) {
+            let fd = AbSys.rab_open_ro(cs)
+            if fd < 0i32 { return .Err(err_io("opening '$saving' to flush", -fd)) }
+            let sr = AbSys.rab_syncfs_fd(fd)
+            let _ = AbSys.rab_close(fd)
+            if sr < 0i32 { return .Err(err_io("flushing the filesystem of '$saving'", -sr)) }
+        }
+        tr_rename_durable(saving, done)
     }
-    let links: std.Map<str, str> = std.Map.new()
-    let skip: Vec<str> = []
-    for af in settings_account_files() { skip.push(af.clone()) }
-    copy_node(upper, saving, mut links, skip)?
-    let alock = account_lock_acquire(t)?
-    let acc_res = settings_copy_accounts(upper, saving, mut links)
-    if alock is .Some(l) { account_lock_release(l) }
-    acc_res?
-    if cstr_of(saving) is .Some(cs) {
-        let fd = AbSys.rab_open_ro(cs)
-        if fd < 0i32 { return .Err(err_io("opening '$saving' to flush", -fd)) }
-        let sr = AbSys.rab_syncfs_fd(fd)
-        let _ = AbSys.rab_close(fd)
-        if sr < 0i32 { return .Err(err_io("flushing the filesystem of '$saving'", -sr)) }
-    }
-    tr_rename_durable(saving, done)
 }
 
 fn settings_copy_accounts(upper: str, saving: str, mut links: std.Map<str, str>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
@@ -538,59 +550,65 @@ fn settings_copy_accounts(upper: str, saving: str, mut links: std.Map<str, str>)
 }
 
 pub fn settings_save_upper(t: Target, serial: u64) -> Result<Vec<str>, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {
-    let dir = settings_dir(t.clone())
-    let upper = settings_upper(t.clone())
-    if !tr_exists(upper)? {
-        return .Ok(["There are no stored settings to save ($upper does not exist)."])
-    }
-    let name = "$SETTINGS_SAVED_PREFIX$serial"
-    let done = path_join(dir, name)
-    if tr_exists(done)? {
-        return .Ok(["The settings saved as $name from the earlier run were kept ('ab settings restore $name' brings them back); the current settings were not saved again."])
-    }
-    copy_upper(t.clone(), name)?
-    let notes: Vec<str> = ["Saved this computer's settings as $done ('ab settings restore $name' brings them back)."]
-    let pending = settings_requests_list(t.clone())?
-    let all_saved = settings_saved_list(t)?
-    for i in SAVED_KEPT..all_saved.len() {
-        let old = all_saved[i].clone()
-        if str_vec_contains(pending.clone(), "restore ${old.name}") { continue }
-        if cstr_of(old.path) is .Some(cs) {
-            let rc = AbSys.rab_remove_dir_all(cs)
-            if rc < 0i32 { return .Err(err_io("removing '${old.path}'", -rc)) }
+    provide { std.mem.Arena } {
+        let dir = settings_dir(t.clone())
+        let upper = settings_upper(t.clone())
+        if !tr_exists(upper)? {
+            return .Ok(["There are no stored settings to save ($upper does not exist)."])
         }
-        notes.push("Removed the older saved settings ${old.path}.")
+        let name = "$SETTINGS_SAVED_PREFIX$serial"
+        let done = path_join(dir, name)
+        if tr_exists(done)? {
+            return .Ok(["The settings saved as $name from the earlier run were kept ('ab settings restore $name' brings them back); the current settings were not saved again."])
+        }
+        copy_upper(t.clone(), name)?
+        let notes: Vec<str> = ["Saved this computer's settings as $done ('ab settings restore $name' brings them back)."]
+        let pending = settings_requests_list(t.clone())?
+        let all_saved = settings_saved_list(t)?
+        for i in SAVED_KEPT..all_saved.len() {
+            let old = all_saved[i].clone()
+            if str_vec_contains(pending.clone(), "restore ${old.name}") { continue }
+            if cstr_of(old.path) is .Some(cs) {
+                let rc = AbSys.rab_remove_dir_all(cs)
+                if rc < 0i32 { return .Err(err_io("removing '${old.path}'", -rc)) }
+            }
+            notes.push("Removed the older saved settings ${old.path}.")
+        }
+        .Ok(notes)
     }
-    .Ok(notes)
 }
 
 fn remove_stopped_saves(dir: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let prefix = "$SAVING_PREFIX$SETTINGS_SAVE_POINT_PREFIX"
-    for f in settings_folders(dir)? {
-        if f.0.starts_with(prefix) {
-            let p = path_join(dir, f.0)
-            if cstr_of(p) is .Some(cs) {
-                let rc = AbSys.rab_remove_dir_all(cs)
-                if rc < 0i32 { return .Err(err_io("removing '$p'", -rc)) }
+    provide { std.mem.Arena } {
+        let prefix = "$SAVING_PREFIX$SETTINGS_SAVE_POINT_PREFIX"
+        for f in settings_folders(dir)? {
+            if f.0.starts_with(prefix) {
+                let p = path_join(dir, f.0)
+                if cstr_of(p) is .Some(cs) {
+                    let rc = AbSys.rab_remove_dir_all(cs)
+                    if rc < 0i32 { return .Err(err_io("removing '$p'", -rc)) }
+                }
             }
         }
+        .Ok(())
     }
-    .Ok(())
 }
 
 fn prune_save_points(t: Target, made: str, mut notes: Vec<str>) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    let pending = settings_requests_list(t.clone())?
-    let pts = settings_save_points(t)?
-    for i in SAVE_POINTS_KEPT..pts.len() {
-        let old = pts[i].clone()
-        if old.name == made || str_vec_contains(pending.clone(), "restore ${old.name}") { continue }
-        if cstr_of(old.path) is .Some(cs) {
-            let rc = AbSys.rab_remove_dir_all(cs)
-            if rc < 0i32 { return .Err(err_io("removing '${old.path}'", -rc)) }
+    provide { std.mem.Arena } {
+        let pending = settings_requests_list(t.clone())?
+        let pts = settings_save_points(t)?
+        for i in SAVE_POINTS_KEPT..pts.len() {
+            let old = pts[i].clone()
+            if old.name == made || str_vec_contains(pending.clone(), "restore ${old.name}") { continue }
+            if cstr_of(old.path) is .Some(cs) {
+                let rc = AbSys.rab_remove_dir_all(cs)
+                if rc < 0i32 { return .Err(err_io("removing '${old.path}'", -rc)) }
+            }
+            notes.push("Removed the older save point ${old.path}.")
         }
-        notes.push("Removed the older save point ${old.path}.")
+        .Ok(())
     }
-    .Ok(())
 }
 
 pub fn settings_save(cmdline: str) -> Result<SettingsSaved, AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena, std.sys.Stdio } {

@@ -223,130 +223,136 @@ pub fn base_read(state_dir: str, booted: Slot, booted_root: str) -> Result<Optio
 }
 
 pub fn base_give_up_outdated(state_dir: str, booted: Slot, booted_root: str) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
-    if (base_stored(state_dir)? is .Some(_)) && (base_read(state_dir, booted, booted_root)? is .None) {
-        let p = path_join(state_dir, BASE_FILE)
-        if cstr_of(p) is .Some(cs) {
-            let rc = AbSys.rab_remove_file(cs)
-            if rc < 0i32 && -rc != ENOENT {
-                return .Err(err_io("removing '$p'", -rc))
+    provide { std.mem.Arena } {
+        if (base_stored(state_dir)? is .Some(_)) && (base_read(state_dir, booted, booted_root)? is .None) {
+            let p = path_join(state_dir, BASE_FILE)
+            if cstr_of(p) is .Some(cs) {
+                let rc = AbSys.rab_remove_file(cs)
+                if rc < 0i32 && -rc != ENOENT {
+                    return .Err(err_io("removing '$p'", -rc))
+                }
             }
         }
+        .Ok(())
     }
-    .Ok(())
 }
 
 fn base_decompress_zstd(path: str) -> Result<Option<Vec<u8>>, AbErr> needs { AbSys, std.mem.Arena } {
-    if AbSys.rab_zstd_available() != 0i32 {
-        let .Some(cs) = cstr_of(path) else { return .Ok(.None) }
-        let fd = AbSys.rab_open_ro(cs)
-        if fd < 0i32 {
-            if -fd == ENOENT { return .Ok(.None) }
-            return .Err(err_io("opening '$path'", -fd))
-        }
-        let zslot = AbSys.rab_zstd_dec_open_fd(fd, 0u64, 0i32)
-        if zslot >= 0i32 {
-            let out = std.bytes.Bytes.new()
-            let chunk = std.Vec.filled(131072u64, 0u8)
-            loop {
-                let n = AbSys.rab_zstd_dec_read(zslot, mut chunk, 131072u64)
-                if n < 0i64 {
-                    AbSys.rab_zstd_dec_close(zslot)
-                    let _ = AbSys.rab_close(fd)
-                    return .Ok(.None)
-                }
-                if n == 0i64 { break }
-                let got = n.to_u64()
-                if got > sat_sub_u64(MAX_MANIFEST_BYTES, out.len()) {
-                    AbSys.rab_zstd_dec_close(zslot)
-                    let _ = AbSys.rab_close(fd)
-                    return .Ok(.None)
-                }
-                out.push_bytes(chunk.view_of()[0..got])
+    provide { std.mem.Arena } {
+        if AbSys.rab_zstd_available() != 0i32 {
+            let .Some(cs) = cstr_of(path) else { return .Ok(.None) }
+            let fd = AbSys.rab_open_ro(cs)
+            if fd < 0i32 {
+                if -fd == ENOENT { return .Ok(.None) }
+                return .Err(err_io("opening '$path'", -fd))
             }
-            AbSys.rab_zstd_dec_close(zslot)
+            let zslot = AbSys.rab_zstd_dec_open_fd(fd, 0u64, 0i32)
+            if zslot >= 0i32 {
+                let out = std.bytes.Bytes.new()
+                let chunk = std.Vec.filled(131072u64, 0u8)
+                loop {
+                    let n = AbSys.rab_zstd_dec_read(zslot, mut chunk, 131072u64)
+                    if n < 0i64 {
+                        AbSys.rab_zstd_dec_close(zslot)
+                        let _ = AbSys.rab_close(fd)
+                        return .Ok(.None)
+                    }
+                    if n == 0i64 { break }
+                    let got = n.to_u64()
+                    if got > sat_sub_u64(MAX_MANIFEST_BYTES, out.len()) {
+                        AbSys.rab_zstd_dec_close(zslot)
+                        let _ = AbSys.rab_close(fd)
+                        return .Ok(.None)
+                    }
+                    out.push_bytes(chunk.view_of()[0..got])
+                }
+                AbSys.rab_zstd_dec_close(zslot)
+                let _ = AbSys.rab_close(fd)
+                return .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+            }
             let _ = AbSys.rab_close(fd)
-            return .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
         }
-        let _ = AbSys.rab_close(fd)
+        let raw = match read_file_bytes(path) {
+            .Ok(b) => b,
+            .Err(e) if e == ENOENT => return .Ok(.None),
+            .Err(e) => return .Err(err_io("opening '$path'", e)),
+        }
+        let decomp = std.compress.zstd.decompress(raw.view_of(), MAX_MANIFEST_BYTES) catch {
+            _ => return .Ok(.None),
+        }
+        .Ok(.Some(decomp))
     }
-    let raw = match read_file_bytes(path) {
-        .Ok(b) => b,
-        .Err(e) if e == ENOENT => return .Ok(.None),
-        .Err(e) => return .Err(err_io("opening '$path'", e)),
-    }
-    let decomp = std.compress.zstd.decompress(raw.view_of(), MAX_MANIFEST_BYTES) catch {
-        _ => return .Ok(.None),
-    }
-    .Ok(.Some(decomp))
 }
 
 fn base_write_zstd_durable(path: str, data: [u8], mode: u32) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
-    if AbSys.rab_zstd_available() == 0i32 {
-        let compressed = std.compress.zstd.compress(data)
-        return tr_write_durable_bytes(path, compressed.view_of(), .Some(mode))
-    }
-    let parent = path_parent(path)
-    if parent.is_empty() { return .Err(err_generic("'$path' has no parent directory")) }
-    match sys_mkdir_all(parent) {
-        .Ok(()) => (),
-        .Err(e) => return .Err(err_io("creating '$parent'", e)),
-    }
-    let name = path_file_name(path)
-    let pid = AbSys.rab_getpid()
-    let tmp = path_with_file_name(path, ".$name.tmp-$pid")
-    let .Some(c_tmp) = cstr_of(tmp) else { return .Err(err_generic("invalid path '$tmp'")) }
-    let .Some(c_dst) = cstr_of(path) else { return .Err(err_generic("invalid path '$path'")) }
-    let rm = AbSys.rab_remove_file(c_tmp)
-    if rm < 0i32 && -rm != ENOENT {
-        return .Err(err_io("removing stale temp file '$tmp'", -rm))
-    }
-    let fd = AbSys.rab_open_write_create_new(c_tmp, mode)
-    if fd < 0i32 { return .Err(err_io("creating '$tmp'", -fd)) }
-    let eslot = AbSys.rab_zstd_enc_open_fd(fd, 3i32)
-    if eslot < 0i32 {
+    provide { std.mem.Arena } {
+        if AbSys.rab_zstd_available() == 0i32 {
+            let compressed = std.compress.zstd.compress(data)
+            return tr_write_durable_bytes(path, compressed.view_of(), .Some(mode))
+        }
+        let parent = path_parent(path)
+        if parent.is_empty() { return .Err(err_generic("'$path' has no parent directory")) }
+        match sys_mkdir_all(parent) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(err_io("creating '$parent'", e)),
+        }
+        let name = path_file_name(path)
+        let pid = AbSys.rab_getpid()
+        let tmp = path_with_file_name(path, ".$name.tmp-$pid")
+        let .Some(c_tmp) = cstr_of(tmp) else { return .Err(err_generic("invalid path '$tmp'")) }
+        let .Some(c_dst) = cstr_of(path) else { return .Err(err_generic("invalid path '$path'")) }
+        let rm = AbSys.rab_remove_file(c_tmp)
+        if rm < 0i32 && -rm != ENOENT {
+            return .Err(err_io("removing stale temp file '$tmp'", -rm))
+        }
+        let fd = AbSys.rab_open_write_create_new(c_tmp, mode)
+        if fd < 0i32 { return .Err(err_io("creating '$tmp'", -fd)) }
+        let eslot = AbSys.rab_zstd_enc_open_fd(fd, 3i32)
+        if eslot < 0i32 {
+            let _ = AbSys.rab_close(fd)
+            let _ = AbSys.rab_remove_file(c_tmp)
+            let compressed = std.compress.zstd.compress(data)
+            return tr_write_durable_bytes(path, compressed.view_of(), .Some(mode))
+        }
+        let wrc = AbSys.rab_zstd_enc_write(eslot, data, data.len())
+        if wrc < 0i32 {
+            AbSys.rab_zstd_enc_abort(eslot)
+            let _ = AbSys.rab_close(fd)
+            let _ = AbSys.rab_remove_file(c_tmp)
+            return .Err(err_io("compressing '$tmp'", -wrc))
+        }
+        let frc = AbSys.rab_zstd_enc_finish(eslot)
+        if frc < 0i32 {
+            let _ = AbSys.rab_close(fd)
+            let _ = AbSys.rab_remove_file(c_tmp)
+            return .Err(err_io("finishing zstd stream for '$tmp'", -frc))
+        }
+        let cm = AbSys.rab_fchmod(fd, mode)
+        if cm < 0i32 {
+            let _ = AbSys.rab_close(fd)
+            let _ = AbSys.rab_remove_file(c_tmp)
+            return .Err(err_io("setting mode of '$tmp'", -cm))
+        }
+        let fs = AbSys.rab_fsync(fd)
         let _ = AbSys.rab_close(fd)
-        let _ = AbSys.rab_remove_file(c_tmp)
-        let compressed = std.compress.zstd.compress(data)
-        return tr_write_durable_bytes(path, compressed.view_of(), .Some(mode))
+        if fs < 0i32 {
+            let _ = AbSys.rab_remove_file(c_tmp)
+            return .Err(err_io("syncing '$tmp'", -fs))
+        }
+        let rn = AbSys.rab_rename(c_tmp, c_dst)
+        if rn < 0i32 {
+            let _ = AbSys.rab_remove_file(c_tmp)
+            return .Err(err_io("renaming '$tmp' to '$path'", -rn))
+        }
+        let rfd = AbSys.rab_open_ro(c_dst)
+        if rfd < 0i32 { return .Err(err_io("reopening '$path' to sync", -rfd)) }
+        let rfs = AbSys.rab_fsync(rfd)
+        let _ = AbSys.rab_close(rfd)
+        if rfs < 0i32 && -rfs != EINVAL {
+            return .Err(err_io("syncing '$path' after rename", -rfs))
+        }
+        tr_sync_dir(parent)
     }
-    let wrc = AbSys.rab_zstd_enc_write(eslot, data, data.len())
-    if wrc < 0i32 {
-        AbSys.rab_zstd_enc_abort(eslot)
-        let _ = AbSys.rab_close(fd)
-        let _ = AbSys.rab_remove_file(c_tmp)
-        return .Err(err_io("compressing '$tmp'", -wrc))
-    }
-    let frc = AbSys.rab_zstd_enc_finish(eslot)
-    if frc < 0i32 {
-        let _ = AbSys.rab_close(fd)
-        let _ = AbSys.rab_remove_file(c_tmp)
-        return .Err(err_io("finishing zstd stream for '$tmp'", -frc))
-    }
-    let cm = AbSys.rab_fchmod(fd, mode)
-    if cm < 0i32 {
-        let _ = AbSys.rab_close(fd)
-        let _ = AbSys.rab_remove_file(c_tmp)
-        return .Err(err_io("setting mode of '$tmp'", -cm))
-    }
-    let fs = AbSys.rab_fsync(fd)
-    let _ = AbSys.rab_close(fd)
-    if fs < 0i32 {
-        let _ = AbSys.rab_remove_file(c_tmp)
-        return .Err(err_io("syncing '$tmp'", -fs))
-    }
-    let rn = AbSys.rab_rename(c_tmp, c_dst)
-    if rn < 0i32 {
-        let _ = AbSys.rab_remove_file(c_tmp)
-        return .Err(err_io("renaming '$tmp' to '$path'", -rn))
-    }
-    let rfd = AbSys.rab_open_ro(c_dst)
-    if rfd < 0i32 { return .Err(err_io("reopening '$path' to sync", -rfd)) }
-    let rfs = AbSys.rab_fsync(rfd)
-    let _ = AbSys.rab_close(rfd)
-    if rfs < 0i32 && -rfs != EINVAL {
-        return .Err(err_io("syncing '$path' after rename", -rfs))
-    }
-    tr_sync_dir(parent)
 }
 
 pub fn base_manifest(state_dir: str, base: Base) -> Result<Option<Manifest>, AbErr> needs { AbSys, std.mem.Arena } {
@@ -368,48 +374,50 @@ pub fn base_write_with(
     to_files: Inventory,
     program: Option<str>,
 ) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
-    let receipt = receipt_text(source)?
-    let now_secs = time_now_secs()
-    let digest = inv_digest(to_files.clone())?
-    let id = "${time_digits_from_secs(now_secs)}-${digest[0u64..8u64]}"
-    let base = Base {
-        schema_version: BASE_SCHEMA_VERSION,
-        id: id.clone(),
-        time: rfc3339_from_secs(now_secs),
-        packages: receipt_versions(receipt.clone())?,
-        release: base_release(source)?,
-        program: program.clone(),
-    }
-    let (ra, rb): (Option<Inventory>, Option<Inventory>) = match from {
-        .A => (Option.Some(from_files.clone()), Option.Some(to_files.clone())),
-        .B => (Option.Some(to_files.clone()), Option.Some(from_files.clone())),
-    }
-    let manifest = Manifest {
-        id: id.clone(),
-        receipt,
-        accounts: base_accounts(source)?,
-        root_a: ra,
-        root_b: rb,
-    }
-    let mpath = path_join(state_dir, manifest_name(id))
-    let mjson = jval_to_compact(manifest_to_json(manifest))
-    let mbytes = std.bytes.of_str(mjson)
-    base_write_zstd_durable(mpath, mbytes.view_of(), 0o600u32)?
+    provide { std.mem.Arena } {
+        let receipt = receipt_text(source)?
+        let now_secs = time_now_secs()
+        let digest = inv_digest(to_files.clone())?
+        let id = "${time_digits_from_secs(now_secs)}-${digest[0u64..8u64]}"
+        let base = Base {
+            schema_version: BASE_SCHEMA_VERSION,
+            id: id.clone(),
+            time: rfc3339_from_secs(now_secs),
+            packages: receipt_versions(receipt.clone())?,
+            release: base_release(source)?,
+            program: program.clone(),
+        }
+        let (ra, rb): (Option<Inventory>, Option<Inventory>) = match from {
+            .A => (Option.Some(from_files.clone()), Option.Some(to_files.clone())),
+            .B => (Option.Some(to_files.clone()), Option.Some(from_files.clone())),
+        }
+        let manifest = Manifest {
+            id: id.clone(),
+            receipt,
+            accounts: base_accounts(source)?,
+            root_a: ra,
+            root_b: rb,
+        }
+        let mpath = path_join(state_dir, manifest_name(id))
+        let mjson = jval_to_compact(manifest_to_json(manifest))
+        let mbytes = std.bytes.of_str(mjson)
+        base_write_zstd_durable(mpath, mbytes.view_of(), 0o600u32)?
 
-    let btext = "${jval_to_pretty(base_to_json(base))}\n"
-    tr_write_durable(path_join(state_dir, BASE_FILE), btext, .Some(0o644u32))?
+        let btext = "${jval_to_pretty(base_to_json(base))}\n"
+        tr_write_durable(path_join(state_dir, BASE_FILE), btext, .Some(0o644u32))?
 
-    let keep_name = manifest_name(id)
-    if sys_readdir_path(state_dir) is .Ok(names) {
-        for n in names {
-            if n != keep_name && n.starts_with("base-") && n.ends_with(".json.zst") {
-                if cstr_of(path_join(state_dir, n)) is .Some(cs) {
-                    let _ = AbSys.rab_remove_file(cs)
+        let keep_name = manifest_name(id)
+        if sys_readdir_path(state_dir) is .Ok(names) {
+            for n in names {
+                if n != keep_name && n.starts_with("base-") && n.ends_with(".json.zst") {
+                    if cstr_of(path_join(state_dir, n)) is .Some(cs) {
+                        let _ = AbSys.rab_remove_file(cs)
+                    }
                 }
             }
         }
+        .Ok(())
     }
-    .Ok(())
 }
 
 pub fn base_write(state_dir: str, source: str, from: Slot, from_files: Inventory, to_files: Inventory) -> Result<(), AbErr> needs { std.sys.Fs, AbSys, std.mem.Arena } {
