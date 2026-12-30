@@ -58,12 +58,13 @@ Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed
 | Multi-state previews (13 presets + `--state` overlay) | Implemented | All 13 presets (`login`, `wrong-password`, `return`, `guest`, `guest-running`, `other`, `no-users`, `expired-password`, `shutdown`, `keyboard`, `session-menu`, `caps-lock`, `second-screen`) plus JSON `--state` with `"sample"` overlay. |
 | Standalone stdio MCP (`login-page mcp`) | Implemented | JSON-RPC 2.0 `initialize`, `tools/list` (7 Standard §6 tools), `tools/call` including base64 PNG image content. |
 | `login-greeter --render-png` | Implemented | Renders shipped default Agent Page, custom `--page-dir`, `--second-screen`, `--state`, `--at`, `--typed`, `--size`. |
-| `login-greeter` live KMS / libinput / xkbcommon / seccomp | Implemented (unverified on live VT7 hardware) | Compiles cleanly with `dlopen` shims; requires live VT7/DRM/evdev session under `logind` to test end-to-end. Does not implement `xkb_compose` dead-key tables, hardware cursor image upload (uses `drmModeMoveCursor` only), or `watch.rs` lost-screen exit timeout. |
-| `logind` VT7 / PAM / login1 D-Bus / guest cleanup / Landlock | Implemented (unverified as root on live VT7) | Compiles cleanly; implements `SOCK_SEQPACKET` + `SCM_RIGHTS`, zeroized raw secret packets, Landlock ABI 1–6 + netns + caps + rlimits, PAM conversation bridge over worker fd 3, D-Bus `org.freedesktop.login1` helper, `EVIOCREVOKE`, `guest.lock` + tmpfs + cleanup. Simplifications vs Rust: omits `nosetid` LD_PRELOAD helper, full per-disk set-id crawl (`SETID_CHECKED_MARK`), X11 direct `Xorg` spawner (uses `startx`), `pidfd` orphan desktop reaper, and `last_resort` signal handler arming. |
+| `login-greeter` live KMS / libinput / xkbcommon / seccomp | Implemented (run in a virtual machine) | Compiles cleanly with `dlopen` shims; Does not implement `xkb_compose` dead-key tables, hardware cursor image upload (uses `drmModeMoveCursor` only), or `watch.rs` lost-screen exit timeout. |
+| `logind` VT7 / PAM / login1 D-Bus / guest cleanup / Landlock | Implemented (run in a virtual machine) | Compiles cleanly; implements `SOCK_SEQPACKET` + `SCM_RIGHTS`, zeroized raw secret packets, Landlock ABI 1–6 + netns + caps + rlimits, PAM conversation bridge over worker fd 3, D-Bus `org.freedesktop.login1` helper, `EVIOCREVOKE`, `guest.lock` + tmpfs + cleanup. Simplifications vs Rust: omits `nosetid` LD_PRELOAD helper, full per-disk set-id crawl (`SETID_CHECKED_MARK`), X11 direct `Xorg` spawner (uses `startx`), `pidfd` orphan desktop reaper, and `last_resort` signal handler arming. |
 
 ## Verification & Known Gaps
 
-- Live VT7 boot, real PAM login, real systemd-logind/elogind D-Bus switching, real guest mount/cleanup, and multi-monitor hotplug have **not** been tested (no VM/OS build run in this port).
+- Run in a BLOODLOSS 1.4 virtual machine (0.7.1): boot, automatic login, log out, a wrong and the right password, Ctrl+Alt+F keys, more than ten seconds on another console, and the return page.
+- Not run: the guest session, X11 sessions, an expired password, no monitor and several monitors, and OpenRC with elogind.
 - All non-root CLI, validation, preview PNG rendering, storage/publish/versioning/remove, and MCP checks were run against `tools/reclogin/assets/`.
 
 ## The BLOODLOSS login screen
