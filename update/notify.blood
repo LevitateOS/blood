@@ -1,6 +1,9 @@
-/// `update notify-user`: one desktop notification per new serial per user, one when the
-/// installed release is only partly installed, one per new version of an app update, one per
-/// new channel warning, one per support warning, and one per broken package from after-update.
+/// `update notify-user`: one desktop notification per new serial per user, one
+/// per state of this computer that waits for the person
+/// (`states::Computer::notice`), one per new channel warning (a stale channel
+/// or a refused one), and one per program the after-update check of a new
+/// release found broken (`update after-update`). Then `recipe notify-user`
+/// tells of program updates.
 /// Ported from tools/recupdate/src/notify.rs.
 namespace update
 
@@ -88,17 +91,6 @@ fn warn_user(report: JVal) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena }
     .Ok(())
 }
 
-fn notify_app_updates(inst: Installed, st: State) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {
-    for n in app_notices(inst, st) {
-        let nm = match split_once(n.key, 32u8) {
-            .Some((first, _)) => first,
-            .None => "".clone(),
-        }
-        notify_once(path_join(memory_dir(), "last-app-update-$nm"), n.key, n.title, n.body)?
-    }
-    .Ok(())
-}
-
 fn gv_quote(text: str) -> str {
     let s = replace_all(text, "\\", "\\\\")
     let s2 = replace_all(s, "'", "\\'")
@@ -130,14 +122,33 @@ fn notify_after_update() -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, st
 }
 
 pub fn run_notify_user() -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let own = notify_releases()
+    // Program updates are Recipe's to tell of, whatever became of these.
+    if which("recipe") is .Some(recipe) {
+        let out = run_capture(recipe, ["notify-user"])
+        if out.stdout.len() > 0u64 { print_out(out.stdout.clone()) }
+        if out.stderr.len() > 0u64 { eprint_err(out.stderr.clone()) }
+        if out.spawn_err is .Some(se) {
+            eprintln_err("update: notify-user: Recipe's notice was not started: ${errno_text(se)}")
+        } else if !out.ok {
+            eprintln_err("update: notify-user: Recipe's notice of program updates ended with exit status: ${out.exit_code}")
+        }
+    }
+    own
+}
+
+/// What there is to tell of system releases.
+fn notify_releases() -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    // One failed notification must not stop the others: log it and carry on.
     if notify_after_update() is .Err(e) {
         eprintln_err("update: notify-user: the after-update notices were not shown: ${e.msg}")
     }
     let path = path_join(state_dir(), "available.json")
-    let rep: JVal = match read_file_text(path) {
+    let rep: JVal = match read_file_text(path.clone()) {
         .Ok(text) => match jval_parse(text) {
             .Some(v) => v,
             .None => {
+                // The support warning does not depend on the report: show it, then fail as before.
                 if warn_user(.Null) is .Err(we) {
                     eprintln_err("update: notify-user: the channel warning was not shown: ${we.msg}")
                 }
@@ -158,58 +169,70 @@ pub fn run_notify_user() -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, st
         _ => ("the updater", "update apply"),
     }
     let inst = installed()?
-    let st = if is_checked_matching_receipt(inst.serial) && !has_kept(inst.serial) {
-        state_completed()
+    let st = if is_checked_matching_receipt(inst.serial) {
+        state_completed(inst.serial)
     } else {
         state(inst.clone())
     }
-    if notify_app_updates(inst.clone(), st.clone()) is .Err(e) {
-        eprintln_err("update: notify-user: the app update was not shown: ${e.msg}")
-    }
-    if restart_needed() == .Some(true) {
-        if notify_once(
-            path_join(memory_dir(), "last-restart"),
-            "${inst.serial}",
-            "$name ${inst.version} is installed",
-            "Restart the computer, so that the updated kernel and services run.",
-        ) is .Err(e) {
-            eprintln_err("update: notify-user: the restart notice was not shown: ${e.msg}")
-        }
-    }
-
-    let newer_opt: Option<u64> = match jval_get(rep.clone(), "available") {
-        .Some(av) => match jval_get_u64(av, "serial") {
-            .Some(s) if s > inst.serial => .Some(s),
-            _ => .None,
+    // Worked out here, not read from the report: that may be from before the
+    // last start, and the boot job that brings it up to date may still run
+    // when the first person logs in.
+    let facts = facts_read()
+    let comp = computer(facts.clone(), inst.clone(), st.clone())
+    let newer_opt: Option<u64> = match newer(rep.clone(), inst.clone()) {
+        .Some(serial) => match comp {
+            .Installing => .None,
+            _ => if facts.begun.kind == 1u8 {
+                if serial > facts.begun.serial { .Some(serial) } else { .None }
+            } else {
+                .Some(serial)
+            },
         },
         .None => .None,
     }
-    let (seen, title, body) = if newer_opt is .Some(serial) {
-        let ver = match jval_get(rep, "available") {
+    let begun = if facts.begun.kind == 1u8 { facts.begun.serial } else { inst.serial }
+    // Where this user's memory of it is; a release told of as new is told of
+    // again when it is partly installed.
+    let memory = "".clone()
+    let key = "".clone()
+    if comp == .CutOffFiles {
+        memory = "last-cut-off".clone()
+        key = "${begun} files".clone()
+    } else if comp == .CutOffBoot {
+        memory = "last-cut-off".clone()
+        key = "${begun} boot".clone()
+    } else if comp == .PartlyInstalled {
+        memory = "last-notified".clone()
+        key = "${inst.serial} unfinished".clone()
+    } else if comp == .RestartDue {
+        memory = "last-restart".clone()
+        key = "${inst.serial}".clone()
+    }
+    // Installing the newer release finishes a partly installed one too.
+    let told_by_newer = comp == .PartlyInstalled && newer_opt is .Some(_)
+    let notice: Option<(str, str)> = if comp == .Installing || comp == .Settled || told_by_newer {
+        .None
+    } else {
+        computer_notice(comp.clone(), name.clone(), inst.version.clone(), app, command)
+    }
+    if notice is .Some((title, body)) {
+        if notify_once(path_join(memory_dir(), memory), key, title.clone(), body) is .Err(e) {
+            eprintln_err("update: notify-user: the notice \"$title\" was not shown: ${e.msg}")
+        }
+    }
+    if newer_opt is .Some(serial) {
+        let ver = match jval_get(rep.clone(), "available") {
             .Some(av) => jval_get_str(av, "version") ?? "".clone(),
             .None => "".clone(),
         }
-        ("$serial", "$name $ver is available", "Open $app to update.")
-    } else if !st.unfinished.is_empty() {
-        (
-            "${inst.serial} unfinished",
-            "$name ${inst.version} is partly installed",
-            "The system itself is updated; the desktop programs still have to be. Open $app to finish the update, or run $command as root.",
-        )
-    } else {
-        return .Ok(())
+        notify_once(
+            memory_file(),
+            "${serial}",
+            "$name $ver is available",
+            "Open $app to update.",
+        )?;
     }
-
-    let memory = memory_file()
-    if read_file_text(memory) is .Ok(t) {
-        if t.trim() == seen { return .Ok(()) }
-    }
-    notify_send(title, body)?
-    if path_parent(memory) is .Some(dir) {
-        create_dir_all(dir)?
-    }
-    let sb = std.bytes.of_str("$seen\n")
-    write_file_simple(memory, sb.view_of(), 0o644u32)
+    .Ok(())
 }
 
 fn notify_send(title: str, body: str) -> Result<(), UpdErr> needs { UpdSys, std.mem.Arena } {

@@ -5,7 +5,11 @@ namespace update
 
 const APPLY_STEPS: u32 = 5u32
 const INTENT_FILE: str = "applying.json"
-const APPLY_LOCK: str = "/run/lock/recupdate-apply.lock"
+const DEFAULT_APPLY_LOCK: str = "/run/lock/recupdate-apply.lock"
+
+fn apply_lock_path() -> str needs { UpdSys, std.mem.Arena } {
+    env_path("RECUPDATE_APPLY_LOCK", DEFAULT_APPLY_LOCK)
+}
 
 @derive(Copy, Eq)
 pub enum ApplyStep {
@@ -160,12 +164,13 @@ pub fn run_apply(json_mode: bool, reinstall: bool, allow_without_unlock: bool) -
 }
 
 fn lock_apply() -> Result<i32, UpdErr> needs { UpdSys, std.mem.Arena } {
-    if path_parent(APPLY_LOCK) is .Some(parent) {
+    let path = apply_lock_path()
+    if path_parent(path.clone()) is .Some(parent) {
         create_dir_all(parent)?
     }
-    let .Some(lcs) = cstr_of(APPLY_LOCK) else { return .Err(err_msg("invalid lock path")) }
+    let .Some(lcs) = cstr_of(path.clone()) else { return .Err(err_msg("invalid lock path")) }
     let fd = UpdSys.ru_open_lock_0600(lcs)
-    if fd < 0i32 { return .Err(err_io("opening $APPLY_LOCK", -fd)) }
+    if fd < 0i32 { return .Err(err_io("opening $path", -fd)) }
     if UpdSys.ru_flock_ex_nb(fd) != 0i32 {
         let _ = UpdSys.ru_close(fd)
         return .Err(err_msg("another `update apply` is running"))
@@ -173,13 +178,52 @@ fn lock_apply() -> Result<i32, UpdErr> needs { UpdSys, std.mem.Arena } {
     .Ok(fd)
 }
 
+fn dev_major(dev: u64) -> u64 {
+    ((dev >> 8u64) & 0xfffu64) | ((dev >> 32u64) & 0xfffff000u64)
+}
+
+fn dev_minor(dev: u64) -> u64 {
+    (dev & 0xffu64) | ((dev >> 12u64) & 0xffffff00u64)
+}
+
+fn hex_digit_char(v: u64) -> str {
+    let chars = "0123456789abcdef"
+    chars[v..(v + 1u64)].clone()
+}
+
+fn hex2(n: u64) -> str {
+    if n == 0u64 { return "00".clone() }
+    if n < 16u64 { return "0${hex_digit_char(n)}" }
+    let out = "".clone()
+    let x = n
+    while x > 0u64 {
+        out = "${hex_digit_char(x & 15u64)}$out"
+        x = x >> 4u64
+    }
+    out
+}
+
+/// Whether an `apply` runs now: it holds the lock. Read from the kernel's
+/// list, because only root may open the lock file and anyone may ask; so
+/// nothing is taken that a starting `apply` needs.
 pub fn apply_running() -> bool needs { UpdSys, std.mem.Arena } {
-    let .Some(lcs) = cstr_of(APPLY_LOCK) else { return false }
-    let fd = UpdSys.ru_open_ro(lcs)
-    if fd < 0i32 { return false }
-    let busy = UpdSys.ru_flock_sh_nb(fd) != 0i32
-    let _ = UpdSys.ru_close(fd)
-    busy
+    let path = apply_lock_path()
+    let .Ok(st) = sys_stat(path) else { return false }
+    let text = match read_file_text("/proc/locks") {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    let id = "${hex2(dev_major(st.dev))}:${hex2(dev_minor(st.dev))}:${st.ino}"
+    // `1: FLOCK  ADVISORY  WRITE 4711 00:1a:123 0 EOF`; one that waits has `->` after the number.
+    for line in text.lines() {
+        let fields = split_ws(line)
+        if fields.len() >= 6u64 {
+            if fields[1] == "FLOCK" && fields[3] == "WRITE" && fields[5] == id {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn apply_fetch(r: ApplyReport, ch: Verified) -> Result<str, UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
@@ -215,6 +259,8 @@ fn apply_cmd(report: ApplyReport, reinstall_in: bool, allow_without_unlock: bool
     let lock_fd = lock_apply()?
     let res = apply_locked(report, reinstall_in, allow_without_unlock)
     let _ = UpdSys.ru_close(lock_fd)
+    // Whoever watches the kept report hears of the end, whichever it was, once the lock is free.
+    apply_refresh_report()
     res
 }
 
@@ -375,6 +421,7 @@ fn apply_locked(report: ApplyReport, reinstall_in: bool, allow_without_unlock: b
             if write_intent(intent) is .Err(e) {
                 return .Err(err_msg("${e.msg}; the update is recorded in $ip: run `update apply` again to finish it"))
             }
+            apply_refresh_report()
         },
         .None => rep_step(report, 3u32, "Applying the release to this system (already done)"),
     }

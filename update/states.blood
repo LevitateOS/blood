@@ -1,0 +1,240 @@
+/// The one state of this computer and the one state of the release channel,
+/// for every front end (`check --json` and `available.json`: `computer_state`,
+/// `channel_state`). `tools/recupdate/docs/states.md` has the two tables: the
+/// first row that fits wins, and `computer` and `channel` are those rows in
+/// that order. Nothing is saved: a state is worked out from the facts each
+/// time, also when a report on disk carries the word.
+/// Ported from tools/recupdate/src/states.rs.
+namespace update
+
+@derive(Copy, Eq)
+pub enum Computer {
+    Installing,
+    CutOffFiles,
+    CutOffBoot,
+    PartlyInstalled,
+    RestartDue,
+    Settled,
+}
+
+pub fn computer_str(c: Computer) -> str {
+    match c {
+        .Installing => "installing",
+        .CutOffFiles => "cut_off_files",
+        .CutOffBoot => "cut_off_boot",
+        .PartlyInstalled => "partly_installed",
+        .RestartDue => "restart_due",
+        .Settled => "settled",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Channel {
+    Refused,
+    NotReached,
+    NotChecked,
+    Newer,
+    NothingNewer,
+}
+
+pub fn channel_str(c: Channel) -> str {
+    match c {
+        .Refused => "refused",
+        .NotReached => "not_reached",
+        .NotChecked => "not_checked",
+        .Newer => "newer",
+        .NothingNewer => "nothing_newer",
+    }
+}
+
+// What an apply that began has left behind.
+// kind: 0 = none, 1 = a readable record, 2 = a record that cannot be read.
+pub struct Begun {
+    kind: u8,
+    version: str,
+    serial: u64,
+    step_boot: bool,
+    reinstall: bool,
+}
+
+pub fn begun_none() -> Begun {
+    Begun { kind: 0u8, version: "".clone(), serial: 0u64, step_boot: false, reinstall: false }
+}
+
+pub struct Facts {
+    running: bool,
+    begun: Begun,
+    restart_needed: Option<bool>,
+}
+
+/// Work out the facts of this computer that the two states follow from.
+pub fn facts_read() -> Facts needs { UpdSys, std.mem.Arena } {
+    // Asked before and after the record is read: an apply that starts or ends
+    // meanwhile then never looks like one that was cut off.
+    let before = apply_running()
+    let begun = match read_intent() {
+        .Ok(.None) => begun_none(),
+        .Ok(.Some(intent)) => Begun {
+            kind: 1u8,
+            version: intent.version.clone(),
+            serial: intent.serial,
+            step_boot: intent.step == .Boot,
+            reinstall: intent.reinstall,
+        },
+        .Err(_) => Begun { kind: 2u8, version: "".clone(), serial: 0u64, step_boot: false, reinstall: false },
+    }
+    let running = before || apply_running()
+    let restart: Option<bool> = if begun.kind == 0u8 { restart_needed() } else { .None }
+    Facts { running, begun: move begun, restart_needed: restart }
+}
+
+/// The rows of "This computer".
+pub fn computer(facts: Facts, installed: Installed, st: State) -> Computer {
+    if facts.running { return .Installing }
+    if facts.begun.kind == 2u8 { return .CutOffFiles }
+    if facts.begun.kind == 1u8 {
+        // Recipe can have finished just before the record said so; `apply` goes on from there.
+        let files_in = facts.begun.step_boot || (!facts.begun.reinstall
+            && installed.serial == facts.begun.serial
+            && state_answered(st.clone())
+            && st.complete)
+        if files_in { return .CutOffBoot }
+        return .CutOffFiles
+    }
+    if !st.unfinished.is_empty() { return .PartlyInstalled }
+    if facts.restart_needed == .Some(true) { return .RestartDue }
+    .Settled
+}
+
+/// The serial of the newer release a report knows of. It also stands beside
+/// `NotReached`: an earlier look found it.
+pub fn newer(report: JVal, installed: Installed) -> Option<u64> {
+    let .Some(av) = jval_get(report, "available") else { return .None }
+    let .Some(serial) = jval_get_u64(av, "serial") else { return .None }
+    if serial > installed.serial { .Some(serial) } else { .None }
+}
+
+/// The rows of "The channel", from a report whose `installed` and `available`
+/// are up to date.
+pub fn channel(report: JVal, installed: Installed) -> Channel {
+    if jval_get(report.clone(), "channel") is .Some(ch) {
+        if jval_get(ch, "error") is .Some(.Str(_)) { return .Refused }
+    }
+    if jval_get(report.clone(), "attempted_at") is .Some(at) {
+        if !jval_is_null(at) { return .NotReached }
+    }
+    let .Some(ch) = jval_get(report.clone(), "channel") else { return .NotChecked }
+    if !jval_is_obj(ch) { return .NotChecked }
+    if newer(report, installed) is .Some(_) { return .Newer }
+    .NothingNewer
+}
+
+pub const RESTART: str = "The system was updated after this computer started: restart it, so that the updated kernel and services run."
+
+/// What a terminal and the system log say about this computer.
+pub fn computer_line(c: Computer, facts: Facts, installed: Installed, st: State) -> Option<str> needs { UpdSys, std.mem.Arena } {
+    match c {
+        .Installing => .Some(match facts.begun.kind {
+            1u8 => "an update to ${facts.begun.version} (serial ${facts.begun.serial}) is being installed now",
+            _ => "an update is being installed now",
+        }),
+        .CutOffFiles => .Some(match facts.begun.kind {
+            1u8 => "an update to ${facts.begun.version} (serial ${facts.begun.serial}) was interrupted; run `update apply` as root to finish it",
+            _ => "an update was interrupted; run `update apply` as root to finish it",
+        }),
+        .CutOffBoot => .Some("the files of ${installed.version} (serial ${installed.serial}) are installed, but its kernel is not the default yet, so the update is not finished; run `update apply` as root to finish it"),
+        .PartlyInstalled => {
+            let cmd = match ab_fact() {
+                .Ok(.Some(_)) => "recab update".clone(),
+                _ => "update apply".clone(),
+            }
+            .Some("${installed.os} ${installed.version} is partly installed; these still have to be updated: ${str_vec_join(st.unfinished, ", ")}. Run `$cmd` as root to finish it")
+        },
+        .RestartDue => .Some(RESTART.clone()),
+        .Settled => .None,
+    }
+}
+
+/// Title and body of the notice at login. `name` is the system's, `app` and
+/// `command` what updates it.
+pub fn computer_notice(c: Computer, name: str, version: str, app: str, command: str) -> Option<(str, str)> {
+    match c {
+        .Installing | .Settled => .None,
+        .CutOffFiles => .Some((
+            "An update did not finish".clone(),
+            "Some files of this system are new and some are old. Open $app to finish the update, or run $command as root.".clone(),
+        )),
+        .CutOffBoot => .Some((
+            "An update did not finish".clone(),
+            "The files of $name $version are installed, but the computer still starts with the kernel from before. Open $app to finish the update, or run $command as root.".clone(),
+        )),
+        .PartlyInstalled => .Some((
+            "$name $version is partly installed",
+            "The system itself is updated; the desktop programs still have to be. Open $app to finish the update, or run $command as root.".clone(),
+        )),
+        .RestartDue => .Some((
+            "$name $version is installed",
+            "Restart the computer, so that the updated kernel and services run.".clone(),
+        )),
+    }
+}
+
+/// Whether "up to date" may be said when the channel has nothing newer.
+pub fn computer_whole(c: Computer) -> bool {
+    match c {
+        .RestartDue | .Settled => true,
+        .Installing | .CutOffFiles | .CutOffBoot | .PartlyInstalled => false,
+    }
+}
+
+/// What a terminal says for the channel; the daily check says it but for
+/// "up to date".
+pub fn channel_line(c: Channel, report: JVal, installed: Installed, comp: Computer) -> Option<str> needs { UpdSys, std.mem.Arena } {
+    match c {
+        .Refused => {
+            let err = match jval_get(report.clone(), "channel") {
+                .Some(ch) => jval_get_str(ch, "error") ?? "".clone(),
+                .None => "".clone(),
+            }
+            .Some("the update channel was refused, so whether a newer release exists is not known: $err. See ${channel_help_url()}")
+        },
+        .NotReached => {
+            let at = jval_get_str(report.clone(), "attempted_at") ?? "".clone()
+            let rel: Option<str> = match newer(report.clone(), installed.clone()) {
+                .Some(_) => {
+                    let ver = match jval_get(report, "available") {
+                        .Some(a) => jval_get_str(a, "version") ?? "".clone(),
+                        .None => "".clone(),
+                    }
+                    Option.Some("; before that: ${installed.os} $ver is available (installed: ${installed.version}); download ${available_mib(report.clone())} MiB for the system itself, and the programs that changed while it installs")
+                },
+                .None => .None,
+            }
+            match rel {
+                .Some(line) => .Some("the update channel could not be asked the last time ($at)$line"),
+                .None => .Some("the update channel could not be asked the last time ($at), so whether a newer release exists is not known"),
+            }
+        },
+        .NotChecked => .Some("nothing has looked for a newer release yet; `update check` does".clone()),
+        .Newer => available_line(report, installed),
+        .NothingNewer => match computer_whole(comp) {
+            true => .Some("${installed.os} ${installed.version} is up to date"),
+            false => .None,
+        },
+    }
+}
+
+fn available_mib(report: JVal) -> u64 {
+    match jval_get(report, "available") {
+        .Some(a) => (jval_get_u64(a, "download_bytes") ?? 0u64) / 1048576u64,
+        .None => 0u64,
+    }
+}
+
+fn available_line(report: JVal, installed: Installed) -> Option<str> {
+    let .Some(_) = newer(report.clone(), installed.clone()) else { return .None }
+    let .Some(a) = jval_get(report, "available") else { return .None }
+    let ver = jval_get_str(a.clone(), "version") ?? "".clone()
+    let mib = (jval_get_u64(a, "download_bytes") ?? 0u64) / 1048576u64
+    .Some("${installed.os} $ver is available (installed: ${installed.version}); download $mib MiB for the system itself, and the programs that changed while it installs")
+}
