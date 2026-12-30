@@ -1,0 +1,507 @@
+/// Bounded journald management: `logs.preview` and `logs.change`
+/// (ported from tools/recmcp/src/ops/journal.rs, changing side).
+namespace mcp
+
+pub const JOURNALD_DROPIN_DIR: str = "/etc/systemd/journald.conf.d"
+pub const JOURNALD_DROPIN: str = "/etc/systemd/journald.conf.d/60-recmcp.conf"
+pub const SYSTEM_UNITS_DIR: str = "/etc/systemd/system"
+pub const UNIT_DROPIN_FILE: str = "60-recmcp-log.conf"
+
+pub fn journal_check_action(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    match jval_as_str(v) {
+        .Some("keep") | .Some("limit") | .Some("unlimit") | .Some("clean_up") => .Ok(jval_str(jval_as_str(v) ?? "")),
+        _ => .Err(ops_wrong(op, arg, "`keep`, `limit`, `unlimit` or `clean_up`")),
+    }
+}
+
+pub fn journal_check_size(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(text) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a size such as `500M`, `2G` or `default`")) }
+    if text == "default" { return .Ok(jval_str("default")) }
+    match journal_valid_size(text) {
+        .Ok(pair) => .Ok(jval_str(pair.0)),
+        .Err(f) => .Err(f),
+    }
+}
+
+pub fn journal_check_days(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(n) = jval_as_u64(v) else { return .Err(ops_wrong(op, arg, "a whole number of days from 1 to 3650")) }
+    match journal_valid_days(n) {
+        .Ok(d) => .Ok(jval_u64(d)),
+        .Err(f) => .Err(f),
+    }
+}
+
+pub fn journal_check_lines(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(n) = jval_as_u64(v) else { return .Err(ops_wrong(op, arg, "a line count from 10 to 100000 per 30 seconds")) }
+    match journal_valid_burst(n) {
+        .Ok(b) => .Ok(jval_u64(b)),
+        .Err(f) => .Err(f),
+    }
+}
+
+pub fn journal_check_why(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(text) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a short one-line reason")) }
+    match journal_valid_why(text) {
+        .Ok(w) => .Ok(jval_str(w)),
+        .Err(f) => .Err(f),
+    }
+}
+
+pub fn journal_check_service(op: Op, arg: Argument, v: JVal) -> Result<JVal, Failure> {
+    let .Some(text) = jval_as_str(v) else { return .Err(ops_wrong(op, arg, "a service unit name such as `nginx.service`")) }
+    match journal_valid_limit_unit(text) {
+        .Ok(u) => .Ok(jval_str(u)),
+        .Err(f) => .Err(f),
+    }
+}
+
+fn journal_ensure_unit_exists(unit: str) -> Result<(), Failure> needs { McpSys } {
+    let argv: Vec<str> = [ops_tool("systemctl"), "show", "--property=LoadState", "--", unit.clone()]
+    let env_vars: Vec<str> = ["LC_ALL=C"]
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(argv[0].clone(), argv[1..argv.len()].to_vec(), env_vars, false, "/", empty_in.view_of(), 60000u64, false)
+    if res.spawn_err != 0i32 {
+        return .Err(ops_failed("`systemctl` could not be started: ${errno_text(res.spawn_err)}"))
+    }
+    let stdout = res.stdout_lossy()
+    let state = "not-found"
+    for line in split_by(stdout, 10u8) {
+        if strip_prefix(line, "LoadState=") is .Some(v) { state = v; break }
+    }
+    if state == "not-found" {
+        return .Err(ops_bad_request("Service `$unit` was not found by systemd (`LoadState=not-found`)."))
+    }
+    .Ok(())
+}
+
+pub fn journal_check_change_limits(args: JVal) -> Result<(), Failure> needs { McpSys, std.sys.Fs } {
+    if detect_init() == .Openrc {
+        return .Err(failure_new(.Refused, "This system uses BusyBox syslogd, which has no journald settings or per-service limits. `logs_change` is not supported here."))
+    }
+    let action = jval_get_str(args, "action") ?? ""
+    let size = jval_get_str(args, "size")
+    let days = jval_get_u64(args, "days")
+    let service = jval_get_str(args, "service")
+    let lines = jval_get_u64(args, "lines")
+    let why = jval_get_str(args, "why")
+    if why is .Some(w) {
+        let _ = journal_valid_why(w)?
+    } else {
+        return .Err(ops_bad_request("`why` is required."))
+    }
+    journal_validate_combination(action, size.clone(), days, service.clone(), lines)?
+    if size is .Some(s) {
+        if s != "default" { let _ = journal_valid_size(s)? }
+    }
+    if days is .Some(d) { let _ = journal_valid_days(d)? }
+    if lines is .Some(l) { let _ = journal_valid_burst(l)? }
+    if service is .Some(svc) {
+        let unit = journal_valid_limit_unit(svc)?
+        if action == "limit" { journal_ensure_unit_exists(unit)? }
+    }
+    .Ok(())
+}
+
+struct JVacFile {
+    mtime: u64,
+    size: u64,
+    archived: bool,
+}
+
+fn journal_estimate_vacuum(max_bytes: Option<u64>, max_days: Option<u64>) -> (u64, u64, u64, Option<u64>) needs { McpSys, std.sys.Fs } {
+    let files: Vec<JVacFile> = []
+    let total_bytes = 0u64
+    let machines: Vec<str> = match list_dir_names("/var/log/journal") { .Ok(n) => n, .Err(_) => [] }
+    for mach in machines {
+        let mdir = path_join("/var/log/journal", mach)
+        let mnames: Vec<str> = match list_dir_names(mdir.clone()) { .Ok(n) => n, .Err(_) => [] }
+        for nm in mnames {
+            if !nm.ends_with(".journal") && !nm.ends_with(".journal~") { continue }
+            let full = path_join(mdir, nm)
+            let .Ok(meta) = lstat_path(full) else { continue }
+            let size = meta.size
+            let mtime = meta.mtime
+            let archived = nm.contains("@") || nm.ends_with(".journal~")
+            total_bytes = jsat_add(total_bytes, size)
+            files.push(JVacFile { mtime, size, archived })
+        }
+    }
+    if files.is_empty() {
+        let usage = match journal_disk_usage_bytes() { .Some(u) => u.0, .None => 0u64 }
+        let freed: u64 = match max_bytes {
+            .Some(cap) => jsat_sub(usage, cap),
+            .None => 0u64,
+        }
+        let oldest = journal_bounds().0
+        return (usage, freed, jsat_sub(usage, freed), oldest)
+    }
+    files.sort_by { a, b =>
+        if a.mtime != b.mtime { if a.mtime < b.mtime { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    let now = run_unix_secs()
+    let cutoff: Option<u64> = match max_days {
+        .Some(d) => .Some(jsat_sub(now, d * 86400u64)),
+        .None => .None,
+    }
+    let remaining = total_bytes
+    let freed = 0u64
+    let oldest_after: Option<u64> = .None
+    for f in files {
+        let over_time = match cutoff { .Some(c) => f.mtime < c, .None => false }
+        let over_size = match max_bytes { .Some(cap) => remaining > cap, .None => false }
+        if f.archived && (over_time || over_size) {
+            remaining = jsat_sub(remaining, f.size)
+            freed = jsat_add(freed, f.size)
+        } else if oldest_after is .None {
+            oldest_after = .Some(f.mtime)
+        }
+    }
+    (total_bytes, freed, remaining, oldest_after)
+}
+
+fn journal_format_keep_dropin(size: Option<str>, days: Option<u64>, why: str) -> str {
+    let out = "# Written by recmcp logs_change.\n# Reason: $why\n[Journal]\n"
+    if size is .Some(s) { out = "${out}SystemMaxUse=$s\n" }
+    if days is .Some(d) { out = "${out}MaxRetentionSec=${d}d\n" }
+    out
+}
+
+fn journal_format_limit_dropin(lines: u64, why: str) -> str {
+    "# Written by recmcp logs_change.\n# Reason: $why\n[Service]\nLogRateLimitIntervalSec=30s\nLogRateLimitBurst=$lines\n"
+}
+
+pub fn journal_preview_change(
+    action: str,
+    size: Option<str>,
+    days: Option<u64>,
+    service: Option<str>,
+    lines: Option<u64>,
+    why: str,
+) -> Result<JVal, Failure> needs { McpSys, std.sys.Fs } {
+    let args = jval_obj([
+        ("action", jval_str(action)),
+        ("size", match size { .Some(v) => jval_str(v), .None => jval_null() }),
+        ("days", match days { .Some(v) => jval_u64(v), .None => jval_null() }),
+        ("service", match service { .Some(v) => jval_str(v), .None => jval_null() }),
+        ("lines", match lines { .Some(v) => jval_u64(v), .None => jval_null() }),
+        ("why", jval_str(why)),
+    ])
+    journal_check_change_limits(args)?
+    let why = journal_valid_why(why)?
+    match action {
+        "keep" => {
+            if size == .Some("default") {
+                let exists = path_exists(JOURNALD_DROPIN)
+                let msg = if exists {
+                    "Would remove $JOURNALD_DROPIN and restart systemd-journald.service to restore the system default retention limit."
+                } else {
+                    "$JOURNALD_DROPIN does not exist; nothing would change."
+                }
+                return .Ok(jval_obj([
+                    ("preview", jval_bool(true)), ("changed", jval_bool(false)),
+                    ("action", jval_str("keep")), ("why", jval_str(why)),
+                    ("file", jval_str(JOURNALD_DROPIN)), ("message", jval_str(msg)),
+                ]))
+            }
+            let size_norm: Option<(str, u64)> = match size {
+                .Some(s) => .Some(journal_valid_size(s)?),
+                .None => .None,
+            }
+            let max_bytes: Option<u64> = match size_norm { .Some(p) => .Some(p.1), .None => .None }
+            let (total, freed, after, oldest_after) = journal_estimate_vacuum(max_bytes, days)
+            let size_s: Option<str> = match size_norm { .Some(p) => .Some(p.0), .None => .None }
+            let content = journal_format_keep_dropin(size_s, days, why.clone())
+            let oldest_s = match oldest_after { .Some(t) => journal_fmt_time(t), .None => "unknown".clone() }
+            let mib = 1024u64 * 1024u64
+            let msg = "Would write $JOURNALD_DROPIN and restart systemd-journald.service. Current size about ${total / mib} MiB; about ${freed / mib} MiB would be freed, oldest kept around $oldest_s."
+            return .Ok(jval_obj([
+                ("preview", jval_bool(true)), ("changed", jval_bool(false)),
+                ("action", jval_str("keep")), ("why", jval_str(why)),
+                ("file", jval_str(JOURNALD_DROPIN)), ("content", jval_str(content)),
+                ("current_bytes", jval_u64(total)), ("estimated_freed_bytes", jval_u64(freed)),
+                ("estimated_after_bytes", jval_u64(after)),
+                ("oldest_after", match oldest_after { .Some(t) => jval_u64(t), .None => jval_null() }),
+                ("message", jval_str(msg)),
+            ]))
+        },
+        "limit" => {
+            let unit = journal_valid_limit_unit(service ?? "")?
+            let burst = journal_valid_burst(lines ?? 0u64)?
+            let path = "$SYSTEM_UNITS_DIR/$unit.d/$UNIT_DROPIN_FILE"
+            let content = journal_format_limit_dropin(burst, why.clone())
+            let msg = "Would write $path limiting $unit to $burst lines per 30 seconds and run systemctl daemon-reload. Note: a rate limit treats the symptom; repair $unit itself to stop the flood."
+            .Ok(jval_obj([
+                ("preview", jval_bool(true)), ("changed", jval_bool(false)),
+                ("action", jval_str("limit")), ("why", jval_str(why)),
+                ("file", jval_str(path)), ("service", jval_str(unit)),
+                ("lines", jval_u64(burst)), ("content", jval_str(content)),
+                ("message", jval_str(msg)),
+            ]))
+        },
+        "unlimit" => {
+            let unit = journal_valid_limit_unit(service ?? "")?
+            let path = "$SYSTEM_UNITS_DIR/$unit.d/$UNIT_DROPIN_FILE"
+            let exists = path_exists(path)
+            let msg = if exists {
+                "Would remove $path and run systemctl daemon-reload."
+            } else {
+                "$path does not exist; nothing would change."
+            }
+            .Ok(jval_obj([
+                ("preview", jval_bool(true)), ("changed", jval_bool(false)),
+                ("action", jval_str("unlimit")), ("why", jval_str(why)),
+                ("file", jval_str(path)), ("service", jval_str(unit)),
+                ("message", jval_str(msg)),
+            ]))
+        },
+        "clean_up" => {
+            let size_norm: Option<(str, u64)> = match size {
+                .Some(s) => .Some(journal_valid_size(s)?),
+                .None => .None,
+            }
+            let max_bytes: Option<u64> = match size_norm { .Some(p) => .Some(p.1), .None => .None }
+            let (total, freed, after, oldest_after) = journal_estimate_vacuum(max_bytes, days)
+            let oldest_s = match oldest_after { .Some(t) => journal_fmt_time(t), .None => "unknown".clone() }
+            let mib = 1024u64 * 1024u64
+            let msg = "Would delete archived journal files (active file is always kept). Current size about ${total / mib} MiB; about ${freed / mib} MiB would be freed, oldest kept around $oldest_s."
+            .Ok(jval_obj([
+                ("preview", jval_bool(true)), ("changed", jval_bool(false)),
+                ("action", jval_str("clean_up")), ("why", jval_str(why)),
+                ("current_bytes", jval_u64(total)), ("estimated_freed_bytes", jval_u64(freed)),
+                ("estimated_after_bytes", jval_u64(after)),
+                ("oldest_after", match oldest_after { .Some(t) => jval_u64(t), .None => jval_null() }),
+                ("message", jval_str(msg)),
+            ]))
+        },
+        _ => .Err(ops_bad_request("`${journal_shown(action)}` is not a valid action. Use `keep`, `limit`, `unlimit` or `clean_up`.")),
+    }
+}
+
+fn journal_ensure_root_dir(path: str) -> Result<(), str> needs { McpSys, std.sys.Fs } {
+    if !path_exists(path) {
+        provide { std.mem.Arena } {
+            match cstr_of(path) {
+                .Some(cs) => {
+                    if McpSys.rm_mkdir_mode(cs, 0o755u32) < 0i32 {
+                        let e = McpSys.rm_errno()
+                        if e != EEXIST { return .Err(errno_text(e)) }
+                    }
+                },
+                .None => return .Err("invalid path"),
+            }
+        }
+    }
+    let canon = root_alone(path)?
+    let .Ok(meta) = lstat_path(canon) else { return .Err("$path cannot be read") }
+    if !stat_is_dir(meta) || stat_is_symlink(meta) {
+        return .Err("$path is not a real directory")
+    }
+    .Ok(())
+}
+
+fn journal_run_systemctl(args: Vec<str>) -> Result<(), str> needs { McpSys } {
+    let program = ops_tool("systemctl")
+    let env_vars: Vec<str> = ["LC_ALL=C"]
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(program, args.clone(), env_vars, false, "/", empty_in.view_of(), 60000u64, false)
+    if res.spawn_err != 0i32 {
+        return .Err("`systemctl` could not be started: ${errno_text(res.spawn_err)}")
+    }
+    if !res.ok() {
+        return .Err("systemctl ${str_join(args, " ")} failed: ${res.stderr_lossy().trim()}")
+    }
+    .Ok(())
+}
+
+fn journal_write_whole(path: str, content: str, mode: u32) -> Result<(), str> needs { McpSys } {
+    let canon = root_alone(path)?
+    let bs = std.bytes.of_str(content)
+    write_whole_mode(canon, bs.view_of(), mode)
+}
+
+fn journal_apply_keep(size: Option<str>, days: Option<u64>, why: str) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
+    if size == .Some("default") {
+        let removed = false
+        match lstat_path(JOURNALD_DROPIN) {
+            .Ok(meta) => {
+                if stat_is_symlink(meta) || !stat_is_file(meta) {
+                    return .Err("$JOURNALD_DROPIN is not a regular file")
+                }
+                let _verified = root_alone(JOURNALD_DROPIN)?
+                if remove_file_path(JOURNALD_DROPIN) is .Err(_) { return .Err("$JOURNALD_DROPIN could not be removed") }
+                let _ = sync_dir_path(JOURNALD_DROPIN_DIR)
+                removed = true
+            },
+            .Err(_) => {},
+        }
+        journal_run_systemctl(["restart", "systemd-journald.service"])?
+        let rs = if removed { "true" } else { "false" }
+        note(0u32, "logs_change keep default (removed=$rs): $why")
+        let msg = if removed {
+            "Removed $JOURNALD_DROPIN and restarted systemd-journald.service. The system default limit applies again."
+        } else {
+            "$JOURNALD_DROPIN was already absent; systemd-journald.service restarted."
+        }
+        return .Ok(jval_obj([
+            ("changed", jval_bool(removed)), ("preview", jval_bool(false)),
+            ("action", jval_str("keep")), ("file", jval_str(JOURNALD_DROPIN)),
+            ("removed", jval_bool(removed)), ("message", jval_str(msg)),
+        ]))
+    }
+    let size_norm: Option<(str, u64)> = match size {
+        .Some(s) => match journal_valid_size(s) {
+            .Ok(p) => .Some(p),
+            .Err(f) => return .Err(f.text),
+        },
+        .None => .None,
+    }
+    if days is .Some(d) {
+        match journal_valid_days(d) { .Ok(_) => {}, .Err(f) => return .Err(f.text) }
+    }
+    journal_ensure_root_dir(JOURNALD_DROPIN_DIR)?
+    let size_s: Option<str> = match size_norm { .Some(p) => .Some(p.0.clone()), .None => .None }
+    let content = journal_format_keep_dropin(size_s.clone(), days, why.clone())
+    journal_write_whole(JOURNALD_DROPIN, content, 0o644u32)?
+    journal_run_systemctl(["restart", "systemd-journald.service"])?
+    let size_dbg = match size_s { .Some(s) => "\"$s\"", .None => "None" }
+    let days_dbg = match days { .Some(d) => "Some($d)", .None => "None" }
+    note(0u32, "logs_change keep size=$size_dbg days=$days_dbg: $why")
+    let msg = "Updated $JOURNALD_DROPIN and restarted systemd-journald.service. To undo: logs_change(action=\"keep\", size=\"default\", why=\"...\")."
+    .Ok(jval_obj([
+        ("changed", jval_bool(true)), ("preview", jval_bool(false)),
+        ("action", jval_str("keep")), ("file", jval_str(JOURNALD_DROPIN)),
+        ("size", match size_s { .Some(s) => jval_str(s), .None => jval_null() }),
+        ("days", match days { .Some(d) => jval_u64(d), .None => jval_null() }),
+        ("message", jval_str(msg)),
+    ]))
+}
+
+fn journal_apply_limit(service: str, lines: u64, why: str) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
+    let unit = match journal_valid_limit_unit(service) { .Ok(u) => u, .Err(f) => return .Err(f.text) }
+    let burst = match journal_valid_burst(lines) { .Ok(b) => b, .Err(f) => return .Err(f.text) }
+    match journal_ensure_unit_exists(unit.clone()) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(f.text),
+    }
+    let _ = root_alone(SYSTEM_UNITS_DIR)?
+    let dir = "$SYSTEM_UNITS_DIR/$unit.d"
+    journal_ensure_root_dir(dir.clone())?
+    let file = path_join(dir, UNIT_DROPIN_FILE)
+    let content = journal_format_limit_dropin(burst, why.clone())
+    journal_write_whole(file.clone(), content, 0o644u32)?
+    journal_run_systemctl(["daemon-reload"])?
+    note(0u32, "logs_change limit $unit $burst/30s: $why")
+    let msg = "Limited $unit to $burst lines per 30 seconds in $file and reloaded systemd. Note: this treats the symptom; repair $unit itself to stop the flood. To undo: logs_change(action=\"unlimit\", service=\"$unit\", why=\"...\")."
+    .Ok(jval_obj([
+        ("changed", jval_bool(true)), ("preview", jval_bool(false)),
+        ("action", jval_str("limit")), ("service", jval_str(unit)),
+        ("lines", jval_u64(burst)), ("file", jval_str(file)),
+        ("message", jval_str(msg)),
+    ]))
+}
+
+fn journal_apply_unlimit(service: str, why: str) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
+    let unit = match journal_valid_limit_unit(service) { .Ok(u) => u, .Err(f) => return .Err(f.text) }
+    let _ = root_alone(SYSTEM_UNITS_DIR)?
+    let dir = "$SYSTEM_UNITS_DIR/$unit.d"
+    let file = path_join(dir.clone(), UNIT_DROPIN_FILE)
+    let removed = false
+    match lstat_path(file.clone()) {
+        .Ok(meta) => {
+            if stat_is_symlink(meta) || !stat_is_file(meta) {
+                return .Err("$file is not a regular file")
+            }
+            let _ = root_alone(file.clone())?
+            if remove_file_path(file.clone()) is .Err(_) { return .Err("$file could not be removed") }
+            removed = true
+            if list_dir_names(dir.clone()) is .Ok(names) {
+                if names.is_empty() {
+                    provide { std.mem.Arena } {
+                        if cstr_of(dir) is .Some(cd) { let _ = McpSys.rm_rmdir(cd) }
+                    }
+                }
+            }
+            journal_run_systemctl(["daemon-reload"])?
+        },
+        .Err(_) => {},
+    }
+    let rs = if removed { "true" } else { "false" }
+    note(0u32, "logs_change unlimit $unit (removed=$rs): $why")
+    let msg = if removed {
+        "Removed $file and reloaded systemd."
+    } else {
+        "$file was not present; nothing changed."
+    }
+    .Ok(jval_obj([
+        ("changed", jval_bool(removed)), ("preview", jval_bool(false)),
+        ("action", jval_str("unlimit")), ("service", jval_str(unit)),
+        ("file", jval_str(file)), ("removed", jval_bool(removed)),
+        ("message", jval_str(msg)),
+    ]))
+}
+
+fn journal_apply_clean_up(size: Option<str>, days: Option<u64>, why: str) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
+    let size_norm: Option<(str, u64)> = match size {
+        .Some(s) => match journal_valid_size(s) { .Ok(p) => .Some(p), .Err(f) => return .Err(f.text) },
+        .None => .None,
+    }
+    if days is .Some(d) {
+        match journal_valid_days(d) { .Ok(_) => {}, .Err(f) => return .Err(f.text) }
+    }
+    let before = match journal_disk_usage_bytes() { .Some(u) => u.0, .None => 0u64 }
+    let oldest_before = journal_bounds().0
+    let args: Vec<str> = ["--no-pager"]
+    if size_norm is .Some(p) { args.push("--vacuum-size=${p.0}") }
+    if days is .Some(d) { args.push("--vacuum-time=${d}d") }
+    let res = match journal_run_short(args) { .Ok(r) => r, .Err(f) => return .Err(f.text) }
+    if res.0 != 0i32 {
+        return .Err("journalctl vacuum failed: ${res.2.trim()}")
+    }
+    let after = match journal_disk_usage_bytes() { .Some(u) => u.0, .None => 0u64 }
+    let oldest_after = journal_bounds().0
+    let freed = jsat_sub(before, after)
+    let size_dbg = match size_norm { .Some(p) => "Some(\"${p.0}\")", .None => "None" }
+    let days_dbg = match days { .Some(d) => "Some($d)", .None => "None" }
+    note(0u32, "logs_change clean_up size=$size_dbg days=$days_dbg freed=${freed}B: $why")
+    let mib = 1024u64 * 1024u64
+    let oldest_s = match oldest_after { .Some(t) => journal_fmt_time(t), .None => "unknown".clone() }
+    let msg = "Cleaned archived journal files (active file kept): freed ${freed / mib} MiB (${before / mib} MiB -> ${after / mib} MiB). Oldest entry now: $oldest_s."
+    .Ok(jval_obj([
+        ("changed", jval_bool(freed > 0u64)), ("preview", jval_bool(false)),
+        ("action", jval_str("clean_up")),
+        ("before_bytes", jval_u64(before)), ("after_bytes", jval_u64(after)),
+        ("freed_bytes", jval_u64(freed)),
+        ("oldest_before", match oldest_before { .Some(t) => jval_u64(t), .None => jval_null() }),
+        ("oldest_after", match oldest_after { .Some(t) => jval_u64(t), .None => jval_null() }),
+        ("message", jval_str(msg)),
+    ]))
+}
+
+pub fn journal_apply_change(
+    action: str,
+    size: Option<str>,
+    days: Option<u64>,
+    service: Option<str>,
+    lines: Option<u64>,
+    why: str,
+) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
+    if euid() != 0u32 {
+        return .Err("logs-change runs as root through root-helper")
+    }
+    if detect_init() == .Openrc {
+        return .Err("This system uses BusyBox syslogd; logs_change is not supported here.")
+    }
+    let why = match journal_valid_why(why) { .Ok(w) => w, .Err(f) => return .Err(f.text) }
+    match journal_validate_combination(action.clone(), size.clone(), days, service.clone(), lines) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(f.text),
+    }
+    match action {
+        "keep" => journal_apply_keep(size, days, why),
+        "limit" => journal_apply_limit(service ?? "", lines ?? 0u64, why),
+        "unlimit" => journal_apply_unlimit(service ?? "", why),
+        "clean_up" => journal_apply_clean_up(size, days, why),
+        other => .Err("unknown action `$other`"),
+    }
+}

@@ -603,3 +603,237 @@ fn syslog_find_cursor(parts: Vec<SyslogPart>, cur: str) -> Option<(u64, u64, u64
     }
     .None
 }
+
+// ----------------------------------------- journal views on the OpenRC log
+
+pub struct SyslogScanResult {
+    pub timed_out: bool,
+    pub only_since: Option<u64>,
+    pub oldest_at: Option<u64>,
+    pub newest_at: Option<u64>,
+}
+
+pub struct SyslogOne {
+    pub at: u64,
+    pub priority: u8,
+    pub tag: Option<str>,
+    pub text: str,
+}
+
+pub fn syslog_parse_moment(text: str) -> Result<u64, Failure> needs { McpSys } {
+    syslog_moment(text)
+}
+
+pub fn syslog_file_sizes() -> (u64, u64) needs { McpSys } {
+    let total = 0u64
+    let count = 0u64
+    for number in 0..(SYSLOG_OLDER + 1u64) {
+        let path = if number == 0u64 { SYSLOG_PATH.clone() } else { "$SYSLOG_PATH.${number - 1u64}" }
+        match lstat_path(path) {
+            .Ok(st) => {
+                if stat_is_file(st) {
+                    total = jsat_add_u64(total, st.size)
+                    count += 1u64
+                } else if number > 0u64 {
+                    break
+                }
+            },
+            .Err(_) => if number > 0u64 { break },
+        }
+    }
+    (total, count)
+}
+
+fn jsat_add_u64(a: u64, b: u64) -> u64 { if a > U64_MAX - b { U64_MAX } else { a + b } }
+
+pub fn syslog_oldest_timestamp() -> Option<u64> needs { McpSys } {
+    let .Ok(parts) = syslog_open_parts() else { return .None }
+    defer {
+        for pt in parts { let _ = McpSys.rm_close(pt.fd) }
+    }
+    if parts.is_empty() { return .None }
+    let oldest = parts[parts.len() - 1u64]
+    let buf = [0u8; 1024]
+    let got = McpSys.rm_pread(oldest.fd, mut buf, 1024u64, 0u64)
+    if got <= 0i64 { return .None }
+    let n = got.to_u64()
+    let end = n
+    for i in 0..n { if buf[i] == 10u8 { end = i; break } }
+    let now = run_unix_secs()
+    let after = oldest.written
+    if after > now { after = now }
+    syslog_stamp_time(buf[0..end], after)
+}
+
+pub fn syslog_read_one(cursor: str) -> Result<Option<SyslogOne>, Failure> needs { McpSys } {
+    let parts = match syslog_open_parts() {
+        .Ok(ps) => ps,
+        .Err(why) => return .Err(ops_failed(why)),
+    }
+    let part_fds: Vec<i32> = []
+    for pt in parts { part_fds.push(pt.fd) }
+    defer {
+        let pi = 0u64
+        while pi < part_fds.len() {
+            let _ = McpSys.rm_close(part_fds[pi])
+            pi += 1u64
+        }
+    }
+    let .Some((ino, off, at_s)) = syslog_find_cursor(parts.clone(), cursor) else {
+        return .Err(ops_failed("The log has no line at that cursor any more. Read it without a cursor."))
+    }
+    let fd = -1i32
+    for pt in parts {
+        if pt.inode == ino { fd = pt.fd; break }
+    }
+    if fd < 0i32 { return .Err(ops_failed("The log has no line at that cursor any more. Read it without a cursor.")) }
+    let buf = [0u8; 4096]
+    let n = McpSys.rm_pread(fd, mut buf, 4096u64, off)
+    if n <= 0i64 { return .Ok(.None) }
+    let nu = n.to_u64()
+    let end = nu
+    for i in 0..nu { if buf[i] == 10u8 { end = i; break } }
+    if end == 0u64 { return .Ok(.None) }
+    let said = syslog_parse_said(buf[0..end])
+    .Ok(.Some(SyslogOne { at: at_s, priority: said.priority, tag: said.tag, text: said.text }))
+}
+
+pub fn syslog_scan(
+    since: u64,
+    until_opt: Option<u64>,
+    unit: Option<str>,
+    priority: Option<u16>,
+    text: Option<str>,
+    deadline_ms: u64,
+    mut acc: JournalAcc,
+) -> Result<SyslogScanResult, Failure> needs { McpSys, std.sys.Fs } {
+    let parts = match syslog_open_parts() {
+        .Ok(ps) => ps,
+        .Err(why) => return .Err(ops_failed(why)),
+    }
+    let part_fds: Vec<i32> = []
+    for pt in parts { part_fds.push(pt.fd) }
+    defer {
+        let pi = 0u64
+        while pi < part_fds.len() {
+            let _ = McpSys.rm_close(part_fds[pi])
+            pi += 1u64
+        }
+    }
+    let sender_name = ""
+    let sender_progs: std.Set<str> = std.Set.new()
+    let has_sender = false
+    if unit is .Some(u) {
+        has_sender = true
+        sender_name = strip_suffix(u, ".service") ?? u
+        sender_progs = openrc_programs(sender_name)
+        if sender_name == "recab-started" { let _ = std.Set.insert(mut sender_progs, "recab") }
+        let _ = std.Set.insert(mut sender_progs, sender_name.clone())
+    }
+    let has_text = false
+    let wanted = ""
+    let wanted_small = false
+    if text is .Some(tx) {
+        has_text = true
+        wanted = tx
+        wanted_small = tx == ascii_lower(tx)
+    }
+    let oldest_at: Option<u64> = .None
+    let newest_at: Option<u64> = .None
+    let only_since: Option<u64> = .None
+    let timed_out = false
+    let looked = 0u64
+    let read_buf: Vec<u8> = []
+    let unfinished = true
+    let cur_idx = 0u64
+    let clock_after = parts[0].written
+    let now_s = run_unix_secs()
+    if now_s < clock_after { clock_after = now_s }
+
+    while cur_idx < parts.len() {
+        let part = parts[cur_idx]
+        let view = read_buf.view_of()
+        let nl: i64 = -1i64
+        let ri = view.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            if view[ri] == 10u8 { nl = ri.to_i64(); break }
+        }
+        if nl < 0i64 && part.left > 0u64 {
+            let sz = if part.left < SYSLOG_PIECE { part.left } else { SYSLOG_PIECE }
+            let from = part.left - sz
+            let piece = std.Vec.filled(sz, 0u8)
+            let got = McpSys.rm_pread(part.fd, mut piece, sz, from)
+            if got != sz.to_i64() {
+                cur_idx += 1u64; read_buf = []; unfinished = true
+                if cur_idx < parts.len() && parts[cur_idx].written < clock_after {
+                    clock_after = parts[cur_idx].written
+                }
+                continue
+            }
+            parts[cur_idx].left = from
+            let nb = std.bytes.Bytes.with_capacity(sz + view.len())
+            nb.push_bytes(piece.view_of())
+            nb.push_bytes(view)
+            let full_v = nb.view_of()
+            let cap_len = if full_v.len() > SYSLOG_LONGEST + sz { SYSLOG_LONGEST + sz } else { full_v.len() }
+            let trimmed = std.bytes.Bytes.with_capacity(cap_len)
+            trimmed.push_bytes(full_v[0..cap_len])
+            read_buf = std.bytes.Bytes.into_vec(move trimmed)
+            continue
+        }
+        let from_in_buf: u64 = if nl < 0i64 { 0u64 } else { nl.to_u64() + 1u64 }
+        let line_off = part.left + from_in_buf
+        let line_bytes = view[from_in_buf..view.len()]
+        let is_line = !unfinished && !line_bytes.is_empty()
+        unfinished = false
+        let line_at = if is_line {
+            match syslog_stamp_time(line_bytes, clock_after) {
+                .Some(ts) => { clock_after = ts; ts },
+                .None => clock_after,
+            }
+        } else { 0u64 }
+        let line_copy_b = std.bytes.Bytes.with_capacity(line_bytes.len())
+        line_copy_b.push_bytes(line_bytes)
+        if nl >= 0i64 {
+            let keep_b = std.bytes.Bytes.with_capacity(nl.to_u64())
+            keep_b.push_bytes(view[0..nl.to_u64()])
+            read_buf = std.bytes.Bytes.into_vec(move keep_b)
+        } else {
+            cur_idx += 1u64; read_buf = []; unfinished = true
+            if cur_idx < parts.len() && parts[cur_idx].written < clock_after {
+                clock_after = parts[cur_idx].written
+            }
+        }
+        if !is_line { continue }
+        looked += 1u64
+        if looked % 512u64 == 0u64 && McpSys.rm_now_boottime_ms() >= deadline_ms {
+            timed_out = true
+            only_since = .Some(line_at)
+            break
+        }
+        if oldest_at is .None || line_at < (oldest_at ?? line_at) { oldest_at = .Some(line_at) }
+        if newest_at is .None || line_at > (newest_at ?? line_at) { newest_at = .Some(line_at) }
+        if until_opt is .Some(up_to) {
+            if line_at > up_to { continue }
+        }
+        if since > 0u64 {
+            if line_at + SYSLOG_TWICE < since { break }
+            if line_at < since { continue }
+        }
+        let said = syslog_parse_said(line_copy_b.view_of())
+        if priority is .Some(most) {
+            if said.priority.to_u16() > most { continue }
+        }
+        if has_sender && !syslog_sender_matches(sender_name, sender_progs.clone(), said.clone()) { continue }
+        if has_text {
+            let holds = if wanted_small { ascii_lower(said.text.clone()).contains(wanted) } else { said.text.contains(wanted) }
+            if !holds { continue }
+        }
+        let cursor = "${hex_u64(part.inode)}-${hex_u64(line_off)}-${hex_u64(line_at)}"
+        if !journal_acc_line(mut acc, line_at, said.priority, said.tag, said.text, cursor) {
+            break
+        }
+    }
+    .Ok(SyslogScanResult { timed_out, only_since, oldest_at, newest_at })
+}

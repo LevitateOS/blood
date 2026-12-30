@@ -1,0 +1,2153 @@
+/// The system log for agents: summaries, comparisons across starts or times,
+/// kind filtering, single-line metadata, surrounding context, retention views
+/// (ported from tools/recmcp/src/ops/journal.rs, reading side).
+namespace mcp
+
+pub const JOURNAL_STREAM_LIMIT_SECS: u64 = 20u64
+const JOURNAL_COMPARE_SIDE_SECS: u64 = 10u64
+pub const JOURNAL_MAX_KINDS: u64 = 2000u64
+const JOURNAL_MAX_SENDERS: u64 = 2000u64
+const JOURNAL_MAX_LINE_BYTES: u64 = 65536u64
+const JOURNAL_MAX_STDERR_BYTES: u64 = 65536u64
+pub const JOURNAL_KIND_LINES_LIMIT: u64 = 200u64
+pub const JOURNAL_AROUND_LIMIT: u64 = 400u64
+const JOURNAL_RECENT_SECS: u64 = 600u64
+const JOURNAL_SAMPLE_BYTES: u64 = 512u64
+
+pub enum JournalTimeSpec {
+    Boot,
+    BootOffset(u32),
+    Since(str),
+}
+
+pub struct JournalKindStat {
+    pub id: str,
+    pub sender: str,
+    pub priority: u8,
+    pub count: u64,
+    pub first_at: u64,
+    pub last_at: u64,
+    pub recent_count: u64,
+    pub sample: str,
+}
+
+pub struct JournalKindTable {
+    pub kinds: std.Map<str, JournalKindStat>,
+    pub other_lines: u64,
+    pub other_kinds_seen: bool,
+    pub total_lines: u64,
+    pub oldest_seen: Option<u64>,
+    pub newest_seen: Option<u64>,
+    pub now: u64,
+}
+
+pub struct JournalMatchedLine {
+    pub cursor: str,
+    pub at: u64,
+    pub priority: u8,
+    pub sender: str,
+    pub text: str,
+}
+
+pub struct JournalAcc {
+    pub mode: str,
+    pub table: JournalKindTable,
+    pub lines: Vec<JournalMatchedLine>,
+    pub limit: u64,
+    pub kind: str,
+    pub skip_cursor: Option<str>,
+    pub sender_id: bool,
+    pub days: std.Map<str, u64>,
+    pub senders: std.Map<str, u64>,
+    pub other_senders: u64,
+    pub oldest_seen: Option<u64>,
+    pub newest_seen: Option<u64>,
+}
+
+pub struct JournalStreamResult {
+    pub partial: bool,
+    pub timed_out: bool,
+    pub stderr: str,
+    pub exit_code: i32,
+}
+
+pub struct JournalSummaryResult {
+    pub total_lines: u64,
+    pub span_label: str,
+    pub importance: u16,
+    pub kinds: Vec<JournalKindStat>,
+    pub other_lines: u64,
+    pub other_kinds_overflow: bool,
+    pub partial: bool,
+    pub incomplete: bool,
+    pub counted_from: Option<u64>,
+    pub oldest_kept: Option<u64>,
+    pub usage_bytes: Option<u64>,
+    pub max_use_bytes: Option<u64>,
+    pub verified: bool,
+}
+
+pub struct JournalCompareItem {
+    pub stat: JournalKindStat,
+    pub before_count: u64,
+    pub rate_ratio: f64,
+}
+
+pub struct JournalCompareResult {
+    pub comparable: bool,
+    pub reason: Option<str>,
+    pub label: str,
+    pub importance: u16,
+    pub new_kinds: Vec<JournalKindStat>,
+    pub spiked_kinds: Vec<JournalCompareItem>,
+    pub stopped_serious: Vec<JournalKindStat>,
+    pub partial: bool,
+    pub incomplete: bool,
+    pub oldest_kept: Option<u64>,
+    pub verified: bool,
+}
+
+pub struct JournalKindLinesResult {
+    pub lines: Vec<JournalMatchedLine>,
+    pub partial: bool,
+    pub incomplete: bool,
+    pub verified: bool,
+}
+
+pub struct JournalLineDetail {
+    pub at: u64,
+    pub priority: u8,
+    pub cursor: str,
+    pub kind_id: str,
+    pub sender: str,
+    pub verified: bool,
+    pub unit: Option<str>,
+    pub user_unit: Option<str>,
+    pub comm: Option<str>,
+    pub exe: Option<str>,
+    pub pid: Option<str>,
+    pub uid: Option<str>,
+    pub user: Option<str>,
+    pub gid: Option<str>,
+    pub boot_id: Option<str>,
+    pub message_id: Option<str>,
+    pub cmdline: Option<str>,
+    pub message: str,
+    pub partial: bool,
+}
+
+pub struct JournalAroundResult {
+    pub center_at: u64,
+    pub seconds: u64,
+    pub target_mark: Option<str>,
+    pub lines: Vec<JournalMatchedLine>,
+    pub partial: bool,
+    pub incomplete: bool,
+    pub verified: bool,
+}
+
+pub struct JournaldSettings {
+    pub system_max_use: Option<str>,
+    pub system_max_use_bytes: Option<u64>,
+    pub system_keep_free: Option<str>,
+    pub max_retention_sec: Option<str>,
+    pub rate_limit_interval_sec: Option<str>,
+    pub rate_limit_burst: Option<str>,
+    pub recmcp_override: Option<str>,
+}
+
+pub struct JournalKeptResult {
+    pub oldest_kept: Option<u64>,
+    pub newest_kept: Option<u64>,
+    pub usage_bytes: Option<u64>,
+    pub max_use_bytes: Option<u64>,
+    pub boots_kept: u64,
+    pub settings: JournaldSettings,
+    pub unit_limits: Vec<(str, str)>,
+    pub multiplier_info: Option<(u64, u64)>,
+    pub days: Vec<(str, u64)>,
+    pub top_senders: Vec<(str, u64)>,
+    pub other_senders_lines: u64,
+    pub partial: bool,
+    pub incomplete: bool,
+    pub counted_from: Option<u64>,
+    pub verified: bool,
+}
+
+pub struct JournalBootInfo {
+    pub index: i64,
+    pub boot_id: str,
+    pub first_at: u64,
+    pub last_at: u64,
+}
+
+fn jsat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+fn jsat_add(a: u64, b: u64) -> u64 { if a > U64_MAX - b { U64_MAX } else { a + b } }
+fn jsat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > U64_MAX / b { U64_MAX } else { a * b }
+}
+
+// ------------------------------------------------------------ validation
+
+pub fn journal_shown(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let n = 0u64
+    for c in text.chars() {
+        if n >= 64u64 { break }
+        if is_control_char(c) { continue }
+        push_utf8_char(mut out, c)
+        n += 1u64
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn journal_valid_kind_id(s: str) -> bool {
+    if s.len() != 8u64 { return false }
+    for i in 0..8u64 {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+pub fn journal_valid_size(raw: str) -> Result<(str, u64), Failure> {
+    if raw.is_empty() || raw.len() > 24u64 || raw.starts_with("-") {
+        return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid size. Use a number followed by K, M or G, such as `500M` or `2G`."))
+    }
+    let digits = str_slice(raw, 0u64, raw.len() - 1u64)
+    let last = raw.byte(raw.len() - 1u64)
+    if digits.is_empty() || digits.byte(0u64) == 48u8 {
+        return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid size. Use a positive whole number followed by K, M or G, such as `500M` or `2G`."))
+    }
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if !(b >= 48u8 && b <= 57u8) {
+            return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid size. Use a positive whole number followed by K, M or G, such as `500M` or `2G`."))
+        }
+    }
+    let unit_b = if last >= 97u8 && last <= 122u8 { last - 32u8 } else { last }
+    let mult: u64 = match unit_b {
+        75u8 => 1024u64,
+        77u8 => 1024u64 * 1024u64,
+        71u8 => 1024u64 * 1024u64 * 1024u64,
+        _ => return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid size. End it with `K`, `M` or `G`, such as `500M` or `2G`.")),
+    }
+    let n = std.num.parse_u64(digits) catch {
+        _ => return .Err(ops_bad_request("`${journal_shown(raw)}` is too large."))
+    }
+    if n > U64_MAX / mult {
+        return .Err(ops_bad_request("`${journal_shown(raw)}` is too large."))
+    }
+    let bytes = n * mult
+    if bytes < MIN_JOURNAL_SIZE || bytes > MAX_JOURNAL_SIZE {
+        return .Err(ops_bad_request("Size must be between 1M and 100G (1 MiB to 100 GiB)."))
+    }
+    let unit_s = if unit_b == 75u8 { "K" } else if unit_b == 77u8 { "M" } else { "G" }
+    .Ok(("$n$unit_s", bytes))
+}
+
+const MIN_JOURNAL_SIZE: u64 = 1024u64 * 1024u64
+const MAX_JOURNAL_SIZE: u64 = 100u64 * 1024u64 * 1024u64 * 1024u64
+const JOURNAL_MAX_DAYS: u64 = 3650u64
+const JOURNAL_MIN_BURST: u64 = 10u64
+const JOURNAL_MAX_BURST: u64 = 100000u64
+const JOURNAL_MAX_WHY_BYTES: u64 = 300u64
+
+pub fn journal_parse_journald_bytes(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let last_b = s.byte(s.len() - 1u64)
+    let num_s = ""
+    let mult: u64 = 1u64
+    if last_b >= 48u8 && last_b <= 57u8 {
+        num_s = s.clone()
+    } else {
+        let up = if last_b >= 97u8 && last_b <= 122u8 { last_b - 32u8 } else { last_b }
+        let m: u64 = match up {
+            66u8 => 1u64,
+            75u8 => 1024u64,
+            77u8 => 1024u64 * 1024u64,
+            71u8 => 1024u64 * 1024u64 * 1024u64,
+            84u8 => 1024u64 * 1024u64 * 1024u64 * 1024u64,
+            _ => return .None,
+        }
+        mult = m
+        num_s = str_slice(s, 0u64, s.len() - 1u64).trim()
+    }
+    let n = std.num.parse_u64(num_s) catch { _ => return .None }
+    if n > U64_MAX / mult { .None } else { .Some(n * mult) }
+}
+
+pub fn journal_valid_days(n: u64) -> Result<u64, Failure> {
+    if n < 1u64 || n > JOURNAL_MAX_DAYS {
+        return .Err(ops_bad_request("`days` must be between 1 and $JOURNAL_MAX_DAYS."))
+    }
+    .Ok(n)
+}
+
+pub fn journal_valid_burst(n: u64) -> Result<u64, Failure> {
+    if n == 0u64 {
+        return .Err(ops_bad_request("`lines` cannot be 0, because 0 turns off rate limiting. Use `action` `unlimit` to remove a limit."))
+    }
+    if n < JOURNAL_MIN_BURST || n > JOURNAL_MAX_BURST {
+        return .Err(ops_bad_request("`lines` must be between $JOURNAL_MIN_BURST and $JOURNAL_MAX_BURST per 30 seconds."))
+    }
+    .Ok(n)
+}
+
+pub fn journal_valid_why(raw: str) -> Result<str, Failure> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(ops_bad_request("`why` is required and cannot be empty."))
+    }
+    if trimmed.len() > JOURNAL_MAX_WHY_BYTES {
+        return .Err(ops_bad_request("`why` must be at most $JOURNAL_MAX_WHY_BYTES bytes."))
+    }
+    for c in trimmed.chars() {
+        if is_control_char(c) || c == 0x85u32 || c == 0x2028u32 || c == 0x2029u32 {
+            return .Err(ops_bad_request("`why` must be one plain line without newlines, tabs or control characters."))
+        }
+    }
+    .Ok(trimmed)
+}
+
+const JOURNAL_PROTECTED: Vec<str> = [
+    "systemd-", "audit", "rec", "dbus.", "dbus-broker", "dbus-daemon",
+    "messagebus", "rsyslog", "syslog",
+]
+
+pub fn journal_valid_limit_unit(raw: str) -> Result<str, Failure> {
+    let candidate = ""
+    if raw.ends_with(".service") {
+        candidate = raw.clone()
+    } else {
+        let other_suffix = false
+        if raw.contains(".") {
+            for suf in [".socket", ".target", ".timer", ".mount", ".automount", ".swap", ".device", ".path", ".slice", ".scope"] {
+                if raw.ends_with(suf) { other_suffix = true; break }
+            }
+        }
+        if other_suffix {
+            return .Err(ops_bad_request("`${journal_shown(raw)}` is not a `.service` unit."))
+        }
+        candidate = "${raw}.service"
+    }
+    let stem = strip_suffix(candidate, ".service") ?? ""
+    let chars_ok = true
+    if stem.is_empty() || candidate.len() > 200u64 || candidate.starts_with(".") || candidate.starts_with("-")
+        || candidate.contains("/") || candidate.contains("\\") || candidate.contains("..")
+    {
+        chars_ok = false
+    } else {
+        for i in 0..candidate.len() {
+            let b = candidate.byte(i)
+            let ok = is_ascii_alnum(b) || b == 64u8 || b == 46u8 || b == 95u8 || b == 58u8 || b == 45u8 || b == 43u8
+            if !ok { chars_ok = false; break }
+        }
+    }
+    if !chars_ok {
+        return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid service unit name."))
+    }
+    for prefix in JOURNAL_PROTECTED {
+        if candidate.starts_with(prefix) {
+            return .Err(failure_new(.Refused, "`$candidate` is a protected system or logging service, so its log limit cannot be changed here."))
+        }
+    }
+    .Ok(candidate)
+}
+
+pub fn journal_validate_combination(
+    action: str,
+    size: Option<str>,
+    days: Option<u64>,
+    service: Option<str>,
+    lines: Option<u64>,
+) -> Result<(), Failure> {
+    match action {
+        "keep" => {
+            if size.is_none() && days.is_none() {
+                return .Err(ops_bad_request("`keep` needs `size` (such as `500M`, `2G` or `default`), `days`, or both."))
+            }
+            if size == .Some("default") && days.is_some() {
+                return .Err(ops_bad_request("Use `size` `default` alone to remove mcp's retention override, without `days`."))
+            }
+            if service.is_some() || lines.is_some() {
+                return .Err(ops_bad_request("`service` and `lines` are only for `limit`/`unlimit`."))
+            }
+        },
+        "limit" => {
+            if service.is_none() || lines.is_none() {
+                return .Err(ops_bad_request("`limit` needs both `service` and `lines` (10 to 100000 per 30 seconds)."))
+            }
+            if size.is_some() || days.is_some() {
+                return .Err(ops_bad_request("`size` and `days` are only for `keep`/`clean_up`."))
+            }
+        },
+        "unlimit" => {
+            if service.is_none() {
+                return .Err(ops_bad_request("`unlimit` needs `service`."))
+            }
+            if size.is_some() || days.is_some() || lines.is_some() {
+                return .Err(ops_bad_request("`unlimit` takes only `service` and `why`."))
+            }
+        },
+        "clean_up" => {
+            if size.is_none() && days.is_none() {
+                return .Err(ops_bad_request("`clean_up` needs `size` (such as `200M`), `days`, or both."))
+            }
+            if size == .Some("default") {
+                return .Err(ops_bad_request("`clean_up` needs a concrete `size` such as `200M`, not `default`."))
+            }
+            if service.is_some() || lines.is_some() {
+                return .Err(ops_bad_request("`service` and `lines` are only for `limit`/`unlimit`."))
+            }
+        },
+        other => return .Err(ops_bad_request("`${journal_shown(other)}` is not a valid action. Use `keep`, `limit`, `unlimit` or `clean_up`.")),
+    }
+    .Ok(())
+}
+
+pub fn journal_valid_time_spec(raw: str) -> Result<JournalTimeSpec, Failure> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 64u64 {
+        return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid time."))
+    }
+    for c in s.chars() {
+        if is_control_char(c) || c == 0x85u32 || c == 0x2028u32 || c == 0x2029u32 {
+            return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid time."))
+        }
+    }
+    if s == "boot" { return .Ok(.Boot) }
+    if s == "previous" { return .Ok(.BootOffset(1u32)) }
+    if strip_prefix(s, "start:-") is .Some(rest) {
+        let n = std.num.parse_u32(rest) catch {
+            _ => return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid start offset. Use `previous` or `start:-N` (1 to 1000)."))
+        }
+        if n < 1u32 || n > 1000u32 {
+            return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid start offset. Use `previous` or `start:-N` (1 to 1000)."))
+        }
+        return .Ok(.BootOffset(n))
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_alnum(b) || b == 32u8 || b == 58u8 || b == 46u8 || b == 43u8 || b == 64u8 || b == 45u8
+        if !ok { return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid time.")) }
+    }
+    .Ok(.Since(s.clone()))
+}
+
+pub fn journal_valid_cursor(raw: str) -> Result<str, Failure> {
+    if raw.is_empty() || raw.len() > 512u64 || raw.starts_with("-") {
+        return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid cursor."))
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !(b > 32u8 && b < 0x7fu8) {
+            return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid cursor."))
+        }
+    }
+    .Ok(raw.clone())
+}
+
+pub fn journal_is_cursor(s: str, openrc: bool) -> bool {
+    if openrc {
+        let parts = split_by(s, 45u8)
+        if parts.len() != 3u64 { return false }
+        for i in 0..3u64 {
+            if parts[i].is_empty() { return false }
+            for j in 0..parts[i].len() {
+                if !is_ascii_hexdigit(parts[i].byte(j)) { return false }
+            }
+        }
+        let .Some(ts) = parse_hex_u64(parts[2]) else { return false }
+        return ts >= 1000000000u64
+    }
+    s.starts_with("s=") || s.contains(";i=")
+}
+
+pub fn journal_valid_filter_unit(raw: str) -> Result<str, Failure> {
+    if !sys_unit_name(raw) {
+        return .Err(ops_bad_request("`${journal_shown(raw)}` is not a valid unit."))
+    }
+    .Ok(raw.clone())
+}
+
+// -------------------------------------------------- kind normalization & IDs
+
+pub fn journal_decode_field(val: Option<JVal>) -> str {
+    match val {
+        .Some(.Str(s)) => s.clone(),
+        .Some(.Arr(items)) => {
+            let out = std.bytes.Bytes.with_capacity(items.len())
+            for it in items {
+                if jval_as_u64(it) is .Some(bv) {
+                    out.push_byte((bv & 255u64).to_u8())
+                }
+            }
+            from_utf8_lossy_slice(out.view_of())
+        },
+        _ => "",
+    }
+}
+
+pub fn journal_sender_of(entry: JVal) -> (str, bool) {
+    let uu = journal_decode_field(jval_get(entry, "_SYSTEMD_USER_UNIT"))
+    if !uu.is_empty() { return ("$uu (user)", true) }
+    let u = journal_decode_field(jval_get(entry, "_SYSTEMD_UNIT"))
+    if !u.is_empty() { return (u, true) }
+    let tr = journal_decode_field(jval_get(entry, "_TRANSPORT"))
+    if tr == "kernel" { return ("kernel", true) }
+    let c = journal_decode_field(jval_get(entry, "_COMM"))
+    if !c.is_empty() { return (c, true) }
+    let si = journal_decode_field(jval_get(entry, "SYSLOG_IDENTIFIER"))
+    if !si.is_empty() { return (si, false) }
+    ("-", false)
+}
+
+pub fn journal_short_mark(cursor: str) -> str needs { McpSys } {
+    if detect_init() == .Openrc { return cursor.clone() }
+    let s_part: Option<str> = .None
+    let i_part: Option<str> = .None
+    for part in split_by(cursor, 59u8) {
+        if part.starts_with("s=") { s_part = .Some(part.clone()) }
+        else if part.starts_with("i=") { i_part = .Some(part.clone()) }
+    }
+    match (s_part, i_part) {
+        (.Some(s), .Some(i)) => "$s;$i",
+        _ => cursor.clone(),
+    }
+}
+
+fn j_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+fn j_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+fn j_alnum(b: u8) -> bool { is_ascii_alnum(b) }
+fn j_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 }
+
+fn journal_match_ipv4(bs: [u8]) -> Option<u64> {
+    let n = bs.len()
+    let i = 0u64
+    for part in 0..4u64 {
+        let start = i
+        while i < n && j_digit(bs[i]) && (i - start) < 3u64 { i += 1u64 }
+        if i == start { return .None }
+        let num = std.num.parse_u64(from_utf8_lossy_slice(bs[start..i])) catch { _ => return .None }
+        if num > 255u64 { return .None }
+        if part < 3u64 {
+            if i >= n || bs[i] != 46u8 { return .None }
+            i += 1u64
+        }
+    }
+    if i < n && (bs[i] == 47u8 || bs[i] == 58u8) {
+        let sep = bs[i]
+        let j = i + 1u64
+        while j < n && j_digit(bs[j]) && (j - (i + 1u64)) < 5u64 { j += 1u64 }
+        if j > i + 1u64 {
+            let maxv: u64 = if sep == 47u8 { 32u64 } else { 65535u64 }
+            let v = std.num.parse_u64(from_utf8_lossy_slice(bs[(i + 1u64)..j])) catch { _ => U64_MAX }
+            if v <= maxv { i = j }
+        }
+    }
+    if i < n {
+        let b = bs[i]
+        if j_alnum(b) || b == 46u8 { return .None }
+    }
+    .Some(i)
+}
+
+fn journal_match_ipv6(bs: [u8]) -> Option<u64> {
+    let n = bs.len()
+    let i = 0u64
+    let colons = 0u64
+    let has_hex = false
+    while i < n {
+        let b = bs[i]
+        if b == 58u8 { colons += 1u64; i += 1u64 }
+        else if j_hex(b) { has_hex = true; i += 1u64 }
+        else { break }
+    }
+    if colons >= 2u64 && has_hex && i >= 6u64 {
+        if i < n && bs[i] == 47u8 {
+            let j = i + 1u64
+            while j < n && j_digit(bs[j]) && (j - (i + 1u64)) < 4u64 { j += 1u64 }
+            if j > i + 1u64 { i = j }
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+pub fn journal_mask_message(msg: str) -> str {
+    let bs = std.bytes.of_str(msg)
+    let v = bs.view_of()
+    let len = v.len()
+    let out = std.bytes.Bytes.with_capacity(if len < 256u64 { len } else { 256u64 })
+    let i = 0u64
+    let last_space = true
+    while i < len && out.len() < 256u64 {
+        let b = v[i]
+        if j_ws(b) {
+            if !last_space && out.len() < 256u64 { out.push_byte(32u8); last_space = true }
+            i += 1u64
+            continue
+        }
+        if b == 47u8 {
+            if i + 6u64 <= len && from_utf8_lossy_slice(v[i..(i + 6u64)]) == "/proc/" {
+                if out.len() < 256u64 { out.push_str("/proc/*"); last_space = false }
+                while i < len && !j_ws(v[i]) { i += 1u64 }
+                continue
+            }
+            if i + 10u64 <= len && from_utf8_lossy_slice(v[i..(i + 10u64)]) == "/run/user/" {
+                if out.len() < 256u64 { out.push_str("/run/user/*"); last_space = false }
+                while i < len && !j_ws(v[i]) { i += 1u64 }
+                continue
+            }
+        }
+        if b == 48u8 && i + 2u64 < len && (v[i + 1u64] == 120u8 || v[i + 1u64] == 88u8) && j_hex(v[i + 2u64]) {
+            if out.len() < 256u64 { out.push_str("<HEX>"); last_space = false }
+            i += 2u64
+            while i < len && j_hex(v[i]) { i += 1u64 }
+            continue
+        }
+        if j_hex(b) {
+            let start = i
+            // ISO date YYYY-MM-DD
+            if i + 10u64 <= len
+                && j_digit(v[i]) && j_digit(v[i + 1u64]) && j_digit(v[i + 2u64]) && j_digit(v[i + 3u64])
+                && v[i + 4u64] == 45u8
+                && j_digit(v[i + 5u64]) && j_digit(v[i + 6u64]) && v[i + 7u64] == 45u8
+                && j_digit(v[i + 8u64]) && j_digit(v[i + 9u64])
+                && (i + 10u64 == len || !j_alnum(v[i + 10u64]))
+            {
+                if out.len() < 256u64 { out.push_str("<T>"); last_space = false }
+                i += 10u64
+                continue
+            }
+            // UUID 8-4-4-4-12
+            if i + 36u64 <= len
+                && v[i + 8u64] == 45u8 && v[i + 13u64] == 45u8 && v[i + 18u64] == 45u8 && v[i + 23u64] == 45u8
+            {
+                let ok_u = true
+                for k in 0..36u64 {
+                    if k == 8u64 || k == 13u64 || k == 18u64 || k == 23u64 { continue }
+                    if !j_hex(v[i + k]) { ok_u = false; break }
+                }
+                if ok_u {
+                    if out.len() < 256u64 { out.push_str("<HEX>"); last_space = false }
+                    i += 36u64
+                    continue
+                }
+            }
+            // time HH:MM:SS(.frac)?
+            if i + 8u64 <= len
+                && j_digit(v[i]) && j_digit(v[i + 1u64]) && v[i + 2u64] == 58u8
+                && j_digit(v[i + 3u64]) && j_digit(v[i + 4u64]) && v[i + 5u64] == 58u8
+                && j_digit(v[i + 6u64]) && j_digit(v[i + 7u64])
+                && (i + 8u64 == len || !j_alnum(v[i + 8u64]))
+            {
+                if out.len() < 256u64 { out.push_str("<T>"); last_space = false }
+                i += 8u64
+                if i < len && v[i] == 46u8 {
+                    let fs = i + 1u64
+                    let j = fs
+                    while j < len && j_digit(v[j]) { j += 1u64 }
+                    if j > fs { i = j }
+                }
+                continue
+            }
+            // IPv4
+            if journal_match_ipv4(v[i..len]) is .Some(end) {
+                if out.len() < 256u64 { out.push_str("<ADDR>"); last_space = false }
+                i += end
+                continue
+            }
+            // MAC xx:xx:...
+            if i + 17u64 <= len && (i + 17u64 == len || !j_alnum(v[i + 17u64])) {
+                let ok_m = true
+                for g in 0..6u64 {
+                    let off = i + g * 3u64
+                    if !j_hex(v[off]) || !j_hex(v[off + 1u64]) || (g < 5u64 && v[off + 2u64] != 58u8) { ok_m = false; break }
+                }
+                if ok_m {
+                    if out.len() < 256u64 { out.push_str("<ADDR>"); last_space = false }
+                    i += 17u64
+                    continue
+                }
+            }
+            // IPv6-like
+            if journal_match_ipv6(v[i..len]) is .Some(end) {
+                if out.len() < 256u64 { out.push_str("<ADDR>"); last_space = false }
+                i += end
+                continue
+            }
+            // plain integer or long hex word
+            let j = i
+            let has_digit = false
+            let has_alpha_hex = false
+            while j < len && j_hex(v[j]) {
+                if j_digit(v[j]) { has_digit = true } else { has_alpha_hex = true }
+                j += 1u64
+            }
+            let word_ends = j == len || !j_alnum(v[j])
+            if word_ends && has_digit && !has_alpha_hex {
+                if out.len() < 256u64 { out.push_str("<N>"); last_space = false }
+                i = j
+                continue
+            }
+            if word_ends && has_digit && has_alpha_hex && (j - start) >= 8u64 {
+                if out.len() < 256u64 { out.push_str("<HEX>"); last_space = false }
+                i = j
+                continue
+            }
+            let k = i
+            while k < len && j_alnum(v[k]) { k += 1u64 }
+            if out.len() < 256u64 {
+                out.push_bytes(v[start..k])
+                last_space = false
+            }
+            i = k
+            continue
+        }
+        // Copy one UTF-8 char
+        let dec = std.text.decode_char(msg, i)
+        if out.len() + dec.len <= 256u64 {
+            push_utf8_char(mut out, dec.c)
+            last_space = false
+        }
+        i += dec.len
+    }
+    // trim trailing spaces
+    let s = out.to_str() catch { _ => "" }
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 32u8 { end -= 1u64 }
+    str_slice(s, 0u64, end)
+}
+
+pub fn journal_kind_id(sender: str, priority: u8, message_id: str, message: str) -> str needs { McpSys } {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str(sender)
+    b.push_byte(0u8)
+    b.push_byte(priority)
+    b.push_byte(0u8)
+    if !message_id.is_empty() {
+        b.push_str("mid:")
+        b.push_str(message_id)
+    } else {
+        b.push_str("msg:")
+        b.push_str(journal_mask_message(message))
+    }
+    let h = sha256_hex(b.view_of())
+    str_slice(h, 0u64, 8u64)
+}
+
+fn journal_literal_regex(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 92u8 || b == 94u8 || b == 36u8 || b == 124u8 || b == 63u8 || b == 42u8
+            || b == 43u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8
+            || b == 123u8 || b == 125u8 || b == 46u8
+        { out.push_byte(92u8) }
+        out.push_byte(b)
+    }
+    out.to_str() catch { _ => text.clone() }
+}
+
+fn journal_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = s.floor_char_boundary(max_bytes)
+    "${s[0..end]}…"
+}
+
+pub fn journal_entry_ts_secs(entry: JVal) -> u64 {
+    let s = jval_get_str(entry, "__REALTIME_TIMESTAMP") ?? ""
+    let micros = std.num.parse_u64(s) catch { _ => 0u64 }
+    micros / 1000000u64
+}
+
+pub fn journal_entry_priority(entry: JVal) -> u8 {
+    let s = jval_get_str(entry, "PRIORITY") ?? ""
+    let p = std.num.parse_u64(s) catch { _ => 6u64 }
+    let q = if p > 7u64 { 6u64 } else { p }
+    q.to_u8()
+}
+
+// -------------------------------------------- bounded-memory journalctl stream
+
+fn journal_new_acc(mode: str, now: u64) -> JournalAcc {
+    JournalAcc {
+        mode: mode.clone(),
+        table: journal_table_new(now),
+        lines: [],
+        limit: 0u64,
+        kind: "",
+        skip_cursor: .None,
+        sender_id: false,
+        days: std.Map.new(),
+        senders: std.Map.new(),
+        other_senders: 0u64,
+        oldest_seen: .None,
+        newest_seen: .None,
+    }
+}
+
+fn journal_acc_entry(mut acc: JournalAcc, entry: JVal) -> bool needs { McpSys } {
+    match acc.mode {
+        "summary" | "compare" => {
+            let at = journal_entry_ts_secs(entry)
+            let p = journal_entry_priority(entry)
+            let (sender, _) = journal_sender_of(entry)
+            let mid = journal_decode_field(jval_get(entry, "MESSAGE_ID"))
+            let msg = journal_decode_field(jval_get(entry, "MESSAGE"))
+            journal_table_record(mut acc.table, at, p, sender, mid, msg)
+            true
+        },
+        "kind_lines" => {
+            let cur = journal_decode_field(jval_get(entry, "__CURSOR"))
+            match acc.skip_cursor {
+                .Some(sk) => {
+                    if cur == sk || journal_short_mark(cur.clone()) == sk { return true }
+                },
+                .None => {},
+            }
+            let p = journal_entry_priority(entry)
+            let (sender, _) = journal_sender_of(entry)
+            let mid = journal_decode_field(jval_get(entry, "MESSAGE_ID"))
+            let msg = journal_decode_field(jval_get(entry, "MESSAGE"))
+            if journal_kind_id(sender.clone(), p, mid, msg.clone()) == acc.kind {
+                acc.lines.push(JournalMatchedLine {
+                    cursor: journal_short_mark(cur),
+                    at: journal_entry_ts_secs(entry),
+                    priority: p,
+                    sender,
+                    text: journal_truncate_utf8(msg, JOURNAL_SAMPLE_BYTES),
+                })
+                if acc.lines.len() >= JOURNAL_KIND_LINES_LIMIT { return false }
+            }
+            true
+        },
+        "around" | "around_after" => {
+            let cur = journal_decode_field(jval_get(entry, "__CURSOR"))
+            let (sender, _) = journal_sender_of(entry)
+            let msg = journal_decode_field(jval_get(entry, "MESSAGE"))
+            acc.lines.push(JournalMatchedLine {
+                cursor: journal_short_mark(cur),
+                at: journal_entry_ts_secs(entry),
+                priority: journal_entry_priority(entry),
+                sender,
+                text: journal_truncate_utf8(msg, JOURNAL_SAMPLE_BYTES),
+            })
+            if acc.limit > 0u64 && acc.lines.len() >= acc.limit { return false }
+            true
+        },
+        "kept" => {
+            let at = journal_entry_ts_secs(entry)
+            if !acc.oldest_seen.is_some() || acc.oldest_seen == .Some(0u64) {
+                acc.oldest_seen = .Some(at)
+            }
+            if acc.oldest_seen is .Some(o) { if at < o { acc.oldest_seen = .Some(at) } }
+            let ds = journal_day_string(at)
+            let cur = std.Map.get_cloned_str(acc.days, ds) ?? 0u64
+            std.Map.insert(mut acc.days, ds, cur + 1u64)
+            let (s, _) = journal_sender_of(entry)
+            if std.Map.contains_str(acc.senders, s) {
+                let cur_s = std.Map.get_cloned_str(acc.senders, s) ?? 0u64
+                std.Map.insert(mut acc.senders, s, cur_s + 1u64)
+            } else if acc.senders.len() < JOURNAL_MAX_SENDERS {
+                std.Map.insert(mut acc.senders, s, 1u64)
+            } else {
+                acc.other_senders += 1u64
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+pub fn journal_stream(lines_before: Vec<str>, deadline_ms: u64, mut acc: JournalAcc) -> Result<JournalStreamResult, Failure> needs { McpSys } {
+    let program = ops_tool("journalctl")
+    let out_p = [-1i32; 2]
+    let err_p = [-1i32; 2]
+    if McpSys.rm_pipe_cloexec(mut out_p) < 0i32 {
+        return .Err(ops_failed("`journalctl` could not be started: pipe failed"))
+    }
+    if McpSys.rm_pipe_cloexec(mut err_p) < 0i32 {
+        let _ = McpSys.rm_close(out_p[0]); let _ = McpSys.rm_close(out_p[1])
+        return .Err(ops_failed("`journalctl` could not be started: pipe failed"))
+    }
+    let devnull = provide { std.mem.Arena } {
+        match cstr_of("/dev/null") {
+            .Some(cs) => McpSys.rm_open(cs, O_RDONLY | O_CLOEXEC, 0u32),
+            .None => -1i32,
+        }
+    }
+    let argv: Vec<str> = [program.clone()]
+    for a in lines_before.clone() { argv.push(a.clone()) }
+    let (args_buf, args_n) = pack_strings(argv)
+    let (env_buf, env_n) = pack_strings(["LC_ALL=C"])
+    let pid = provide { std.mem.Arena } {
+        match cstr_of(program) {
+            .None => -ENOENT,
+            .Some(cexe) => match cstr_of("/") {
+                .None => -ENOENT,
+                .Some(ccwd) => McpSys.rm_spawn_packed(
+                    cexe,
+                    args_buf.view_of(), args_buf.len(), args_n,
+                    env_buf.view_of(), env_buf.len(), env_n, 0i32,
+                    ccwd,
+                    devnull, out_p[1], err_p[1],
+                    0i32, 1i32, 0i32,
+                ),
+            },
+        }
+    }
+    let _ = McpSys.rm_close(out_p[1])
+    let _ = McpSys.rm_close(err_p[1])
+    if devnull >= 0i32 { let _ = McpSys.rm_close(devnull) }
+    if pid < 0i32 {
+        let _ = McpSys.rm_close(out_p[0]); let _ = McpSys.rm_close(err_p[0])
+        return .Err(ops_failed("`journalctl` could not be started: ${errno_text(-pid)}"))
+    }
+    let out_fd = out_p[0]
+    let err_fd = err_p[0]
+    let _ = McpSys.rm_set_nonblock(out_fd, 1i32)
+    let _ = McpSys.rm_set_nonblock(err_fd, 1i32)
+    defer {
+        if out_fd >= 0i32 { let _ = McpSys.rm_close(out_fd) }
+        if err_fd >= 0i32 { let _ = McpSys.rm_close(err_fd) }
+    }
+
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let skip_line = false
+    let err_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let out_open = true
+    let err_open = true
+    let stop_early = false
+    let timed_out = false
+    let exited = false
+    let st = [0i32; 1]
+    let exit_code = -1i32
+    let read_buf = [0u8; 32768]
+    let one_line = [0u8; 1]
+
+    while true {
+        let now = McpSys.rm_now_boottime_ms()
+        if now >= deadline_ms { timed_out = true; break }
+        if stop_early { break }
+        if !exited {
+            let wr = McpSys.rm_waitpid(pid, 1i32, mut st)
+            if wr == pid {
+                exited = true
+                if McpSys.rm_wait_exited(st[0]) == 1i32 { exit_code = McpSys.rm_wait_exit_code(st[0]) } else { exit_code = -1i32 }
+            } else if wr < 0i32 {
+                exited = true; exit_code = -1i32
+            }
+        }
+        if exited && !out_open && !err_open { break }
+        let left = deadline_ms - now
+        let poll_ms = if left > 50u64 { 50i32 } else if left < 1u64 { 1i32 } else { left.to_i32() }
+        let fds = [if out_open { out_fd } else { -1i32 }, if err_open { err_fd } else { -1i32 }]
+        let evs = [POLLIN, POLLIN]
+        let revs = [0i16; 2]
+        let ready = McpSys.rm_poll(fds, evs, mut revs, 2u64, poll_ms)
+        if ready > 0i32 {
+            if revs[0] != 0i16 && out_open {
+                let taken = 0u64
+                while taken < 1048576u64 {
+                    let n = McpSys.rm_read(out_fd, mut read_buf, 32768u64)
+                    if n == 0i64 { out_open = false; break }
+                    if n < 0i64 {
+                        let e = McpSys.rm_errno()
+                        if e == EINTR { continue }
+                        if e == EAGAIN { break }
+                        out_open = false; break
+                    }
+                    let nu = n.to_u64()
+                    taken += nu
+                    let pos = 0u64
+                    let stop_chunk = false
+                    while pos < nu {
+                        let b = read_buf[pos]
+                        if b == 10u8 {
+                            if !skip_line && line_buf.len() <= JOURNAL_MAX_LINE_BYTES {
+                                if !journal_acc_entry(mut acc, jval_parse_bytes(line_buf.view_of()) ?? jval_null()) {
+                                    stop_early = true
+                                    stop_chunk = true
+                                }
+                            }
+                            line_buf.clear()
+                            skip_line = false
+                            pos += 1u64
+                            if stop_early { break }
+                        } else {
+                            if !skip_line {
+                                if line_buf.len() + 1u64 <= JOURNAL_MAX_LINE_BYTES {
+                                    line_buf.push_byte(b)
+                                } else {
+                                    line_buf.clear(); skip_line = true
+                                }
+                            }
+                            pos += 1u64
+                        }
+                    }
+                    let _ = stop_chunk
+                    if stop_early || McpSys.rm_now_boottime_ms() >= deadline_ms { break }
+                }
+            }
+            if revs[1] != 0i16 && err_open {
+                while true {
+                    let n = McpSys.rm_read(err_fd, mut read_buf, 32768u64)
+                    if n == 0i64 { err_open = false; break }
+                    if n < 0i64 {
+                        let e = McpSys.rm_errno()
+                        if e == EINTR { continue }
+                        if e == EAGAIN { break }
+                        err_open = false; break
+                    }
+                    let nu = n.to_u64()
+                    if err_buf.len() < JOURNAL_MAX_STDERR_BYTES {
+                        let room = JOURNAL_MAX_STDERR_BYTES - err_buf.len()
+                        let keep = if room < nu { room } else { nu }
+                        err_buf.push_bytes(read_buf[0..keep])
+                    }
+                }
+            }
+        }
+    }
+
+    if !stop_early && !timed_out && !skip_line && line_buf.len() > 0u64 {
+        let ev = jval_parse_bytes(line_buf.view_of()) ?? jval_null()
+        let _ = journal_acc_entry(mut acc, ev)
+    }
+
+    if !exited {
+        let _ = McpSys.rm_kill(-pid, SIGKILL)
+        let wr = McpSys.rm_waitpid(pid, 0i32, mut st)
+        if wr == pid {
+            if McpSys.rm_wait_exited(st[0]) == 1i32 { exit_code = McpSys.rm_wait_exit_code(st[0]) } else { exit_code = -1i32 }
+        }
+    } else if out_open || err_open {
+        let _ = McpSys.rm_kill(-pid, SIGKILL)
+    }
+
+    let stderr_s = from_utf8_lossy_slice(err_buf.view_of())
+    let partial = ascii_lower(stderr_s.clone()).contains("not seeing messages from other users")
+    .Ok(JournalStreamResult { partial, timed_out, stderr: stderr_s, exit_code })
+}
+
+pub fn journal_run_short(args: Vec<str>) -> Result<(i32, str, str), Failure> needs { McpSys } {
+    let program = ops_tool("journalctl")
+    let env_vars: Vec<str> = ["LC_ALL=C"]
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(program, args, env_vars, false, "/", empty_in.view_of(), 60000u64, false)
+    if res.spawn_err != 0i32 {
+        return .Err(ops_failed("`journalctl` could not be started: ${errno_text(res.spawn_err)}"))
+    }
+    let code: i32 = if res.signal.is_some() { -1i32 } else if res.timed_out { -1i32 } else { res.status }
+    .Ok((code, res.stdout_lossy(), res.stderr_lossy()))
+}
+
+pub fn journal_list_boots() -> Result<Vec<JournalBootInfo>, Failure> needs { McpSys } {
+    let (code, stdout, stderr) = journal_run_short(["--list-boots", "--output=json", "--no-pager"])?
+    if code != 0i32 {
+        if stderr.contains("No journal files were found") { return .Ok([]) }
+        return .Err(ops_failed("`journalctl --list-boots` failed: ${stderr.trim()}"))
+    }
+    let out: Vec<JournalBootInfo> = []
+    match jval_parse(stdout.trim()) {
+        .Some(.Arr(items)) => {
+            for item in items {
+                let .Some(idx) = jval_get_i64(item, "index") else { continue }
+                let .Some(bid) = jval_get_str(item, "boot_id") else { continue }
+                let .Some(first) = jval_get_u64(item, "first_entry") else { continue }
+                let .Some(last) = jval_get_u64(item, "last_entry") else { continue }
+                out.push(JournalBootInfo { index: idx, boot_id: bid, first_at: first / 1000000u64, last_at: last / 1000000u64 })
+            }
+        },
+        _ => {},
+    }
+    .Ok(out)
+}
+
+fn journal_bounds_one(lines_arg: str) -> (Option<u64>, bool) needs { McpSys } {
+    let args: Vec<str> = ["--output=json", "--output-fields=PRIORITY", "--no-pager", lines_arg.clone()]
+    let res = match journal_run_short(args) {
+        .Ok(v) => v,
+        .Err(_) => return (.None, false),
+    }
+    let code = res.0
+    let stdout = res.1
+    let stderr = res.2
+    let partial = ascii_lower(stderr).contains("not seeing messages from other users")
+    if code != 0i32 { return (.None, partial) }
+    let out_opt: Option<u64> = .None
+    for line in split_by(stdout, 10u8) {
+        if jval_parse(line) is .Some(v) {
+            if jval_get_str(v, "__REALTIME_TIMESTAMP") is .Some(ts) {
+                let us = std.num.parse_u64(ts) catch { _ => U64_MAX }
+                if us != U64_MAX {
+                    out_opt = .Some(us / 1000000u64)
+                    break
+                }
+            }
+        }
+    }
+    (out_opt, partial)
+}
+
+pub fn journal_bounds() -> (Option<u64>, Option<u64>, bool) needs { McpSys } {
+    let a = journal_bounds_one("--lines=+1")
+    let b = journal_bounds_one("--lines=1")
+    (a.0, b.0, a.1 || b.1)
+}
+
+fn journal_parse_human_bytes(token: str) -> Option<u64> {
+    let s = token.trim()
+    let idx = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 46u8) { idx = i; break }
+    }
+    let num = std.num.parse_f64(str_slice(s, 0u64, idx)) catch { _ => return .None }
+    let suf = ascii_upper(str_slice(s, idx, s.len()).trim())
+    let mult: f64 = match suf {
+        "" | "B" => 1.0f64,
+        "K" | "KB" | "KIB" => 1024.0f64,
+        "M" | "MB" | "MIB" => 1024.0f64 * 1024.0f64,
+        "G" | "GB" | "GIB" => 1024.0f64 * 1024.0f64 * 1024.0f64,
+        "T" | "TB" | "TIB" => 1024.0f64 * 1024.0f64 * 1024.0f64 * 1024.0f64,
+        _ => return .None,
+    }
+    .Some((num * mult).to_u64())
+}
+
+pub fn journal_disk_usage_bytes() -> Option<(u64, str)> needs { McpSys } {
+    let res = match journal_run_short(["--disk-usage", "--no-pager"]) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if res.0 != 0i32 { return .None }
+    let line = res.1.trim()
+    let .Some((_, tail)) = split_once_str(line, "take up ") else { return .None }
+    let ws = split_ws(tail)
+    if ws.is_empty() { return .None }
+    let bytes = journal_parse_human_bytes(ws[0]) ?? return .None
+    .Some((bytes, line.clone()))
+}
+
+pub fn journal_read_journald_settings() -> JournaldSettings needs { McpSys, std.sys.Fs } {
+    let cfg = JournaldSettings {
+        system_max_use: .None,
+        system_max_use_bytes: .None,
+        system_keep_free: .None,
+        max_retention_sec: .None,
+        rate_limit_interval_sec: .None,
+        rate_limit_burst: .None,
+        recmcp_override: .None,
+    }
+    let paths: Vec<str> = []
+    for dir in ["/usr/lib/systemd/journald.conf.d", "/run/systemd/journald.conf.d"] {
+        if list_dir_names(dir) is .Ok(names) {
+            for nm in names {
+                if nm.ends_with(".conf") { paths.push(path_join(dir, nm)) }
+            }
+        }
+    }
+    paths.push("/etc/systemd/journald.conf")
+    let dropin_names: Vec<str> = match list_dir_names(JOURNALD_DROPIN_DIR) { .Ok(n) => n, .Err(_) => [] }
+    for nm in dropin_names {
+        if nm.ends_with(".conf") { paths.push(path_join(JOURNALD_DROPIN_DIR, nm)) }
+    }
+    for path in paths {
+        let .Some(text) = read_file_text(path, 16777216u64) else { continue }
+        let in_journal = false
+        for raw_l in split_by(text, 10u8) {
+            let t = raw_l.trim()
+            if t.is_empty() || t.starts_with("#") || t.starts_with(";") { continue }
+            if t.starts_with("[") && t.ends_with("]") {
+                in_journal = t == "[Journal]"
+                continue
+            }
+            if !in_journal { continue }
+            let .Some((k, v)) = split_once(t, 61u8) else { continue }
+            let val = v.trim()
+            if val.is_empty() { continue }
+            match k.trim() {
+                "SystemMaxUse" => {
+                    cfg.system_max_use_bytes = journal_parse_journald_bytes(val)
+                    cfg.system_max_use = .Some(val.clone())
+                },
+                "SystemKeepFree" => cfg.system_keep_free = .Some(val.clone()),
+                "MaxRetentionSec" => cfg.max_retention_sec = .Some(val.clone()),
+                "RateLimitIntervalSec" => cfg.rate_limit_interval_sec = .Some(val.clone()),
+                "RateLimitBurst" => cfg.rate_limit_burst = .Some(val.clone()),
+                _ => {},
+            }
+        }
+    }
+    if path_exists(JOURNALD_DROPIN) {
+        cfg.recmcp_override = .Some(JOURNALD_DROPIN)
+    }
+    cfg
+}
+
+pub fn journal_active_unit_limits() -> Vec<(str, str)> needs { McpSys, std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let names: Vec<str> = match list_dir_names(SYSTEM_UNITS_DIR) { .Ok(n) => n, .Err(_) => [] }
+    for nm in names {
+        let .Some(unit) = strip_suffix(nm, ".d") else { continue }
+        let file = path_join(path_join(SYSTEM_UNITS_DIR, nm), UNIT_DROPIN_FILE)
+        if read_file_text(file, 1048576u64) is .Some(text) {
+            let burst = "?"
+            for raw_l in split_by(text, 10u8) {
+                if strip_prefix(raw_l.trim(), "LogRateLimitBurst=") is .Some(v) { burst = v; break }
+            }
+            out.push((unit, burst))
+        }
+    }
+    out.sort_by { a, b => {
+        if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } }
+        else if a.1 != b.1 { if a.1 < b.1 { .Less } else { .Greater } }
+        else { .Equal }
+    } }
+    out
+}
+
+pub fn journal_burst_multiplier(path: str) -> Option<(u64, u64)> needs { McpSys } {
+    let out = [0u64; 4]
+    let rc = provide { std.mem.Arena } {
+        match cstr_of(path) {
+            .Some(cs) => McpSys.rm_statvfs4(cs, mut out),
+            .None => -1i32,
+        }
+    }
+    if rc != 0i32 { return .None }
+    let avail = jsat_mul(out[3], out[0])
+    let mib = 1024u64 * 1024u64
+    let gib = 1024u64 * mib
+    let mult = if avail <= mib { 1u64 }
+        else if avail <= 16u64 * mib { 2u64 }
+        else if avail <= 256u64 * mib { 3u64 }
+        else if avail <= 4u64 * gib { 4u64 }
+        else if avail <= 64u64 * gib { 5u64 }
+        else if avail <= 1024u64 * gib { 6u64 }
+        else { 7u64 }
+    .Some((avail, mult))
+}
+
+fn journal_push_common_filters(mut args: Vec<str>, unit: Option<str>, priority: Option<u16>, text: Option<str>) -> Vec<str> {
+    if unit is .Some(u) { args.push("--unit=$u") }
+    if priority is .Some(p) { args.push("--priority=$p") }
+    if text is .Some(t) { args.push("--grep=${journal_literal_regex(t)}") }
+    args.clone()
+}
+
+fn journal_push_time_filter(mut args: Vec<str>, time: JournalTimeSpec) -> Vec<str> {
+    match time {
+        .Boot => args.push("--boot"),
+        .BootOffset(n) => args.push("--boot=-$n"),
+        .Since(s) => args.push("--since=$s"),
+    }
+    args.clone()
+}
+
+fn journal_table_new(now: u64) -> JournalKindTable {
+    JournalKindTable {
+        kinds: std.Map.new(),
+        other_lines: 0u64,
+        other_kinds_seen: false,
+        total_lines: 0u64,
+        oldest_seen: .None,
+        newest_seen: .None,
+        now,
+    }
+}
+
+fn journal_table_record(mut t: JournalKindTable, at: u64, priority: u8, sender: str, message_id: str, message: str) needs { McpSys } {
+    t.total_lines += 1u64
+    match t.oldest_seen {
+        .Some(o) => if at < o { t.oldest_seen = .Some(at) },
+        .None => t.oldest_seen = .Some(at),
+    }
+    match t.newest_seen {
+        .Some(n) => if at > n { t.newest_seen = .Some(at) },
+        .None => t.newest_seen = .Some(at),
+    }
+    let id = journal_kind_id(sender.clone(), priority, message_id, message.clone())
+    let is_recent = jsat_sub(t.now, at) <= JOURNAL_RECENT_SECS
+    match std.Map.get_cloned_str(t.kinds, id) {
+        .Some(st) => {
+            st.count += 1u64
+            if at < st.first_at { st.first_at = at }
+            if at >= st.last_at {
+                st.last_at = at
+                if !message.is_empty() && st.sample.is_empty() {
+                    st.sample = journal_truncate_utf8(message, JOURNAL_SAMPLE_BYTES)
+                }
+            }
+            if is_recent { st.recent_count += 1u64 }
+            std.Map.insert(mut t.kinds, id, st)
+        },
+        .None => {
+            if t.kinds.len() >= JOURNAL_MAX_KINDS {
+                t.other_lines += 1u64
+                t.other_kinds_seen = true
+                return
+            }
+            std.Map.insert(mut t.kinds, id.clone(), JournalKindStat {
+                id,
+                sender: sender.clone(),
+                priority,
+                count: 1u64,
+                first_at: at,
+                last_at: at,
+                recent_count: if is_recent { 1u64 } else { 0u64 },
+                sample: journal_truncate_utf8(message, JOURNAL_SAMPLE_BYTES),
+            })
+        },
+    }
+}
+
+fn journal_table_sorted(t: JournalKindTable) -> Vec<JournalKindStat> {
+    let v: Vec<JournalKindStat> = []
+    for k in std.Map.keys(t.kinds) {
+        if std.Map.get_cloned_str(t.kinds, k) is .Some(st) { v.push(st) }
+    }
+    v.sort_by { a, b =>
+        if a.priority != b.priority { if a.priority < b.priority { .Less } else { .Greater } }
+        else if a.count != b.count { if a.count > b.count { .Less } else { .Greater } }
+        else if a.last_at != b.last_at { if a.last_at > b.last_at { .Less } else { .Greater } }
+        else if a.id != b.id { if a.id < b.id { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    v
+}
+
+// ------------------------------------------------------------ reading: summary
+
+pub fn journal_summary(
+    unit_in: Option<str>,
+    time: Option<str>,
+    importance: Option<u16>,
+    text: Option<str>,
+) -> Result<JournalSummaryResult, Failure> needs { McpSys, std.sys.Fs } {
+    let unit_checked: Option<str> = match unit_in {
+        .Some(u) => .Some(journal_valid_filter_unit(u)?),
+        .None => .None,
+    }
+    let unit = unit_checked
+    let time_raw = time ?? "boot"
+    let spec = journal_valid_time_spec(time_raw)?
+    let prio = importance ?? 4u16
+    let now = run_unix_secs()
+    let deadline = McpSys.rm_now_boottime_ms() + JOURNAL_STREAM_LIMIT_SECS * 1000u64
+    if detect_init() == .Openrc {
+        match spec {
+            .BootOffset(_) => return .Err(ops_bad_request("AcornOS keeps no list of earlier starts. Use `time` `boot`, `-1h`, `yesterday` or a date and time.")),
+            _ => {},
+        }
+        return journal_summary_openrc(unit, time_raw, prio, text, now, deadline)
+    }
+    let acc = journal_new_acc("summary", now)
+    let args: Vec<str> = [
+        "--output=json",
+        "--output-fields=PRIORITY,MESSAGE_ID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER,MESSAGE",
+        "--no-pager", "--all", "--reverse",
+    ]
+    let args = journal_push_time_filter(mut args, spec.clone())
+    let args = journal_push_common_filters(mut args, unit, .Some(prio), text)
+    let res = journal_stream(args, deadline, mut acc)?
+    if res.exit_code != 0i32 && !res.timed_out && acc.table.total_lines == 0u64 {
+        if !(res.exit_code == 1i32 && res.stderr.trim().is_empty()) {
+            if res.stderr.contains("No journal files were found") {
+                return .Err(ops_failed("No journal files were found on this system."))
+            }
+            return .Err(ops_failed("journalctl failed: ${res.stderr.trim()}"))
+        }
+    }
+    let bounds = journal_bounds()
+    let usage = journal_disk_usage_bytes()
+    let cfg = journal_read_journald_settings()
+    let span_label = match spec {
+        .Boot => "this start-up",
+        .BootOffset(1u32) => "the previous start-up",
+        .BootOffset(n) => "start-up -$n",
+        .Since(s) => "since $s",
+    }
+    let counted_from: Option<u64> = if res.timed_out { acc.table.oldest_seen } else { .None }
+    .Ok(JournalSummaryResult {
+        total_lines: acc.table.total_lines,
+        span_label: span_label.clone(),
+        importance: prio,
+        kinds: journal_table_sorted(acc.table),
+        other_lines: acc.table.other_lines,
+        other_kinds_overflow: acc.table.other_kinds_seen,
+        partial: res.partial || bounds.2,
+        incomplete: res.timed_out,
+        counted_from,
+        oldest_kept: bounds.0,
+        usage_bytes: match usage { .Some(u) => .Some(u.0), .None => .None },
+        max_use_bytes: cfg.system_max_use_bytes,
+        verified: true,
+    })
+}
+
+fn journal_summary_openrc(
+    unit: Option<str>,
+    time_raw: str,
+    prio: u16,
+    text: Option<str>,
+    now: u64,
+    deadline_ms: u64,
+) -> Result<JournalSummaryResult, Failure> needs { McpSys, std.sys.Fs } {
+    let since = syslog_parse_moment(time_raw)?
+    let acc = journal_new_acc("summary", now)
+    let scan = syslog_scan(since, .None, unit, .Some(prio), text, deadline_ms, mut acc)?
+    let sizes = syslog_file_sizes()
+    let span = if time_raw == "boot" { "this start-up" } else { "since $time_raw" }
+    .Ok(JournalSummaryResult {
+        total_lines: acc.table.total_lines,
+        span_label: span,
+        importance: prio,
+        kinds: journal_table_sorted(acc.table),
+        other_lines: acc.table.other_lines,
+        other_kinds_overflow: acc.table.other_kinds_seen,
+        partial: scan.timed_out,
+        incomplete: scan.timed_out,
+        counted_from: scan.only_since,
+        oldest_kept: scan.oldest_at,
+        usage_bytes: .Some(sizes.0),
+        max_use_bytes: .None,
+        verified: false,
+    })
+}
+
+// ------------------------------------------------------------ reading: new
+
+fn journal_find_run_started(id: str) -> Option<u64> needs { McpSys } {
+    if !run_valid_id(id) { return .None }
+    let person = path_join(person_runs_dir(), id)
+    if run_read_record(person) is .Some(rec) { return .Some(rec.started) }
+    let root = path_join(ROOT_RUNS, id)
+    match run_read_record(root) {
+        .Some(rec) => .Some(rec.started),
+        .None => .None,
+    }
+}
+
+fn journal_compare_result_empty(reason: str, label: str, prio: u16, partial: bool, oldest_kept: Option<u64>, verified: bool) -> JournalCompareResult {
+    let new_kinds: Vec<JournalKindStat> = []
+    let spiked: Vec<JournalCompareItem> = []
+    let stopped: Vec<JournalKindStat> = []
+    JournalCompareResult {
+        comparable: false,
+        reason: .Some(reason.clone()),
+        label: label.clone(),
+        importance: prio,
+        new_kinds,
+        spiked_kinds: spiked,
+        stopped_serious: stopped,
+        partial,
+        incomplete: false,
+        oldest_kept,
+        verified,
+    }
+}
+
+pub fn journal_compare_new(
+    than: Option<str>,
+    unit_in: Option<str>,
+    importance: Option<u16>,
+    text: Option<str>,
+) -> Result<JournalCompareResult, Failure> needs { McpSys, std.sys.Fs } {
+    let unit_checked: Option<str> = match unit_in {
+        .Some(u) => .Some(journal_valid_filter_unit(u)?),
+        .None => .None,
+    }
+    let unit = unit_checked
+    let than_raw = (than ?? "previous").trim()
+    let prio = importance ?? 4u16
+    let now = run_unix_secs()
+    if detect_init() == .Openrc {
+        if than_raw == "previous" || than_raw.starts_with("start:-") {
+            return .Ok(journal_compare_result_empty(
+                "AcornOS keeps no list of earlier starts, so this log cannot compare with the start before. Pass `than` with a time (such as `-1h` or `2026-12-29 10:00`) or a run id.",
+                than_raw, prio, false, syslog_oldest_timestamp(), false,
+            ))
+        }
+        let started_opt = journal_find_run_started(than_raw)
+        let split_at = match started_opt {
+            .Some(st) => st,
+            .None => {
+                if run_valid_id(than_raw) {
+                    return .Err(ops_bad_request("No run `${journal_shown(than_raw)}` was found in the run history."))
+                }
+                syslog_parse_moment(than_raw)?
+            },
+        }
+        let label = if run_valid_id(than_raw) { "run $than_raw" } else { than_raw }
+        return journal_compare_openrc(split_at, label, unit, prio, text, now)
+    }
+    let bounds = journal_bounds()
+    let oldest_kept = bounds.0
+    let p_bounds = bounds.2
+    let is_boot_cmp = than_raw == "previous" || than_raw.starts_with("start:-")
+    if is_boot_cmp {
+        let offset: i64 = if than_raw == "previous" { -1i64 } else {
+            let spec = journal_valid_time_spec(than_raw)?
+            match spec {
+                .BootOffset(n) => -(n.to_i64()),
+                _ => -1i64,
+            }
+        }
+        let boots = journal_list_boots()?
+        let cur_opt: Option<JournalBootInfo> = .None
+        let prev_opt: Option<JournalBootInfo> = .None
+        for b in boots.clone() {
+            if b.index == 0i64 { cur_opt = .Some(b.clone()) }
+            if b.index == offset { prev_opt = .Some(b.clone()) }
+        }
+        let (.Some(cur), .Some(prev)) = (cur_opt, prev_opt) else {
+            let oldest_s = match oldest_kept {
+                .Some(t) => ", oldest entry ${journal_fmt_time(t)}",
+                .None => "",
+            }
+            let plural = if boots.len() == 1u64 { " is" } else { "s are" }
+            return .Ok(journal_compare_result_empty(
+                "The log does not reach back to `$than_raw` (only ${boots.len()} start-up$plural kept$oldest_s). Cannot say whether anything is new.",
+                than_raw, prio, p_bounds, oldest_kept, true,
+            ))
+        }
+        let acc_a = journal_new_acc("compare", now)
+        let r_after = journal_stream_kind_table(["--boot=0"], unit.clone(), prio, text.clone(), now, JOURNAL_COMPARE_SIDE_SECS, mut acc_a)?
+        let acc_b = journal_new_acc("compare", now)
+        let r_before = journal_stream_kind_table(["--boot=${prev.boot_id}"], unit.clone(), prio, text.clone(), now, JOURNAL_COMPARE_SIDE_SECS, mut acc_b)?
+        let after_secs: f64 = if now > cur.first_at { (now - cur.first_at).to_f64() } else { 60.0f64 }
+        let after_secs = if after_secs < 60.0f64 { 60.0f64 } else { after_secs }
+        let before_span = jsat_sub(prev.last_at, prev.first_at)
+        let before_secs: f64 = if before_span > 60u64 { before_span.to_f64() } else { 60.0f64 }
+        let label = if offset == -1i64 { "the previous start-up".clone() } else { "start-up $offset".clone() }
+        return .Ok(journal_diff_tables(acc_a.table, acc_b.table, after_secs, before_secs,
+            label, prio, r_after.partial || r_before.partial || p_bounds,
+            r_after.timed_out || r_before.timed_out, oldest_kept, true))
+    }
+
+    let run_started = journal_find_run_started(than_raw)
+    let split_at = 0u64
+    let label = ""
+    match run_started {
+        .Some(st) => {
+            split_at = st
+            label = "run $than_raw"
+        },
+        .None => {
+            if run_valid_id(than_raw) {
+                return .Err(ops_bad_request("No run `${journal_shown(than_raw)}` was found in the run history."))
+            }
+            let _ = journal_valid_time_spec(than_raw)?
+            split_at = syslog_parse_moment(than_raw)?
+            label = than_raw.clone()
+        },
+    }
+    if split_at >= now {
+        return .Ok(journal_compare_result_empty(
+            "`$label` is in the future or at the current moment, so there is no period after it to compare.",
+            label, prio, p_bounds, oldest_kept, true,
+        ))
+    }
+    let after_span = if now > split_at { now - split_at } else { 60u64 }
+    let after_span = if after_span < 60u64 { 60u64 } else { after_span }
+    let before_start = jsat_sub(split_at, after_span)
+    match oldest_kept {
+        .None => {
+            return .Ok(journal_compare_result_empty(
+                "The log is empty or unreadable, so nothing can be compared.",
+                label, prio, p_bounds, oldest_kept, true,
+            ))
+        },
+        .Some(oldest) if oldest >= split_at => {
+            return .Ok(journal_compare_result_empty(
+                "The log only goes back to ${journal_fmt_time(oldest)}, which is after `$label`. Cannot compare or say nothing is new.",
+                label, prio, p_bounds, oldest_kept, true,
+            ))
+        },
+        .Some(oldest) if oldest > before_start => {
+            return .Ok(journal_compare_result_empty(
+                "The log only goes back to ${journal_fmt_time(oldest)}, so it does not cover the comparison window before `$label` (needs ${journal_fmt_time(before_start)}). Cannot say whether messages are new.",
+                label, prio, p_bounds, oldest_kept, true,
+            ))
+        },
+        _ => {},
+    }
+    let acc_a = journal_new_acc("compare", now)
+    let r_after = journal_stream_kind_table(["--since=@$split_at"], unit.clone(), prio, text.clone(), now, JOURNAL_COMPARE_SIDE_SECS, mut acc_a)?
+    let until_s = jsat_sub(split_at, 1u64)
+    let acc_b = journal_new_acc("compare", now)
+    let r_before = journal_stream_kind_table(["--since=@$before_start", "--until=@$until_s"], unit.clone(), prio, text.clone(), now, JOURNAL_COMPARE_SIDE_SECS, mut acc_b)?
+    let actual_after = after_span.to_f64()
+    let before_span = jsat_sub(split_at, before_start)
+    let actual_before: f64 = if before_span > 60u64 { before_span.to_f64() } else { 60.0f64 }
+    .Ok(journal_diff_tables(acc_a.table, acc_b.table, actual_after, actual_before,
+        label, prio, r_after.partial || r_before.partial || p_bounds,
+        r_after.timed_out || r_before.timed_out, oldest_kept, true))
+}
+
+fn journal_compare_openrc(
+    split_at: u64,
+    label: str,
+    unit: Option<str>,
+    prio: u16,
+    text: Option<str>,
+    now: u64,
+) -> Result<JournalCompareResult, Failure> needs { McpSys, std.sys.Fs } {
+    let oldest = syslog_oldest_timestamp()
+    let after_span = if now > split_at { now - split_at } else { 60u64 }
+    let after_span = if after_span < 60u64 { 60u64 } else { after_span }
+    let before_start = jsat_sub(split_at, after_span)
+    match oldest {
+        .Some(o) if o > before_start => {
+            return .Ok(journal_compare_result_empty(
+                "The log only goes back to ${journal_fmt_time(o)}, which does not cover the window before `$label` (needs ${journal_fmt_time(before_start)}). Cannot say whether messages are new.",
+                label, prio, false, oldest, false,
+            ))
+        },
+        .None => {
+            return .Ok(journal_compare_result_empty(
+                "The log could not be read or is empty.",
+                label, prio, false, .None, false,
+            ))
+        },
+        _ => {},
+    }
+    let acc_after = journal_new_acc("comparison_oc", now)
+    let until_s = jsat_sub(split_at, 1u64)
+    let s1 = syslog_scan(split_at, .None, unit.clone(), .Some(prio), text.clone(), McpSys.rm_now_boottime_ms() + JOURNAL_COMPARE_SIDE_SECS * 1000u64, mut acc_after)?
+    let acc_before = journal_new_acc("comparison_oc", now)
+    let s2 = syslog_scan(before_start, .Some(until_s), unit.clone(), .Some(prio), text.clone(), McpSys.rm_now_boottime_ms() + JOURNAL_COMPARE_SIDE_SECS * 1000u64, mut acc_before)?
+    .Ok(journal_diff_tables(acc_after.table, acc_before.table, after_span.to_f64(), after_span.to_f64(),
+        label, prio, false, s1.timed_out || s2.timed_out, oldest, false))
+}
+
+pub fn journal_acc_line(mut acc: JournalAcc, at: u64, priority: u8, tag: Option<str>, text: str, cursor: str) -> bool needs { McpSys } {
+    match acc.mode {
+        "summary" | "comparison_oc" => {
+            let sender: str = match tag { .Some(t) => t.clone(), .None => "-".clone() }
+            journal_table_record(mut acc.table, at, priority, sender, "", text)
+            true
+        },
+        "kind_lines_oc" => {
+            let sender: str = match tag { .Some(t) => t.clone(), .None => "-".clone() }
+            if journal_kind_id(sender.clone(), priority, "", text.clone()) == acc.kind {
+                acc.lines.push(JournalMatchedLine {
+                    cursor: cursor.clone(),
+                    at,
+                    priority,
+                    sender,
+                    text: journal_truncate_utf8(text, JOURNAL_SAMPLE_BYTES),
+                })
+                if acc.lines.len() >= JOURNAL_KIND_LINES_LIMIT { return false }
+            }
+            true
+        },
+        "around_before_oc" | "around_after_oc" => {
+            acc.lines.push(JournalMatchedLine {
+                cursor: cursor.clone(),
+                at,
+                priority,
+                sender: match tag { .Some(t) => t.clone(), .None => "-".clone() },
+                text: journal_truncate_utf8(text, JOURNAL_SAMPLE_BYTES),
+            })
+            if acc.mode == "around_before_oc" && acc.lines.len() >= acc.limit { return false }
+            true
+        },
+        "kept_oc" => {
+            if acc.oldest_seen is .None || at < (acc.oldest_seen ?? 0u64) { acc.oldest_seen = .Some(at) }
+            if acc.newest_seen is .None || at > (acc.newest_seen ?? 0u64) { acc.newest_seen = .Some(at) }
+            let ds = journal_day_string(at)
+            let cur = std.Map.get_cloned_str(acc.days, ds) ?? 0u64
+            std.Map.insert(mut acc.days, ds, cur + 1u64)
+            let s: str = match tag { .Some(t) => t.clone(), .None => "-".clone() }
+            if std.Map.contains_str(acc.senders, s) {
+                let cur_s = std.Map.get_cloned_str(acc.senders, s) ?? 0u64
+                std.Map.insert(mut acc.senders, s, cur_s + 1u64)
+            } else if acc.senders.len() < JOURNAL_MAX_SENDERS {
+                std.Map.insert(mut acc.senders, s, 1u64)
+            } else {
+                acc.other_senders += 1u64
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+fn journal_stream_kind_table(
+    extra: Vec<str>,
+    unit: Option<str>,
+    prio: u16,
+    text: Option<str>,
+    now: u64,
+    limit_secs: u64,
+    mut acc: JournalAcc,
+) -> Result<JournalStreamResult, Failure> needs { McpSys } {
+    let args: Vec<str> = [
+        "--output=json",
+        "--output-fields=PRIORITY,MESSAGE_ID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER,MESSAGE",
+        "--no-pager", "--all", "--reverse",
+    ]
+    for e in extra.clone() { args.push(e.clone()) }
+    let args = journal_push_common_filters(mut args, unit, .Some(prio), text)
+    journal_stream(args, McpSys.rm_now_boottime_ms() + limit_secs * 1000u64, mut acc)
+}
+
+fn journal_diff_tables(
+    after: JournalKindTable,
+    before: JournalKindTable,
+    after_secs: f64,
+    before_secs: f64,
+    label: str,
+    importance: u16,
+    partial: bool,
+    incomplete: bool,
+    oldest_kept: Option<u64>,
+    verified: bool,
+) -> JournalCompareResult {
+    let new_kinds: Vec<JournalKindStat> = []
+    let spiked: Vec<JournalCompareItem> = []
+    let stopped: Vec<JournalKindStat> = []
+    for id in std.Map.keys(after.kinds) {
+        let .Some(stat) = std.Map.get_cloned_str(after.kinds, id) else { continue }
+        match std.Map.get_cloned_str(before.kinds, id) {
+            .None => new_kinds.push(stat),
+            .Some(prev) => {
+                let after_rate = stat.count.to_f64() / (if after_secs > 60.0f64 { after_secs } else { 60.0f64 })
+                let before_rate = prev.count.to_f64() / (if before_secs > 60.0f64 { before_secs } else { 60.0f64 })
+                if stat.count >= 5u64 && before_rate > 0.0f64 && after_rate >= 10.0f64 * before_rate {
+                    spiked.push(JournalCompareItem { stat, before_count: prev.count, rate_ratio: after_rate / before_rate })
+                }
+            },
+        }
+    }
+    for id in std.Map.keys(before.kinds) {
+        if !std.Map.contains_str(after.kinds, id) {
+            if std.Map.get_cloned_str(before.kinds, id) is .Some(stat) {
+                if stat.priority <= 3u8 { stopped.push(stat) }
+            }
+        }
+    }
+    new_kinds.sort_by { a, b =>
+        if a.priority != b.priority { if a.priority < b.priority { .Less } else { .Greater } }
+        else if a.count != b.count { if a.count > b.count { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    spiked.sort_by { a, b =>
+        if a.stat.priority != b.stat.priority { if a.stat.priority < b.stat.priority { .Less } else { .Greater } }
+        else if a.rate_ratio != b.rate_ratio { if a.rate_ratio > b.rate_ratio { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    stopped.sort_by { a, b =>
+        if a.priority != b.priority { if a.priority < b.priority { .Less } else { .Greater } }
+        else if a.count != b.count { if a.count > b.count { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    JournalCompareResult {
+        comparable: true,
+        reason: .None,
+        label: label.clone(),
+        importance,
+        new_kinds,
+        spiked_kinds: spiked,
+        stopped_serious: stopped,
+        partial,
+        incomplete,
+        oldest_kept,
+        verified,
+    }
+}
+
+// -------------------------------------------------- reading: lines with kind
+
+pub fn journal_lines_by_kind(
+    kind: str,
+    unit_in: Option<str>,
+    time: Option<str>,
+    importance: Option<u16>,
+    text: Option<str>,
+    before: Option<str>,
+    after: Option<str>,
+) -> Result<JournalKindLinesResult, Failure> needs { McpSys, std.sys.Fs } {
+    let unit_checked: Option<str> = match unit_in {
+        .Some(u) => .Some(journal_valid_filter_unit(u)?),
+        .None => .None,
+    }
+    let unit = unit_checked
+    if !journal_valid_kind_id(kind) {
+        return .Err(ops_bad_request("`${journal_shown(kind)}` is not a valid kind id (expected 8 lowercase hex characters)."))
+    }
+    if before.is_some() && after.is_some() {
+        return .Err(ops_bad_request("Pass `before` or `after`, not both."))
+    }
+    let deadline = McpSys.rm_now_boottime_ms() + JOURNAL_STREAM_LIMIT_SECS * 1000u64
+    if detect_init() == .Openrc {
+        let since = match time {
+            .Some(t) => syslog_parse_moment(t)?,
+            .None => 0u64,
+        }
+        let acc = journal_new_acc("kind_lines_oc", run_unix_secs())
+        acc.kind = kind.clone()
+        let scan = syslog_scan(since, .None, unit, importance, text, deadline, mut acc)?
+        // scan reads newest first; reverse to oldest first
+        let out: Vec<JournalMatchedLine> = []
+        let i = acc.lines.len()
+        while i > 0u64 { i -= 1u64; out.push(acc.lines[i].clone()) }
+        return .Ok(JournalKindLinesResult {
+            lines: out,
+            partial: scan.timed_out,
+            incomplete: scan.timed_out,
+            verified: false,
+        })
+    }
+    let args: Vec<str> = [
+        "--output=json",
+        "--output-fields=PRIORITY,MESSAGE_ID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER,MESSAGE",
+        "--no-pager", "--all",
+    ]
+    let is_after = after.is_some()
+    let skip_cursor: Option<str> = .None
+    if after is .Some(cur) {
+        let c = journal_valid_cursor(cur)?
+        args.push("--after-cursor=$c")
+    } else if before is .Some(cur) {
+        let c = journal_valid_cursor(cur)?
+        args.push("--cursor=$c")
+        args.push("--reverse")
+        skip_cursor = .Some(cur.clone())
+    } else {
+        if time is .Some(t) {
+            args = journal_push_time_filter(mut args, journal_valid_time_spec(t)?)
+        }
+        args.push("--reverse")
+    }
+    let args = journal_push_common_filters(mut args, unit, importance, text)
+    let acc = journal_new_acc("kind_lines", run_unix_secs())
+    acc.kind = kind.clone()
+    acc.skip_cursor = skip_cursor
+    let res = journal_stream(args, deadline, mut acc)?
+    if !is_after {
+        let out: Vec<JournalMatchedLine> = []
+        let i = acc.lines.len()
+        while i > 0u64 { i -= 1u64; out.push(acc.lines[i].clone()) }
+        acc.lines = move out
+    }
+    .Ok(JournalKindLinesResult {
+        lines: acc.lines,
+        partial: res.partial,
+        incomplete: res.timed_out,
+        verified: true,
+    })
+}
+
+// -------------------------------------------------- reading: single line info
+
+pub fn journal_line_detail(cursor_raw: str) -> Result<JournalLineDetail, Failure> needs { McpSys, std.sys.Fs } {
+    let cursor = journal_valid_cursor(cursor_raw)?
+    if detect_init() == .Openrc {
+        let one_opt = syslog_read_one(cursor.clone())?
+        let .Some(one) = one_opt else {
+            return .Err(ops_failed("No log line exists at that mark any more."))
+        }
+        let sender = one.tag ?? "-"
+        let kid = journal_kind_id(sender.clone(), one.priority, "", one.text.clone())
+        return .Ok(JournalLineDetail {
+            at: one.at,
+            priority: one.priority,
+            cursor,
+            kind_id: kid,
+            sender,
+            verified: false,
+            unit: .None,
+            user_unit: .None,
+            comm: .None,
+            exe: .None,
+            pid: .None,
+            uid: .None,
+            user: .None,
+            gid: .None,
+            boot_id: .None,
+            message_id: .None,
+            cmdline: .None,
+            message: one.text,
+            partial: false,
+        })
+    }
+    let args: Vec<str> = ["--output=json", "--no-pager", "--all", "--cursor=$cursor", "-n", "1"]
+    let res = journal_run_short(args)?
+    let code = res.0
+    let stdout = res.1
+    let stderr = res.2
+    let partial = ascii_lower(stderr.clone()).contains("not seeing messages from other users")
+    if code != 0i32 {
+        return .Err(ops_failed("Could not read line at that mark: ${stderr.trim()}"))
+    }
+    let entry_opt: Option<JVal> = .None
+    for line in split_by(stdout, 10u8) {
+        if jval_parse(line) is .Some(v) {
+            if jval_is_obj(v) { entry_opt = .Some(v); break }
+        }
+    }
+    let .Some(entry) = entry_opt else {
+        return .Err(ops_failed("No journal entry exists at that mark any more."))
+    }
+    let unit = nonempty(journal_decode_field(jval_get(entry, "_SYSTEMD_UNIT")))
+    let user_unit = nonempty(journal_decode_field(jval_get(entry, "_SYSTEMD_USER_UNIT")))
+    let comm = nonempty(journal_decode_field(jval_get(entry, "_COMM")))
+    let exe = nonempty(journal_decode_field(jval_get(entry, "_EXE")))
+    let pid = nonempty(journal_decode_field(jval_get(entry, "_PID")))
+    let uid_s = nonempty(journal_decode_field(jval_get(entry, "_UID")))
+    let user: Option<str> = match uid_s {
+        .Some(u) => {
+            let parsed = std.num.parse_u32(u) catch { _ => 0u32 }
+            if parsed == 0u32 && u != "0" { .None }
+            else {
+                match user_info(parsed) {
+                    .Some(info) => .Some(info.name),
+                    .None => .None,
+                }
+            }
+        },
+        .None => .None,
+    }
+    let gid = nonempty(journal_decode_field(jval_get(entry, "_GID")))
+    let boot_id = nonempty(journal_decode_field(jval_get(entry, "_BOOT_ID")))
+    let mid_s = nonempty(journal_decode_field(jval_get(entry, "MESSAGE_ID")))
+    let message_id = mid_s.clone()
+    let cmdline = nonempty(journal_decode_field(jval_get(entry, "_CMDLINE")))
+    let (sender, verified) = journal_sender_of(entry)
+    let p = journal_entry_priority(entry)
+    let msg = journal_decode_field(jval_get(entry, "MESSAGE"))
+    let mid = mid_s ?? ""
+    let full_cursor = match nonempty(journal_decode_field(jval_get(entry, "__CURSOR"))) {
+        .Some(c) => c,
+        .None => cursor.clone(),
+    }
+    let at = journal_entry_ts_secs(entry)
+    .Ok(JournalLineDetail {
+        at,
+        priority: p,
+        cursor: journal_short_mark(full_cursor),
+        kind_id: journal_kind_id(sender.clone(), p, mid, msg.clone()),
+        sender,
+        verified,
+        unit,
+        user_unit,
+        comm,
+        exe,
+        pid,
+        uid: uid_s,
+        user,
+        gid,
+        boot_id,
+        message_id,
+        cmdline,
+        message: msg,
+        partial,
+    })
+}
+
+fn nonempty(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+// -------------------------------------------------- reading: around
+
+pub fn journal_around(at_raw: str, seconds: Option<u64>) -> Result<JournalAroundResult, Failure> needs { McpSys, std.sys.Fs } {
+    let secs = seconds ?? 30u64
+    if secs < 1u64 || secs > 600u64 {
+        return .Err(ops_bad_request("`seconds` must be between 1 and 600."))
+    }
+    let openrc = detect_init() == .Openrc
+    let center = 0u64
+    let target_mark: Option<str> = .None
+    if journal_is_cursor(at_raw, openrc) {
+        let d = journal_line_detail(at_raw.clone())?
+        center = d.at
+        target_mark = .Some(d.cursor)
+    } else {
+        let _ = journal_valid_time_spec(at_raw)?
+        center = syslog_parse_moment(at_raw)?
+    }
+    let from = jsat_sub(center, secs)
+    let to = jsat_add(center, secs)
+    let half = JOURNAL_AROUND_LIMIT / 2u64
+    let deadline = McpSys.rm_now_boottime_ms() + JOURNAL_STREAM_LIMIT_SECS * 1000u64
+    if openrc {
+        let acc_b = journal_new_acc("around_before_oc", run_unix_secs())
+        acc_b.limit = half
+        let s1 = syslog_scan(from, .Some(center), .None, .Some(6u16), .None, deadline, mut acc_b)?
+        let before_lines: Vec<JournalMatchedLine> = []
+        let i = acc_b.lines.len()
+        while i > 0u64 { i -= 1u64; before_lines.push(acc_b.lines[i].clone()) }
+        let acc_a = journal_new_acc("around_after_oc", run_unix_secs())
+        let s2 = syslog_scan(jsat_add(center, 1u64), .Some(to), .None, .Some(6u16), .None, deadline, mut acc_a)?
+        let after_lines: Vec<JournalMatchedLine> = []
+        let j = acc_a.lines.len()
+        while j > 0u64 { j -= 1u64; after_lines.push(acc_a.lines[j].clone()) }
+        let limited: Vec<JournalMatchedLine> = []
+        for k in 0..after_lines.len() {
+            if limited.len() >= half { break }
+            limited.push(after_lines[k].clone())
+        }
+        for l in limited { before_lines.push(l.clone()) }
+        return .Ok(JournalAroundResult {
+            center_at: center,
+            seconds: secs,
+            target_mark,
+            lines: before_lines,
+            partial: s1.timed_out || s2.timed_out,
+            incomplete: s1.timed_out || s2.timed_out,
+            verified: false,
+        })
+    }
+    let fields = "--output-fields=PRIORITY,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER,MESSAGE"
+    let before_args: Vec<str> = [
+        "--output=json", fields.clone(), "--no-pager", "--all", "--priority=6", "--reverse",
+        "--since=@$from", "--until=@$center",
+    ]
+    let acc_b = journal_new_acc("around", run_unix_secs())
+    acc_b.limit = half
+    let r1 = journal_stream(before_args, deadline, mut acc_b)?
+    let before_lines: Vec<JournalMatchedLine> = []
+    let i = acc_b.lines.len()
+    while i > 0u64 { i -= 1u64; before_lines.push(acc_b.lines[i].clone()) }
+    let after_args: Vec<str> = [
+        "--output=json", fields.clone(), "--no-pager", "--all", "--priority=6",
+        "--since=@${jsat_add(center, 1u64)}", "--until=@$to",
+    ]
+    let acc_a = journal_new_acc("around_after", run_unix_secs())
+    acc_a.limit = half
+    let r2 = journal_stream(after_args, deadline, mut acc_a)?
+    for l in acc_a.lines.clone() { before_lines.push(l.clone()) }
+    .Ok(JournalAroundResult {
+        center_at: center,
+        seconds: secs,
+        target_mark,
+        lines: before_lines,
+        partial: r1.partial || r2.partial,
+        incomplete: r1.timed_out || r2.timed_out,
+        verified: true,
+    })
+}
+
+// -------------------------------------------------- reading: kept
+
+pub fn journal_day_string(seconds: u64) -> str needs { McpSys } {
+    let s = format_local_time(seconds, "%F")
+    if s.starts_with("second ") { "unknown" } else { s }
+}
+
+pub fn journal_fmt_time(seconds: u64) -> str needs { McpSys } {
+    format_local_time(seconds, "%F %T")
+}
+
+pub fn journal_kept() -> Result<JournalKeptResult, Failure> needs { McpSys, std.sys.Fs } {
+    let deadline = McpSys.rm_now_boottime_ms() + JOURNAL_STREAM_LIMIT_SECS * 1000u64
+    if detect_init() == .Openrc {
+        let sizes = syslog_file_sizes()
+        let acc = journal_new_acc("kept_oc", run_unix_secs())
+        let scan = syslog_scan(0u64, .None, .None, .None, .None, deadline, mut acc)?
+        let top = journal_top_senders(acc.senders)
+        let day_vec = journal_days_newest_first(acc.days)
+        return .Ok(JournalKeptResult {
+            oldest_kept: scan.oldest_at,
+            newest_kept: scan.newest_at,
+            usage_bytes: .Some(sizes.0),
+            max_use_bytes: .None,
+            boots_kept: 0u64,
+            settings: JournaldSettings {
+                system_max_use: .None, system_max_use_bytes: .None, system_keep_free: .None,
+                max_retention_sec: .None, rate_limit_interval_sec: .None, rate_limit_burst: .None,
+                recmcp_override: .None,
+            },
+            unit_limits: [],
+            multiplier_info: .None,
+            days: day_vec,
+            top_senders: top,
+            other_senders_lines: acc.other_senders,
+            partial: scan.timed_out,
+            incomplete: scan.timed_out,
+            counted_from: scan.only_since,
+            verified: false,
+        })
+    }
+    let bounds = journal_bounds()
+    let oldest_kept = bounds.0
+    let newest_kept = bounds.1
+    let p_bounds = bounds.2
+    let usage = journal_disk_usage_bytes()
+    let boots_kept = match journal_list_boots() { .Ok(b) => b.len(), .Err(_) => 0u64 }
+    let settings = journal_read_journald_settings()
+    let unit_limits = journal_active_unit_limits()
+    let mult: Option<(u64, u64)> = match journal_burst_multiplier("/var/log/journal") {
+        .Some(v) => .Some(v),
+        .None => journal_burst_multiplier("/var/log"),
+    }
+    let args: Vec<str> = [
+        "--output=json",
+        "--output-fields=_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER",
+        "--no-pager", "--reverse",
+    ]
+    let acc = journal_new_acc("kept", run_unix_secs())
+    let res = journal_stream(args, deadline, mut acc)?
+    let top = journal_top_senders(acc.senders)
+    let day_vec = journal_days_newest_first(acc.days)
+    let counted_from: Option<u64> = if res.timed_out { acc.oldest_seen } else { .None }
+    .Ok(JournalKeptResult {
+        oldest_kept,
+        newest_kept,
+        usage_bytes: match usage { .Some(u) => .Some(u.0), .None => .None },
+        max_use_bytes: settings.system_max_use_bytes,
+        boots_kept,
+        settings,
+        unit_limits,
+        multiplier_info: mult,
+        days: day_vec,
+        top_senders: top,
+        other_senders_lines: acc.other_senders,
+        partial: res.partial || p_bounds,
+        incomplete: res.timed_out,
+        counted_from,
+        verified: true,
+    })
+}
+
+fn journal_top_senders(m: std.Map<str, u64>) -> Vec<(str, u64)> {
+    let v: Vec<(str, u64)> = []
+    for k in std.Map.keys(m) {
+        if std.Map.get_cloned_str(m, k) is .Some(c) { v.push((k.clone(), c)) }
+    }
+    v.sort_by { a, b =>
+        if a.1 != b.1 { if a.1 > b.1 { .Less } else { .Greater } }
+        else if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    let out: Vec<(str, u64)> = []
+    for i in 0..v.len() {
+        if i >= 10u64 { break }
+        out.push(v[i].clone())
+    }
+    out
+}
+
+fn journal_days_newest_first(m: std.Map<str, u64>) -> Vec<(str, u64)> {
+    let v: Vec<(str, u64)> = []
+    for k in std.Map.keys(m) {
+        if std.Map.get_cloned_str(m, k) is .Some(c) { v.push((k.clone(), c)) }
+    }
+    v.sort_by { a, b =>
+        if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } }
+        else { .Equal }
+    }
+    v
+}

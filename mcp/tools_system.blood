@@ -291,16 +291,22 @@ pub fn sys_remove_everyone(mut caller: Caller, names: Vec<str>, keep: bool) -> R
     }
     let plain_n = tools_last_segment(names[0])
     let installed = tools_read(caller, "recipe.installed", jval_obj([("place", jval_str("everyone"))]))?
-    let found = false
+    let found: Option<JVal> = .None
     for pkg in tools_programs_in(installed, .Changed)? {
         if tools_text_of(pkg, "name") == plain_n {
-            found = true
+            found = .Some(pkg.clone())
             break
         }
     }
-    if !found {
-        let where_s = if grant_roots() is .Ok(.Two) { " in the spare root, where changes go" } else { "" }
-        return .Err(tools_refused("`${tools_word(plain_n, 80u64)}` is not installed for everyone$where_s, so there is nothing to remove. `installed` with `for` `everyone` lists what is."))
+    match found {
+        .Some(pkg) if jval_get_bool(pkg, "part_of_system") == .Some(true) => {
+            return .Err(tools_refused("`${tools_word(plain_n, 80u64)}` is part of this system and is not removed; an update replaces it. Nothing was changed."))
+        },
+        .Some(_) => {},
+        .None => {
+            let where_s = if grant_roots() is .Ok(.Two) { " in the spare root, where changes go" } else { "" }
+            return .Err(tools_refused("`${tools_word(plain_n, 80u64)}` is not installed for everyone$where_s, so there is nothing to remove. `installed` with `for` `everyone` lists what is."))
+        },
     }
     sys_begin(
         mut caller,
@@ -577,27 +583,49 @@ fn sys_release_question(caller: Caller, args: JVal) -> str needs { McpSys, std.s
         }
         text = "${text}The release this system has, $ver, is installed again.\n"
     } else {
-        let avail_opt: Option<JVal> = match known {
-            .Some(k) => sys_newer_release(k),
+        let check_opt: Option<JVal> = match known {
+            .Some(k) => jval_get(k, "check"),
             .None => Option.None,
         }
-        match avail_opt {
-            .Some(av) => {
-                let ver = tools_word(tools_text_of(av, "version"), 40u64)
-                let serial = jval_get_u64(av, "serial") ?? 0u64
-                let dt = tools_text_of(av, "date")
-                let dt_s = if dt.is_empty() { "" } else { ", of ${tools_word(dt, 20u64)}" }
-                text = "${text}The newest release the daily check found: $ver (serial $serial)$dt_s.\n"
-            },
-            .None => {
-                text = "${text}The daily check knows of no newer release, or has not run. recupdate asks the update channel itself, and refuses when there is nothing newer.\n"
-            },
+        let cut_off = match check_opt {
+            .Some(c) => release_computer_cut_off(release_computer_of(c)),
+            .None => false,
+        }
+        if cut_off {
+            let iv = match (known, check_opt) {
+                (.Some(_), .Some(c)) => tools_word(tools_text_of(jval_get(c, "interrupted") ?? jval_null(), "version"), 40u64),
+                _ => "",
+            }
+            text = "${text}The update to release $iv stopped part of the way; it is finished.\n"
+        } else {
+            let avail_opt: Option<JVal> = match known {
+                .Some(k) => sys_newer_release(k),
+                .None => Option.None,
+            }
+            match avail_opt {
+                .Some(av) => {
+                    let ver = tools_word(tools_text_of(av, "version"), 40u64)
+                    let serial = jval_get_u64(av, "serial") ?? 0u64
+                    let dt = tools_text_of(av, "date")
+                    let dt_s = if dt.is_empty() { "" } else { ", of ${tools_word(dt, 20u64)}" }
+                    text = "${text}The newest release found: $ver (serial $serial)$dt_s.\n"
+                },
+                .None => {
+                    match check_opt {
+                        .Some(c) => {
+                            text = "${text}${release_channel_for_agent(c)} recupdate asks the update channel itself, and refuses when there is nothing newer.\n"
+                        },
+                        .None => {
+                            text = "${text}Whether a newer release exists is not known. recupdate asks the update channel itself.\n"
+                        },
+                    }
+                },
+            }
         }
     }
     text = "${text}All the system's software moves to that release, in the running system. This computer has one root, so there is no other one to go back to.\nThe release's kernel becomes the default boot entry. It takes effect at the next start, which `restart` does after the person says yes.\nCommand: $command"
     text
 }
-
 fn sys_without_unlock(caller: Caller, args: JVal) -> str needs { McpSys, std.sys.Fs } {
     let other = match sys_status(caller, grant_standing(caller.app.exe_path)) {
         .Ok(s) => tools_plain_word(tools_text_of(s, "other"), 20u64),
@@ -1258,12 +1286,17 @@ pub fn tools_rfc3339(text: str) -> Option<u64> needs { McpSys } {
 
 pub fn sys_newer_release(known: JVal) -> Option<JVal> {
     let check = jval_get(known, "check") ?? jval_null()
-    let avail = jval_get(check, "available") ?? jval_null()
-    if !jval_is_obj(avail) { return .None }
-    let installed_s = jval_get_u64(jval_get(known, "installed") ?? jval_null(), "serial") ?? 0u64
-    let avail_s = jval_get_u64(avail, "serial") ?? 0u64
-    let old = installed_s > 0u64 && avail_s <= installed_s && tools_texts_of(avail, "unfinished").len() == 0u64
-    if old { .None } else { .Some(avail) }
+    match release_newer(check) {
+        .Some(av) => .Some(av),
+        .None => {
+            let avail = jval_get(check, "available") ?? jval_null()
+            if release_computer_of(check) == .PartlyInstalled && jval_is_obj(avail) {
+                .Some(avail)
+            } else {
+                .None
+            }
+        },
+    }
 }
 
 fn sys_release_part(caller: Caller, full: bool, waiting: Option<u64>, mut attention: Vec<str>) -> Result<Vec<str>, str> needs { McpSys, std.sys.Fs } {
@@ -1282,26 +1315,28 @@ fn sys_release_part(caller: Caller, full: bool, waiting: Option<u64>, mut attent
         let dt_s = if dt.is_empty() { "" } else { ", of ${tools_word(dt, 20u64)}" }
         lines.push("Installed: $os $ver$dt_s.")
     }
-    let check_opt = jval_get(known, "check")
-    let check = match check_opt {
-        .Some(c) => if jval_is_obj(c) { c } else {
-            lines.push("No daily check has written an answer yet, so it is not known whether a newer release exists. The person can ask the update channel now: `recupdate check`.")
-            return .Ok(lines)
+    let check = jval_get(known, "check") ?? jval_null()
+    let one_root = grant_roots() is .Ok(.One)
+    let computer = release_computer_of(check)
+    match release_computer_for_agent(check, one_root) {
+        .Some(said) => {
+            lines.push(said.clone())
+            attention.push(said)
         },
-        .None => {
-            lines.push("No daily check has written an answer yet, so it is not known whether a newer release exists. The person can ask the update channel now: `recupdate check`.")
-            return .Ok(lines)
-        },
+        .None => {},
     }
-    let checked_at = tools_text_of(check, "checked_at")
-    let now = run_unix_secs()
-    let age = match tools_rfc3339(checked_at) {
-        .Some(at) => if at <= now { "${sys_elapsed(now - at)} ago" } else { "at ${tools_word(checked_at, 40u64)}" },
-        .None => "at ${tools_word(checked_at, 40u64)}",
+    let channel = release_channel_of(check)
+    let said = release_channel_for_agent(check)
+    if channel == .Refused || channel == .Unknown {
+        attention.push(said.clone())
     }
-    match sys_newer_release(known) {
+    if channel == .NothingNewer && release_computer_whole(computer) {
+        lines.push("Up to date. $said")
+    } else {
+        lines.push(said)
+    }
+    match release_newer(check) {
         .Some(avail) => {
-            let unf = tools_texts_of(avail, "unfinished")
             let newest = tools_word(tools_text_of(avail, "version"), 40u64)
             let dt = tools_text_of(avail, "date")
             let dt_s = if dt.is_empty() { "" } else { ", of ${tools_word(dt, 20u64)}" }
@@ -1312,12 +1347,12 @@ fn sys_release_part(caller: Caller, full: bool, waiting: Option<u64>, mut attent
             }
             if same_wait {
                 lines.push("The spare root holds that release already.")
-            } else if grant_roots() is .Ok(.One) {
-                attention.push("A newer release is known: $newest. `prepare_root` with `what` `update` installs it into the running system, after the person says yes.")
-            } else if unf.len() == 0u64 {
-                attention.push("A newer release is known: $newest. `prepare_root` with `what` `update` installs it into the spare root.")
-            } else {
-                attention.push("Release $newest is partly installed. `prepare_root` with `what` `update` finishes it in the spare root.")
+            } else if computer != .Installing && !release_computer_cut_off(computer) {
+                if one_root {
+                    attention.push("A newer release is known: $newest. `prepare_root` with `what` `update` installs it into the running system, after the person says yes.")
+                } else {
+                    attention.push("A newer release is known: $newest. `prepare_root` with `what` `update` installs it into the spare root.")
+                }
             }
             if full {
                 let notes = tools_text_of(avail, "notes")
@@ -1331,15 +1366,24 @@ fn sys_release_part(caller: Caller, full: bool, waiting: Option<u64>, mut attent
                 }
             }
         },
-        .None => {
-            lines.push("The daily check found nothing newer.")
-        },
+        .None => {},
     }
-    let auto_off = if jval_get_bool(check, "automatic") == .Some(false) { ", and automatic checks are off" } else { "" }
-    lines.push("That check was made $age$auto_off. This is what the system knew; it asked nobody. `recupdate check` in a terminal asks the update channel now.")
+    match jval_get_str(check, "checked_at") {
+        .Some(at_s) => {
+            let now = run_unix_secs()
+            let age = match tools_rfc3339(at_s) {
+                .Some(at) => if at <= now { "${sys_elapsed(now - at)} ago" } else { "at ${tools_word(at_s, 40u64)}" },
+                .None => "at ${tools_word(at_s, 40u64)}",
+            }
+            lines.push("The channel last answered $age; this asked nobody. `recupdate check --json` asks it now.")
+        },
+        .None => {},
+    }
+    if jval_get_bool(check, "automatic") == .Some(false) {
+        lines.push("Automatic checks are off.")
+    }
     .Ok(lines)
 }
-
 fn sys_boot_status(caller: Caller, standing: Standing) -> Result<JVal, str> needs { McpSys, std.sys.Fs } {
     let own = tools_read(caller, "recboot.status", jval_empty_obj())
     match own {
@@ -1710,25 +1754,519 @@ fn sys_network_part(caller: Caller, standing: Standing, full: bool) -> Result<Ve
 
 fn sys_clock(seconds: u64) -> str needs { McpSys } {
     let s = format_local_time(seconds, "%F %T")
-    if s.is_empty() { "second $seconds" } else { s }
+    if s.starts_with("second ") { "second $seconds" } else { s }
+}
+
+fn sys_fmt_count(n: u64) -> str {
+    let s = "$n"
+    let rev = std.bytes.Bytes.with_capacity(24u64)
+    let i = s.len()
+    let count = 0u64
+    while i > 0u64 {
+        i -= 1u64
+        if count > 0u64 && (count % 3u64) == 0u64 { rev.push_byte(44u8) }
+        rev.push_byte(s.byte(i))
+        count += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    let rv = rev.view_of()
+    let j = rv.len()
+    while j > 0u64 { j -= 1u64; out.push_byte(rv[j]) }
+    out.to_str() catch { _ => s }
+}
+
+fn sys_fmt_u64_round(x: f64) -> str {
+    if x < 0.0f64 { return "0" }
+    "${(x + 0.5f64).to_u64()}"
+}
+
+struct SysLogGroup {
+    line: JournalMatchedLine,
+    count: u64,
+    is_target: bool,
+}
+
+fn sys_format_dedup_lines(lines: Vec<JournalMatchedLine>, target_mark: Option<str>) -> (str, u64) needs { McpSys } {
+    let groups: Vec<SysLogGroup> = []
+    for l in lines {
+        let is_target = match target_mark {
+            .Some(t) => t == l.cursor,
+            .None => false,
+        }
+        let merged = false
+        if !groups.is_empty() {
+            let last_i = groups.len() - 1u64
+            let last = groups[last_i].clone()
+            if !is_target && !last.is_target && last.line.sender == l.sender
+                && last.line.priority == l.priority && last.line.text == l.text
+            {
+                groups[last_i].count += 1u64
+                merged = true
+            }
+        }
+        if !merged {
+            groups.push(SysLogGroup { line: l.clone(), count: 1u64, is_target })
+        }
+    }
+    let kept: Vec<str> = []
+    let block_len = 0u64
+    let shown_lines = 0u64
+    let gi = groups.len()
+    while gi > 0u64 {
+        gi -= 1u64
+        let g = groups[gi].clone()
+        let marker = if g.is_target { "* " } else { "" }
+        let dup = if g.count > 1u64 { " (${g.count}x)" } else { "" }
+        let one = "$marker${sys_clock(g.line.at)} ${tools_word(g.line.sender, 48u64)} p${g.line.priority} ${tools_word(g.line.text, 320u64)} [${tools_word(g.line.cursor, 64u64)}]$dup\n"
+        if block_len + one.len() > SYS_LOGS_ROOM { break }
+        block_len += one.len()
+        kept.push(one)
+        shown_lines += g.count
+    }
+    let block = ""
+    let k = kept.len()
+    while k > 0u64 { k -= 1u64; block = "$block${kept[k]}" }
+    (block, shown_lines)
 }
 
 pub fn tool_logs(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
-    let a = tools_args(arguments, "logs", ["service", "time", "importance", "text"])?
-    let fields: Vec<(str, JVal)> = []
-    for (key, name) in [("unit", "service"), ("since", "time"), ("text", "text")] {
-        if args_text(a, name)? is .Some(v) {
-            fields.push((key.clone(), jval_str(v)))
+    let a = tools_args(arguments, "logs", [
+        "view", "service", "time", "importance", "text", "kind", "before", "after", "than", "at", "seconds",
+    ])?
+    let has_filter = args_text(a, "service")?.is_some()
+        || args_text(a, "time")?.is_some()
+        || args_number(a, "importance", 0u64, 7u64)?.is_some()
+        || args_text(a, "text")?.is_some()
+        || args_text(a, "before")?.is_some()
+        || args_text(a, "after")?.is_some()
+        || args_text(a, "kind")?.is_some()
+    let view_opt = args_text(a, "view")?
+    let view = match view_opt {
+        .Some(v) => v,
+        .None => {
+            if args_text(a, "than")?.is_some() { "new" }
+            else if args_text(a, "at")?.is_some() { "around" }
+            else if has_filter { "lines" }
+            else { "summary" }
+        },
+    }
+    let service = args_text(a, "service")?
+    let time = args_text(a, "time")?
+    let importance = args_number(a, "importance", 0u64, 7u64)?
+    let search_text = args_text(a, "text")?
+    let kind = args_text(a, "kind")?
+    let before = args_text(a, "before")?
+    let after = args_text(a, "after")?
+    let than = args_text(a, "than")?
+    let at = args_text(a, "at")?
+    let seconds = args_number(a, "seconds", 1u64, 600u64)?
+    match view {
+        "summary" => {
+            if before.is_some() || after.is_some() || kind.is_some() || than.is_some() || at.is_some() || seconds.is_some() {
+                return .Err(tools_bad("`view` `summary` takes only `service`, `time`, `importance` and `text`."))
+            }
+            logs_summary(service, time, importance, search_text)
+        },
+        "new" => {
+            if before.is_some() || after.is_some() || kind.is_some() || time.is_some() || at.is_some() || seconds.is_some() {
+                return .Err(tools_bad("`view` `new` takes `than`, `service`, `importance` and `text`."))
+            }
+            logs_new(than, service, importance, search_text)
+        },
+        "lines" => {
+            if than.is_some() || seconds.is_some() {
+                return .Err(tools_bad("`view` `lines` does not take `than` or `seconds`."))
+            }
+            match at {
+                .Some(mark) => {
+                    if service.is_some() || time.is_some() || importance.is_some() || search_text.is_some()
+                        || kind.is_some() || before.is_some() || after.is_some()
+                    {
+                        return .Err(tools_bad("Pass `at` alone with `view` `lines` to inspect one log line."))
+                    }
+                    logs_line_detail(mark)
+                },
+                .None => match kind {
+                    .Some(k) => logs_lines_kind(k, service, time, importance, search_text, before, after),
+                    .None => logs_lines_legacy(caller, service, time, importance, search_text, before, after),
+                },
+            }
+        },
+        "around" => {
+            let .Some(target) = at else {
+                return .Err(tools_bad("`view` `around` needs `at` (a line mark or a time)."))
+            }
+            if service.is_some() || time.is_some() || importance.is_some() || search_text.is_some()
+                || kind.is_some() || before.is_some() || after.is_some() || than.is_some()
+            {
+                return .Err(tools_bad("`view` `around` takes only `at` and `seconds`."))
+            }
+            logs_around(target, seconds)
+        },
+        "kept" => {
+            if has_filter || than.is_some() || at.is_some() || seconds.is_some() {
+                return .Err(tools_bad("`view` `kept` takes no other arguments."))
+            }
+            logs_kept()
+        },
+        _ => .Err(tools_bad("`view` is `summary`, `new`, `lines`, `around` or `kept`.")),
+    }
+}
+
+fn logs_summary(service: Option<str>, time: Option<str>, importance: Option<u64>, search_text: Option<str>) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let imp16: Option<u16> = match importance { .Some(n) => .Some(n.to_u16()), .None => .None }
+    let res = match journal_summary(service, time, imp16, search_text) {
+        .Ok(r) => r,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let doc = doc_new()
+    if !res.verified {
+        doc_line(mut doc, "Sender names are unverified on this system (BusyBox syslogd).")
+    }
+    if res.incomplete {
+        let from = match res.counted_from { .Some(t) => sys_clock(t), .None => "unknown".clone() }
+        doc_line(mut doc, "Time limit reached (20s): counted newest lines back to $from only.")
+    }
+    if res.partial {
+        doc_line(mut doc, "This account sees less than root sees: some lines may be missing.")
+    }
+    if res.kinds.is_empty() {
+        doc_line(mut doc, "No log lines with importance ${res.importance} or more urgent in ${res.span_label}. Widen `time` or raise `importance`.")
+        return tools_reply(doc, jval_obj([
+            ("view", jval_str("summary")), ("lines", jval_u64(0u64)), ("kinds", jval_u64(0u64)),
+            ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+        ]))
+    }
+    let shown_cap = if res.kinds.len() < 20u64 { res.kinds.len() } else { 20u64 }
+    let overflow_s = if res.other_kinds_overflow { " (+${sys_fmt_count(res.other_lines)} lines in other kinds above 2,000)" } else { "" }
+    let plural = if res.kinds.len() == 1u64 { "" } else { "s" }
+    doc_line(mut doc, "In ${res.span_label}: ${sys_fmt_count(res.total_lines)} lines (importance ${res.importance} or more urgent), ${sys_fmt_count(res.kinds.len())} kind$plural$overflow_s. Showing first $shown_cap:")
+    let block = ""
+    let shown = 0u64
+    for k in res.kinds {
+        if shown >= shown_cap { break }
+        let status = if k.recent_count > 0u64 {
+            let per_min0 = k.recent_count / 10u64
+            let per_min = if per_min0 < 1u64 { 1u64 } else { per_min0 }
+            "still going on, about $per_min a minute"
+        } else {
+            "stopped by itself".clone()
+        }
+        let entry = "p${k.priority}  ${sys_fmt_count(k.count)}x  ${tools_word(k.sender, 48u64)}  \"${tools_word(k.sample, 240u64)}\"\n    first ${sys_clock(k.first_at)}, last ${sys_clock(k.last_at)}  $status  id ${k.id}\n"
+        if block.len() + entry.len() > SYS_LOGS_ROOM { break }
+        block = "$block$entry"
+        shown += 1u64
+    }
+    doc_quoted(mut doc, "the logs of this system", block, SYS_LOGS_ROOM)
+    if shown < res.kinds.len() {
+        let more = res.kinds.len() - shown
+        let ms = if more == 1u64 { "" } else { "s" }
+        doc_line(mut doc, "$more more kind$ms omitted. Narrow with `service`, `importance` or `text`, or inspect one with `logs(view=\"lines\", kind=\"ID\")`.")
+    }
+    let footer: Vec<str> = []
+    match (res.usage_bytes, res.max_use_bytes) {
+        (.Some(used), .Some(max)) => {
+            if max > 0u64 && (jsat_mul(used, 100u64) / max) >= 95u64 {
+                footer.push("Log: full at ${tools_bytes_words(max)}")
+            } else {
+                footer.push("Log: ${tools_bytes_words(used)} of ${tools_bytes_words(max)} used")
+            }
+        },
+        (.Some(used), .None) => footer.push("Log: ${tools_bytes_words(used)}"),
+        _ => {},
+    }
+    if res.oldest_kept is .Some(oldest) {
+        footer.push("oldest line ${sys_clock(oldest)}")
+    }
+    if !footer.is_empty() {
+        doc_line(mut doc, "${str_join(footer, "; ")}.")
+    }
+    let entries: Vec<JVal> = []
+    for i in 0..shown {
+        let k = res.kinds[i].clone()
+        entries.push(jval_obj([
+            ("id", jval_str(k.id)), ("priority", jval_u64(k.priority.to_u64())),
+            ("count", jval_u64(k.count)), ("first_at", jval_u64(k.first_at)),
+            ("last_at", jval_u64(k.last_at)), ("recent", jval_bool(k.recent_count > 0u64)),
+        ]))
+    }
+    tools_reply(doc, jval_obj([
+        ("view", jval_str("summary")), ("lines", jval_u64(res.total_lines)),
+        ("kinds", jval_u64(res.kinds.len())), ("shown", jval_u64(shown)),
+        ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+        ("other_lines", jval_u64(res.other_lines)), ("entries", .Arr(move entries)),
+    ]))
+}
+
+fn logs_new(than: Option<str>, service: Option<str>, importance: Option<u64>, search_text: Option<str>) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let imp16: Option<u16> = match importance { .Some(n) => .Some(n.to_u16()), .None => .None }
+    let res = match journal_compare_new(than, service, imp16, search_text) {
+        .Ok(r) => r,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let doc = doc_new()
+    if !res.verified {
+        doc_line(mut doc, "Sender names are unverified on this system (BusyBox syslogd).")
+    }
+    if !res.comparable {
+        let reason = res.reason ?? "The log does not go back far enough to compare.".clone()
+        doc_line(mut doc, reason)
+        return tools_reply(doc, jval_obj([
+            ("view", jval_str("new")), ("comparable", jval_bool(false)), ("lines", jval_u64(0u64)),
+            ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+            ("oldest_kept", match res.oldest_kept { .Some(t) => jval_u64(t), .None => jval_null() }),
+        ]))
+    }
+    if res.incomplete { doc_line(mut doc, "Time limit reached while scanning; comparison is incomplete.") }
+    if res.partial { doc_line(mut doc, "This account sees less than root sees: some lines may be missing.") }
+    if res.new_kinds.is_empty() && res.spiked_kinds.is_empty() && res.stopped_serious.is_empty() {
+        doc_line(mut doc, "Nothing new, no 10x spikes, and no stopped serious errors compared with ${res.label}.")
+        return tools_reply(doc, jval_obj([
+            ("view", jval_str("new")), ("comparable", jval_bool(true)), ("lines", jval_u64(0u64)),
+            ("new_count", jval_u64(0u64)), ("spiked_count", jval_u64(0u64)), ("stopped_count", jval_u64(0u64)),
+            ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+        ]))
+    }
+    let block = ""
+    let block_len = 0u64
+    if !res.new_kinds.is_empty() {
+        let header = "NEW (${res.new_kinds.len()}):\n"
+        if block_len + header.len() <= SYS_LOGS_ROOM { block = "$block$header"; block_len += header.len() }
+        for k in res.new_kinds {
+            let line = "  p${k.priority}  ${sys_fmt_count(k.count)}x  ${tools_word(k.sender, 48u64)}  \"${tools_word(k.sample, 200u64)}\"  id ${k.id}\n"
+            if block_len + line.len() > SYS_LOGS_ROOM { break }
+            block = "$block$line"; block_len += line.len()
         }
     }
-    if args_number(a, "importance", 0u64, 7u64)? is .Some(imp) {
-        fields.push(("priority", jval_u64(imp)))
+    if !res.spiked_kinds.is_empty() {
+        let header = "10x MORE FREQUENT (${res.spiked_kinds.len()}):\n"
+        if block_len + header.len() <= SYS_LOGS_ROOM { block = "$block$header"; block_len += header.len() }
+        for item in res.spiked_kinds {
+            let st = item.stat
+            let ratio_s = sys_fmt_u64_round(item.rate_ratio)
+            let line = "  p${st.priority}  ${sys_fmt_count(st.count)}x (was ${sys_fmt_count(item.before_count)}x, ${ratio_s}x rate)  ${tools_word(st.sender, 48u64)}  \"${tools_word(st.sample, 180u64)}\"  id ${st.id}\n"
+            if block_len + line.len() > SYS_LOGS_ROOM { break }
+            block = "$block$line"; block_len += line.len()
+        }
     }
+    if !res.stopped_serious.is_empty() {
+        let header = "STOPPED SERIOUS (p0-p3, ${res.stopped_serious.len()}):\n"
+        if block_len + header.len() <= SYS_LOGS_ROOM { block = "$block$header"; block_len += header.len() }
+        for k in res.stopped_serious {
+            let line = "  p${k.priority}  was ${sys_fmt_count(k.count)}x  ${tools_word(k.sender, 48u64)}  \"${tools_word(k.sample, 200u64)}\"  id ${k.id}\n"
+            if block_len + line.len() > SYS_LOGS_ROOM { break }
+            block = "$block$line"; block_len += line.len()
+        }
+    }
+    doc_line(mut doc, "Compared with ${res.label} (importance ${res.importance} or more urgent): ${res.new_kinds.len()} new, ${res.spiked_kinds.len()} spiked (>=10x), ${res.stopped_serious.len()} stopped serious.")
+    doc_quoted(mut doc, "the logs of this system", block, SYS_LOGS_ROOM)
+    let total = res.new_kinds.len() + res.spiked_kinds.len() + res.stopped_serious.len()
+    tools_reply(doc, jval_obj([
+        ("view", jval_str("new")), ("comparable", jval_bool(true)), ("lines", jval_u64(total)),
+        ("new_count", jval_u64(res.new_kinds.len())), ("spiked_count", jval_u64(res.spiked_kinds.len())),
+        ("stopped_count", jval_u64(res.stopped_serious.len())),
+        ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+    ]))
+}
+
+fn logs_lines_kind(
+    kind: str,
+    service: Option<str>,
+    time: Option<str>,
+    importance: Option<u64>,
+    search_text: Option<str>,
+    before: Option<str>,
+    after: Option<str>,
+) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let imp16: Option<u16> = match importance { .Some(n) => .Some(n.to_u16()), .None => .None }
+    let res = match journal_lines_by_kind(kind.clone(), service, time, imp16, search_text, before, after) {
+        .Ok(r) => r,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let doc = doc_new()
+    if !res.verified { doc_line(mut doc, "Sender names are unverified on this system (BusyBox syslogd).") }
+    if res.incomplete { doc_line(mut doc, "Time limit reached (20s): only part of the log was scanned.") }
+    if res.partial { doc_line(mut doc, "This account sees less than root sees: some lines may be missing.") }
+    if res.lines.is_empty() {
+        doc_line(mut doc, "No log line matches kind `${tools_word(kind, 16u64)}`.")
+        return tools_reply(doc, jval_obj([
+            ("view", jval_str("lines")), ("lines", jval_u64(0u64)), ("shown", jval_u64(0u64)),
+            ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+        ]))
+    }
+    let (block, shown) = sys_format_dedup_lines(res.lines.clone(), .None)
+    let oldest_mark: JVal = if res.lines.is_empty() { jval_null() } else { jval_str(res.lines[0].cursor) }
+    let newest_mark: JVal = if res.lines.is_empty() { jval_null() } else { jval_str(res.lines[res.lines.len() - 1u64].cursor) }
+    let shown_s = if shown < res.lines.len() { "; newest $shown shown" } else { "" }
+    let plural = if res.lines.len() == 1u64 { "" } else { "s" }
+    doc_line(mut doc, "${res.lines.len()} line$plural of kind `${tools_word(kind, 16u64)}` (oldest first$shown_s; marks in brackets for `before`/`after`/`at`).")
+    doc_quoted(mut doc, "the logs of this system", block, SYS_LOGS_ROOM)
+    tools_reply(doc, jval_obj([
+        ("view", jval_str("lines")), ("lines", jval_u64(res.lines.len())), ("shown", jval_u64(shown)),
+        ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+        ("before", oldest_mark), ("after", newest_mark),
+    ]))
+}
+
+fn logs_line_detail(mark: str) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let d = match journal_line_detail(mark) { .Ok(d) => d, .Err(f) => return .Err(.Failed(f)) }
+    let doc = doc_new()
+    doc_line(mut doc, "Log line at ${sys_clock(d.at)} (p${d.priority}, kind `${d.kind_id}`).")
+    if detect_init() != .Openrc {
+        doc_line(mut doc, "Verified by journald:")
+        let ver_s = if d.verified { "" } else { " (from SYSLOG_IDENTIFIER, unverified)" }
+        doc_line(mut doc, "- Sender: ${tools_word(d.sender, 120u64)}$ver_s")
+        if d.unit is .Some(u) { doc_line(mut doc, "- Unit: ${tools_word(u, 120u64)}") }
+        if d.user_unit is .Some(u) { doc_line(mut doc, "- User unit: ${tools_word(u, 120u64)}") }
+        if d.comm is .Some(c) { doc_line(mut doc, "- Program: ${tools_word(c, 80u64)}") }
+        if d.exe is .Some(e) { doc_line(mut doc, "- Executable: ${tools_word(e, 200u64)}") }
+        if d.pid is .Some(p) { doc_line(mut doc, "- PID: ${tools_word(p, 20u64)}") }
+        if d.uid is .Some(u) {
+            let name_s = match d.user { .Some(n) => " (${tools_word(n, 64u64)})", .None => "" }
+            doc_line(mut doc, "- Account: uid ${tools_word(u, 20u64)}$name_s")
+        }
+        if d.gid is .Some(g) { doc_line(mut doc, "- Group: gid ${tools_word(g, 20u64)}") }
+        if d.message_id is .Some(m) { doc_line(mut doc, "- MESSAGE_ID: ${tools_word(m, 64u64)}") }
+        if d.boot_id is .Some(b) { doc_line(mut doc, "- Boot: ${tools_word(b, 64u64)}") }
+        doc_line(mut doc, "- Mark: ${tools_word(d.cursor, 128u64)}")
+    } else {
+        doc_line(mut doc, "Sender is unverified on this system (BusyBox syslogd).")
+    }
+    if d.partial { doc_line(mut doc, "This account sees less than root sees: some lines may be missing.") }
+    let quoted_body = "message: ${tools_word(d.message, 4000u64)}\n"
+    if d.cmdline is .Some(cmd) { quoted_body = "${quoted_body}cmdline: ${tools_word(cmd, 2000u64)}\n" }
+    doc_quoted(mut doc, "one log line and its command line", quoted_body, SYS_LOGS_ROOM)
+    tools_reply(doc, jval_obj([
+        ("view", jval_str("lines")), ("lines", jval_u64(1u64)), ("shown", jval_u64(1u64)),
+        ("partial", jval_bool(d.partial)), ("at", jval_u64(d.at)),
+        ("priority", jval_u64(d.priority.to_u64())), ("kind_id", jval_str(d.kind_id)),
+        ("cursor", jval_str(d.cursor)),
+    ]))
+}
+
+fn logs_around(target: str, seconds: Option<u64>) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let res = match journal_around(target, seconds) { .Ok(r) => r, .Err(f) => return .Err(.Failed(f)) }
+    let doc = doc_new()
+    if !res.verified { doc_line(mut doc, "Sender names are unverified on this system (BusyBox syslogd).") }
+    if res.incomplete { doc_line(mut doc, "Time limit reached (20s): only part of the window was scanned.") }
+    if res.partial { doc_line(mut doc, "This account sees less than root sees: some lines may be missing.") }
+    if res.lines.is_empty() {
+        doc_line(mut doc, "No log lines (importance 6 or more urgent) within ${res.seconds} seconds of ${sys_clock(res.center_at)}.")
+        return tools_reply(doc, jval_obj([
+            ("view", jval_str("around")), ("lines", jval_u64(0u64)), ("shown", jval_u64(0u64)),
+            ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+        ]))
+    }
+    let (block, shown) = sys_format_dedup_lines(res.lines.clone(), res.target_mark)
+    let shown_s = if shown < res.lines.len() { "; $shown shown" } else { "" }
+    let plural = if res.lines.len() == 1u64 { "" } else { "s" }
+    doc_line(mut doc, "${res.lines.len()} line$plural within ${res.seconds}s before and after ${sys_clock(res.center_at)} (all senders, importance 6 or more urgent$shown_s).")
+    doc_quoted(mut doc, "the logs of this system", block, SYS_LOGS_ROOM)
+    tools_reply(doc, jval_obj([
+        ("view", jval_str("around")), ("lines", jval_u64(res.lines.len())), ("shown", jval_u64(shown)),
+        ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+    ]))
+}
+
+fn logs_kept() -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let res = match journal_kept() { .Ok(r) => r, .Err(f) => return .Err(.Failed(f)) }
+    let doc = doc_new()
+    if res.incomplete {
+        let from = match res.counted_from { .Some(t) => sys_clock(t), .None => "unknown".clone() }
+        doc_line(mut doc, "Time limit reached (20s): per-day and sender counts cover lines back to $from only.")
+    }
+    if res.partial { doc_line(mut doc, "This account sees less than root sees: some lines may be missing.") }
+    let oldest = match res.oldest_kept { .Some(t) => sys_clock(t), .None => "unknown".clone() }
+    let newest = match res.newest_kept { .Some(t) => sys_clock(t), .None => "unknown".clone() }
+    doc_line(mut doc, "Oldest line: $oldest. Newest line: $newest.")
+    match (res.usage_bytes, res.max_use_bytes) {
+        (.Some(used), .Some(max)) => {
+            let bs = if res.boots_kept == 1u64 { "" } else { "s" }
+            doc_line(mut doc, "Size: ${tools_bytes_words(used)} of ${tools_bytes_words(max)} limit (${res.boots_kept} start-up$bs kept).")
+        },
+        (.Some(used), .None) => doc_line(mut doc, "Size: ${tools_bytes_words(used)}."),
+        _ => {},
+    }
+    let cfg = res.settings
+    if res.verified {
+        let parts: Vec<str> = []
+        if cfg.system_max_use is .Some(v) { parts.push("SystemMaxUse=$v") }
+        if cfg.system_keep_free is .Some(v) { parts.push("SystemKeepFree=$v") }
+        if cfg.max_retention_sec is .Some(v) { parts.push("MaxRetentionSec=$v") }
+        if cfg.rate_limit_interval_sec is .Some(v) { parts.push("RateLimitIntervalSec=$v") }
+        if cfg.rate_limit_burst is .Some(v) { parts.push("RateLimitBurst=$v") }
+        if !parts.is_empty() { doc_line(mut doc, "Settings: ${str_join(parts, ", ")}.") }
+        if cfg.rate_limit_burst is .Some(burst_str) {
+            if res.multiplier_info is .Some(pair) {
+                let base = std.num.parse_u64(burst_str) catch { _ => U64_MAX }
+                if base != U64_MAX {
+                    let eff = jsat_mul(base, pair.1)
+                    doc_line(mut doc, "With ${tools_bytes_words(pair.0)} free disk space, journald multiplies RateLimitBurst by ${pair.1} (effective limit: ~$eff lines per interval).")
+                }
+            }
+        }
+        if cfg.recmcp_override is .Some(file) { doc_line(mut doc, "Override file: $file.") }
+        if !res.unit_limits.is_empty() {
+            let list: Vec<str> = []
+            for pair in res.unit_limits { list.push("${pair.0} (${pair.1}/30s)") }
+            doc_line(mut doc, "Per-service limits: ${str_join(list, ", ")}.")
+        }
+    } else {
+        doc_line(mut doc, "Sender names are unverified on this system (BusyBox syslogd).")
+    }
+    if !res.days.is_empty() {
+        doc_line(mut doc, "Lines by day:")
+        for i in 0..res.days.len() {
+            if i >= 14u64 { break }
+            doc_line(mut doc, "- ${res.days[i].0}: ${sys_fmt_count(res.days[i].1)}")
+        }
+    }
+    if !res.top_senders.is_empty() {
+        if res.verified {
+            doc_line(mut doc, "Top senders:")
+            for pair in res.top_senders { doc_line(mut doc, "- ${tools_word(pair.0, 64u64)}: ${sys_fmt_count(pair.1)}") }
+            if res.other_senders_lines > 0u64 {
+                doc_line(mut doc, "- other senders: ${sys_fmt_count(res.other_senders_lines)}")
+            }
+        } else {
+            let body = ""
+            for pair in res.top_senders { body = "${body}${tools_word(pair.0, 64u64)}: ${sys_fmt_count(pair.1)}\n" }
+            if res.other_senders_lines > 0u64 { body = "${body}other senders: ${sys_fmt_count(res.other_senders_lines)}\n" }
+            doc_quoted(mut doc, "unverified top senders from syslog", body, 2000u64)
+        }
+    }
+    tools_reply(doc, jval_obj([
+        ("view", jval_str("kept")),
+        ("oldest_kept", match res.oldest_kept { .Some(t) => jval_u64(t), .None => jval_null() }),
+        ("newest_kept", match res.newest_kept { .Some(t) => jval_u64(t), .None => jval_null() }),
+        ("usage_bytes", match res.usage_bytes { .Some(t) => jval_u64(t), .None => jval_null() }),
+        ("max_use_bytes", match res.max_use_bytes { .Some(t) => jval_u64(t), .None => jval_null() }),
+        ("boots_kept", jval_u64(res.boots_kept)),
+        ("partial", jval_bool(res.partial)), ("incomplete", jval_bool(res.incomplete)),
+    ]))
+}
+
+fn logs_lines_legacy(
+    caller: Caller,
+    service: Option<str>,
+    time: Option<str>,
+    importance: Option<u64>,
+    search_text: Option<str>,
+    before: Option<str>,
+    after: Option<str>,
+) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let fields: Vec<(str, JVal)> = []
+    if service is .Some(v) { fields.push(("unit", jval_str(v))) }
+    if time is .Some(v) { fields.push(("since", jval_str(v))) }
+    if search_text is .Some(v) { fields.push(("text", jval_str(v))) }
+    if before is .Some(v) { fields.push(("before", jval_str(v))) }
+    if after is .Some(v) { fields.push(("after", jval_str(v))) }
+    if importance is .Some(v) { fields.push(("priority", jval_u64(v))) }
     let ans = tools_read(caller, "logs.read", jval_obj(fields))?
     let doc = doc_new()
     if jval_get_bool(ans, "available") == .Some(false) {
         doc_line(mut doc, "The logs could not be read: ${tools_sentence(tools_text_of(ans, "why"), 300u64)}")
-        return tools_reply(doc, jval_obj([("lines", jval_u64(0u64)), ("partial", jval_bool(false))]))
+        return tools_reply(doc, jval_obj([("view", jval_str("lines")), ("lines", jval_u64(0u64)), ("partial", jval_bool(false))]))
     }
     let lines = jval_as_arr(jval_get(ans, "lines") ?? jval_null()) ?? []
     let partial = jval_get_bool(ans, "partial") == .Some(true)
@@ -1736,41 +2274,96 @@ pub fn tool_logs(arguments: JVal, caller: Caller) -> Result<Reply, Stop> needs {
     if note is .Some(n) {
         doc_line(mut doc, tools_sentence(n, 600u64))
     }
-    if lines.len() == 0u64 {
+    if lines.is_empty() {
         doc_line(mut doc, "No log line matches. Widen `time`, lower `importance` or leave `service` or `text` out.")
-        return tools_reply(doc, jval_obj([("lines", jval_u64(0u64)), ("partial", jval_bool(partial))]))
+        return tools_reply(doc, jval_obj([("view", jval_str("lines")), ("lines", jval_u64(0u64)), ("partial", jval_bool(partial))]))
     }
-    let picked: Vec<str> = []
-    let used_bytes = 0u64
-    let i = lines.len()
-    while i > 0u64 {
-        i -= 1u64
-        let line = jval_clone(lines[i])
-        let unit = jval_get_str(line, "unit") ?? "-"
-        let prio = jval_get_u64(line, "priority") ?? 6u64
-        let one = "${sys_clock(jval_get_u64(line, "at") ?? 0u64)} ${tools_word(unit, 60u64)} p$prio ${tools_word(tools_text_of(line, "text"), 400u64)}\n"
-        if used_bytes + one.len() > SYS_LOGS_ROOM { break }
-        used_bytes += one.len()
-        picked.push(one)
+    let matched: Vec<JournalMatchedLine> = []
+    for l in lines {
+        let cur = journal_short_mark(jval_get_str(l, "cursor") ?? "")
+        matched.push(JournalMatchedLine {
+            cursor: cur,
+            at: jval_get_u64(l, "at") ?? 0u64,
+            priority: (jval_get_u64(l, "priority") ?? 6u64).to_u8(),
+            sender: jval_get_str(l, "unit") ?? "-",
+            text: tools_text_of(l, "text"),
+        })
     }
-    let block = ""
-    let j = picked.len()
-    while j > 0u64 {
-        j -= 1u64
-        block = "$block${picked[j]}"
-    }
-    let shown = picked.len()
+    let (block, shown) = sys_format_dedup_lines(matched.clone(), .None)
+    let oldest_mark: JVal = jval_str(matched[0].cursor)
+    let newest_mark: JVal = jval_str(matched[matched.len() - 1u64].cursor)
     let plural = if lines.len() == 1u64 { "" } else { "s" }
     let shown_s = if shown < lines.len() { "; the newest $shown are shown" } else { "" }
-    let part_s = if partial && note.is_none() { " This account sees less than root sees: some lines may be missing." } else { "" }
+    let part_s = if partial && note is .None { " This account sees less than root sees: some lines may be missing." } else { "" }
     doc_line(mut doc, "${lines.len()} log line$plural, oldest first$shown_s.$part_s")
     doc_quoted(mut doc, "the logs of this system", block, SYS_LOGS_ROOM)
     if shown < lines.len() || lines.len() >= 200u64 {
-        doc_line(mut doc, "There may be older ones. `service`, `importance` or `text` make fewer lines match, so older ones fit.")
+        doc_line(mut doc, "There may be older ones. Use `before`/`after` with a mark in brackets, or narrow with `service`, `importance` or `text`.")
     }
     tools_reply(doc, jval_obj([
-        ("lines", jval_u64(lines.len())),
-        ("shown", jval_u64(shown)),
-        ("partial", jval_bool(partial)),
+        ("view", jval_str("lines")), ("lines", jval_u64(lines.len())),
+        ("shown", jval_u64(shown)), ("partial", jval_bool(partial)),
+        ("before", oldest_mark), ("after", newest_mark),
     ]))
+}
+
+pub fn tool_logs_change(arguments: JVal, mut caller: Caller) -> Result<Reply, Stop> needs { McpSys, std.sys.Fs } {
+    let a = tools_args(arguments, "logs_change", ["action", "size", "days", "service", "lines", "why", "preview"])?
+    let preview = args_flag(a, "preview")?
+    let fields: Vec<(str, JVal)> = []
+    for key in ["action", "size", "service", "why"] {
+        match jval_get(a.map, key) {
+            .Some(v) if !jval_is_null(v) => fields.push((key.clone(), jval_clone(v))),
+            _ => {},
+        }
+    }
+    for key in ["days", "lines"] {
+        match jval_get(a.map, key) {
+            .Some(v) if !jval_is_null(v) => fields.push((key.clone(), jval_clone(v))),
+            _ => {},
+        }
+    }
+    let change_val = jval_obj(fields)
+    let would = tools_read(caller, "logs.preview", jval_clone(change_val))?;
+    if preview {
+        let doc = doc_new()
+        doc_line(mut doc, tools_word(tools_text_of(would, "message"), 1000u64))
+        if jval_get_str(would, "content") is .Some(content) {
+            doc_line(mut doc, "File: ${tools_word(tools_text_of(would, "file"), 200u64)}")
+            doc_quoted(mut doc, "planned drop-in file", content, 2000u64)
+        }
+        return tools_reply(doc, would)
+    }
+    let op = tools_op_named(caller, "logs.change")?
+    let checked = match ops_check(op, change_val, side_by(caller.side)) {
+        .Ok(c) => c,
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    match helper_may(caller.app, op.clone(), jval_clone(checked.args)) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(.Failed(f)),
+    }
+    let approvals: Vec<(str, str)> = []
+    let programs: Vec<(str, str)> = []
+    let left_out: Vec<JVal> = []
+    let plan = Plan {
+        op: op.clone(),
+        args: checked.args,
+        question: .None,
+        approvals,
+        programs,
+        nothing: .None,
+        left_out,
+    }
+    let done = tools_go(mut caller, "logs_change", plan, .None)?
+    let .Some(answer) = done.answer else {
+        return .Err(tools_failed("The change began a run instead of answering. This is a fault in this program."))
+    }
+    let doc = doc_new()
+    let msg = tools_text_of(answer, "message")
+    if msg.is_empty() { msg = "Done.".clone() }
+    doc_line(mut doc, tools_word(msg, 1000u64))
+    doc_line(mut doc, tools_confirmed_words(done.confirmed))
+    let out = jval_set(answer, "confirmed_by", jval_str(tools_confirmed_name(done.confirmed)))
+    tools_reply(doc, out)
 }

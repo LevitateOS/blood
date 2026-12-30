@@ -60,14 +60,14 @@ zeroized in place. Use the Rust `tools/release-key` binary instead.
 | `install-split/` | `install-split` | `0.1.0` | `install-split-pane` | Live-ISO split-pane terminal host |
 | `iso/` | `iso` | `0.3.0` | `reciso`, `recuki` | Multi-UKI UEFI ISO builder |
 | [`login/`](login/README.md) | `logind`, `login-greeter`, `login-page` | `0.7.0` | `reclogin` (`0.7.0`) | KMS/DRM display manager, Agent Page Standard `0.1` validator/renderer/MCP (tables, folds, animations, RTL/CJK/emoji), and BLOODLOSS login screen (`assets/bloodloss/`) |
-| `mcp/` | `mcp` | `0.9.0` | `recmcp` (`0.10.0`) | Stdio JSON-RPC 2.0 MCP server (26 base + conditional `login_page_*` and `kde_*` tools; see [docs/parity.md](docs/parity.md)) |
+| `mcp/` | `mcp` | `0.11.1` | `recmcp` (`0.11.1`) | Stdio JSON-RPC 2.0 MCP server (27 base + conditional `login_page_*` and `kde_*` tools; see [docs/parity.md](docs/parity.md)) |
 | `part/` | `part` | `0.3.2` | `recpart` | Disk inspection, A/B layout planning, LUKS, and parallel `mkfs` |
 | `power/` | `power` | `0.3.3` | `rec-power` | OpenRC fast `poweroff`/`reboot`/`halt`/`shutdown` helper |
 | [`recipe/`](recipe/README.md) | `recipe`, `recipe-ginux-guard` | `0.5.1` | `levitate-recipe` (`0.5.1`) | Full Recipe package manager (Rhai evaluation, Ginux worker, RPM/DEB extraction, sources/updates, `--system` A/B journal/recovery, per-system `SOURCES`) and `recipe-ginux-guard` |
 | `release-key/` | `levitate-release-key` | `0.3.0` | `release-key` | Offline Ed25519 + `age` key tool backed by OpenSSL `libcrypto.so.3` (**parity/benchmarking only — do not use for real keys**) |
 | `strap/` | `strap`, `chroot`, `setup` | `0.3.3` | `recstrap` | EROFS rootfs extractor, bind-mounted `chroot`, and system configurator |
 | `update/` | `update` | `0.4.0` | `recupdate` (`0.5.0`) | Signed release checker, downloader, `fetch-parts`, and single-root updater (OpenSSL Ed25519/SHA-256 + manual HTTPS-latched redirect loop) |
-| [`web/`](web/README.md) | `web` | `0.7.0` | `recweb` (`0.7.0`) | HTMX-native server-rendered web console with TLS, SSE runs, and WebSocket terminal |
+| [`web/`](web/README.md) | `web` | `0.8.1` | `recweb` (`0.8.1`) | HTMX-native server-rendered web console with TLS, SSE runs, and WebSocket terminal |
 | [`desktop/`](desktop/README.md) | — | — | — | The BLOODLOSS look for KDE Plasma 6 (theme, lock screen, welcome/leave screens, icons, wallpapers, Konsole, fontconfig) |
 
 Also at the root:
@@ -191,11 +191,12 @@ A Blood port replaces its Rust tool only after four stages:
   [recipe/README.md](recipe/README.md) and [docs/parity.md](docs/parity.md).
   Rust `tools/recipe/` and `recipes/` do not yet have per-system `SOURCES`
   because they are frozen during a release.
-- **Upstream concurrent bumps:** `tools/recmcp` moved to `0.10.0` (`logs_change`
-  tool) and `tools/recupdate` moved to `0.5.0` (`76d1aac`, explicit states and
-  `--offline`) after those Blood ports; see [docs/parity.md](docs/parity.md).
+- **Upstream concurrent bumps:** `tools/recmcp` `0.11.1` and `tools/recweb`
+  `0.8.1` are ported here. `tools/recupdate` moved to `0.5.0` (`76d1aac`,
+  explicit states and `--offline`) after its Blood port; see
+  [docs/parity.md](docs/parity.md).
 - **`login/` and `web/`:** `login` is at `0.7.0` (`fc1ede5` + `5bc4fc4`) and
-  `web` is at `0.7.0`. Live VT7/KMS/libinput/PAM/login1/guest cleanup and root
+  `web` is at `0.8.1`. Live VT7/KMS/libinput/PAM/login1/guest cleanup and root
   TLS/PAM console checks are tracked in [docs/parity.md](docs/parity.md).
 - **`mcp/`:** keeps internal state paths under `/var/lib/mcp*`,
   `/var/log/mcp.log`, and `/run/mcp-{allow,record}.lock`, and uses

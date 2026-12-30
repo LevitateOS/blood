@@ -35,7 +35,7 @@ fn ev_short_hash(s: str) -> str needs { McpSys } {
 }
 
 fn ev_this_boot() -> str needs { McpSys } {
-    (read_file_text("/proc/sys/kernel/random/boot_id", 256u64) ?? "").trim()
+    ((read_file_text("/proc/sys/kernel/random/boot_id", 256u64) ?? "").trim()).replace("-", "")
 }
 
 pub fn events_list(ctx: OpContext) -> JVal needs { McpSys } {
@@ -48,7 +48,7 @@ pub fn events_list(ctx: OpContext) -> JVal needs { McpSys } {
         .Obj([
             ("name", jval_str(EV_RELEASE)),
             ("title", jval_str("A newer release is known")),
-            ("description", jval_str("The daily check of this computer found a release newer than the installed one. `system` with `part` `release` says what it brings; with a grant, `prepare_root` with `what` `update` installs it into the spare root.")),
+            ("description", jval_str("The daily check of this computer found a release newer than the installed one. `system` with `part` `release` says what it brings, and whether an update is unfinished or a restart is due; with a grant, `prepare_root` with `what` `update` installs it into the spare root.")),
             ("delivery", .Arr([jval_str("push")])),
             ("inputSchema", jval_clone(nothing)),
             ("payloadSchema", .Obj([
@@ -131,6 +131,41 @@ pub fn events_list(ctx: OpContext) -> JVal needs { McpSys } {
             ("required", .Arr([jval_str("mount"), jval_str("percent")])),
         ])),
     ]))
+    if !is_orc && path_exists(ops_tool("journalctl")) {
+        items.push(.Obj([
+            ("name", jval_str("log_flood")),
+            ("title", jval_str("A program is flooding the log")),
+            ("description", jval_str("One sender wrote more than 1,000 log lines in a minute for three minutes in a row. No log text is included; use `logs` with `service` or `view` `kept` to inspect.")),
+            ("delivery", .Arr([jval_str("push")])),
+            ("inputSchema", jval_clone(nothing)),
+            ("payloadSchema", .Obj([
+                ("type", jval_str("object")),
+                ("properties", .Obj([
+                    ("sender", .Obj([("type", jval_str("string")), ("description", jval_str("Verified sender from journald."))])),
+                    ("lines_per_minute", .Obj([("type", jval_str("integer")), ("description", jval_str("Average lines per minute in the flooding window."))])),
+                    ("found_at", .Obj([("type", jval_str("string"))])),
+                ])),
+                ("required", .Arr([jval_str("sender"), jval_str("lines_per_minute"), jval_str("found_at")])),
+            ])),
+        ]))
+        items.push(.Obj([
+            ("name", jval_str("log_new_error")),
+            ("title", jval_str("A new error appeared in the log")),
+            ("description", jval_str("A message kind with importance 0 to 3 that was not seen before in the log appeared. Told once per start of the computer. No log text is included; call `logs(view=\"lines\", kind=ID)` to read it.")),
+            ("delivery", .Arr([jval_str("push")])),
+            ("inputSchema", jval_clone(nothing)),
+            ("payloadSchema", .Obj([
+                ("type", jval_str("object")),
+                ("properties", .Obj([
+                    ("sender", .Obj([("type", jval_str("string")), ("description", jval_str("Verified sender from journald."))])),
+                    ("importance", .Obj([("type", jval_str("integer")), ("description", jval_str("Syslog importance from 0 (emergency) to 3 (error)."))])),
+                    ("id", .Obj([("type", jval_str("string")), ("description", jval_str("8-character kind id for `logs(view=\"lines\", kind=ID)`."))])),
+                    ("found_at", .Obj([("type", jval_str("string"))])),
+                ])),
+                ("required", .Arr([jval_str("sender"), jval_str("importance"), jval_str("id"), jval_str("found_at")])),
+            ])),
+        ]))
+    }
     .Obj([("events", .Arr(move items))])
 }
 
@@ -213,25 +248,28 @@ pub fn events_tried(_ctx: OpContext, root: str, written_at: Option<u64>) -> Root
 
 fn ev_release_check(ctx: OpContext) -> Option<(str, u64, JVal)> needs { McpSys } {
     let progs = system_programs_read(ctx)
-    let .Ok(known) = sys_compose_known_release(progs.recupdate_state, progs.release_file) else { return .None }
-    let .Some(chk) = jval_get(known, "check") else { return .None }
+    let deadline = McpSys.rm_now_boottime_ms() + OPS_READ_LIMIT_SECS * 1000u64
+    let .Ok(known) = sys_compose_updates(deadline, [progs.recupdate, "check", "--offline", "--json"], .Some(progs.release_file)) else { return .None }
+    let .Some(avail) = sys_newer_release(known.clone()) else { return .None }
     let inst = jval_get(known, "installed") ?? jval_empty_obj()
     let inst_ser = jval_get_u64(inst, "serial") ?? 0u64
-    let new_ser = jval_get_u64(chk, "serial") ?? (jval_get_u64(jval_get(chk, "available") ?? jval_empty_obj(), "serial") ?? 0u64)
+    let .Some(new_ser) = jval_get_u64(avail, "serial") else { return .None }
     if new_ser <= inst_ser { return .None }
-    let avail = jval_get(chk, "available") ?? chk
-    let ver = jval_get_str(avail, "version") ?? "$new_ser"
-    let checked_at = jval_get_str(chk, "checked_at") ?? run_utc(run_unix_secs())
-    let id = ev_short_hash("$EV_RELEASE $new_ser")
-    let data = JVal.Obj([
+    let ver = tools_plain_word(jval_get_str(avail, "version") ?? "$new_ser", 40u64)
+    let fs: Vec<(str, JVal)> = [
         ("version", jval_str(ver)),
         ("serial", jval_u64(new_ser)),
         ("installed_serial", jval_u64(inst_ser)),
-        ("checked_at", jval_str(checked_at)),
-    ])
-    .Some((id, run_unix_secs(), data))
+    ]
+    let check = jval_get(known, "check") ?? jval_empty_obj()
+    if jval_get_str(check, "checked_at") is .Some(cs) {
+        if tools_rfc3339(cs) is .Some(ts) {
+            fs.push(("checked_at", jval_str(run_utc(ts))))
+        }
+    }
+    let id = "release-$new_ser"
+    .Some((id, run_unix_secs(), .Obj(move fs)))
 }
-
 fn ev_print_line(ev_name: str, at: u64, data: JVal, held: bool) needs { McpSys } {
     let fs: Vec<(str, JVal)> = [
         ("event", jval_str(ev_name)),
@@ -316,6 +354,9 @@ struct EvLogEntry {
     message_id: str,
     unit: str,
     result: str,
+    message: str,
+    priority: u8,
+    sender: str,
 }
 
 fn ev_parse_log_entry(raw: [u8]) -> Option<EvLogEntry> needs { McpSys } {
@@ -329,6 +370,10 @@ fn ev_parse_log_entry(raw: [u8]) -> Option<EvLogEntry> needs { McpSys } {
         if p.starts_with("s=") || p.starts_with("i=") { parts.push(p.clone()) }
     }
     let id = ev_short_hash(std.text.join(parts, ";"))
+    let (sender, _) = journal_sender_of(ev)
+    let prio_s = jval_get_str(ev, "PRIORITY") ?? "6"
+    let prio = std.num.parse_u64(prio_s) catch { _ => 6u64 }
+    let prio_u = if prio > 7u64 { 6u64 } else { prio }
     .Some(EvLogEntry {
         at_us,
         since_start_us,
@@ -337,6 +382,9 @@ fn ev_parse_log_entry(raw: [u8]) -> Option<EvLogEntry> needs { McpSys } {
         message_id: jval_get_str(ev, "MESSAGE_ID") ?? "",
         unit: jval_get_str(ev, "UNIT") ?? "",
         result: jval_get_str(ev, "UNIT_RESULT") ?? "",
+        message: journal_decode_field(jval_get(ev, "MESSAGE")),
+        priority: prio_u.to_u8(),
+        sender,
     })
 }
 
@@ -551,6 +599,288 @@ fn ev_emit_release_if_new(ctx: OpContext, mut last_rel: str, held: bool) needs {
     }
 }
 
+// -------------------------------------------- log_flood & log_new_error
+
+const EV_FLOOD_THRESHOLD: u64 = 1000u64
+const EV_FLOOD_STREAK: u32 = 3u32
+const EV_FLOOD_QUIET_RESET: u32 = 10u32
+const EV_MAX_FLOOD_SENDERS: u64 = 500u64
+const EV_MAX_KNOWN_KINDS: u64 = 10000u64
+
+struct EvFloodWindow {
+    current_minute: u64,
+    current_count: u64,
+    streak: u32,
+    streak_sum: u64,
+    quiet: u32,
+    alerted: bool,
+}
+
+struct EvFlood {
+    senders: std.Map<str, EvFloodWindow>,
+    next_flush_ms: u64,
+    last_minute: u64,
+}
+
+struct EvNewError {
+    boot: str,
+    known: std.Set<str>,
+    told: std.Set<str>,
+}
+
+struct EvStream {
+    program: str,
+    args: Vec<str>,
+    from_us: u64,
+    child_pid: i32,
+    child_fd: i32,
+    read_buf: std.bytes.Bytes,
+    skipping: bool,
+    again_ms: u64,
+    patience_ms: u64,
+}
+
+fn ev_stream_stop(mut s: EvStream) needs { McpSys } {
+    if s.child_fd >= 0i32 {
+        let _ = McpSys.rm_close(s.child_fd)
+        s.child_fd = -1i32
+    }
+    if s.child_pid > 0i32 {
+        let _ = McpSys.rm_kill(-s.child_pid, SIGKILL)
+        let st = [0i32; 1]
+        let _ = McpSys.rm_waitpid(s.child_pid, 0i32, mut st)
+        s.child_pid = -1i32
+    }
+}
+
+fn ev_stream_start(mut s: EvStream) -> bool needs { McpSys } {
+    let out_p = [-1i32; 2]
+    if McpSys.rm_pipe_cloexec(mut out_p) < 0i32 { return false }
+    let argv: Vec<str> = [s.program.clone(), "--quiet", "--no-pager", "--follow", "--no-tail", "--output=json"]
+    for a in s.args.clone() { argv.push(a.clone()) }
+    argv.push(ev_journal_since_arg(s.from_us))
+    let (args_buf, args_n) = pack_strings(argv)
+    let (env_buf, env_n) = pack_strings(["LC_ALL=C"])
+    let pid = provide { std.mem.Arena } {
+        match cstr_of(s.program) {
+            .None => -ENOENT,
+            .Some(cexe) => match cstr_of("/") {
+                .None => -ENOENT,
+                .Some(ccwd) => McpSys.rm_spawn_packed(
+                    cexe,
+                    args_buf.view_of(), args_buf.len(), args_n,
+                    env_buf.view_of(), env_buf.len(), env_n, 0i32,
+                    ccwd,
+                    -1i32, out_p[1], -1i32,
+                    0i32, 1i32, SIGKILL,
+                ),
+            },
+        }
+    }
+    let _ = McpSys.rm_close(out_p[1])
+    if pid < 0i32 {
+        let _ = McpSys.rm_close(out_p[0])
+        return false
+    }
+    let _ = McpSys.rm_set_nonblock(out_p[0], 1i32)
+    s.child_pid = pid
+    s.child_fd = out_p[0]
+    s.read_buf = std.bytes.Bytes.with_capacity(4096u64)
+    s.skipping = false
+    true
+}
+
+fn ev_stream_read(mut s: EvStream) -> (Vec<EvLogEntry>, bool) needs { McpSys, std.sys.Fs } {
+    let entries: Vec<EvLogEntry> = []
+    let jtmp = [0u8; 16384]
+    if s.child_fd < 0i32 { return (entries, false) }
+    let alive = true
+    while s.child_fd >= 0i32 {
+        let n = McpSys.rm_read(s.child_fd, mut jtmp, 16384u64)
+        if n > 0i64 {
+            s.read_buf.push_bytes(jtmp[0..n.to_u64()])
+            while true {
+                let view = s.read_buf.view_of()
+                let nl = -1i64
+                let bi = 0u64
+                while bi < view.len() {
+                    if view[bi] == 10u8 { nl = bi.to_i64(); break }
+                    bi += 1u64
+                }
+                if nl < 0i64 { break }
+                let end = nl.to_u64()
+                if !s.skipping && end > 0u64 {
+                    if ev_parse_log_entry(view[0..end]) is .Some(e) { entries.push(e) }
+                }
+                s.skipping = false
+                let rem = std.bytes.Bytes.with_capacity(if view.len() > end + 1u64 { view.len() - end - 1u64 } else { 256u64 })
+                if end + 1u64 < view.len() { rem.push_bytes(view[(end + 1u64)..view.len()]) }
+                s.read_buf = move rem
+            }
+            if s.read_buf.len() > EV_LONGEST_ENTRY {
+                s.read_buf = std.bytes.Bytes.with_capacity(256u64)
+                s.skipping = true
+            }
+            continue
+        }
+        if n < 0i64 {
+            let e = McpSys.rm_errno()
+            if e == EINTR { continue }
+            if e == EAGAIN { break }
+        }
+        alive = false
+        break
+    }
+    (entries, alive)
+}
+
+fn ev_flood_new(now_ms: u64, now_secs: u64) -> EvFlood {
+    EvFlood { senders: std.Map.new(), next_flush_ms: now_ms + 60000u64, last_minute: now_secs / 60u64 }
+}
+
+fn ev_flood_advance_to(mut f: EvFlood, target_minute: u64, now_secs: u64) -> Vec<(u64, JVal)> needs { McpSys } {
+    let events: Vec<(u64, JVal)> = []
+    if target_minute <= f.last_minute { return events }
+    let to_remove: Vec<str> = []
+    let keys = std.Map.keys(f.senders)
+    for sender in keys {
+        let .Some(w0) = std.Map.get_cloned_str(f.senders, sender) else { continue }
+        let w = w0
+        let remove_me = false
+        while w.current_minute < target_minute {
+            let count = w.current_count
+            w.current_count = 0u64
+            w.current_minute += 1u64
+            if count > EV_FLOOD_THRESHOLD {
+                w.streak += 1u32
+                w.streak_sum = jsat_add(w.streak_sum, count)
+                w.quiet = 0u32
+                if w.streak >= EV_FLOOD_STREAK && !w.alerted {
+                    w.alerted = true
+                    let denom: u64 = if w.streak > 1u32 { w.streak.to_u64() } else { 1u64 }
+                    let avg = w.streak_sum / denom
+                    events.push((now_secs, jval_obj([
+                        ("sender", jval_str(sender.clone())),
+                        ("lines_per_minute", jval_u64(avg)),
+                        ("found_at", jval_str(run_utc(now_secs))),
+                    ])))
+                }
+            } else {
+                w.streak = 0u32
+                w.streak_sum = 0u64
+                w.quiet += 1u32
+                if w.quiet >= EV_FLOOD_QUIET_RESET {
+                    w.alerted = false
+                    remove_me = true
+                    break
+                }
+            }
+        }
+        if remove_me {
+            to_remove.push(sender.clone())
+        } else {
+            std.Map.insert(mut f.senders, sender.clone(), w)
+        }
+    }
+    for key in to_remove { let _ = std.Map.remove(mut f.senders, key) }
+    f.last_minute = target_minute
+    events
+}
+
+fn ev_flood_flush(mut f: EvFlood, now_secs: u64, now_ms: u64) -> Vec<(u64, JVal)> needs { McpSys } {
+    let now_minute = now_secs / 60u64
+    let secs_left = 60u64 - (now_secs % 60u64) + 1u64
+    f.next_flush_ms = now_ms + secs_left * 1000u64
+    if now_minute <= f.last_minute { return [] }
+    ev_flood_advance_to(mut f, now_minute, now_secs)
+}
+
+fn ev_flood_hear(mut f: EvFlood, e: EvLogEntry, now_ms: u64) -> Vec<(u64, JVal)> needs { McpSys } {
+    let at_s = e.at_us / 1000000u64
+    let minute = at_s / 60u64
+    let events = ev_flood_advance_to(mut f, minute, at_s)
+    if std.Map.contains_str(f.senders, e.sender) {
+        if std.Map.get_cloned_str(f.senders, e.sender) is .Some(w) {
+            if w.current_minute == minute { w.current_count += 1u64 }
+            else { w.current_minute = minute; w.current_count = 1u64 }
+            std.Map.insert(mut f.senders, e.sender.clone(), w)
+        }
+        return events
+    }
+    if f.senders.len() >= EV_MAX_FLOOD_SENDERS {
+        let evict = ""
+        let best_key: Option<(u64, u32, u64)> = .None
+        for k in std.Map.keys(f.senders) {
+            if std.Map.get_cloned_str(f.senders, k) is .Some(w) {
+                let a: u64 = if w.alerted { 1u64 } else { 0u64 }
+                let keyv = (a, w.streak, w.current_count)
+                let better = match best_key {
+                    .None => true,
+                    .Some(b) => keyv.0 < b.0 || (keyv.0 == b.0 && (keyv.1 < b.1 || (keyv.1 == b.1 && keyv.2 < b.2))),
+                }
+                if better { best_key = .Some(keyv); evict = k.clone() }
+            }
+        }
+        if !evict.is_empty() { let _ = std.Map.remove(mut f.senders, evict) }
+    }
+    std.Map.insert(mut f.senders, e.sender.clone(), EvFloodWindow {
+        current_minute: minute,
+        current_count: 1u64,
+        streak: 0u32,
+        streak_sum: 0u64,
+        quiet: 0u32,
+        alerted: false,
+    })
+    let out = events.clone()
+    for ev in ev_flood_flush(mut f, run_unix_secs(), now_ms) { out.push(ev.clone()) }
+    out
+}
+
+fn ev_new_error_new(program: str) -> EvNewError needs { McpSys } {
+    let ne = EvNewError { boot: ev_this_boot(), known: std.Set.new(), told: std.Set.new() }
+    let args: Vec<str> = [
+        "--quiet", "--no-pager", "--reverse", "--priority=3", "--output=json",
+        "--output-fields=PRIORITY,MESSAGE_ID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER,MESSAGE",
+    ]
+    let env_vars: Vec<str> = ["LC_ALL=C"]
+    let empty_in: Vec<u8> = []
+    let res = run_cmd_full(program, args, env_vars, false, "/", empty_in.view_of(), 5000u64, false)
+    if res.spawn_err == 0i32 {
+        let text = res.stdout_lossy()
+        for line in split_by(text, 10u8) {
+            if ne.known.len() >= EV_MAX_KNOWN_KINDS { break }
+            if line.is_empty() { continue }
+            let lbs = std.bytes.of_str(line)
+            if ev_parse_log_entry(lbs.view_of()) is .Some(e) {
+                let kid = journal_kind_id(e.sender, e.priority, e.message_id, e.message)
+                let _ = std.Set.insert(mut ne.known, kid)
+            }
+        }
+    }
+    ne
+}
+
+fn ev_new_error_hear(mut ne: EvNewError, e: EvLogEntry) -> Option<(u64, JVal)> needs { McpSys } {
+    if e.priority > 3u8 { return .None }
+    if !e.boot.is_empty() && e.boot != ne.boot {
+        ne.boot = e.boot.clone()
+        ne.told = std.Set.new()
+    }
+    let kid = journal_kind_id(e.sender.clone(), e.priority, e.message_id.clone(), e.message.clone())
+    if std.Set.contains_str(ne.known, kid) || std.Set.contains_str(ne.told, kid) { return .None }
+    if ne.known.len() < EV_MAX_KNOWN_KINDS {
+        let _ = std.Set.insert(mut ne.known, kid.clone())
+    }
+    let _ = std.Set.insert(mut ne.told, kid.clone())
+    let at = e.at_us / 1000000u64
+    .Some((at, jval_obj([
+        ("sender", jval_str(e.sender)),
+        ("importance", jval_u64(e.priority.to_u64())),
+        ("id", jval_str(kid)),
+        ("found_at", jval_str(run_utc(at))),
+    ])))
+}
+
 /// `mcp events`: prints events as JSON lines until standard input closes.
 /// Multiplexes stdin, inotify (OpenRC states, fell-back.json, release state dir),
 /// and `journalctl --follow` (systemd with MESSAGE_ID + 1-min cooldown) in `poll()`.
@@ -611,6 +941,42 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
     }
     defer { ev_journal_stop_child(mut j) }
 
+    let ev_now0 = McpSys.rm_now_boottime_ms()
+    let jctl_prog = ops_tool("journalctl")
+    let flood_stream = EvStream {
+        program: jctl_prog.clone(),
+        args: ["--output-fields=_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER"],
+        from_us: McpSys.rm_now_unix_micros(),
+        child_pid: -1i32,
+        child_fd: -1i32,
+        read_buf: std.bytes.Bytes.with_capacity(0u64),
+        skipping: false,
+        again_ms: if has_jctl { ev_now0 } else { 0u64 },
+        patience_ms: EV_START_AGAIN_MS,
+    }
+    let flood = ev_flood_new(ev_now0, run_unix_secs())
+    let ne_stream = EvStream {
+        program: jctl_prog.clone(),
+        args: [
+            "--output-fields=PRIORITY,MESSAGE_ID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER,MESSAGE",
+            "--priority=3",
+        ],
+        from_us: McpSys.rm_now_unix_micros(),
+        child_pid: -1i32,
+        child_fd: -1i32,
+        read_buf: std.bytes.Bytes.with_capacity(0u64),
+        skipping: false,
+        again_ms: if has_jctl { ev_now0 } else { 0u64 },
+        patience_ms: EV_START_AGAIN_MS,
+    }
+    let ne_state = if has_jctl {
+        ev_new_error_new(jctl_prog.clone())
+    } else {
+        EvNewError { boot: ev_this_boot(), known: std.Set.new(), told: std.Set.new() }
+    }
+    defer { ev_stream_stop(mut flood_stream) }
+    defer { ev_stream_stop(mut ne_stream) }
+
     let dl = McpSys.rm_now_boottime_ms() + 10000u64
     if is_orc {
         if ifd >= 0i32 { ev_openrc_watch_folders(ifd, mut orc_failed_w, mut orc_started_w, mut orc_starting_w) }
@@ -646,6 +1012,31 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
     let jtmp = [0u8; 16384]
     while true {
         let now_ms = McpSys.rm_now_boottime_ms()
+        if has_jctl && flood_stream.child_fd < 0i32 && flood_stream.again_ms > 0u64 && now_ms >= flood_stream.again_ms {
+            flood_stream.again_ms = 0u64
+            if ev_stream_start(mut flood_stream) {
+                flood_stream.patience_ms = EV_START_AGAIN_MS
+            } else {
+                flood_stream.again_ms = now_ms + flood_stream.patience_ms
+                let np = flood_stream.patience_ms * 2u64
+                flood_stream.patience_ms = if np > EV_START_AGAIN_MOST_MS { EV_START_AGAIN_MOST_MS } else { np }
+            }
+        }
+        if has_jctl && ne_stream.child_fd < 0i32 && ne_stream.again_ms > 0u64 && now_ms >= ne_stream.again_ms {
+            ne_stream.again_ms = 0u64
+            if ev_stream_start(mut ne_stream) {
+                ne_stream.patience_ms = EV_START_AGAIN_MS
+            } else {
+                ne_stream.again_ms = now_ms + ne_stream.patience_ms
+                let np = ne_stream.patience_ms * 2u64
+                ne_stream.patience_ms = if np > EV_START_AGAIN_MOST_MS { EV_START_AGAIN_MOST_MS } else { np }
+            }
+        }
+        if has_jctl && now_ms >= flood.next_flush_ms {
+            for ev in ev_flood_flush(mut flood, run_unix_secs(), now_ms) {
+                ev_print_line("log_flood", ev.0, ev.1, false)
+            }
+        }
         if has_jctl && j.history {
             let hdl = now_ms + 10000u64
             let argv: Vec<str> = [
@@ -688,18 +1079,23 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
         let next_due = next_disk_ms
         if is_orc && orc_next_crash_ms < next_due { next_due = orc_next_crash_ms }
         if has_jctl && j.again_ms > 0u64 && j.again_ms < next_due { next_due = j.again_ms }
+        if has_jctl && flood_stream.again_ms > 0u64 && flood_stream.again_ms < next_due { next_due = flood_stream.again_ms }
+        if has_jctl && ne_stream.again_ms > 0u64 && ne_stream.again_ms < next_due { next_due = ne_stream.again_ms }
+        if has_jctl && flood.next_flush_ms < next_due { next_due = flood.next_flush_ms }
         for pw in j.waiting {
             if pw.1.due_ms < next_due { next_due = pw.1.due_ms }
         }
         let wait_ms: i32 = if next_due > now_ms { (next_due - now_ms).to_i32() } else { 0i32 }
-        let fds = [0i32; 3]
-        let evs = [POLLIN; 3]
-        let revs = [0i16; 3]
-        let map = [0i32; 3]
+        let fds = [0i32; 5]
+        let evs = [POLLIN; 5]
+        let revs = [0i16; 5]
+        let map = [0i32; 5]
         let nf = 0u64
         fds[nf] = 0i32; evs[nf] = POLLIN; map[nf] = 0i32; nf += 1u64
         if ifd >= 0i32 { fds[nf] = ifd; evs[nf] = POLLIN; map[nf] = 1i32; nf += 1u64 }
         if j.child_fd >= 0i32 { fds[nf] = j.child_fd; evs[nf] = POLLIN; map[nf] = 2i32; nf += 1u64 }
+        if flood_stream.child_fd >= 0i32 { fds[nf] = flood_stream.child_fd; evs[nf] = POLLIN; map[nf] = 3i32; nf += 1u64 }
+        if ne_stream.child_fd >= 0i32 { fds[nf] = ne_stream.child_fd; evs[nf] = POLLIN; map[nf] = 4i32; nf += 1u64 }
         let r = McpSys.rm_poll(fds, evs, mut revs, nf, wait_ms)
         if r < 0i32 {
             let e = McpSys.rm_errno()
@@ -779,6 +1175,43 @@ pub fn events_print_cli(app: AppState, surface: Surface, dev: bool) -> Result<()
                             }
                         }
                     }
+                }
+            } else if map[idx] == 3i32 {
+                let (entries, alive) = ev_stream_read(mut flood_stream)
+                let had = !entries.is_empty()
+                if had { flood_stream.patience_ms = EV_START_AGAIN_MS }
+                for e in entries {
+                    if e.at_us + 1u64 > flood_stream.from_us { flood_stream.from_us = e.at_us + 1u64 }
+                    for ev in ev_flood_hear(mut flood, e, now_after) {
+                        ev_print_line("log_flood", ev.0, ev.1, false)
+                    }
+                }
+                if had {
+                    for ev in ev_flood_flush(mut flood, run_unix_secs(), now_after) {
+                        ev_print_line("log_flood", ev.0, ev.1, false)
+                    }
+                }
+                if !alive {
+                    ev_stream_stop(mut flood_stream)
+                    flood_stream.again_ms = now_after + flood_stream.patience_ms
+                    let np = flood_stream.patience_ms * 2u64
+                    flood_stream.patience_ms = if np > EV_START_AGAIN_MOST_MS { EV_START_AGAIN_MOST_MS } else { np }
+                }
+            } else if map[idx] == 4i32 {
+                let (entries, alive) = ev_stream_read(mut ne_stream)
+                let had = !entries.is_empty()
+                if had { ne_stream.patience_ms = EV_START_AGAIN_MS }
+                for e in entries {
+                    if e.at_us + 1u64 > ne_stream.from_us { ne_stream.from_us = e.at_us + 1u64 }
+                    if ev_new_error_hear(mut ne_state, e) is .Some(ev) {
+                        ev_print_line("log_new_error", ev.0, ev.1, false)
+                    }
+                }
+                if !alive {
+                    ev_stream_stop(mut ne_stream)
+                    ne_stream.again_ms = now_after + ne_stream.patience_ms
+                    let np = ne_stream.patience_ms * 2u64
+                    ne_stream.patience_ms = if np > EV_START_AGAIN_MOST_MS { EV_START_AGAIN_MOST_MS } else { np }
                 }
             } else if map[idx] == 2i32 {
                 let alive = true
