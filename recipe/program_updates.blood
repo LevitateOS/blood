@@ -1,0 +1,1852 @@
+/// Signed updates of the system's programs between two system releases, and the
+/// release source of a root. Mirrors tools/recipe/src/program_updates.rs,
+/// src/sources.rs (Release), src/catalog.rs (programs list) and
+/// src/bin/recipe/program_route.rs.
+namespace recipe
+
+pub const PU_FOLDER: str = "var/lib/recipe/signed"
+pub const PU_SIGNATURE: str = "index.json.sig"
+pub const PU_SEEN: str = "seen.json"
+pub const PU_LIMIT: u64 = 1048576u64
+pub const PU_CHANNEL_LIMIT: u64 = 65536u64
+pub const PU_ADDRESS_ENV: str = "RECIPE_PROGRAMS_URL"
+pub const PU_RELEASES: str = "https://raw.githubusercontent.com/LevitateOS/releases"
+pub const PU_REVOCATION_FILE: str = "revoked.json"
+pub const PU_DEFAULT_REVOCATION_URL: str = "https://raw.githubusercontent.com/LevitateOS/releases/main/channels/revoked.json"
+pub const PU_REMEMBERED: str = "revoked.signed"
+pub const PU_DEFAULT_KEYS_DIR: str = "usr/share/levitate/release-keys"
+pub const PU_DEFAULT_STATE_DIR: str = "/var/lib/recupdate"
+pub const PU_UNREACHED_PREFIX: str = "@@RECIPE_UNREACHED@@"
+
+@derive(Copy, Eq)
+pub enum TrustNeed {
+    Required,
+    BestEffort,
+    Offline,
+}
+
+pub struct TrustedKey {
+    pub name: str,
+    pub root: bool,
+    pub raw: [u8; 32],
+}
+
+pub struct WithdrawnKey {
+    pub name: str,
+    pub raw: [u8; 32],
+    pub reason: str,
+    pub date: str,
+}
+
+pub struct Trust {
+    pub keys: Vec<TrustedKey>,
+    pub withdrawn: Vec<WithdrawnKey>,
+    pub checked: bool,
+    pub unchecked_reason: Option<str>,
+    pub unreached: bool,
+    pub list_date: str,
+    pub notes: Vec<str>,
+}
+
+pub struct PuFile {
+    pub path: str,
+    pub sha256: str,
+    pub bytes: u64,
+}
+
+pub struct PuUpdate {
+    pub date: str,
+    pub notes: str,
+    pub min_serial: u64,
+}
+
+pub struct PuEntry {
+    pub name: str,
+    pub version: str,
+    pub files: Vec<PuFile>,
+    pub update: PuUpdate,
+    pub deps: Vec<str>,
+}
+
+pub struct PuPrograms {
+    pub os: str,
+    pub number: u64,
+    pub serial: u64,
+    pub issued: str,
+    pub expires: str,
+    pub commit: str,
+    pub source_commit: str,
+    pub entries: Vec<PuEntry>,
+}
+
+pub struct Offer {
+    pub name: str,
+    pub version: str,
+    pub date: str,
+    pub notes: str,
+    pub min_serial: u64,
+    pub here: bool,
+}
+
+pub struct KeptList {
+    pub path: str,
+    pub number: u64,
+    pub issued: str,
+    pub expires: str,
+    pub stale: bool,
+    pub programs: Vec<Offer>,
+}
+
+pub struct SysRelease {
+    pub path: str,
+    pub title: str,
+    pub os: Option<str>,
+    pub version: Option<str>,
+    pub serial: Option<u64>,
+    pub own: Option<SysOwnList>,
+    pub updates: Option<KeptList>,
+}
+
+pub enum Looked {
+    NoChannel,
+    NoList,
+    List { number: u64, new: bool },
+}
+
+pub struct Waiting {
+    pub name: str,
+    pub from: str,
+    pub offer: Offer,
+}
+
+pub struct SignedFile {
+    pub bytes: Vec<u8>,
+    pub sig: Vec<u8>,
+    pub signer: str,
+}
+
+fn pu_unreached(msg: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    "$PU_UNREACHED_PREFIX$msg"
+}
+
+pub fn pu_is_unreached(msg: str) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    msg.starts_with(PU_UNREACHED_PREFIX)
+}
+
+pub fn pu_unreached_text(msg: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (msg.starts_with(PU_UNREACHED_PREFIX)) {
+        return msg[PU_UNREACHED_PREFIX.len()..msg.len()].clone()
+    }
+    msg.clone()
+}
+
+pub fn pu_is_newer(latest: str, current: str) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    // Compare runs of ASCII digits and runs of other alphanumeric characters.
+    let l_chunks: Vec<(bool, str)> = []
+    let c_chunks: Vec<(bool, str)> = []
+    pu_version_chunks(latest, mut l_chunks)
+    pu_version_chunks(current, mut c_chunks)
+    let n = if (l_chunks.len() < c_chunks.len()) { l_chunks.len() } else { c_chunks.len() }
+    for i in 0u64..n {
+        let new = l_chunks[i]
+        let old = c_chunks[i]
+        if (new.0 && old.0) {
+            let ns = pu_trim_zeros(new.1)
+            let os = pu_trim_zeros(old.1)
+            if (ns.len() != os.len()) { return ns.len() > os.len() }
+            if (ns != os) { return ns > os }
+        } else if (new.0 && !old.0) {
+            return true
+        } else if (!new.0 && old.0) {
+            return false
+        } else if (new.1 != old.1) {
+            return new.1 > old.1
+        }
+    }
+    l_chunks.len() > c_chunks.len()
+}
+
+fn pu_trim_zeros(s: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let i: u64 = 0u64
+    while (i + 1u64 < s.len() && s.byte(i) == 48u8) { i += 1u64 }
+    s[i..s.len()].clone()
+}
+
+fn pu_version_chunks(version: str, mut out: Vec<(bool, str)>) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let start: u64 = 0u64
+    let digits: Option<bool> = .None
+    for at in 0u64..version.len() {
+        let b = version.byte(at)
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if (!alnum) {
+            if (digits is .Some(_)) {
+                out.push((digits ?? false, ""))
+                let idx = out.len() - 1u64
+                out[idx] = ((digits ?? false), version[start..at].clone())
+                digits = .None
+            }
+            continue
+        }
+        let isd = b >= 48u8 && b <= 57u8
+        if (digits is .Some(prev)) {
+            if (prev != isd) {
+                out.push((prev, version[start..at].clone()))
+                start = at
+                digits = .Some(isd)
+            }
+        } else {
+            start = at
+            digits = .Some(isd)
+        }
+    }
+    if (digits is .Some(isd2)) {
+        out.push((isd2, version[start..version.len()].clone()))
+    }
+}
+
+// ---------- tiny JSON helpers ----------
+
+pub fn json_v_get(v: std.json.Value, key: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match v.get_view(key) {
+        .Some(x) => .Some(json_v_clone(x))
+        .None => .None
+    }
+}
+
+pub fn json_v_clone(v: view std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    v.to_owned()
+}
+
+pub fn json_value_is_null(v: std.json.Value) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    v is .Null
+}
+
+pub fn json_value_u64(v: std.json.Value) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match v {
+        .Number { value: n } => (try std.num.parse_u64(n.text)).ok()
+        _ => .None
+    }
+}
+
+pub fn json_value_str(v: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match v {
+        .Str { value: s } => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn json_value_arr(v: std.json.Value) -> Option<Vec<std.json.Value>> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() {
+                out.push(json_v_clone(items.get(i)))
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+// ---------- trust ----------
+
+pub fn pu_keys_dir_of(root: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (env_get("RECUPDATE_KEYS_DIR") is .Some(v)) {
+        if (!v.is_empty()) { return v }
+    }
+    path_join(root, PU_DEFAULT_KEYS_DIR)
+}
+
+pub fn pu_state_dir() -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (env_get("RECUPDATE_STATE_DIR") is .Some(v)) {
+        if (!v.is_empty()) { return v }
+    }
+    PU_DEFAULT_STATE_DIR.clone()
+}
+
+pub fn pu_skip_revocation() -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (env_get("RECUPDATE_SKIP_REVOCATION_CHECK") is .Some(v)) {
+        if (!v.is_empty() && v != "0") { return true }
+    }
+    false
+}
+
+pub fn pu_trust_revoked_key() -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match env_get("RECUPDATE_TRUST_REVOKED_KEY") {
+        .Some(v) if !v.is_empty() => .Some(v)
+        _ => .None
+    }
+}
+
+fn pu_decode_b64_text(bytes: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let text = match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(s) => s
+        .Err(_) => return .Err("not text")
+    }
+    let tb = std.bytes.of_str(text.trim())
+    match base64_decode_strict(tb.view_of()) {
+        .Some(raw) => .Ok(raw)
+        .None => .Err("not valid base64")
+    }
+}
+
+fn pu_keys_in(dir: str) -> Result<Vec<TrustedKey>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (!path_is_dir(dir)) {
+        return .Err("cannot read the key folder $dir")
+    }
+    let names: Vec<str> = []
+    for n in listdir(dir) {
+        if (n.ends_with(".pub") && n.len() > 4u64) { names.push(n.clone()) }
+    }
+    names.sort()
+    let out: Vec<TrustedKey> = []
+    for name in names {
+        let p = path_join(dir, name.clone())
+        let raw_bytes = read_file_bounded_nofollow(p.clone(), PU_CHANNEL_LIMIT)?
+        let decoded = match pu_decode_b64_text(raw_bytes.view_of()) {
+            .Ok(d) => d
+            .Err(e) => return .Err("key $p: $e")
+        }
+        if (decoded.len() != 32u64) {
+            return .Err("key $p is not 32 bytes")
+        }
+        let raw: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { raw[i] = decoded[i] }
+        let stem = name[0u64..(name.len() - 4u64)].clone()
+        out.push(TrustedKey { name: stem.clone(), root: stem.ends_with(".root"), raw: raw })
+    }
+    if (out.is_empty()) {
+        return .Err("no release key (*.pub) in $dir; refusing to trust any release")
+    }
+    .Ok(out)
+}
+
+fn pu_signature_lines(sig_text: [u8], sig_what: str) -> Result<Vec<Vec<u8>>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let text = match (try std.text.from_utf8_slice(sig_text)) {
+        .Ok(s) => s
+        .Err(_) => return .Err("signature $sig_what is not text")
+    }
+    let lines: Vec<Vec<u8>> = []
+    let bad: Option<str> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if (line.is_empty()) { continue }
+        let lb = std.bytes.of_str(line)
+        match base64_decode_strict(lb.view_of()) {
+            .Some(raw) => {
+                if (raw.len() == 64u64) { lines.push(raw) }
+                else { bad = .Some("is not 64 bytes".clone()) }
+            }
+            .None => bad = .Some("is not valid base64".clone())
+        }
+    }
+    if (lines.is_empty()) {
+        let reason = bad ?? "is empty".clone()
+        return .Err("signature $sig_what $reason")
+    }
+    .Ok(lines)
+}
+
+fn pu_key_verifies(k: TrustedKey, bytes: [u8], sig: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (sig.len() != 64u64) { return false }
+    ed25519_verify(k.raw[0..32], bytes, sig)
+}
+
+fn pu_raw_eq(a: [u8; 32], b: [u8; 32]) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..32u64 { if (a[i] != b[i]) { return false } }
+    true
+}
+
+fn pu_find_withdrawn(t: Trust, key: TrustedKey) -> Option<WithdrawnKey> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..t.withdrawn.len() {
+        if (pu_raw_eq(t.withdrawn[i].raw, key.raw)) { return .Some(pu_withdrawn_clone(t.withdrawn[i])) }
+    }
+    .None
+}
+
+fn pu_withdrawn_clone(w: WithdrawnKey) -> WithdrawnKey needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    WithdrawnKey { name: w.name.clone(), raw: w.raw, reason: w.reason.clone(), date: w.date.clone() }
+}
+
+pub fn pu_trust_is_withdrawn(t: Trust, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..t.withdrawn.len() {
+        if (t.withdrawn[i].name == name) { return true }
+    }
+    for i in 0u64..t.keys.len() {
+        if (t.keys[i].name == name) {
+            if (pu_find_withdrawn(t, t.keys[i]) is .Some(_)) { return true }
+        }
+    }
+    false
+}
+
+fn pu_trust_verify(t: Trust, bytes: [u8], sig_text: [u8], what: str, sig_what: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let lines = pu_signature_lines(sig_text, sig_what)?
+    let override_name = pu_trust_revoked_key()
+    let revoked_hit: Option<WithdrawnKey> = .None
+    for li in 0u64..lines.len() {
+        let sig = lines[li]
+        for ki in 0u64..t.keys.len() {
+            let key = t.keys[ki]
+            if (!pu_key_verifies(key, bytes, sig.view_of())) { continue }
+            match pu_find_withdrawn(t, key) {
+                .None => return .Ok(key.name.clone())
+                .Some(w) => {
+                    if (override_name is .Some(ov)) {
+                        if (ov == key.name) {
+                            write_stderr("recipe: warning: $what is signed by the withdrawn release key ${key.name} (withdrawn on ${w.date}: ${w.reason}); accepted because of --trust-revoked-key ${key.name}")
+                            return .Ok(key.name.clone())
+                        }
+                    }
+                    revoked_hit = .Some(w)
+                }
+            }
+        }
+    }
+    if (revoked_hit is .Some(w)) {
+        let reason_txt = if (w.reason.is_empty()) { "no reason given".clone() } else { w.reason.clone() }
+        return .Err("$what is signed by the release key ${w.name}, which was withdrawn on ${w.date} (${reason_txt}). `recipe refresh` looks for a list that is signed again. If you are sure this file is genuine, pass --trust-revoked-key ${w.name} (or set RECUPDATE_TRUST_REVOKED_KEY=${w.name}).")
+    }
+    .Err("the signature of $what matches none of the release keys; refusing it")
+}
+
+struct RevokedEntry {
+    name: str,
+    key: str,
+    reason: str,
+}
+
+struct RevocationFile {
+    kind: str,
+    schema: u64,
+    serial: u64,
+    date: str,
+    revoked: Vec<RevokedEntry>,
+}
+
+fn pu_parse_revocation(bytes: [u8], what: str) -> Result<RevocationFile, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let text = match (try std.text.from_utf8_slice(bytes)) { .Ok(s) => s, .Err(_) => return .Err("$what is not a list of withdrawn keys") }
+    let doc = match (try std.json.decode<std.json.Value>(text)) { .Ok(v) => v, .Err(_) => return .Err("$what is not a list of withdrawn keys") }
+    let kind = json_v_str(doc.clone(), "kind") ?? return .Err("$what is not a list of withdrawn keys")
+    let schema = json_v_u64(doc.clone(), "schema") ?? return .Err("$what is not a list of withdrawn keys")
+    let serial = json_v_u64(doc.clone(), "serial") ?? return .Err("$what is not a list of withdrawn keys")
+    let date = json_v_str(doc.clone(), "date") ?? ""
+    let revoked: Vec<RevokedEntry> = []
+    if (json_v_get(doc.clone(), "revoked") is .Some(rv)) {
+        let .Some(arr) = json_value_arr(rv) else { return .Err("$what is not a list of withdrawn keys") }
+        for i in 0u64..arr.len() {
+            let item = arr[i]
+            let nm = json_v_str(item.clone(), "name") ?? return .Err("$what is not a list of withdrawn keys")
+            let ky = json_v_str(item.clone(), "key") ?? return .Err("$what is not a list of withdrawn keys")
+            let rsn = json_v_str(item, "reason") ?? ""
+            revoked.push(RevokedEntry { name: nm, key: ky, reason: rsn })
+        }
+    }
+    .Ok(RevocationFile { kind: kind, schema: schema, serial: serial, date: date, revoked: revoked })
+}
+
+fn pu_verify_revocation_list(keys: [TrustedKey], bytes: [u8], sig: [u8], what: str) -> Result<RevocationFile, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let lines = pu_signature_lines(sig, "$what.sig")?
+    let by_root = false
+    for li in 0u64..lines.len() {
+        let s = lines[li]
+        for ki in 0u64..keys.len() {
+            if (keys[ki].root && pu_key_verifies(keys[ki], bytes, s.view_of())) { by_root = true; break }
+        }
+        if (by_root) { break }
+    }
+    if (!by_root) {
+        let by_release = false
+        for li in 0u64..lines.len() {
+            let s = lines[li]
+            for ki in 0u64..keys.len() {
+                if (!keys[ki].root && pu_key_verifies(keys[ki], bytes, s.view_of())) { by_release = true; break }
+            }
+            if (by_release) { break }
+        }
+        if (by_release) {
+            return .Err("$what is signed by a release key, and only a root key may sign the list of withdrawn keys")
+        }
+        return .Err("the signature of $what matches no root key")
+    }
+    let list = pu_parse_revocation(bytes, what)?
+    if (list.schema != 1u64) {
+        return .Err("$what has schema ${list.schema}, this recipe understands schema 1")
+    }
+    if (list.kind != "revoked") {
+        return .Err("$what is not a list of withdrawn keys (its kind is \"${list.kind}\", not \"revoked\"); a release manifest is not a revocation list")
+    }
+    .Ok(list)
+}
+
+fn pu_read_pair(dir: str, name: str) -> Result<Option<(Vec<u8>, Vec<u8>)>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let p = path_join(dir, name)
+    if (!path_is_file(p)) { return .Ok(.None) }
+    let bytes = read_file_bounded_nofollow(p.clone(), PU_CHANNEL_LIMIT)?
+    let sp = "$p.sig"
+    if (!path_is_file(sp)) { return .Err("reading $sp") }
+    let sig = read_file_bounded_nofollow(sp, PU_CHANNEL_LIMIT)?
+    .Ok(.Some((bytes, sig)))
+}
+
+fn pu_read_remembered(path: str) -> Result<Option<(Vec<u8>, Vec<u8>)>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (!path_is_file(path)) { return .Ok(.None) }
+    let bytes = read_file_bytes(path.clone())?
+    let n = bytes.len()
+    let split: Option<u64> = .None
+    if (n >= 2u64) {
+        for i in 0u64..(n - 1u64) {
+            if (bytes[i] == 10u8 && bytes[i + 1u64] == 10u8) {
+                split = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(at) = split else { return .Err("$path holds no signature and list") }
+    let sig_len = at + 2u64
+    let sig: Vec<u8> = []
+    for i in 0u64..sig_len { sig.push(bytes[i]) }
+    let list: Vec<u8> = []
+    for i in sig_len..n { list.push(bytes[i]) }
+    .Ok(.Some((list, sig)))
+}
+
+fn pu_remember(path: str, list: [u8], sig: [u8]) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let both = std.bytes.Bytes.new()
+    let sig_txt = (try std.text.from_utf8_slice(sig)).ok() ?? ""
+    for line in sig_txt.lines() {
+        let t = line.trim()
+        if (!t.is_empty()) {
+            both.push_bytes(std.bytes.of_str(t).view_of())
+            both.push_byte(10u8)
+        }
+    }
+    both.push_byte(10u8)
+    both.push_bytes(list)
+    write_file_atomic(path, both.view_of(), 0o644u32)
+}
+
+fn pu_download_bounded(url: str, limit: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let tmp_dir = env_get("TMPDIR") ?? "/tmp".clone()
+    let rnd: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let _ = RecipeSys.rr_random_bytes(mut rnd.slice_mut(0u64, 8u64), 8u64)
+    let tmp = path_join(tmp_dir, ".recipe-net-${hex_encode(rnd.view_of())}")
+    let proto_redir = if (url.starts_with("https://")) { "=https" } else { "=https,http" }
+    let res = run_capture("curl", [
+        "--fail", "--silent", "--show-error", "--location", "--proto", "=https,http",
+        "--proto-redir", proto_redir, "--max-time", "60", "--max-filesize", "${limit}",
+        "-o", tmp.clone(), url.clone()
+    ], ".")?
+    if (res.code != 0i32) {
+        let stderr = res.stderr.trim()
+        if (cstr_of(tmp) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+        if (res.code == 63i32 || stderr.contains("Maximum file size exceeded") || stderr.contains("maximum file size")) {
+            return .Err("$url is larger than the $limit byte limit")
+        }
+        if (stderr.contains("404") || res.code == 22i32) {
+            return .Err("$url answered HTTP status (${res.code}): $stderr")
+        }
+        return .Err("cannot reach $url: $stderr")
+    }
+    let bytes = read_file_bounded_nofollow(tmp.clone(), limit + 1u64)?
+    if (cstr_of(tmp) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
+    if (bytes.len() > limit) {
+        return .Err("$url is larger than the $limit byte limit")
+    }
+    .Ok(bytes)
+}
+
+fn pu_download_pair(url: str) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let bytes = pu_download_bounded(url.clone(), PU_CHANNEL_LIMIT)?
+    let sig = pu_download_bounded("$url.sig", PU_CHANNEL_LIMIT)?
+    .Ok((bytes, sig))
+}
+
+pub fn pu_load_trust_in(dir: str, need: TrustNeed) -> Result<Trust, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let keys = pu_keys_in(dir)?
+    let notes: Vec<str> = []
+    let lists: Vec<RevocationFile> = []
+    let floor_opt = pu_read_pair(dir.clone(), PU_REVOCATION_FILE.clone())?
+    let floor: Option<RevocationFile> = .None
+    if (floor_opt is .Some(pair)) {
+        floor = .Some(pu_verify_revocation_list(keys.view_of(), pair.0.view_of(), pair.1.view_of(), path_join(dir.clone(), PU_REVOCATION_FILE.clone()))?)
+    }
+    let remembered_path = path_join(pu_state_dir(), PU_REMEMBERED.clone())
+    let remembered: Option<RevocationFile> = .None
+    match pu_read_remembered(remembered_path.clone()) {
+        .Ok(.Some(pair)) => {
+            match pu_verify_revocation_list(keys.view_of(), pair.0.view_of(), pair.1.view_of(), remembered_path.clone()) {
+                .Ok(lf) => remembered = .Some(lf)
+                .Err(e) => notes.push("ignored the remembered list: $e")
+            }
+        }
+        .Ok(.None) => ()
+        .Err(e) => notes.push("ignored the remembered list: $e")
+    }
+    let checked = false
+    let unchecked_reason: Option<str> = .None
+    let unreached = false
+    let has_root = false
+    for i in 0u64..keys.len() { if (keys[i].root) { has_root = true; break } }
+    if (need is .Offline) {
+        unchecked_reason = .Some("not checked online on this path".clone())
+    } else if (!has_root) {
+        checked = true
+        notes.push("this system has no root key, so it cannot refuse a withdrawn release key")
+    } else {
+        let url = env_get("RECUPDATE_REVOCATION_URL") ?? PU_DEFAULT_REVOCATION_URL.clone()
+        let fetched = pu_download_pair(url.clone())
+        if (fetched is .Ok(pair)) {
+            if (pu_verify_revocation_list(keys.view_of(), pair.0.view_of(), pair.1.view_of(), url.clone()) is .Err(_)) {
+                fetched = pu_download_pair(url.clone())
+            }
+        }
+        match fetched {
+            .Ok(pair) => {
+                match pu_verify_revocation_list(keys.view_of(), pair.0.view_of(), pair.1.view_of(), url.clone()) {
+                    .Ok(list) => {
+                        let known = match remembered {
+                            .Some(r) => r.serial
+                            .None => 0u64
+                        }
+                        if (remembered is .Some(_) && list.serial < known) {
+                            let reason = "$url has serial ${list.serial}, lower than the list this computer accepted before (serial $known); it was ignored"
+                            notes.push(reason.clone())
+                            unchecked_reason = .Some(reason)
+                        } else {
+                            if (remembered is .None || list.serial > known) {
+                                if (pu_remember(remembered_path.clone(), pair.0.view_of(), pair.1.view_of()) is .Err(e)) {
+                                    notes.push("the fetched list was not remembered: $e")
+                                }
+                            }
+                            checked = true
+                            lists.push(move list)
+                        }
+                    }
+                    .Err(e) => {
+                        let reason = "$e (a list published in the last few minutes can cause this, so try again shortly)"
+                        notes.push("ignored the published list: $reason")
+                        unchecked_reason = .Some(reason)
+                    }
+                }
+            }
+            .Err(e) => {
+                let not_found = e.contains("404")
+                if (not_found) {
+                    unchecked_reason = .Some("$url is missing (HTTP 404), but this base carries a root key, so the published list must exist")
+                } else {
+                    if (e.starts_with("cannot reach ")) { unreached = true }
+                    unchecked_reason = .Some(e.clone())
+                }
+            }
+        }
+    }
+    if (floor is .Some(fl)) { lists.push(fl) }
+    if (remembered is .Some(rl)) { lists.push(rl) }
+    let withdrawn: Vec<WithdrawnKey> = []
+    for li in 0u64..lists.len() {
+        let list = lists[li]
+        for ei in 0u64..list.revoked.len() {
+            let entry = list.revoked[ei]
+            let decoded = match pu_decode_b64_text(std.bytes.of_str(entry.key.clone()).view_of()) {
+                .Ok(d) => d
+                .Err(_) => {
+                    notes.push("ignored the entry ${entry.name} of a list: its key is not a 32-byte key")
+                    continue
+                }
+            }
+            if (decoded.len() != 32u64) {
+                notes.push("ignored the entry ${entry.name} of a list: its key is not a 32-byte key")
+                continue
+            }
+            let raw: [u8; 32] = [0u8; 32]
+            for j in 0u64..32u64 { raw[j] = decoded[j] }
+            let is_root = entry.name.ends_with(".root")
+            if (!is_root) {
+                for ki in 0u64..keys.len() {
+                    if (keys[ki].root && pu_raw_eq(keys[ki].raw, raw)) { is_root = true; break }
+                }
+            }
+            if (is_root) {
+                notes.push("ignored the entry ${entry.name}: a root key is changed only through a release")
+                continue
+            }
+            let dup = false
+            for wi in 0u64..withdrawn.len() {
+                if (pu_raw_eq(withdrawn[wi].raw, raw)) { dup = true; break }
+            }
+            if (!dup) {
+                let dtxt = if (list.date.is_empty()) { "an undated list".clone() } else { list.date.clone() }
+                withdrawn.push(WithdrawnKey { name: entry.name.clone(), raw: raw, reason: entry.reason.clone(), date: dtxt })
+            }
+        }
+    }
+    let list_date = "none (no list known)".clone()
+    let has_max = false
+    let max_serial = 0u64
+    for i in 0u64..lists.len() {
+        let list = lists[i]
+        if (!has_max || list.serial >= max_serial) {
+            has_max = true
+            max_serial = list.serial
+            list_date = if (list.date.is_empty()) { "serial ${list.serial}" } else { list.date.clone() }
+        }
+    }
+    let trust = Trust {
+        keys: keys,
+        withdrawn: withdrawn,
+        checked: checked,
+        unchecked_reason: unchecked_reason,
+        unreached: unreached,
+        list_date: list_date,
+        notes: notes,
+    }
+    if (need is .Required && !trust.checked) {
+        let reason = trust.unchecked_reason ?? "".clone()
+        if (pu_skip_revocation()) {
+            write_stderr("recipe: warning: could not check the list of withdrawn release keys ($reason); going on with the list this computer last saw (${trust.list_date}) because of the override")
+        } else {
+            return .Err("could not check the list of withdrawn release keys ($reason); connect to the network and run this again, or pass --skip-revocation-check (or set RECUPDATE_SKIP_REVOCATION_CHECK=1) to go on with the list this computer last saw (${trust.list_date})")
+        }
+    }
+    .Ok(trust)
+}
+
+// ---------- programs list ----------
+
+fn pu_like(text: str, form: str) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (text.len() != form.len()) { return false }
+    for i in 0u64..form.len() {
+        let fb = form.byte(i)
+        let tb = text.byte(i)
+        if (fb == 48u8) {
+            if (!(tb >= 48u8 && tb <= 57u8)) { return false }
+        } else if (tb != fb) { return false }
+    }
+    true
+}
+
+fn pu_is_hex_digits(s: str, len: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (s.len() != len) { return false }
+    is_hex_any(s, len)
+}
+
+fn pu_parse_programs(text: str) -> Result<PuPrograms, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let doc = match (try std.json.decode<std.json.Value>(text)) {
+        .Ok(v) => v
+        .Err(_) => return .Err("not an index of recipes")
+    }
+    let schema = json_v_u64(doc.clone(), "schema_version") ?? return .Err("not an index of recipes")
+    if (schema != 1u64) {
+        return .Err("the index is version $schema; this recipe reads version 1")
+    }
+    let kind = json_v_str(doc.clone(), "kind") ?? return .Err("not a list of program updates")
+    if (kind != "programs") {
+        return .Err("the file is a list of \"$kind\", not of \"programs\"")
+    }
+    let source = json_v_get(doc.clone(), "source") ?? return .Err("not an index of recipes")
+    let source_name = json_v_str(source.clone(), "name") ?? return .Err("the index names no source")
+    if (source_name != "system") {
+        return .Err("a list of program updates is of the source \"$source_name\", not \"system\"")
+    }
+    let source_title = json_v_str(source.clone(), "title") ?? return .Err("the source in the index has no title")
+    let source_about = json_v_str(source.clone(), "about") ?? return .Err("the source in the index has no about")
+    let source_address = json_v_str(source.clone(), "address") ?? return .Err("the source in the index has no address")
+    let source_keeper = json_v_str(source.clone(), "keeper") ?? return .Err("the source in the index has no keeper")
+    let os = json_v_str(doc.clone(), "os") ?? return .Err("not a list of program updates")
+    if (os.is_empty()) { return .Err("the list names no system") }
+    let number = json_v_u64(doc.clone(), "number") ?? 0u64
+    let serial = json_v_u64(doc.clone(), "serial") ?? 0u64
+    if (number == 0u64 || serial == 0u64) { return .Err("the list has no number or serial") }
+    let issued = json_v_str(doc.clone(), "issued") ?? return .Err("not a list of program updates")
+    let expires = json_v_str(doc.clone(), "expires") ?? return .Err("not a list of program updates")
+    if (!pu_like(issued, "0000-00-00T00:00:00Z")) {
+        return .Err("issued is not YYYY-MM-DDTHH:MM:SSZ: \"$issued\"")
+    }
+    if (!pu_like(expires, "0000-00-00T00:00:00Z")) {
+        return .Err("expires is not YYYY-MM-DDTHH:MM:SSZ: \"$expires\"")
+    }
+    if (!(issued < expires)) { return .Err("the list expires before it was issued") }
+    let commit = json_v_str(doc.clone(), "commit") ?? return .Err("the index names no commit")
+    if (!(commit.len() == 40u64 || commit.len() == 64u64) || !is_hex_any(commit.clone(), commit.len())) {
+        return .Err("the index names no commit")
+    }
+    let entries: Vec<PuEntry> = []
+    let names: Set<str> = Set.new()
+    let arr = json_value_arr(json_v_get(doc.clone(), "recipes") ?? return .Err("not an index of recipes")) ?? return .Err("not an index of recipes")
+    for i in 0u64..arr.len() {
+        let e = arr[i]
+        let name = json_v_str(e.clone(), "name") ?? return .Err("a recipe in the index has no name")
+        if (!names.insert(name.clone())) { return .Err("the index lists $name twice") }
+        let version = json_v_str(e.clone(), "version") ?? return .Err("the list names no version of $name")
+        if (version.is_empty()) { return .Err("the list names no version of $name") }
+        let files_arr = json_value_arr(json_v_get(e.clone(), "files") ?? return .Err("the index does not list ${name}.rhai first among the files of $name")) ?? return .Err("the index does not list ${name}.rhai first among the files of $name")
+        if (files_arr.is_empty()) { return .Err("the index does not list ${name}.rhai first among the files of $name") }
+        let files: Vec<PuFile> = []
+        for fi in 0u64..files_arr.len() {
+            let fv = files_arr[fi]
+            let path = json_v_str(fv.clone(), "path") ?? return .Err("the index lists a file of $name without a usable name, SHA-256 or size")
+            let sha = json_v_str(fv.clone(), "sha256") ?? return .Err("the index lists a file of $name without a usable name, SHA-256 or size")
+            let bytes = json_v_u64(fv.clone(), "bytes") ?? return .Err("the index lists a file of $name without a usable name, SHA-256 or size")
+            if (!is_file_name(path.clone()) || !pu_is_hex_digits(sha.clone(), 64u64)) {
+                return .Err("the index lists a file of $name without a usable name, SHA-256 or size")
+            }
+            if (fi == 0u64 && path != "${name}.rhai") {
+                return .Err("the index does not list ${name}.rhai first among the files of $name")
+            }
+            files.push(PuFile { path: path, sha256: sha, bytes: bytes })
+        }
+        let date = json_v_str(e.clone(), "date") ?? return .Err("the list has no date, notes or min_serial of $name")
+        let notes = json_v_str(e.clone(), "notes") ?? return .Err("the list has no date, notes or min_serial of $name")
+        let min_serial = json_v_u64(e.clone(), "min_serial") ?? return .Err("the list has no date, notes or min_serial of $name")
+        if (!pu_like(date.clone(), "0000-00-00")) {
+            return .Err("the date of $name is not YYYY-MM-DD: \"$date\"")
+        }
+        if (!notes.is_empty() && !notes.starts_with("https://")) {
+            return .Err("the notes of $name are not an https:// address: \"$notes\"")
+        }
+        if (min_serial > serial) {
+            return .Err("$name is for a release newer than the newest the list knows")
+        }
+        let deps: Vec<str> = []
+        if (json_v_get(e.clone(), "deps") is .Some(dv)) {
+            match json_value_arr(dv) {
+                .Some(darr) => {
+                    for di in 0u64..darr.len() {
+                        if (json_value_str(darr[di]) is .Some(dn)) { deps.push(dn) }
+                    }
+                }
+                .None => ()
+            }
+        }
+        entries.push(PuEntry {
+            name: name,
+            version: version,
+            files: files,
+            update: PuUpdate { date: date, notes: notes, min_serial: min_serial },
+            deps: deps,
+        })
+    }
+    // Keep source fields alive in the result via title unused? commit is enough;
+    // check unknown fields are not accepted by the parser is not essential here.
+    let _ = (source_title, source_about, source_address, source_keeper)
+    .Ok(PuPrograms { os: os, number: number, serial: serial, issued: issued, expires: expires, commit: commit.clone(), source_commit: commit.clone(), entries: entries })
+}
+
+fn pu_programs_entry(list: PuPrograms, name: str) -> Option<PuEntry> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..list.entries.len() {
+        if (list.entries[i].name == name) { return .Some(pu_entry_clone(list.entries[i])) }
+    }
+    .None
+}
+
+fn pu_entry_clone(e: PuEntry) -> PuEntry needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let files: Vec<PuFile> = []
+    for i in 0u64..e.files.len() {
+        let f = e.files[i]
+        files.push(PuFile { path: f.path.clone(), sha256: f.sha256.clone(), bytes: f.bytes })
+    }
+    let deps: Vec<str> = []
+    for i in 0u64..e.deps.len() { deps.push(e.deps[i].clone()) }
+    PuEntry {
+        name: e.name.clone(), version: e.version.clone(), files: files,
+        update: PuUpdate { date: e.update.date.clone(), notes: e.update.notes.clone(), min_serial: e.update.min_serial },
+        deps: deps,
+    }
+}
+
+fn pu_sha256_bytes(bytes: [u8]) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    sha256_hex_bytes(bytes)
+}
+
+struct PuJudge {
+    trust: Trust,
+    os: str,
+    serial: u64,
+    recipes: Option<str>,
+}
+
+fn pu_judge_of(root: str, need: TrustNeed) -> Result<Option<PuJudge>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let installed_opt = sys_release_installed(root)?
+    let .Some(installed) = installed_opt else { return .Ok(.None) }
+    let os = "${installed.os}"
+    let serial = installed.serial
+    return pu_judge_with_keys(root.clone(), root.clone(), os, serial, need)
+}
+
+fn pu_judge_with_keys(root: str, keys_root: str, os: str, serial: u64, need: TrustNeed) -> Result<Option<PuJudge>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let folder = pu_keys_dir_of(keys_root)
+    pu_judge_in(root, folder, os, serial, need)
+}
+
+fn pu_judge_in(root: str, folder: str, os: str, serial: u64, need: TrustNeed) -> Result<Option<PuJudge>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (!path_is_dir(folder.clone())) { return .Ok(.None) }
+    let any = false
+    for n in listdir(folder.clone()) {
+        if (n.ends_with(".pub")) { any = true; break }
+    }
+    if (!any) { return .Ok(.None) }
+    let trust = pu_load_trust_in(folder, need)?
+    let rp1 = path_join(root.clone(), RELEASE_RECIPES_DIR)
+    let rp2 = path_join(root.clone(), RELEASE_RECIPES_1_0_DIR)
+    let recipes: Option<str> = if (path_is_dir(rp1.clone())) {
+        .Some(rp1)
+    } else if (path_is_dir(rp2.clone())) {
+        .Some(rp2)
+    } else {
+        .None
+    }
+    .Ok(.Some(PuJudge { trust: trust, os: os.clone(), serial: serial, recipes: recipes }))
+}
+
+fn pu_judge_list(j: PuJudge, bytes: [u8]) -> Result<PuPrograms, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let text = match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(s) => s
+        .Err(_) => return .Err("the list of program updates is not UTF-8")
+    }
+    let list = pu_parse_programs(text)?
+    if (list.os != j.os) {
+        return .Err("the list of program updates is for ${list.os}, and this system is ${j.os}")
+    }
+    .Ok(list)
+}
+
+fn pu_judge_kept(j: PuJudge, folder: str) -> Result<(Vec<u8>, PuPrograms), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let index = path_join(folder.clone(), "index.json")
+    let sig_path = path_join(folder.clone(), PU_SIGNATURE.clone())
+    let bytes = read_file_bounded_nofollow(index.clone(), PU_LIMIT)?
+    let sig = read_file_bounded_nofollow(sig_path.clone(), PU_LIMIT)?
+    let _ = pu_trust_verify(j.trust.clone(), bytes.view_of(), sig.view_of(), index.clone(), sig_path.clone())?
+    let list = match pu_judge_list(j, bytes.view_of()) {
+        .Ok(l) => l
+        .Err(e) => return .Err("$index is refused: $e")
+    }
+    .Ok((bytes, list))
+}
+
+fn pu_judge_proof(j: PuJudge, recipe: str, name: str, digest: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let folder = path_parent(recipe)
+    let (_, list) = pu_judge_kept(j.clone(), folder.clone())?
+    let .Some(entry) = pu_programs_entry(list.clone(), name) else {
+        return .Err("the signed list does not name $name")
+    }
+    for i in 0u64..entry.files.len() {
+        let f = entry.files[i]
+        let p = path_join(folder.clone(), f.path.clone())
+        let bytes = read_file_bounded_nofollow(p.clone(), f.bytes)?
+        if (pu_sha256_bytes(bytes.view_of())? != f.sha256) {
+            return .Err("$p is not the file the signed list names")
+        }
+    }
+    let decl = read_declaration(path_join(folder.clone(), "${name}.rhai"), j.recipes)?
+    if (decl_producer_digest(decl)? != digest) {
+        return .Err("it is not made from ${name}.rhai of the signed list")
+    }
+    if (entry.update.min_serial > j.serial) {
+        return .Err("it needs a newer system release")
+    }
+    .Ok(())
+}
+
+pub fn pu_check_proof(root: str, recipe: str, name: str, digest: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let .Some(j) = pu_judge_of(root, .Offline)? else {
+        return .Err("this system has no release key")
+    }
+    match pu_judge_proof(j, recipe, name, digest) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err("the update of $name in $recipe is refused: $e")
+    }
+}
+
+pub fn pu_number(recipe: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let leaf = path_basename(path_parent(recipe))
+    let parent = path_parent(path_parent(recipe))
+    if (!parent.ends_with("recipe/signed")) { return .None }
+    (try std.num.parse_u64(leaf)).ok()
+}
+
+pub fn pu_serial(recipe: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (pu_number(recipe) is .None) { return .None }
+    let p = path_join(path_parent(recipe), "index.json")
+    let bytes = match read_file_bounded_nofollow(p, PU_LIMIT) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let text = match (try std.text.from_utf8_slice(bytes)) { .Ok(s) => s, .Err(_) => return .None }
+    let doc = match (try std.json.decode<std.json.Value>(text)) { .Ok(v) => v, .Err(_) => return .None }
+    json_v_u64(doc, "serial")
+}
+
+// ---------- seen / kept / usable ----------
+
+struct PuSeen {
+    number: u64,
+    signer: str,
+    sha256: str,
+}
+
+fn pu_seen_read(state_root: str, trust: Trust) -> Option<PuSeen> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let p = path_join(path_join(state_root, PU_FOLDER), PU_SEEN)
+    let bytes = match read_file_bounded_nofollow(p, 4096u64) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let text = match (try std.text.from_utf8_slice(bytes)) { .Ok(s) => s, .Err(_) => return .None }
+    let doc = match (try std.json.decode<std.json.Value>(text)) { .Ok(v) => v, .Err(_) => return .None }
+    let number = json_v_u64(doc.clone(), "number") ?? return .None
+    let signer = json_v_str(doc.clone(), "signer") ?? return .None
+    let sha = json_v_str(doc, "sha256") ?? return .None
+    if (pu_trust_is_withdrawn(trust, signer.clone())) { return .None }
+    .Some(PuSeen { number: number, signer: signer, sha256: sha })
+}
+
+fn pu_seen_check(seen: PuSeen, number: u64, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (number < seen.number) {
+        return .Err("the list of program updates has number $number, lower than the ${seen.number} this computer has seen")
+    }
+    if (number == seen.number && pu_sha256_bytes(bytes)? != seen.sha256) {
+        return .Err("the list of program updates has number $number, and is not the one this computer has seen with it")
+    }
+    .Ok(())
+}
+
+fn pu_numbers(folder: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<u64> = []
+    if (!path_is_dir(folder)) { return out }
+    for n in listdir(folder) {
+        if (parse_canon_u64(n) is .Some(v)) { out.push(v) }
+    }
+    out.sort_by { a, b => if (a > b) { .Less } else if (a < b) { .Greater } else { .Equal } }
+    out
+}
+
+fn pu_rfc3339_secs(s: str) -> Option<i64> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (s.len() < 20u64) { return .None }
+    let days = pu_date_days(s[0u64..10u64].clone())?
+    let hh = std.num.parse_i64(s[11u64..13u64]) catch { _ => return .None }
+    let mm = std.num.parse_i64(s[14u64..16u64]) catch { _ => return .None }
+    let ss = std.num.parse_i64(s[17u64..19u64]) catch { _ => return .None }
+    if (hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || ss < 0i64 || ss > 60i64) { return .None }
+    .Some(days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss)
+}
+
+fn pu_stale_list(list: PuPrograms) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let now = RecipeSys.rr_now_unix_secs()
+    let end_opt = pu_rfc3339_secs(list.expires.clone())
+    match end_opt {
+        .Some(end) => {
+            if (now > end) {
+                write_stderr("recipe: warning: the list of program updates was signed on ${list.issued[0u64..10u64]} and expired on ${list.expires[0u64..10u64]}, so newer updates may be hidden from this computer; if its clock is wrong, fix that first")
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+fn pu_date_days(date: str) -> Option<i64> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (date.len() < 10u64) { return .None }
+    let y = std.num.parse_i64(date[0u64..4u64]) catch { _ => return .None }
+    let m = std.num.parse_i64(date[5u64..7u64]) catch { _ => return .None }
+    let d = std.num.parse_i64(date[8u64..10u64]) catch { _ => return .None }
+    if (m < 1i64 || m > 12i64 || d < 1i64 || d > 31i64) { return .None }
+    let yy = if (m <= 2i64) { y - 1i64 } else { y }
+    let era = if (yy >= 0i64) { yy / 400i64 } else { (yy - 399i64) / 400i64 }
+    let yoe = yy - era * 400i64
+    let mp = (m + 9i64) % 12i64
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    .Some(era * 146097i64 + doe - 719468i64)
+}
+
+fn pu_usable(j: PuJudge, seen: Option<PuSeen>, path: str, number: u64) -> Result<KeptList, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let (bytes, list) = pu_judge_kept(j.clone(), path.clone())?
+    if (list.number != number) {
+        return .Err("$path holds the list of another number")
+    }
+    if (seen is .Some(sn)) { pu_seen_check(sn, number, bytes.view_of())? }
+    if (list.serial < j.serial) {
+        return .Err("the list of program updates is from before the installed system release (serial ${list.serial}, and ${j.serial} is installed)")
+    }
+    // Build named file map.
+    let named_paths: Vec<str> = []
+    let named_shas: Vec<str> = []
+    let named_bytes: Vec<u64> = []
+    for ei in 0u64..list.entries.len() {
+        let e = list.entries[ei]
+        for fi in 0u64..e.files.len() {
+            let f = e.files[fi]
+            named_paths.push(f.path.clone())
+            named_shas.push(f.sha256.clone())
+            named_bytes.push(f.bytes)
+        }
+    }
+    let here: Vec<str> = []
+    for item in listdir(path.clone()) {
+        if (item == "index.json" || item == PU_SIGNATURE) { continue }
+        let idx: Option<u64> = .None
+        for ni in 0u64..named_paths.len() {
+            if (named_paths[ni] == item) { idx = .Some(ni); break }
+        }
+        let .Some(ii) = idx else {
+            return .Err("$path holds \"$item\", which no list names")
+        }
+        let b = read_file_bounded_nofollow(path_join(path.clone(), item.clone()), named_bytes[ii])?
+        if (pu_sha256_bytes(b.view_of())? != named_shas[ii]) {
+            return .Err("${path_join(path.clone(), item)} is not the file the signed list names")
+        }
+        here.push(item.clone())
+    }
+    let programs: Vec<Offer> = []
+    for ei in 0u64..list.entries.len() {
+        let e = list.entries[ei]
+        let all_here = true
+        for fi in 0u64..e.files.len() {
+            let found_here = false
+            for hi in 0u64..here.len() {
+                if (here[hi] == e.files[fi].path) { found_here = true; break }
+            }
+            if (!found_here) { all_here = false; break }
+        }
+        programs.push(Offer {
+            name: e.name.clone(),
+            version: e.version.clone(),
+            date: e.update.date.clone(),
+            notes: e.update.notes.clone(),
+            min_serial: e.update.min_serial,
+            here: all_here,
+        })
+    }
+    let stale = pu_stale_list(list.clone())
+    .Ok(KeptList {
+        path: path.clone(),
+        number: number,
+        issued: list.issued.clone(),
+        expires: list.expires.clone(),
+        stale: stale,
+        programs: programs,
+    })
+}
+
+pub fn pu_kept(root: str, state_root: str) -> Result<Option<KeptList>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let folder = path_join(state_root.clone(), PU_FOLDER)
+    let nums = pu_numbers(folder.clone())
+    if (nums.is_empty()) { return .Ok(.None) }
+    let .Some(j) = pu_judge_of(root, .Offline)? else { return .Ok(.None) }
+    let seen = pu_seen_read(state_root, j.trust.clone())
+    let first_err: Option<str> = .None
+    for ni in 0u64..nums.len() {
+        let n = nums[ni]
+        let p = path_join(folder.clone(), "$n")
+        match pu_usable(j.clone(), seen, p, n) {
+            .Ok(kept) => return .Ok(.Some(kept))
+            .Err(e) => { if (first_err is .None) { first_err = .Some(e) } }
+        }
+    }
+    match first_err {
+        .Some(e) => .Err(e)
+        .None => .Ok(.None)
+    }
+}
+
+fn pu_signed_fetch(trust: Trust, url: str, limit: u64) -> Result<SignedFile, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let sig_url = "$url.sig"
+    let pair = pu_download_bounded_pair(url.clone(), sig_url.clone(), limit)?
+    let signer_res = pu_trust_verify(trust.clone(), pair.0.view_of(), pair.1.view_of(), url.clone(), sig_url.clone())
+    if (signer_res is .Err(_)) {
+        let mismatch = match signer_res { .Err(e) => e.contains("matches none of the release keys"), .Ok(_) => false }
+        if (mismatch) {
+            pair = pu_download_bounded_pair(url.clone(), sig_url.clone(), limit)?
+            signer_res = pu_trust_verify(trust, pair.0.view_of(), pair.1.view_of(), url.clone(), sig_url.clone())
+        }
+    }
+    let signer = match signer_res {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    .Ok(SignedFile { bytes: pair.0, sig: pair.1, signer: signer })
+}
+
+fn pu_download_bounded_pair(url: str, sig_url: str, limit: u64) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let bytes = pu_download_bounded(url, limit)?
+    let sig = pu_download_bounded(sig_url, PU_CHANNEL_LIMIT)?
+    .Ok((bytes, sig))
+}
+
+pub fn pu_refresh(state_root: str, roots: Vec<str>) -> Result<Looked, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let written = roots[0]
+    let .Some(j) = pu_judge_of(written.clone(), .BestEffort)? else {
+        return .Ok(.NoChannel)
+    }
+    if (!j.trust.checked) {
+        let reason = j.trust.unchecked_reason ?? "".clone()
+        if (pu_skip_revocation()) {
+            write_stderr("recipe: warning: could not check the list of withdrawn release keys ($reason); going on with the list this computer last saw (${j.trust.list_date}) because of the override")
+        } else {
+            let message = "could not check the list of withdrawn release keys ($reason), so no new list of program updates is taken; --skip-revocation-check goes on with the list this computer last saw (${j.trust.list_date})"
+            if (j.trust.unreached) { return .Err(pu_unreached(message)) }
+            return .Err(message)
+        }
+    }
+    let given = env_get(PU_ADDRESS_ENV)
+    let address = match given {
+        .Some(u) if !u.is_empty() => u
+        _ => "${PU_RELEASES}/main/channels/${j.os}/programs/index.json"
+    }
+    let signed = match pu_signed_fetch(j.trust.clone(), address.clone(), PU_LIMIT) {
+        .Ok(s) => s
+        .Err(e) => {
+            if (e.contains("404")) { return .Ok(.NoList) }
+            if (e.starts_with("cannot reach ") || e.contains("HTTP status")) {
+                if (e.starts_with("cannot reach ") || e.contains("timed out") || e.contains("Could not resolve")) {
+                    return .Err(pu_unreached(e))
+                }
+            }
+            return .Err(e)
+        }
+    }
+    let text = match (try std.text.from_utf8_slice(signed.bytes)) { .Ok(s) => s, .Err(_) => return .Err("the list of program updates is not UTF-8") }
+    let list = pu_judge_list(j.clone(), signed.bytes.view_of())?
+    if (list.serial < j.serial) {
+        return .Err("the list of program updates is from before the installed system release (serial ${list.serial}, and ${j.serial} is installed)")
+    }
+    if (pu_seen_read(state_root.clone(), j.trust.clone()) is .Some(sn)) {
+        pu_seen_check(sn, list.number, signed.bytes.view_of())?
+    }
+    let stale = pu_stale_list(list.clone())
+    let receipts: Vec<SysReceipt> = []
+    for i in 0u64..roots.len() { receipts.push(sys_read_receipt_full(roots[i].clone())?) }
+    let folder = path_join(state_root.clone(), PU_FOLDER)
+    mkdir_p(folder.clone(), 0o755u32)?
+    let path = path_join(folder.clone(), "${list.number}")
+    let kept_same = path_is_file(path_join(path.clone(), "index.json"))
+        && (read_file_bounded_nofollow(path_join(path.clone(), "index.json"), PU_LIMIT) is .Ok(old_idx))
+        && old_idx.view_of() == signed.bytes.view_of()
+        && (read_file_bounded_nofollow(path_join(path.clone(), PU_SIGNATURE.clone()), PU_LIMIT) is .Ok(old_sig))
+        && old_sig.view_of() == signed.sig.view_of()
+    // needed entries: entries newer than held in any root, and their deps not newer than held.
+    let needed_names: Vec<str> = pu_needed_names(list.clone(), receipts)
+    // Build mapping file -> (sha, bytes) for needed entries.
+    let wanted_paths: Vec<str> = []
+    let wanted_shas: Vec<str> = []
+    let wanted_bytes: Vec<u64> = []
+    for ni in 0u64..needed_names.len() {
+        if (pu_programs_entry(list.clone(), needed_names[ni].clone()) is .Some(entry)) {
+            for fi in 0u64..entry.files.len() {
+                let f = entry.files[fi]
+                let known = false
+                for wi in 0u64..wanted_paths.len() {
+                    if (wanted_paths[wi] == f.path) { known = true; break }
+                }
+                if (!known) {
+                    wanted_paths.push(f.path.clone())
+                    wanted_shas.push(f.sha256.clone())
+                    wanted_bytes.push(f.bytes)
+                }
+            }
+        }
+    }
+    let beside = match given {
+        .Some(addr) if !addr.is_empty() => path_parent(addr.clone())
+        _ => "${PU_RELEASES}/${list.commit}/channels/${j.os}/programs"
+    }
+    // Stage files in a temporary folder beside the number folder.
+    let rnd: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let _ = RecipeSys.rr_random_bytes(mut rnd.slice_mut(0u64, 8u64), 8u64)
+    let staging = path_join(folder.clone(), ".new-${hex_encode(rnd.view_of())}")
+    mkdir_p(staging.clone(), 0o755u32)?
+    for wi in 0u64..wanted_paths.len() {
+        let fname = wanted_paths[wi]
+        let sum = wanted_shas[wi]
+        let maxb = wanted_bytes[wi]
+        let have: Option<Vec<u8>> = .None
+        if (kept_same) {
+            if (read_file_bounded_nofollow(path_join(path.clone(), fname.clone()), maxb) is .Ok(old)) {
+                if (pu_sha256_bytes(old.view_of())? == sum) { have = .Some(old) }
+            }
+        }
+        let content = match have {
+            .Some(b) => b
+            .None => {
+                let addr = "${beside}/${fname}"
+                let got = match pu_download_bounded(addr.clone(), maxb) {
+                    .Ok(g) => g
+                    .Err(e) => {
+                        remove_tree(staging.clone())
+                        if (e.starts_with("cannot reach ")) { return .Err(pu_unreached(e)) }
+                        return .Err(e)
+                    }
+                }
+                if (pu_sha256_bytes(got.view_of())? != sum) {
+                    remove_tree(staging.clone())
+                    return .Err("$addr is not the file the signed list names")
+                }
+                got
+            }
+        }
+        write_file_atomic(path_join(staging.clone(), fname), content.view_of(), 0o644u32)?
+    }
+    if (kept_same) {
+        for item in listdir(staging.clone()) {
+            let from = path_join(staging.clone(), item.clone())
+            let to = path_join(path.clone(), item.clone())
+            if (cstr_of(from) is .Some(fc) && cstr_of(to) is .Some(tc)) {
+                let _ = RecipeSys.rr_rename(fc, tc)
+            }
+        }
+        remove_tree(staging.clone())
+    } else {
+        write_file_atomic(path_join(staging.clone(), PU_SIGNATURE.clone()), signed.sig.view_of(), 0o644u32)?
+        write_file_atomic(path_join(staging.clone(), "index.json"), signed.bytes.view_of(), 0o644u32)?
+        if (path_is_dir(path.clone())) { remove_tree(path.clone()) }
+        if (cstr_of(staging.clone()) is .Some(sc) && cstr_of(path.clone()) is .Some(pc)) {
+            let _ = RecipeSys.rr_rename(sc, pc)
+        }
+    }
+    sync_directory(folder.clone())
+    let seen_body = "{\"number\":${list.number},\"sha256\":${json_quote(pu_sha256_bytes(signed.bytes.view_of())?)},\"signer\":${json_quote(signed.signer)}}"
+    write_file_atomic(path_join(folder.clone(), PU_SEEN), std.bytes.of_str(seen_body).view_of(), 0o644u32)?
+    // Drop unused old lists unless recab has a combine plan in progress.
+    if (!path_is_dir(path_join(state_root.clone(), "var/lib/recab/combine")) || listdir(path_join(state_root.clone(), "var/lib/recab/combine")).is_empty()) {
+        let used: Vec<u64> = [list.number]
+        for ri in 0u64..receipts.len() {
+            for pi in 0u64..receipts[ri].packages.len() {
+                if (pu_number(receipts[ri].packages[pi].recipe.clone()) is .Some(n)) { used.push(n) }
+            }
+        }
+        let nums = pu_numbers(folder.clone())
+        for ni in 0u64..nums.len() {
+            let in_used = false
+            for ui in 0u64..used.len() { if (used[ui] == nums[ni]) { in_used = true; break } }
+            if (!in_used) { remove_tree(path_join(folder.clone(), "${nums[ni]}")) }
+        }
+    }
+    .Ok(.List { number: list.number, new: !kept_same })
+}
+
+fn pu_held_versions(receipts: [SysReceipt], name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<str> = []
+    for ri in 0u64..receipts.len() {
+        for pi in 0u64..receipts[ri].packages.len() {
+            if (receipts[ri].packages[pi].name == name) { out.push(receipts[ri].packages[pi].version.clone()) }
+        }
+    }
+    out
+}
+
+fn pu_needed_names(list: PuPrograms, receipts: Vec<SysReceipt>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let names: Vec<str> = []
+    for ei in 0u64..list.entries.len() {
+        let e = list.entries[ei].clone()
+        let held = pu_held_versions(receipts.view_of(), e.name.clone())
+        let newer = false
+        for hi in 0u64..held.len() {
+            if (pu_is_newer(e.version.clone(), held[hi].clone())) { newer = true; break }
+        }
+        if (newer) { names.push(e.name.clone()) }
+    }
+    let at: u64 = 0u64
+    while (at < names.len()) {
+        let name = names[at]
+        at += 1u64
+        let .Some(entry) = pu_programs_entry(list.clone(), name) else { continue }
+        for di in 0u64..entry.deps.len() {
+            let need = entry.deps[di].clone()
+            let already = false
+            for ni in 0u64..names.len() { if (names[ni] == need) { already = true; break } }
+            if (already) { continue }
+            if (pu_programs_entry(list.clone(), need.clone()) is .Some(ne)) {
+                let held = pu_held_versions(receipts.view_of(), need.clone())
+                let any_newer = false
+                for hi in 0u64..held.len() {
+                    if (pu_is_newer(held[hi].clone(), ne.version.clone())) { any_newer = true; break }
+                }
+                if (!any_newer) { names.push(need) }
+            }
+        }
+    }
+    names
+}
+
+// ---------- release source and use of kept lists ----------
+
+pub fn sys_release_of(root: str) -> Result<Option<SysRelease>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let state_root = if (sys_is_ab()) { sys_booted_root() } else { root.clone() }
+    sys_release_of_with_state(root, state_root)
+}
+
+pub fn sys_release_of_with_state(root: str, state_root: str) -> Result<Option<SysRelease>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let path = path_join(root.clone(), RELEASE_RECIPES_DIR)
+    if (!path_is_dir(path.clone())) {
+        path = path_join(root.clone(), RELEASE_RECIPES_1_0_DIR)
+        if (!path_is_dir(path.clone())) { return .Ok(.None) }
+    }
+    let installed = sys_release_installed(root.clone())?
+    let os_name = "This system".clone()
+    let found_name = false
+    for f in ["etc/os-release", "usr/lib/os-release"] {
+        let p = path_join(root.clone(), f)
+        if (path_is_file(p)) {
+            if (read_file_str(p) is .Ok(txt)) {
+                for line in txt.lines() {
+                    let t = line.trim()
+                    if (t.starts_with("NAME=")) {
+                        let v = t[5u64..t.len()].trim().trim_matches("\"'").trim()
+                        if (!v.is_empty()) { os_name = v.clone(); found_name = true }
+                        break
+                    }
+                }
+                if (found_name) { break }
+            }
+        }
+    }
+    let os: Option<str> = .None
+    let version: Option<str> = .None
+    let serial: Option<u64> = .None
+    let title = os_name.clone()
+    if (installed is .Some(ins)) {
+        os = .Some(ins.os.clone())
+        version = .Some(ins.version.clone())
+        serial = .Some(ins.serial)
+        if (!found_name) { os_name = ins.os.clone() }
+        title = "${os_name} ${ins.version}"
+    }
+    let own: Option<SysOwnList> = if (path_is_file(path_join(root.clone(), OWN_LIST_PATH))) {
+        match read_file_str(path_join(root.clone(), OWN_LIST_PATH)) {
+            .Ok(t) => match own_list_parse(t) { .Ok(l) => .Some(l), .Err(_) => .None }
+            .Err(_) => .None
+        }
+    } else { .None }
+    let updates: Option<KeptList> = match pu_kept(root, state_root) {
+        .Ok(k) => k
+        .Err(e) => {
+            write_stderr("recipe: warning: the program updates kept on this computer are not used: $e")
+            .None
+        }
+    }
+    .Ok(.Some(SysRelease {
+        path: path,
+        title: title,
+        os: os,
+        version: version,
+        serial: serial,
+        own: own,
+        updates: updates,
+    }))
+}
+
+fn pu_release_own(name: str, rel: SysRelease) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (!is_file_name(name)) { return .None }
+    let f = path_join(rel.path.clone(), "${name}.rhai")
+    if (path_is_file(f)) { return .Some(f) }
+    .None
+}
+
+fn pu_offer(rel: SysRelease, name: str) -> Option<Offer> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let .Some(kept) = rel.updates else { return .None }
+    let listed_opt: Option<Offer> = .None
+    for i in 0u64..kept.programs.len() {
+        if (kept.programs[i].name == name) { listed_opt = .Some(pu_offer_clone(kept.programs[i])); break }
+    }
+    let .Some(offer) = listed_opt else { return .None }
+    let .Some(file) = pu_release_own(name.clone(), rel.clone()) else { return .None }
+    let own_ver: Option<str> = if (rel.own is .Some(l)) {
+        match own_list_find(l, name) { .Some(p) => .Some(p.version), .None => .None }
+    } else { .None }
+    let version = match own_ver {
+        .Some(v) => v
+        .None => {
+            match read_declaration(file, .Some(rel.path.clone())) {
+                .Ok(d) => d.version ?? return .None
+                .Err(_) => return .None
+            }
+        }
+    }
+    if (!pu_is_newer(offer.version.clone(), version)) { return .None }
+    .Some(offer)
+}
+
+fn pu_offer_clone(o: Offer) -> Offer needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    Offer { name: o.name.clone(), version: o.version.clone(), date: o.date.clone(), notes: o.notes.clone(), min_serial: o.min_serial, here: o.here }
+}
+
+pub fn pu_waiting(rel: SysRelease, rec: SysReceipt) -> Option<Vec<Waiting>> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let kept_opt = rel.updates.clone()
+    let .Some(kept) = kept_opt else { return .None }
+    let out: Vec<Waiting> = []
+    for i in 0u64..kept.programs.len() {
+        let name = kept.programs[i].name.clone()
+        let .Some(offer) = pu_offer(rel.clone(), name.clone()) else { continue }
+        let .Some(pkg) = sys_receipt_find(rec.clone(), name.clone()) else { continue }
+        if (pu_is_newer(offer.version.clone(), pkg.version.clone())) {
+            out.push(Waiting { name: name, from: pkg.version.clone(), offer: offer })
+        }
+    }
+    .Some(out)
+}
+
+pub fn pu_waiting_clone(w: Waiting) -> Waiting needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    Waiting { name: w.name.clone(), from: w.from.clone(), offer: pu_offer_clone(w.offer) }
+}
+
+pub fn pu_listed_offer(rel: SysRelease, name: str) -> Option<Offer> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let kept_opt = rel.updates.clone()
+    let .Some(kept) = kept_opt else { return .None }
+    for i in 0u64..kept.programs.len() {
+        if (kept.programs[i].name == name) { return .Some(pu_offer_clone(kept.programs[i])) }
+    }
+    .None
+}
+
+pub fn pu_update_offer(rel: SysRelease, name: str) -> Option<Offer> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let offer = pu_offer(rel.clone(), name)?
+    if (!offer.here || !pu_takes(rel, offer.clone())) { return .None }
+    .Some(offer)
+}
+
+pub fn pu_needs_release_ab(name: str, offer: Offer, rel: SysRelease, other: Option<str>, booted: Option<str>) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (other is .Some(on)) {
+        if (booted is .Some(bp)) {
+            if (sys_release_installed(bp) is .Ok(.Some(inst))) {
+                if (inst.serial >= offer.min_serial) {
+                    let rv = rel.version ?? "an older one".clone()
+                    return "$name ${offer.version} needs a newer system release, and the other root ($on) has $rv. Run recab copy, then this again."
+                }
+            }
+        }
+    }
+    pu_needs_release(name, offer, rel, .None)
+}
+
+pub fn pu_takes(rel: SysRelease, offer: Offer) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    match rel.serial {
+        .Some(s) => s >= offer.min_serial
+        .None => false
+    }
+}
+
+pub fn pu_update_path(rel: SysRelease, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let offer = pu_offer(rel.clone(), name.clone())?
+    if (!offer.here || !pu_takes(rel.clone(), offer)) { return .None }
+    let .Some(kept) = rel.updates else { return .None }
+    let f = path_join(kept.path.clone(), "${name}.rhai")
+    if (!path_is_file(f)) { return .None }
+    .Some(f)
+}
+
+pub fn pu_kept_has(kept: KeptList, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..kept.programs.len() {
+        if (kept.programs[i].name == name) { return true }
+    }
+    false
+}
+
+pub fn pu_needs_release(name: str, offer: Offer, rel: SysRelease, other: Option<str>) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let version = offer.version
+    "$name $version needs a newer system release than ${rel.title}. Update the system first (`recupdate apply`), then run this again."
+}
+
+pub fn pu_refresh_command(opts: CliOpts, answer: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let roots = pu_roots(opts)?
+    let looked = pu_refresh(roots.state_root, roots.roots)?
+    let root0 = roots.roots[0]
+    let rel = sys_release_of_once(root0.clone(), roots.state_root.clone())?
+    let receipt = sys_read_receipt_full(root0.clone())?
+    let waiting: Vec<Waiting> = match (rel, looked) {
+        (.Some(r), .List { .. }) => match pu_waiting(r, receipt) { .Some(w) => w, .None => [] }
+        _ => []
+    }
+    let text = match looked {
+        .NoChannel => "This system has no channel of program updates.".clone()
+        .NoList => "There are no program updates.".clone()
+        .List { .. } if waiting.is_empty() => "Every program of the system is at its newest version.".clone()
+        .List { .. } => "Newer programs of the system:".clone()
+    }
+    for i in 0u64..waiting.len() {
+        let w = pu_waiting_clone(waiting[i])
+        text.push("\n  ${w.name} ${w.from} -> ${w.offer.version}")
+        let .Some(r) = rel else { continue }
+        if (!pu_takes(r, w.offer)) { text.push(" (needs a newer system release)") }
+    }
+    if (!waiting.is_empty()) { text.push("\n`recipe --system update NAME` installs one.") }
+    if (!answer) {
+        write_stdout_line("system: $text")
+        return .Ok(())
+    }
+    let number_j = match looked {
+        .List { number: n, .. } => "$n"
+        _ => "null".clone()
+    }
+    let new_j = match looked {
+        .List { new: true, .. } => "true"
+        _ => "false".clone()
+    }
+    let channel = match looked { .NoChannel => false, _ => true }
+    let (issued_j, expires_j, stale_j) = match rel {
+        .Some(r) => match r.updates {
+            .Some(k) => (json_opt_str(.Some(k.issued.clone())), json_opt_str(.Some(k.expires.clone())), if (k.stale) { "true" } else { "false" })
+            .None => ("null".clone(), "null".clone(), "false".clone())
+        }
+        .None => ("null".clone(), "null".clone(), "false".clone())
+    }
+    let updates_j: str = "["
+    for i in 0u64..waiting.len() {
+        if (i > 0u64) { updates_j.push(",") }
+        let w = pu_waiting_clone(waiting[i])
+        let needs = match rel { .Some(r) => !pu_takes(r, w.offer), .None => true }
+        updates_j.push("{\"date\":${json_quote(w.offer.date)},\"from\":${json_quote(w.from)},\"name\":${json_quote(w.name)},\"needs_release\":${if (needs) { "true" } else { "false" }},\"notes\":${json_quote(w.offer.notes)},\"to\":${json_quote(w.offer.version)}}")
+    }
+    updates_j.push("]")
+    let j = "{\"channel\":${if (channel) { "true" } else { "false" }},\"expires\":$expires_j,\"issued\":$issued_j,\"new\":$new_j,\"number\":$number_j,\"schema_version\":1,\"stale\":$stale_j,\"updates\":$updates_j}"
+    if (want_json(opts)) { return emit_json_out(j, opts) }
+    write_stdout_line(text)
+    .Ok(())
+}
+
+pub struct PuRoots {
+    pub roots: Vec<str>,
+    pub state_root: str,
+}
+
+pub fn pu_roots(opts: CliOpts) -> Result<PuRoots, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (opts.root is .Some(dir)) {
+        if (!path_is_dir(dir)) { return .Err("the root $dir does not exist") }
+        let r = path_abs(dir)
+        return .Ok(PuRoots { roots: [r.clone()], state_root: r })
+    }
+    let booted = sys_booted_root()
+    let roots: Vec<str> = [booted.clone()]
+    if (sys_is_ab()) {
+        match sys_roots() {
+            .Ok(rs) => roots = [rs.other, booted.clone()]
+            .Err(e) => write_stderr("recipe: warning: $e; looking for updates of the running system's programs only")
+        }
+    }
+    .Ok(PuRoots { roots: roots, state_root: booted })
+}
+
+pub fn sys_release_of_once(root: str, state_root: str) -> Result<Option<SysRelease>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    sys_release_of_with_state(root, state_root)
+}
+
+pub fn pu_look_first(opts: CliOpts, root: str, rec: SysReceipt, names: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let rel = sys_release_of(root.clone())?
+    let in_base_names: Vec<str> = []
+    match rel {
+        .Some(r) => {
+            if (r.own is .None) {
+                if (sys_is_ab()) {
+                    if (sys_read_receipt_full(sys_booted_root()) is .Ok(brec)) {
+                        if (brec.own is .Some(bown)) {
+                            for bi in 0u64..bown.programs.len() {
+                                in_base_names.push(bown.programs[bi].name.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let listed = false
+    for i in 0u64..names.len() {
+        let nm = names[i].clone()
+        if (rec.own is .Some(l)) {
+            if (own_list_find(l, nm.clone()) is .Some(_)) { listed = true; break }
+        }
+        if (str_list_has(in_base_names.view_of(), nm.clone())) { listed = true; break }
+        if (sys_receipt_find(rec.clone(), nm.clone()) is .Some(pkg)) {
+            if (rel is .Some(r)) {
+                if (pu_release_own(pkg.name.clone(), r) is .Some(_)) { listed = true; break }
+                if (r.updates is .Some(k) && pu_kept_has(k, pkg.name.clone())) { listed = true; break }
+            }
+        }
+    }
+    if (!listed) { return .Ok(()) }
+    match pu_roots(opts) {
+        .Ok(rs) => {
+            if (pu_refresh(rs.state_root, rs.roots) is .Err(e)) {
+                write_stderr("recipe: warning: ${pu_unreached_text(e)}; going on with what is known here")
+            }
+        }
+        .Err(e) => write_stderr("recipe: warning: $e; going on with what is known here")
+    }
+    .Ok(())
+}
+
+pub fn pu_notify_user(opts: CliOpts) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let rs = pu_roots(opts)?
+    let root = rs.roots[0]
+    let rel_opt = sys_release_of_once(root.clone(), rs.state_root.clone())?
+    let .Some(rel) = rel_opt else { return .Ok(()) }
+    let rec = sys_read_receipt_full(root)?
+    let waiting = match pu_waiting(rel.clone(), rec) { .Some(w) => w, .None => [] }
+    let memory_path = pu_memory_path()?
+    let told_keys: Vec<str> = []
+    let told_vals: Vec<str> = []
+    if (path_is_file(memory_path.clone())) {
+        if (read_file_str(memory_path.clone()) is .Ok(txt)) {
+            match (try std.json.decode<std.json.Value>(txt)) {
+                .Ok(doc) => {
+                    match doc {
+                        .Object { keys, values } => {
+                            for i in 0u64..keys.len() {
+                                let v = values.get(i)
+                                if (json_value_str(v) is .Some(s)) {
+                                    told_keys.push(keys.get(i).clone())
+                                    told_vals.push(s)
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    let new_list: Vec<str> = []
+    let all_keys: Vec<str> = []
+    let all_vals: Vec<str> = []
+    for i in 0u64..waiting.len() {
+        let w = pu_waiting_clone(waiting[i])
+        if (!pu_takes(rel.clone(), w.offer)) { continue }
+        all_keys.push(w.name.clone())
+        all_vals.push(w.offer.version.clone())
+        let was = false
+        for j in 0u64..told_keys.len() {
+            if (told_keys[j] == w.name && told_vals[j] == w.offer.version) { was = true; break }
+        }
+        if (!was) { new_list.push("${w.name} ${w.offer.version}") }
+    }
+    if (new_list.is_empty()) { return .Ok(()) }
+    let names_txt: str = ""
+    for i in 0u64..new_list.len() {
+        if (i > 0u64) { names_txt.push(", ") }
+        names_txt.push(new_list[i])
+    }
+    let title = if (new_list.len() == 1u64) { "A program update is available" } else { "Program updates are available" }
+    let body = "${names_txt}. Open the Recipe app to install."
+    pu_send_notice(title, body)?
+    // Build map JSON preserving waiting order.
+    let map_j: str = "{"
+    for i in 0u64..all_keys.len() {
+        if (i > 0u64) { map_j.push(",") }
+        map_j.push("${json_quote(all_keys[i])}:${json_quote(all_vals[i])}")
+    }
+    map_j.push("}")
+    let parent = path_parent(memory_path.clone())
+    mkdir_p(parent, 0o755u32)?
+    write_file_atomic(memory_path, std.bytes.of_str(map_j).view_of(), 0o600u32)
+}
+
+fn pu_memory_path() -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (env_get("XDG_STATE_HOME") is .Some(sh)) {
+        if (!sh.is_empty()) { return .Ok(path_join(sh, "recipe/notified.json")) }
+    }
+    if (env_get("HOME") is .Some(h)) {
+        return .Ok(path_join(h, ".local/state/recipe/notified.json"))
+    }
+    .Err("cannot tell where this user's state is")
+}
+
+fn pu_send_notice(title: str, body: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let res = run_capture("notify-send", ["-a", "recipe", "-i", "system-software-update", title.clone(), body.clone()], ".")
+    let ok = match res {
+        .Ok(r) => r.code == 0i32
+        .Err(_) => {
+            let g = run_capture("gdbus", ["call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify", "recipe", "0", "system-software-update", title.clone(), body.clone(), "[]", "{}", "-1"], ".")
+            match g {
+                .Ok(r) => r.code == 0i32
+                .Err(e) => return .Err("neither notify-send nor gdbus can show the notice: $e")
+            }
+        }
+    }
+    if (!ok) {
+        return .Err("the notice was not shown")
+    }
+    .Ok(())
+}
+
+pub fn sys_release_carries_same(root: str, rel: SysRelease, name: str, digest: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let .Some(f) = pu_release_own(name.clone(), rel.clone()) else { return .Ok(false) }
+    let d = read_declaration(f, .Some(rel.path.clone()))?
+    .Ok(decl_producer_digest(d)? == digest)
+}
+
+pub fn sys_release_updated(root: str, rel: SysRelease, rec: SysReceipt, pkg: SysPkg) -> Result<bool, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    if (rel.serial is .Some(s) && sys_kept_by_recupdate(pkg.recipe.clone()) == .Some(s)) {
+        return .Ok(true)
+    }
+    if (pu_number(pkg.recipe.clone()) is .None) { return .Ok(false) }
+    let own_prog: Option<SysOwnProgram> = .None
+    if (rel.own is .Some(l)) {
+        if (own_list_find(l, pkg.name.clone()) is .Some(p)) { own_prog = .Some(p) }
+    }
+    match own_prog {
+        .Some(p) => .Ok(pu_is_newer(pkg.version.clone(), p.version.clone())),
+        .None => match rel.serial {
+            .Some(s) => match pu_serial(pkg.recipe.clone()) {
+                .Some(ps) => .Ok(ps >= s),
+                .None => .Ok(false)
+            }
+            .None => .Ok(false)
+        }
+    }
+}
+
+pub fn sys_release_updated_in_base(root: str, rec: SysReceipt, pkg: SysPkg) -> Result<bool, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let kept = sys_kept_by_recupdate(pkg.recipe.clone())
+    if (kept is .None) { return .Ok(false) }
+    let rel = sys_release_of(root)?
+    match rel {
+        .Some(r) => {
+            let rf = path_join(r.path.clone(), "${pkg.name}.rhai")
+            .Ok(!path_is_file(rf))
+        }
+        .None => .Ok(true)
+    }
+}
+
+// ---------- apply-release helpers ----------
+
+pub fn pu_staying(root: str, rec: SysReceipt, new_list: Option<SysOwnList>, keys_dir: str, os: str, serial: u64) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let .Some(list) = new_list else { return .Ok([]) }
+    let stay: Vec<str> = []
+    let judge = pu_judge_in(root.clone(), keys_dir, os.clone(), serial, .Offline)?
+    for i in 0u64..list.programs.len() {
+        let program = list.programs[i]
+        let pkg_opt = sys_receipt_find(rec.clone(), program.name.clone())
+        if (pkg_opt is .None) { continue }
+        let pkg = pkg_opt ?? return .Ok([])
+        if (pu_number(pkg.recipe.clone()) is .None) { continue }
+        if (!pu_is_newer(pkg.version.clone(), program.version.clone())) { continue }
+        let ok = match judge {
+            .Some(j) => match pu_judge_proof(j, pkg.recipe.clone(), pkg.name.clone(), pkg.recipe_digest.clone()) {
+                .Ok(()) => true
+                .Err(_) => false
+            }
+            .None => false
+        }
+        if (!ok) {
+            write_stderr("recipe: warning: ${pkg.name} ${pkg.version} is newer than the release's ${program.version}, and its signature no longer counts: the release has no release key or it no longer signs the update. Every program updated since the release goes back to the release's version")
+            return .Ok([])
+        }
+        stay.push(program.name.clone())
+    }
+    .Ok(stay)
+}
+
+pub fn sys_own_from_base_file(base_archive: str) -> Option<SysOwnList> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let res = run_capture("tar", ["--zstd", "-xOf", base_archive.clone(), "usr/lib/recipe/own-programs.json"], ".")
+    match res {
+        .Ok(r) if r.code == 0i32 && !r.stdout.is_empty() => {
+            match own_list_parse(r.stdout) {
+                .Ok(l) => .Some(l)
+                .Err(_) => .None
+            }
+        }
+        _ => .None,
+    }
+}

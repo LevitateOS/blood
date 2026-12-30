@@ -1,6 +1,6 @@
 # `blood/recipe` (`recipe`, `recipe-ginux-guard`)
 
-Blood `v0.0.25` port of `tools/recipe` (`levitate-recipe` `0.5.1`).
+Blood `v0.0.25` port of `tools/recipe` (`levitate-recipe` `0.6.0`).
 
 > **Note:** Intended for parity evaluation and benchmarking; `distro/builder/src/recipe/tools.rs` remains on `Backend::Rust`. SHA-256 and SHA-512 use system OpenSSL `libcrypto` via lazy `dlopen`, and BLAKE3 uses a spec-exact pure C implementation in `sys_shim.c`.
 
@@ -8,21 +8,21 @@ Blood `v0.0.25` port of `tools/recipe` (`levitate-recipe` `0.5.1`).
 
 | File | Responsibility |
 |---|---|
-| `package.blood` | Manifest (`name: "recipe"`, `version: "0.5.1"`, `entry: "recipe.main"`, `rr_*` symbols) |
+| `package.blood` | Manifest (`name: "recipe"`, `version: "0.6.0"`, `entry: "recipe.main"`, `rr_*` symbols) |
 | `entry_guard.blood` | `recipe_guard.main` entry point for `recipe-ginux-guard` |
 | `sys_shim.c` | Thin Linux syscall/ABI shim (`rr_*`): dynamic heap buffers, `stat`/`lstat`/`fstat`/`statvfs`, `open` (`O_NOFOLLOW`), `flock`, `readlink`, `realpath`, `listdir`, `isatty`, `getrandom`, `getpwnam`, `rr_harden_process` (`close_range`, signal reset, `umask`, `rlimit`), `rr_read_as_caller_dyn` (fork + `setgroups(0, NULL)` + `setresgid`/`setresuid`), `rr_exec_clean_replace` / `rr_exec_clean_wait_fwd` (cleared env + signal forwarding), `rr_exec_capture_dyn`, optional `dlopen("libzstd.so.1")` probe |
 | `sys.blood` | `RecipeSys` extern service + path, JSON, hex, env, and subprocess wrappers |
 | `crypto.blood` | `sha256`, `sha512` (system OpenSSL `libcrypto` via `dlopen`), and `blake3` (pure C in `sys_shim.c`) |
 | `toml.blood` | Strict TOML parser (tables, dotted keys, inline tables, strings, integers, booleans, arrays, duplicate-key rejection) |
-| `guard.blood` | Full port of `src/bin/recipe-ginux-guard.rs` (`--version`, `--check-config [--image-allowlist LIST] FILE`, protocol 1, fixed roots, verb/name/bound/path validation, privilege-dropped config read, trusted allowlist chain check, `/proc/<pid>` owner verification, `prune --keep`, root-only staging, signal forwarding, exact `InstanceConfig::render` layout) |
+| `guard.blood` | Full port of `src/bin/recipe-ginux-guard.rs` (`0.6.0`: `--version`, `--check-config [--image-allowlist LIST] FILE`, protocol 1, fixed roots enforced by the guard itself, verb/name/bound/path validation, privilege-dropped config read, trusted allowlist chain check, `/proc/<pid>` owner verification, `prune --keep`, root-only staging, signal forwarding, exact `InstanceConfig::render` layout) |
 | `pins.blood` | `NAME.pins` parser (`version V`, `[LIBC FORMAT]` / `[OS_ID LIBC FORMAT]`, validation, duplicate-URL check, section selection) |
 | `rhai.blood` | Rhai lexer, static declaration extractor (`RECIPE_API`, `NEEDS`, `ABOUT`, `PACKAGE`, `SOURCES`, `FILES`, `PACKAGES`, `ACCOUNTS`, `UPSTREAM`, `RERUN`, `deps`, `build_deps`, `import`, `//! extends:`, `fn` metadata, program-helper scan) |
 | `decl.blood` | `Declaration`, `Needs`, `approval` digest, `state_key`, catalog JSON (`list --json`, `info --json`), `is_module`, `network_note`, `approve_parse`/`approve_check`, topological dep resolution |
 | `acquire.blood` | Source acquisition (`curl` with retry/timeout/max-filesize, `git clone`/`checkout`), SHA-256 verification, safe `tar.*`/`zip` extraction with path-traversal refusal, `FILES` placement |
 | `store.blood` | User `PackageStore` (`.installed.json` schema 1/2, `package-generations/<id>`, atomic `profile` symlink swap, `bin/` links, history log, `keep` flags, 7-kind `storage`, `cleanup`) |
-| `ginux.blood` | Gone-env-var refusal (`GINUX_BIN`, `GINUX_ROOT`, etc.), `runtime status|remove|stage|fetch` with embedded `profile.sh`, `environment.conf`, and `sudoers-recipe-ginux` |
-| `cli.blood` | CLI flag parsing, size parser, and help text matching `src/bin/recipe/cli.rs` |
-| `main.blood` | `recipe.main` dispatch and JSON/text output formatting |
+| `ginux.blood` | Gone-env-var refusal (`GINUX_BIN`, `GINUX_ROOT`, etc.), `runtime status|remove|stage|fetch` with embedded `profile.sh`, `environment.conf`, and the 0.6.0 `sudoers-recipe-ginux` rule naming `recipe-ginux-guard --protocol 1 *` (the guard enforces the fixed roots) |
+| `cli.blood` | CLI flag parsing (including `--skip-revocation-check`, `--trust-revoked-key`), size parser, and help text |
+| `main.blood` | `recipe.main` dispatch (including `--system installed/state/updates/history/refresh`, `notify-user`, exit 75 for unreachable program-update looks) and JSON/text output formatting |
 
 ## Build
 
@@ -34,9 +34,17 @@ blood build recipe_guard.main --release -o .artifacts/blood/recipe-ginux-guard
 
 Binary sizes: `recipe` 1.1 MiB (vs 13.7 MiB Rust release), `recipe-ginux-guard` 492 KiB (vs 744 KiB Rust release).
 
+## Verified Parity (0.6.0)
+
+Compared against `target/debug/recipe` (`recipe 0.6.0`):
+
+- `testing/install-tests` `channel-trust trust --recipe <Blood recipe> --recupdate target/debug/recupdate`: all host cases passed: channel trust (17), states (4), and signed program updates (19/19), including signed fetch/list proof, revocation and overrides, lower-number refusal, wrong system/kind/serial/unknown key, expiry warning, changed recipe checksum, 64 KiB/1 MiB bounds, exit 75 and `--skip-revocation-check`, explicit file origin refusal, own-program self-update start check, `apply-release` keeping/dropping newer signed updates, 1.3 kept-update migration, A/B other-root checks, and `notify-user`.
+- `record-base` on a scratch tree with `own-programs.json` produced JSON identical to Rust `record-base`'s schema-2 receipt (base identity fields and compact `file_records` records including shared-path encoding and extras).
+- `refresh system`, `notify-user`, `--trust-revoked-key`, `--skip-revocation-check`, `installed --json`, `updates --json`, `release-state --json`, `state`, `apply-release`, and `recover` were compared on scratch roots only (never this computer's root).
+
 ## Verified Parity
 
-Tested against `target/release/recipe` and `target/release/recipe-ginux-guard` (note: pre-existing Rust binaries in `target/release/` were built at `0.4.0` before `kernel` backend support landed in `0.5.1`):
+Earlier 0.5.1 checks against `target/release/recipe` and `target/release/recipe-ginux-guard` (pre-existing Rust binaries in `target/release/` were built at `0.4.0`):
 
 - `hash` (`sha256`, `sha512`, `blake3`): exact digest match on `README.md`; Blood strips ANSI when piped (matching `0.5.1`).
 - `list --json` across all 88 catalog recipes in `recipes/`: 0 problems, 88/88 exact match on `name`, `version`, `sha256`, `steps`, `functions`, `deps`, `build_deps`, `needs` (including sorted `network` and `runtime: "minimal"`), `about`, `runs_in`, and `upstream`.
@@ -58,7 +66,9 @@ Tested against `target/release/recipe` and `target/release/recipe-ginux-guard` (
 | `worker.blood` | `--__recipe-worker` (`RECORDS_VERSION = 15`, atomic `result.json`, `LineRecord` stdout) and Ginux coordinator launcher (`run_ginux_operation`) |
 | `sources.blood` | Source registry (`source list|add|remove`, `refresh`, `index`, `SOURCE:NAME` resolution) |
 | `updates.blood` | Local & `--upstream` update checks (`fn latest()` / GitHub) and `recipe update` |
-| `system.blood` | `--system` commands (`install`, `remove`, `record-base`, `release-state`, `check-libraries`, `recover`, `repair-modes`, `apply-release`, `replay`), `usr/lib/recipe/system.json` schema 2, recab/ab lock integration, and icon-cache timestamp refresh |
+| `system.blood` | `--system` commands (`install`, `update`, `remove`, `installed`, `state`, `updates`, `history`, `record-base`, `release-state`, `check-libraries`, `recover`, `repair-modes`, `apply-release`, `replay`), schema-2 receipt with compact `file_records`, own-program split/merge, recab/ab locking and root resolution, release base application, and icon-cache timestamp refresh |
+| `own_programs.blood` | `usr/lib/recipe/own-programs.json` parser and the base/package split and merge rules (`own_show`, `own_give_back`, `own_write_prepare`, `own_return_to_base`, `own_return_updates_of_1_3`) |
+| `program_updates.blood` | Signed program updates: Ed25519 trust and revocation rules, `var/lib/recipe/signed/<number>/` lists, `refresh system`, `notify-user`, kept-list offers/proofs, and release/update resolution helpers |
 
 ## Runtime-Verified Locally vs Not Yet Run on an Installed System
 
@@ -69,6 +79,7 @@ Tested against `target/release/recipe` and `target/release/recipe-ginux-guard` (
 - Sources & updates (9/9: `source add`/`list`/`remove`, `index`, `refresh`, `SOURCE:NAME`, `updates --upstream` via `fn latest()`, `update` `1.0.0` → `1.1.0`).
 
 **Not yet run on an installed system:**
-- Live Ginux domain execution through the real `recipe-ginux-guard` and runtime image.
-- Live A/B `--system` writes against `/run/recab/other` on a booted BLOODLOSS/LevitateOS system.
+- Live BLOODLOSS install/default-set installation and A/B `--system` writes against `/run/recab/other`.
+- Journaled `apply-release` recovery after a real power cut, account remapping/xattr preservation, effects recipe execution, and an ELF `DT_NEEDED` check (current `check-libraries` uses host `ldd` as an approximation).
+- Live Ginux domain execution through the real `recipe-ginux-guard` (0.6.0) and runtime image.
 - Remote OCI image download in `runtime fetch` (`RECIPE_RUNTIME_IMAGE_URL`).

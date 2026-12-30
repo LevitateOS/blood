@@ -16,6 +16,7 @@ pub extern service RecipeSys {
     fn rr_isatty(fd: i32) -> i32 = "rr_isatty"
     fn rr_now_unix_secs() -> i64 = "rr_now_unix_secs"
     fn rr_getenv_dyn(name: std.ffi.CStr) -> i32 = "rr_getenv_dyn"
+    fn rr_setenv(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "rr_setenv"
     fn rr_getcwd_dyn() -> i32 = "rr_getcwd_dyn"
     fn rr_chdir(path: std.ffi.CStr) -> i32 = "rr_chdir"
     fn rr_random_bytes(@ptr mut buf: [u8], len: u64) -> i32 = "rr_random_bytes"
@@ -81,6 +82,7 @@ pub extern service RecipeSys {
     fn rr_blake3(@ptr data: [u8], len: u64, @ptr mut out32: [u8]) -> i32 = "rr_blake3"
     fn rr_sha256_file(path: std.ffi.CStr, @ptr mut out32: [u8]) -> i32 = "rr_sha256_file"
     fn rr_hash_file_all(path: std.ffi.CStr, @ptr mut out_sha256: [u8], @ptr mut out_sha512: [u8], @ptr mut out_blake3: [u8]) -> i32 = "rr_hash_file_all"
+    fn rr_ed25519_verify(@ptr pk32: [u8], @ptr msg: [u8], msg_len: u64, @ptr sig64: [u8]) -> i32 = "rr_ed25519_verify"
 
     fn rr_zstd_lib_available() -> i32 = "rr_zstd_lib_available"
 }
@@ -366,8 +368,8 @@ pub fn write_file_mode_nofollow(path: str, data: [u8], mode: u32) -> Result<(), 
     if (fd < 0i32) {
         return .Err("cannot create $path: ${errno_str(fd)}")
     }
-    let w = if (data.len > 0u64) {
-        RecipeSys.rr_write_fd(fd, data, data.len)
+    let w = if (data.len() > 0u64) {
+        RecipeSys.rr_write_fd(fd, data, data.len())
     } else {
         0i64
     }
@@ -537,7 +539,7 @@ pub fn hex_nibble(n: u8) -> str {
 
 pub fn hex_encode(bytes: [u8]) -> str {
     let out: str = ""
-    for i in 0u64..bytes.len {
+    for i in 0u64..bytes.len() {
         let b = bytes[i]
         out.push(hex_nibble(b >> 4u8))
         out.push(hex_nibble(b & 0x0fu8))
@@ -639,7 +641,7 @@ pub fn json_opt_u64(v: Option<u64>) -> str {
 
 pub fn pack_args(args: [str]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
-    for i in 0u64..args.len {
+    for i in 0u64..args.len() {
         b.push_str(args[i])
         b.push_byte(0u8)
     }
@@ -661,7 +663,7 @@ pub fn run_capture(exe: str, args: [str], cwd: str) -> Result<CmdOutput, str> ne
         exe_c,
         packed.view_of(),
         packed.len(),
-        args.len,
+        args.len(),
         cwd_c,
         mut meta.slice_mut(0u64, 4u64),
     )
@@ -714,4 +716,159 @@ pub fn print_cli_line(line: str) needs { std.sys.Stdio, RecipeSys , std.mem.Aren
     } else {
         write_stdout_line(uncolor(line))
     }
+}
+
+pub fn ed25519_verify(pk32: [u8], msg: [u8], sig64: [u8]) -> bool needs { RecipeSys } {
+    if (pk32.len() != 32u64 || sig64.len() != 64u64) {
+        return false
+    }
+    RecipeSys.rr_ed25519_verify(pk32, msg, msg.len(), sig64) == 1i32
+}
+
+pub fn base64_decode_strict(bs: [u8]) -> Option<Vec<u8>> {
+    let raw = std.enc.base64_decode_vec(bs, .Standard) catch { _ => return .None }
+    .Some(raw)
+}
+
+/// Read a regular file without following links, at most `limit` bytes.
+pub fn read_file_bounded_nofollow(path: str, limit: u64) -> Result<Vec<u8>, str> needs { RecipeSys , std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else {
+        return .Err("path contains NUL: $path")
+    }
+    let fd = RecipeSys.rr_open_ro_nofollow(cs)
+    if (fd < 0i32) {
+        return .Err("cannot read $path: ${errno_str(fd)}")
+    }
+    let out_code: Vec<u32> = [0u32]
+    let slot = RecipeSys.rr_read_bounded_fd_dyn(fd, limit, mut out_code.slice_mut(0u64, 1u64))
+    let _ = RecipeSys.rr_close(fd)
+    if (slot < 0i32) {
+        if (out_code[0] == 4u32) {
+            return .Err("$path is larger than $limit bytes")
+        }
+        return .Err("cannot read $path: ${errno_str(slot)}")
+    }
+    .Ok(take_buf_bytes(slot))
+}
+
+fn random_hex_str(bytes_n: u64) -> str needs { RecipeSys, std.mem.Arena } {
+    let raw: Vec<u8> = Vec.filled<u8>(bytes_n, 0u8)
+    let _ = RecipeSys.rr_random_bytes(mut raw.slice_mut(0u64, bytes_n), bytes_n)
+    hex_encode(raw.view_of())
+}
+
+fn fsync_dir(path: str) needs { RecipeSys, std.mem.Arena } {
+    let .Some(cs) = cstr_of(path) else { return }
+    let fd = RecipeSys.rr_open_ro(cs)
+    if (fd >= 0i32) {
+        let _ = RecipeSys.rr_fsync(fd)
+        let _ = RecipeSys.rr_close(fd)
+    }
+}
+
+/// Write `bytes` to `path` through a new temporary file in the same folder
+/// (O_CREAT|O_EXCL|O_NOFOLLOW, fchmod/fdatasync, rename), leaving the old file
+/// whole on any failure.
+pub fn write_atomic_mode(path: str, bytes: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let dir = path_parent(path)
+    mkdir_p(dir, 0o755u32)?
+    let base = path_basename(path)
+    let pid = RecipeSys.rr_getpid()
+    let tmp: Option<str> = .None
+    let fd: i32 = -1i32
+    for _ in 0u64..8u64 {
+        let suffix = random_hex_str(8u64)
+        let cand = path_join(dir, ".${base}.tmp-${pid}-${suffix}")
+        let .Some(cs) = cstr_of(cand) else { continue }
+        let got = RecipeSys.rr_open_write_create_new_nofollow(cs, mode)
+        if (got >= 0i32) {
+            tmp = .Some(cand.clone())
+            fd = got
+            break
+        }
+    }
+    let .Some(tmp_path) = tmp else {
+        return .Err("cannot create temporary file beside $path")
+    }
+    let w = if (bytes.len() > 0u64) {
+        RecipeSys.rr_write_fd(fd, bytes, bytes.len())
+    } else {
+        0i64
+    }
+    if (w < 0i64) {
+        let _ = RecipeSys.rr_close(fd)
+        let _ = RecipeSys.rr_unlink(cstr_of(tmp_path) ?? return .Err("invalid temp path"))
+        return .Err("cannot write $tmp_path: ${errno_str(w.to_i32())}")
+    }
+    if (RecipeSys.rr_fchmod(fd, mode) != 0i32) {
+        let _ = RecipeSys.rr_close(fd)
+        if (cstr_of(tmp_path) is .Some(tcs)) { let _ = RecipeSys.rr_unlink(tcs) }
+        return .Err("cannot chmod $tmp_path")
+    }
+    let _ = RecipeSys.rr_fsync(fd)
+    let _ = RecipeSys.rr_close(fd)
+    let .Some(tc) = cstr_of(tmp_path) else { return .Err("invalid temp path") }
+    let .Some(dc) = cstr_of(path) else {
+        let _ = RecipeSys.rr_unlink(tc)
+        return .Err("invalid destination path")
+    }
+    let rc = RecipeSys.rr_rename(tc, dc)
+    if (rc != 0i32) {
+        let _ = RecipeSys.rr_unlink(tc)
+        return .Err("cannot replace $path: ${errno_str(rc)}")
+    }
+    fsync_dir(dir)
+    .Ok(())
+}
+
+pub fn write_file_atomic(path: str, data: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    write_atomic_mode(path, data, mode)
+}
+
+pub fn sync_directory(path: str) needs { RecipeSys, std.mem.Arena } {
+    fsync_dir(path)
+}
+
+/// Stable file identity for change detection: size and mtime in seconds.
+pub fn file_stamp(path: str) -> Option<(u64, i64)> needs { RecipeSys, std.mem.Arena } {
+    let st = lstat_path(path)?
+    .Some((st.size, st.mtime.to_i64()))
+}
+
+pub fn is_under(path: str, folder: str) -> bool {
+    path == folder || path.starts_with("$folder/")
+}
+
+pub fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if (!s.starts_with(prefix)) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+pub fn parse_octal(s: str) -> Option<u32> {
+    if (s.is_empty()) { return .None }
+    let val: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b < 48u8 || b > 55u8) { return .None }
+        val = (val << 3u32) | (b - 48u8).to_u32()
+    }
+    .Some(val)
+}
+
+pub fn format_octal(n: u32) -> str {
+    if (n == 0u32) { return "0".clone() }
+    let digits: Vec<u8> = []
+    let v: u32 = n
+    while (v > 0u32) {
+        let d = (v & 7u32).to_u8()
+        digits.push(48u8 + d)
+        v = v >> 3u32
+    }
+    let out: str = ""
+    let i = digits.len()
+    while (i > 0u64) {
+        i -= 1u64
+        out.push(byte_to_str(digits[i]))
+    }
+    out
 }

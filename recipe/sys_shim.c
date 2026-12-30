@@ -151,6 +151,13 @@ int32_t rr_getpid(void) { return (int32_t)getpid(); }
 int32_t rr_isatty(int32_t fd) { return isatty(fd) ? 1 : 0; }
 int64_t rr_now_unix_secs(void) { return (int64_t)time(NULL); }
 
+int32_t rr_setenv(const char *name, const char *value) {
+    if (!name || !value) {
+        return -EINVAL;
+    }
+    return setenv(name, value, 1);
+}
+
 int32_t rr_getenv_dyn(const char *name) {
     if (!name) {
         return -ENOENT;
@@ -964,6 +971,9 @@ int32_t rr_utimens(const char *path, int64_t mtime_sec) {
 
 typedef struct rr_evp_md_ctx_st rr_evp_md_ctx_t;
 typedef struct rr_evp_md_st rr_evp_md_t;
+typedef struct rr_evp_pkey_st rr_evp_pkey_t;
+typedef struct rr_evp_pkey_ctx_st rr_evp_pkey_ctx_t;
+typedef struct rr_engine_st rr_engine_t;
 
 typedef struct {
     void *handle;
@@ -974,6 +984,11 @@ typedef struct {
     int (*digest_init_ex)(rr_evp_md_ctx_t *, const rr_evp_md_t *, void *);
     int (*digest_update)(rr_evp_md_ctx_t *, const void *, size_t);
     int (*digest_final_ex)(rr_evp_md_ctx_t *, unsigned char *, unsigned int *);
+    int (*obj_txt2nid)(const char *);
+    rr_evp_pkey_t *(*pkey_new_raw_public_key)(int, rr_engine_t *, const unsigned char *, size_t);
+    void (*pkey_free)(rr_evp_pkey_t *);
+    int (*digest_verify_init)(rr_evp_md_ctx_t *, rr_evp_pkey_ctx_t **, const rr_evp_md_t *, rr_engine_t *, rr_evp_pkey_t *);
+    int (*digest_verify)(rr_evp_md_ctx_t *, const unsigned char *, size_t, const unsigned char *, size_t);
 } RrCryptoApi;
 
 static pthread_mutex_t g_crypto_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -995,8 +1010,15 @@ static int rr_crypto_try_load(const char *soname, RrCryptoApi *out) {
     api.digest_init_ex = (int (*)(rr_evp_md_ctx_t *, const rr_evp_md_t *, void *))dlsym(h, "EVP_DigestInit_ex");
     api.digest_update = (int (*)(rr_evp_md_ctx_t *, const void *, size_t))dlsym(h, "EVP_DigestUpdate");
     api.digest_final_ex = (int (*)(rr_evp_md_ctx_t *, unsigned char *, unsigned int *))dlsym(h, "EVP_DigestFinal_ex");
+    api.obj_txt2nid = (int (*)(const char *))dlsym(h, "OBJ_txt2nid");
+    api.pkey_new_raw_public_key = (rr_evp_pkey_t *(*)(int, rr_engine_t *, const unsigned char *, size_t))dlsym(h, "EVP_PKEY_new_raw_public_key");
+    api.pkey_free = (void (*)(rr_evp_pkey_t *))dlsym(h, "EVP_PKEY_free");
+    api.digest_verify_init = (int (*)(rr_evp_md_ctx_t *, rr_evp_pkey_ctx_t **, const rr_evp_md_t *, rr_engine_t *, rr_evp_pkey_t *))dlsym(h, "EVP_DigestVerifyInit");
+    api.digest_verify = (int (*)(rr_evp_md_ctx_t *, const unsigned char *, size_t, const unsigned char *, size_t))dlsym(h, "EVP_DigestVerify");
     if (!api.ctx_new || !api.ctx_free || !api.sha256 || !api.sha512
-        || !api.digest_init_ex || !api.digest_update || !api.digest_final_ex) {
+        || !api.digest_init_ex || !api.digest_update || !api.digest_final_ex
+        || !api.pkey_new_raw_public_key || !api.pkey_free
+        || !api.digest_verify_init || !api.digest_verify) {
         dlclose(h);
         return 0;
     }
@@ -1055,6 +1077,32 @@ int32_t rr_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
 
 int32_t rr_sha512(const uint8_t *data, uint64_t len, uint8_t *out64) {
     return rr_evp_digest(data, len, out64, 64u, 1);
+}
+
+int32_t rr_ed25519_verify(const uint8_t *pk32, const uint8_t *msg, uint64_t msg_len, const uint8_t *sig64) {
+    static const uint8_t empty = 0;
+    if (!pk32 || !sig64) return 0;
+    if (msg_len > 0 && !msg) return 0;
+    if (rr_crypto_ensure() != 0) return 0;
+    int nid = g_crypto.obj_txt2nid ? g_crypto.obj_txt2nid("ED25519") : 0;
+    if (nid <= 0) nid = 1087;
+    rr_evp_pkey_t *pkey = g_crypto.pkey_new_raw_public_key(nid, NULL, pk32, 32u);
+    if (!pkey) return 0;
+    rr_evp_md_ctx_t *ctx = g_crypto.ctx_new();
+    if (!ctx) {
+        g_crypto.pkey_free(pkey);
+        return 0;
+    }
+    int ok = 0;
+    if (g_crypto.digest_verify_init(ctx, NULL, NULL, NULL, pkey) == 1) {
+        const unsigned char *m = msg_len ? (const unsigned char *)msg : &empty;
+        if (g_crypto.digest_verify(ctx, sig64, 64u, m, (size_t)msg_len) == 1) {
+            ok = 1;
+        }
+    }
+    g_crypto.ctx_free(ctx);
+    g_crypto.pkey_free(pkey);
+    return ok ? 1 : 0;
 }
 
 /* ---- Pure C BLAKE3 (unkeyed, 32-byte digest, official spec) ---- */
