@@ -21,6 +21,7 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sendfile.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -1591,16 +1592,194 @@ int32_t rr_hash_file_all(const char *path, uint8_t *out_sha256, uint8_t *out_sha
     return 0;
 }
 
-/* ---- Optional libzstd.so.1 check (dlopen) ---- */
-int32_t rr_zstd_lib_available(void) {
-    static int checked = 0;
-    static int avail = 0;
-    if (!checked) {
-        void *h = dlopen("libzstd.so.1", RTLD_LAZY | RTLD_LOCAL);
-        if (h) {
-            avail = dlsym(h, "ZSTD_decompressStream") ? 1 : 0;
-        }
-        checked = 1;
+/* ---- Compressed streams (dlopen): zstd, xz/lzma and gzip, told apart by their first bytes.
+   BLOODLOSS has the libraries, not the programs zstd and xz. ---- */
+#define RR_IO (256u << 10)
+
+typedef struct { const void *src; size_t size; size_t pos; } RrZIn;
+typedef struct { void *dst; size_t size; size_t pos; } RrZOut;
+
+/* liblzma's lzma_stream (its ABI is fixed since 5.0) */
+typedef struct {
+    const uint8_t *next_in; size_t avail_in; uint64_t total_in;
+    uint8_t *next_out; size_t avail_out; uint64_t total_out;
+    const void *allocator; void *internal;
+    void *reserved_ptr[4]; uint64_t seek_pos; uint64_t reserved_int2;
+    size_t reserved_int3; size_t reserved_int4; int reserved_enum1; int reserved_enum2;
+} RrLzma;
+
+static int rr_write_all(int fd, const uint8_t *buf, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(fd, buf, n);
+        if (w < 0) { if (errno == EINTR) continue; return -errno; }
+        buf += w; n -= (size_t)w;
     }
-    return avail;
+    return 0;
+}
+
+static ssize_t rr_read_some(int fd, uint8_t *buf, size_t n) {
+    for (;;) {
+        ssize_t r = read(fd, buf, n);
+        if (r >= 0 || errno != EINTR) return r;
+    }
+}
+
+static int rr_unzstd(int in, int out, uint8_t *ib, size_t have, uint8_t *ob) {
+    void *h = dlopen("libzstd.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return -ENOSYS;
+    void *(*mk)(void) = (void *(*)(void))dlsym(h, "ZSTD_createDStream");
+    size_t (*fr)(void *) = (size_t (*)(void *))dlsym(h, "ZSTD_freeDStream");
+    size_t (*step)(void *, RrZOut *, RrZIn *) = (size_t (*)(void *, RrZOut *, RrZIn *))dlsym(h, "ZSTD_decompressStream");
+    unsigned (*bad)(size_t) = (unsigned (*)(size_t))dlsym(h, "ZSTD_isError");
+    size_t (*set)(void *, int, int) = (size_t (*)(void *, int, int))dlsym(h, "ZSTD_DCtx_setParameter");
+    if (!mk || !fr || !step || !bad) return -ENOSYS;
+    void *d = mk();
+    if (!d) return -ENOMEM;
+    if (set) (void)set(d, 100, 31); /* ZSTD_d_windowLogMax: packages made with --long */
+    int rc = 0; size_t left = 0;
+    while (have > 0) {
+        RrZIn i = { ib, have, 0 };
+        for (;;) {
+            RrZOut o = { ob, RR_IO, 0 };
+            left = step(d, &o, &i);
+            if (bad(left)) { rc = -EBADMSG; goto done; }
+            if ((rc = rr_write_all(out, ob, o.pos)) != 0) goto done;
+            if (i.pos == i.size && o.pos < o.size) break;
+        }
+        ssize_t r = rr_read_some(in, ib, RR_IO);
+        if (r < 0) { rc = -errno; goto done; }
+        have = (size_t)r;
+    }
+    if (left != 0) rc = -EBADMSG;
+done:
+    fr(d);
+    return rc;
+}
+
+static int rr_unxz(int in, int out, uint8_t *ib, size_t have, uint8_t *ob) {
+    void *h = dlopen("liblzma.so.5", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return -ENOSYS;
+    int (*init)(RrLzma *, uint64_t, uint32_t) = (int (*)(RrLzma *, uint64_t, uint32_t))dlsym(h, "lzma_auto_decoder");
+    int (*code)(RrLzma *, int) = (int (*)(RrLzma *, int))dlsym(h, "lzma_code");
+    void (*end)(RrLzma *) = (void (*)(RrLzma *))dlsym(h, "lzma_end");
+    if (!init || !code || !end) return -ENOSYS;
+    RrLzma z;
+    memset(&z, 0, sizeof(z));
+    if (init(&z, UINT64_MAX, 0x08u) != 0) return -ENOMEM; /* LZMA_CONCATENATED */
+    int rc = 0, st = 0, last = 0;
+    z.next_in = ib; z.avail_in = have;
+    while (st != 1) { /* LZMA_STREAM_END */
+        if (z.avail_in == 0 && !last) {
+            ssize_t r = rr_read_some(in, ib, RR_IO);
+            if (r < 0) { rc = -errno; break; }
+            if (r == 0) last = 1;
+            z.next_in = ib; z.avail_in = (size_t)r;
+        }
+        z.next_out = ob; z.avail_out = RR_IO;
+        st = code(&z, last ? 3 : 0); /* LZMA_FINISH : LZMA_RUN */
+        if (st != 0 && st != 1) { rc = -EBADMSG; break; }
+        if ((rc = rr_write_all(out, ob, RR_IO - z.avail_out)) != 0) break;
+    }
+    end(&z);
+    return rc;
+}
+
+static int rr_gunzip(int in, int out, off_t start, uint8_t *ob) {
+    void *h = dlopen("libz.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return -ENOSYS;
+    void *(*op)(int, const char *) = (void *(*)(int, const char *))dlsym(h, "gzdopen");
+    int (*rd)(void *, void *, unsigned) = (int (*)(void *, void *, unsigned))dlsym(h, "gzread");
+    int (*cl)(void *) = (int (*)(void *))dlsym(h, "gzclose");
+    if (!op || !rd || !cl) return -ENOSYS;
+    if (lseek(in, start, SEEK_SET) < 0) return -errno;
+    int fd = dup(in);
+    if (fd < 0) return -errno;
+    void *g = op(fd, "rb");
+    if (!g) { close(fd); return -ENOMEM; }
+    int rc = 0, n;
+    while ((n = rd(g, ob, RR_IO)) > 0) {
+        if ((rc = rr_write_all(out, ob, (size_t)n)) != 0) break;
+    }
+    if (n < 0) rc = -EBADMSG;
+    if (cl(g) != 0 && rc == 0) rc = -EBADMSG;
+    return rc;
+}
+
+static int rr_unpack_stream(int in, int out, off_t start) {
+    uint8_t *ib = (uint8_t *)malloc(RR_IO), *ob = (uint8_t *)malloc(RR_IO);
+    int rc;
+    if (!ib || !ob) { rc = -ENOMEM; goto done; }
+    size_t have = 0;
+    while (have < 6) {
+        ssize_t r = rr_read_some(in, ib + have, RR_IO - have);
+        if (r < 0) { rc = -errno; goto done; }
+        if (r == 0) break;
+        have += (size_t)r;
+    }
+    if (have >= 4 && ib[0] == 0x28 && ib[1] == 0xb5 && ib[2] == 0x2f && ib[3] == 0xfd) rc = rr_unzstd(in, out, ib, have, ob);
+    else if (have >= 6 && memcmp(ib, "\xfd" "7zXZ\0", 6) == 0) rc = rr_unxz(in, out, ib, have, ob);
+    else if (have >= 2 && ib[0] == 0x1f && ib[1] == 0x8b) rc = rr_gunzip(in, out, start, ob);
+    else if (have >= 3 && ib[0] == 0x5d && ib[1] == 0 && ib[2] == 0) rc = rr_unxz(in, out, ib, have, ob);
+    else rc = -EPROTONOSUPPORT;
+done:
+    free(ib); free(ob);
+    return rc;
+}
+
+/* The compressed stream at `offset` of `src` into the new file `dst`. */
+int32_t rr_unpack_file(const char *src, uint64_t offset, const char *dst) {
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return -errno;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) { int e = errno; close(in); return -e; }
+    int rc = lseek(in, (off_t)offset, SEEK_SET) < 0 ? -errno : rr_unpack_stream(in, out, (off_t)offset);
+    close(in);
+    if (close(out) != 0 && rc == 0) rc = -errno;
+    return rc;
+}
+
+/* Standard input to standard output, for `tar -I`. */
+int32_t rr_unpack_stdio(void) { return rr_unpack_stream(0, 1, 0); }
+
+int64_t rr_pread_fd(int32_t fd, uint64_t offset, uint8_t *buf, uint64_t cap) {
+    uint64_t done = 0;
+    while (done < cap) {
+        ssize_t n = pread(fd, buf + done, (size_t)(cap - done), (off_t)(offset + done));
+        if (n < 0) { if (errno == EINTR) continue; return -errno; }
+        if (n == 0) break;
+        done += (uint64_t)n;
+    }
+    return (int64_t)done;
+}
+
+/* `len` bytes at `offset` of `fd` into the new file `dst`, with its mode and time. */
+int32_t rr_write_range(int32_t fd, uint64_t offset, uint64_t len, const char *dst, uint32_t mode, int64_t mtime) {
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) return -errno;
+    int rc = 0;
+    off_t at = (off_t)offset;
+    while (len > 0) {
+        ssize_t n = sendfile(out, fd, &at, len > (1u << 30) ? (1u << 30) : (size_t)len);
+        if (n < 0) { if (errno == EINTR) continue; rc = -errno; break; }
+        if (n == 0) { rc = -EIO; break; }
+        len -= (uint64_t)n;
+    }
+    if (rc == 0 && fchmod(out, (mode_t)(mode & 07777)) != 0) rc = -errno;
+    struct timespec ts[2] = { { (time_t)mtime, 0 }, { (time_t)mtime, 0 } };
+    (void)futimens(out, ts);
+    if (close(out) != 0 && rc == 0) rc = -errno;
+    return rc;
+}
+
+int32_t rr_append_file(const char *path, const uint8_t *data, uint64_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    int rc = rr_write_all(fd, data, (size_t)len);
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    return rc;
+}
+
+int32_t rr_open_read(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
 }

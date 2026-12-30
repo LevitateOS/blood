@@ -1,0 +1,445 @@
+/// Package groups: recipes with `const PACKAGES` and a NAME.pins file. The
+/// pinned RPMs are fetched, checked and unpacked in pin order into the recipe's
+/// output tree. What a plain folder cannot hold (owner names, full modes and
+/// file capabilities) goes in a file beside the tree, one line per path, where
+/// a later line replaces an earlier one.
+/// Mirrors tools/recipe/src/core/executor/private/builtin/{fetch,system}.rs.
+namespace recipe
+
+const GR_MIRROR: str = "https://github.com/LevitateOS/mirror/releases/download"
+const GR_CAPS: str = "chown dac_override dac_read_search fowner fsetid kill setgid setuid setpcap linux_immutable net_bind_service net_broadcast net_admin net_raw ipc_lock ipc_owner sys_module sys_rawio sys_chroot sys_ptrace sys_pacct sys_admin sys_boot sys_nice sys_resource sys_time sys_tty_config mknod lease audit_write audit_control setfcap mac_override mac_admin syslog wake_alarm block_suspend audit_read perfmon bpf checkpoint_restore"
+
+pub struct GrMeta {
+    pub mode: Option<u32>,
+    pub user: str,
+    pub group: str,
+    pub caps: str,
+}
+
+pub fn gr_meta_path(tree: str) -> str { "$tree.owners" }
+
+fn gr_append(path: str, text: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    provide { std.mem.Arena } {
+        let .Some(cs) = cstr_of(path) else { return .Err("invalid path $path") }
+        let bytes = std.bytes.of_str(text)
+        let rc = RecipeSys.rr_append_file(cs, bytes.view_of(), bytes.len())
+        if (rc != 0i32) { return .Err("cannot write $path: ${errno_str(rc)}") }
+        .Ok(())
+    }
+}
+
+/// Record the mode a helper gave `rel`; its owner stays the package's.
+pub fn gr_note_mode(tree: str, rel: str, mode: u32) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (!path_is_file(gr_meta_path(tree))) { return .Ok(()) }
+    gr_append(gr_meta_path(tree), "M\t$rel\t$mode\n")
+}
+
+/// Forget what the packages said of `rel`: something else stands there now.
+pub fn gr_forget(tree: str, rel: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (!path_is_file(gr_meta_path(tree))) { return .Ok(()) }
+    gr_append(gr_meta_path(tree), "X\t$rel\n")
+}
+
+/// Every path the side file speaks of, with its last word.
+pub fn gr_read_meta(tree: str) -> Result<Map<str, GrMeta>, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let out: Map<str, GrMeta> = Map.new()
+    let path = gr_meta_path(tree)
+    if (!path_is_file(path)) { return .Ok(out) }
+    let text = read_file_str(path)?
+    for line in text.lines() {
+        let f = line.split("\t")
+        if (f.len() < 2u64) { continue }
+        if (f[0] == "X") {
+            let _ = out.remove(f[1])
+        } else if (f[0] == "M" && f.len() >= 3u64) {
+            let mode = gr_dec_u32(f[2])
+            let user: str = ""
+            let group: str = ""
+            let caps: str = ""
+            if (out.get_view(f[1]) is .Some(old)) {
+                user = old.user.clone()
+                group = old.group.clone()
+                caps = old.caps.clone()
+            }
+            let _ = out.insert(f[1].clone(), GrMeta { mode: .Some(mode), user: user, group: group, caps: caps })
+        } else if (f[0] == "P" && f.len() >= 6u64) {
+            let _ = out.insert(f[1].clone(), GrMeta {
+                mode: .Some(gr_dec_u32(f[2])), user: f[3].clone(), group: f[4].clone(), caps: f[5].clone(),
+            })
+        }
+    }
+    .Ok(out)
+}
+
+fn gr_dec_u32(s: str) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b >= 48u8 && b <= 57u8) { n = n * 10u32 + (b - 48u8).to_u32() }
+    }
+    n
+}
+
+fn gr_hex_le(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0u64..4u64 {
+        let b = (v >> (i * 8u64)) & 255u64
+        out.push(digits[(b >> 4u64)..((b >> 4u64) + 1u64)])
+        out.push(digits[(b & 15u64)..((b & 15u64) + 1u64)])
+    }
+    out
+}
+
+/// `security.capability` (version 2) in hex, from an RPM's capability text.
+fn gr_caps_hex(text: str) -> Result<str, str> {
+    let names = GR_CAPS.split_whitespace()
+    let permitted: u64 = 0u64
+    let inheritable: u64 = 0u64
+    let effective: u64 = 0u64
+    for clause in text.split_whitespace() {
+        let .Some(pair) = split_once(clause, "=") else { return .Err("unsupported RPM capability syntax '$text'") }
+        let mask: u64 = 0u64
+        for name in pair.0.split(",") {
+            let found = false
+            for i in 0u64..names.len() {
+                if (name == "cap_${names[i]}") {
+                    mask = mask | (1u64 << i)
+                    found = true
+                    break
+                }
+            }
+            if (!found) { return .Err("unknown capability '$name'") }
+        }
+        if (pair.1.contains("p")) { permitted = permitted | mask }
+        if (pair.1.contains("i")) { inheritable = inheritable | mask }
+        if (pair.1.contains("e")) { effective = effective | mask }
+    }
+    if (effective != 0u64 && effective != (permitted | inheritable)) {
+        return .Err("file capability effective flags disagree in '$text'")
+    }
+    let magic: u64 = if (effective != 0u64) { 0x02000001u64 } else { 0x02000000u64 }
+    let low = 0xffffffffu64
+    .Ok("${gr_hex_le(magic)}${gr_hex_le(permitted & low)}${gr_hex_le(inheritable & low)}${gr_hex_le(permitted >> 32u64)}${gr_hex_le(inheritable >> 32u64)}")
+}
+
+// ---- Fetching ----
+
+/// A download of `sha` that the offline cache or a mirror has, at `dst`.
+pub fn gr_cached(sha: str) -> Option<str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let .Some(dir) = env_get("RECIPE_CACHE_DIR") else { return .None }
+    if (dir.is_empty()) { return .None }
+    let path = "$dir/sha256/$sha"
+    if (!path_is_file(path)) { return .None }
+    match sha256_file(path) {
+        .Ok(have) if have == sha => .Some(path)
+        _ => .None
+    }
+}
+
+pub fn gr_mirror_urls(sha: str) -> Vec<str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let out: Vec<str> = []
+    let bases = env_get("RECIPE_MIRRORS") ?? GR_MIRROR.clone()
+    for base in bases.split_whitespace() {
+        out.push("$base/sha256-${sha[0u64..2u64]}/$sha")
+    }
+    out
+}
+
+/// Fetch several files at once; a file that fails is only missing afterwards.
+fn gr_download(jobs: [(str, str)], work: str) -> Result<str, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let config: str = ""
+    for i in 0u64..jobs.len {
+        config.push("url = ${json_quote(jobs[i].0)}\noutput = ${json_quote(jobs[i].1)}\n")
+    }
+    let list = path_join(work, ".fetch")
+    write_file_str(list, config)?
+    let res = run_capture("curl", [
+        "--fail", "--silent", "--show-error", "--location", "--proto", "=https,http,file",
+        "--retry", "3", "--connect-timeout", "30", "--parallel", "--parallel-max", "8", "--config", list.clone(),
+    ], ".")?
+    remove_tree(list)
+    .Ok(res.stderr.trim().clone())
+}
+
+/// Every pinned package of this system as a checked file, in pin order.
+fn gr_fetch(name: str, pins: [PinEntry], dl_dir: str, no_network: bool) -> Result<Vec<str>, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let paths: Vec<str> = []
+    let missing: Vec<u64> = []
+    for i in 0u64..pins.len {
+        if (gr_cached(pins[i].sha256) is .Some(at)) {
+            paths.push(at)
+            continue
+        }
+        let at = path_join(dl_dir, "${pins[i].sha256}.pkg")
+        let have = path_is_file(at) && sha256_file(at)? == pins[i].sha256
+        if (!have) { missing.push(i) }
+        paths.push(at)
+    }
+    if (missing.is_empty()) { return .Ok(paths) }
+    if (no_network) { return .Err("$name: network disabled and ${missing.len()} pinned packages are not in the cache, first ${pin_entry_filename(pins[missing[0]])}") }
+    let said: str = ""
+    for round in 0u64..3u64 {
+        let jobs: Vec<(str, str)> = []
+        for m in missing {
+            let urls: Vec<str> = if (round == 0u64) { [pins[m].url.clone()] } else { gr_mirror_urls(pins[m].sha256) }
+            let ui = if (round == 0u64) { 0u64 } else { round - 1u64 }
+            if (ui < urls.len()) { jobs.push((urls[ui].clone(), paths[m].clone())) }
+        }
+        if (jobs.is_empty()) { break }
+        said = gr_download(jobs.view_of(), dl_dir)?
+        let still: Vec<u64> = []
+        for m in missing {
+            let ok = path_is_file(paths[m]) && sha256_file(paths[m])? == pins[m].sha256
+            if (!ok) {
+                remove_tree(paths[m])
+                still.push(m)
+            }
+        }
+        missing = still
+        if (missing.is_empty()) { return .Ok(paths) }
+    }
+    .Err("$name: cannot fetch ${pin_entry_filename(pins[missing[0]])} (${missing.len()} of its packages are missing): $said")
+}
+
+// ---- Unpacking ----
+
+/// The folder `rel` really is inside `tree`, made when missing: a link to a
+/// folder is followed inside the tree, anything else in the way is replaced.
+fn gr_folder(tree: str, rel: str, mut known: Map<str, str>, depth: u64) -> Result<str, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (rel.is_empty() || rel == ".") { return .Ok("") }
+    if (known.lookup(rel) is .Some(at)) { return .Ok(at) }
+    if (depth > 40u64) { return .Err("too many links in the way of $rel") }
+    let up = path_parent(rel)
+    let above = gr_folder(tree, if (up == ".") { "" } else { up }, mut known, depth + 1u64)?
+    let here = if (above.is_empty()) { path_basename(rel).clone() } else { "$above/${path_basename(rel)}" }
+    let full = path_join(tree, here)
+    let result = here.clone()
+    match lstat_path(full) {
+        .Some(st) if st.is_dir() => {}
+        .Some(st) if st.is_symlink() => {
+            let target = readlink_opt(full) ?? ""
+            let joined = if (target.starts_with("/")) { target.clone() } else { "$above/$target" }
+            result = gr_folder(tree, gr_clean(joined), mut known, depth + 1u64)?
+        }
+        .Some(_) => {
+            remove_tree(full)
+            mkdir_p(full, 0o755u32)?
+        }
+        .None => mkdir_p(full, 0o755u32)?
+    }
+    let _ = known.insert(rel.clone(), result.clone())
+    .Ok(result)
+}
+
+/// `path` without empty, `.` and `..` parts; it never leaves the tree.
+fn gr_clean(path: str) -> str {
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        if (p.is_empty() || p == ".") { continue }
+        if (p == "..") { let _ = (try parts.pop()) } else { parts.push(p.clone()) }
+    }
+    let out: str = ""
+    for i in 0u64..parts.len() {
+        if (i > 0u64) { out.push("/") }
+        out.push(parts[i])
+    }
+    out
+}
+
+fn gr_place(tree: str, rel: str, mut known: Map<str, str>) -> Result<str, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    provide { std.mem.Arena } {
+        let up = path_parent(rel)
+        let above = gr_folder(tree, if (up == ".") { "" } else { up }, mut known, 0u64)?
+        let here = if (above.is_empty()) { path_basename(rel).clone() } else { "$above/${path_basename(rel)}" }
+        let full = path_join(tree, here)
+        if (lstat_path(full) is .Some(st)) {
+            if (st.is_dir()) {
+                let .Some(dc) = cstr_of(full) else { return .Err("invalid path $rel") }
+                let rc = RecipeSys.rr_rmdir(dc)
+                if (rc != 0i32) { return .Err("/$here is a folder and a package has a file there") }
+            } else if (cstr_of(full) is .Some(fc)) {
+                let _ = RecipeSys.rr_unlink(fc)
+            }
+        }
+        .Ok(here)
+    }
+}
+
+fn gr_read_at(fd: i32, at: u64, len: u64) -> Result<Vec<u8>, str> needs { RecipeSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    if (len == 0u64) { return .Ok(buf) }
+    let got = RecipeSys.rr_pread_fd(fd, at, mut buf.slice_mut(0u64, len), len)
+    if (got != len.to_i64()) { return .Err("truncated package") }
+    .Ok(buf)
+}
+
+fn gr_link(tree: str, first: str, rel: str) -> Result<(), str> needs { RecipeSys, std.mem.Arena } {
+    provide { std.mem.Arena } {
+        let .Some(from) = cstr_of(path_join(tree, first)) else { return .Err("invalid path $first") }
+        let .Some(to) = cstr_of(path_join(tree, rel)) else { return .Err("invalid path $rel") }
+        let rc = RecipeSys.rr_link(from, to)
+        if (rc != 0i32) { return .Err("cannot link /$rel to /$first: ${errno_str(rc)}") }
+        .Ok(())
+    }
+}
+
+fn gr_unpack_cpio(fd: i32, tree: str, hdr: RpmHeader, mut known: Map<str, str>, mut meta: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0u64..hdr.files.len() {
+        let _ = index.insert(strip_leading_dot_slash(hdr.files[i]), i)
+    }
+    // Hard links: their names so far, by inode, until the member with the bytes.
+    let waiting: Map<str, Vec<str>> = Map.new()
+    let off: u64 = 0u64
+    while (true) {
+        let h = gr_read_at(fd, off, 110u64)?
+        let hv = h.view_of()
+        if (h[0] != 48u8 || h[1] != 55u8 || h[2] != 48u8 || h[3] != 55u8 || h[4] != 48u8 || (h[5] != 49u8 && h[5] != 50u8)) {
+            return .Err("not a newc cpio payload")
+        }
+        let ino = parse_hex_u32(hv, 6u64, 8u64)?
+        let mode = parse_hex_u32(hv, 14u64, 8u64)?
+        let nlink = parse_hex_u32(hv, 38u64, 8u64)?
+        let mtime = parse_hex_u32(hv, 46u64, 8u64)?
+        let size = parse_hex_u32(hv, 54u64, 8u64)?.to_u64()
+        let namesize = parse_hex_u32(hv, 94u64, 8u64)?.to_u64()
+        if (namesize == 0u64 || namesize > 4098u64) { return .Err("bad cpio name length $namesize") }
+        let nb = gr_read_at(fd, off + 110u64, namesize)?
+        let raw = slice_to_str(nb.view_of(), 0u64, namesize - 1u64)?
+        let body = off + ((110u64 + namesize + 3u64) / 4u64) * 4u64
+        off = body + ((size + 3u64) / 4u64) * 4u64
+        if (raw == "TRAILER!!!") { break }
+        let rel = strip_leading_dot_slash(raw)
+        if (rel.is_empty()) { continue }
+        if (!is_safe_archive_member(rel) || rel.contains("\t") || rel.contains("\n")) { return .Err("refused unsafe member path '$raw'") }
+        let kind = mode & 0o170000u32
+        let perm = mode & 0o7777u32
+        let user: str = ""
+        let group: str = ""
+        let caps: str = ""
+        if (index.lookup(rel) is .Some(i)) {
+            if (i < hdr.users.len() && hdr.users[i] != "root") { user = hdr.users[i].clone() }
+            if (i < hdr.groups.len() && hdr.groups[i] != "root") { group = hdr.groups[i].clone() }
+            if (i < hdr.caps.len() && !hdr.caps[i].is_empty()) { caps = gr_caps_hex(hdr.caps[i])? }
+        }
+        let here: str = ""
+        if (kind == 0o040000u32) {
+            here = gr_folder(tree, rel, mut known, 0u64)?
+            if (cstr_of(path_join(tree, here)) is .Some(dc)) { let _ = RecipeSys.rr_chmod(dc, (perm & 0o777u32) | 0o700u32) }
+        } else if (kind == 0o120000u32) {
+            if (size > 4096u64) { return .Err("link target too long at $rel") }
+            let tb = gr_read_at(fd, body, size)?
+            here = gr_place(tree, rel, mut known)?
+            let .Some(tc) = cstr_of(slice_to_str(tb.view_of(), 0u64, size)?) else { return .Err("invalid link target at $rel") }
+            let .Some(lc) = cstr_of(path_join(tree, here)) else { return .Err("invalid path $rel") }
+            let rc = RecipeSys.rr_symlink(tc, lc)
+            if (rc != 0i32) { return .Err("cannot link /$here: ${errno_str(rc)}") }
+        } else if (kind == 0o100000u32) {
+            here = gr_place(tree, rel, mut known)?
+            let key = "$ino"
+            let write_at = here.clone()
+            let write_now = true
+            if (nlink > 1u32) {
+                let names: Vec<str> = []
+                if (waiting.get_view(key) is .Some(w)) { for n in w { names.push(n.clone()) } }
+                names.push(here.clone())
+                write_now = size > 0u64 || names.len() >= nlink.to_u64()
+                write_at = names[0].clone()
+                let _ = waiting.insert(key.clone(), names)
+            }
+            if (write_now) {
+                let .Some(fc) = cstr_of(path_join(tree, write_at)) else { return .Err("invalid path $rel") }
+                let rc = RecipeSys.rr_write_range(fd, body, size, fc, (perm & 0o777u32) | 0o600u32, mtime.to_i64())
+                if (rc != 0i32) { return .Err("cannot write /$write_at: ${errno_str(rc)}") }
+                if (waiting.get_view(key) is .Some(w)) {
+                    for n in 1u64..w.len() { gr_link(tree, w[0], w[n])? }
+                }
+                let _ = waiting.remove(key)
+            }
+        } else {
+            return .Err("a device or socket at $rel is not supported")
+        }
+        meta.push("P\t$here\t$perm\t$user\t$group\t$caps\n")
+    }
+    .Ok(())
+}
+
+fn gr_unpack_rpm(archive: str, tree: str, scratch: str, mut known: Map<str, str>, mut meta: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    provide { std.mem.Arena } {
+        let .Some(ac) = cstr_of(archive) else { return .Err("invalid path $archive") }
+        let .Some(st) = stat_path(archive) else { return .Err("cannot read $archive") }
+        let afd = RecipeSys.rr_open_read(ac)
+        if (afd < 0i32) { return .Err("cannot open $archive: ${errno_str(afd)}") }
+        let some = if (st.size < 4194304u64) { st.size } else { 4194304u64 }
+        let head = gr_read_at(afd, 0u64, some)
+        let parsed: Result<RpmHeader, str> = match head { .Ok(b) => parse_rpm_header(b.view_of()), .Err(e) => Result<RpmHeader, str>.Err(e) }
+        if (parsed is .Err(_) && st.size > some) {
+            let whole = gr_read_at(afd, 0u64, st.size)
+            parsed = match whole { .Ok(b) => parse_rpm_header(b.view_of()), .Err(e) => Result<RpmHeader, str>.Err(e) }
+        }
+        let _ = RecipeSys.rr_close(afd)
+        let hdr = parsed?
+        if (hdr.format != "cpio") { return .Err("payload format '${hdr.format}' is not cpio") }
+        rpm_payload_to_file(archive, hdr, scratch)?
+        let .Some(sc) = cstr_of(scratch) else { return .Err("invalid path $scratch") }
+        let fd = RecipeSys.rr_open_read(sc)
+        if (fd < 0i32) { return .Err("cannot open $scratch: ${errno_str(fd)}") }
+        let done = gr_unpack_cpio(fd, tree, hdr, mut known, mut meta)
+        let _ = RecipeSys.rr_close(fd)
+        remove_tree(scratch)
+        done
+    }
+}
+
+/// Fetch and unpack the pinned packages of `d` into `tree`. Packages without
+/// kept state go first and lose their `var`; the others keep it.
+/// The result is what `src.packages` holds for a recipe with `build`.
+pub fn gr_unpack_packages(d: Declaration, dl_dir: str, tree: str, host_libc: str, host_os: Option<str>, no_network: bool, unpack: bool) -> Result<Vec<RhaiVal>, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let .Some(pp) = d.pins_path else { return .Err("${d.name} has PACKAGES and no pins file") }
+    let pins = pins_read(pp)?
+    let .Some(section) = pins_section_for(pins, host_libc, host_os) else {
+        return .Err("${d.name} has no build for this system")
+    }
+    if (section.format != "rpm") { return .Err("${d.name}: this system installs rpm packages, not ${section.format}") }
+    let list: Vec<PinEntry> = []
+    for p in section.packages {
+        list.push(PinEntry { name: p.name.clone(), sha256: p.sha256.clone(), bytes: p.bytes, has_var: p.has_var, url: p.url.clone(), licence: p.licence.clone() })
+    }
+    let paths = gr_fetch(d.name, list.view_of(), dl_dir, no_network)?
+    let out: Vec<RhaiVal> = []
+    for i in 0u64..list.len() {
+        out.push(.MapVal([
+            ("name", .Str(list[i].name.clone())), ("path", .Str(paths[i].clone())), ("sha256", .Str(list[i].sha256.clone())),
+            ("bytes", .Int(list[i].bytes.to_i64())), ("keep_var", .Bool(list[i].has_var)),
+            ("licence", match list[i].licence { .Some(l) => .Str(l.clone()), .None => .Unit }),
+        ]))
+    }
+    if (!unpack) { return .Ok(out) }
+    let known: Map<str, str> = Map.new()
+    let meta_path = gr_meta_path(tree)
+    let scratch = "$tree.payload"
+    remove_tree(meta_path)
+    gr_append(meta_path, "")?
+    for phase in 0u64..2u64 {
+        for i in 0u64..list.len() {
+            if (list[i].has_var != (phase == 1u64)) { continue }
+            let meta: str = ""
+            let done = gr_unpack_rpm(paths[i], tree, scratch, mut known, mut meta)
+            if (done is .Err(e)) { return .Err("${d.name}: unpacking ${list[i].name}: $e") }
+            gr_append(meta_path, meta)?
+        }
+        if (phase == 0u64) {
+            remove_tree(path_join(tree, "var"))
+            known = Map.new()
+        }
+    }
+    .Ok(out)
+}
+
+/// The folders a system package never owns.
+pub fn gr_finish_system(tree: str) needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    for rel in ["run", "tmp", "boot", "home", "root", "proc", "sys", "dev", "lost+found", "var/run", "var/tmp", "var/lock"] {
+        remove_tree(path_join(tree, rel))
+    }
+}

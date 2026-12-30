@@ -5,6 +5,10 @@ namespace recipe
 pub struct SysPayload {
     pub pkg: SysPkg,
     pub dir: str,
+    /// What its `var` holds: made in the root where missing, owned by nobody.
+    pub seeds: Vec<SysFileEntry>,
+    /// The sysusers.d lines its recipe declares.
+    pub account_lines: Vec<str>,
 }
 
 pub struct SysRecipeRecord {
@@ -34,6 +38,7 @@ pub struct SysPlanResult {
     pub plan: ApPlan,
     pub receipt: SysReceipt,
     pub changes: Vec<SysChange>,
+    pub created: Vec<(str, AcctCreated)>,
 }
 
 pub struct SysWriteOutcome {
@@ -44,31 +49,13 @@ pub struct SysWriteOutcome {
     pub present: Vec<str>,
     pub receipt: Option<SysReceipt>,
     pub freed: u64,
+    pub accounts: Vec<(str, AcctCreated)>, // package, account
+    pub seeded: Vec<str>,
 }
 
 fn sp_pkg_find(pkgs: [SysPkg], name: str) -> Option<SysPkg> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
     for i in 0u64..pkgs.len() {
         if (pkgs[i].name == name) { return .Some(sys_pkg_clone(pkgs[i])) }
-    }
-    .None
-}
-
-fn sp_old_owns(rec: SysReceipt, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
-    for i in 0u64..rec.packages.len() {
-        let p = rec.packages[i]
-        for j in 0u64..p.files.len() {
-            if (p.files[j].path == path) { return true }
-        }
-    }
-    false
-}
-
-fn sp_old_prior(rec: SysReceipt, path: str) -> Option<SysFileEntry> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
-    for i in 0u64..rec.packages.len() {
-        let p = rec.packages[i]
-        for j in 0u64..p.files.len() {
-            if (p.files[j].path == path) { return .Some(p.files[j].clone()) }
-        }
     }
     .None
 }
@@ -83,28 +70,6 @@ fn sp_str_has(items: [str], s: str) -> bool {
     false
 }
 
-fn sp_other_unchanged_owns(rec: SysReceipt, changed_names: [str], path: str) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
-    for i in 0u64..rec.packages.len() {
-        let p = rec.packages[i]
-        if (sp_names_has(changed_names, p.name.clone())) { continue }
-        for j in 0u64..p.files.len() {
-            if (p.files[j].path == path) { return true }
-        }
-    }
-    false
-}
-
-fn sp_binary_insert(mut items: Vec<str>, p: str) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
-    for i in 0u64..items.len() {
-        if (items[i] == p) { return }
-        if (items[i] > p) {
-            items.insert(i, p.clone())
-            return
-        }
-    }
-    items.push(p.clone())
-}
-
 fn sp_files_sorted(pkg: SysPkg) -> Vec<SysFileEntry> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
     let out: Vec<SysFileEntry> = []
     for i in 0u64..pkg.files.len() { out.push(pkg.files[i].clone()) }
@@ -114,42 +79,87 @@ fn sp_files_sorted(pkg: SysPkg) -> Vec<SysFileEntry> needs { std.sys.Fs, std.sys
     out
 }
 
-fn sp_walk_payload(dir: str, rel_prefix: str, mut out: Vec<SysFileEntry>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
-    for name in listdir(dir.clone()) {
-        if (rel_prefix.is_empty() && (name == ".recipe-target-metadata.json" || name == ".live-payload-role")) { continue }
-        if (!rel_prefix.is_empty() && name == ".recipe-target-metadata.json") { continue }
-        let full = path_join(dir.clone(), name.clone())
+/// The entries of one folder of an output, sorted, with hard links (a further
+/// name of an inode already seen) and what the packages said of each path.
+fn sp_walk_payload(dir: str, rel_prefix: str, meta: Map<str, GrMeta>, mut inodes: Map<str, (str, str)>, mut out: Vec<SysFileEntry>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let names = listdir(dir)
+    names.sort()
+    for name in names {
+        if (name == ".recipe-target-metadata.json" || (rel_prefix.is_empty() && name == ".live-payload-role")) { continue }
+        let full = path_join(dir, name)
         let rel = if (rel_prefix.is_empty()) { name.clone() } else { "$rel_prefix/$name" }
-        let .Some(st) = lstat_path(full.clone()) else { continue }
-        if (st.is_dir()) {
-            out.push(SysFileEntry {
-                path: rel.clone(), kind: "dir".clone(), mode: st.perm().to_u32(), uid: 0u32, gid: 0u32,
-                user: .None, group: .None, xattrs: [], link: .None, sha256: .None,
-            })
-            sp_walk_payload(full, rel, mut out)?
-        } else if (st.is_symlink()) {
-            out.push(SysFileEntry {
-                path: rel.clone(), kind: "symlink".clone(), mode: 0o777u32, uid: 0u32, gid: 0u32,
-                user: .None, group: .None, xattrs: [], link: readlink_opt(full), sha256: .None,
-            })
-        } else if (st.is_file()) {
-            let sha = sha256_file(full)?
-            out.push(SysFileEntry {
-                path: rel.clone(), kind: "file".clone(), mode: st.perm().to_u32(), uid: 0u32, gid: 0u32,
-                user: .None, group: .None, xattrs: [], link: .None, sha256: .Some(sha),
-            })
+        let .Some(fc) = cstr_of(full) else { continue }
+        let st: Vec<u64> = Vec.filled<u64>(13u64, 0u64)
+        if (RecipeSys.rr_lstat(fc, mut st.slice_mut(0u64, 13u64)) != 0i32) { continue }
+        let kind = st[2] & 0o170000u64
+        let entry = SysFileEntry {
+            path: rel.clone(), kind: "dir", mode: (st[2] & 0o7777u64).to_u32(), uid: 0u32, gid: 0u32,
+            user: .None, group: .None, xattrs: [], link: .None, sha256: .None,
         }
+        if (kind == 0o120000u64) {
+            entry.kind = "symlink"
+            entry.mode = 0o777u32
+            entry.link = readlink_opt(full)
+        } else if (kind == 0o100000u64) {
+            entry.kind = "file"
+            let key = "${st[0]}:${st[1]}"
+            if (st[3] > 1u64 && inodes.contains(key)) {
+                if (inodes.get_view(key) is .Some(first)) {
+                    entry.kind = "hardlink"
+                    entry.link = .Some(first.0.clone())
+                    entry.sha256 = .Some(first.1.clone())
+                }
+            } else {
+                let sha = sha256_file(full)?
+                if (st[3] > 1u64) { let _ = inodes.insert(key, (rel.clone(), sha.clone())) }
+                entry.sha256 = .Some(sha)
+            }
+        } else if (kind != 0o040000u64) {
+            continue
+        }
+        if (meta.get_view(rel) is .Some(m)) {
+            if (entry.kind != "symlink") {
+                if (m.mode is .Some(mode)) { entry.mode = mode }
+                if (!m.caps.is_empty()) { entry.xattrs = [("security.capability", m.caps.clone())] }
+            }
+            if (!m.user.is_empty()) { entry.user = .Some(m.user.clone()) }
+            if (!m.group.is_empty()) { entry.group = .Some(m.group.clone()) }
+        }
+        out.push(entry)
+        if (kind == 0o040000u64) { sp_walk_payload(full, rel, meta, mut inodes, mut out)? }
     }
     .Ok(())
 }
 
 pub fn sys_payload_files_from_dir(dir: str) -> Result<Vec<SysFileEntry>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
     let out: Vec<SysFileEntry> = []
-    sp_walk_payload(dir, "".clone(), mut out)?
+    let inodes: Map<str, (str, str)> = Map.new()
+    let meta = gr_read_meta(dir)?
+    sp_walk_payload(dir, "", meta, mut inodes, mut out)?
     out.sort_by { a, b =>
         if (a.path < b.path) { .Less } else if (a.path > b.path) { .Greater } else { .Equal }
     }
     .Ok(out)
+}
+
+/// Take `var` out of a system package's files: it is state, not the package's.
+/// A seed that was a hard link becomes a file with the first name's bytes.
+fn sp_split_seeds(files: Vec<SysFileEntry>) -> (Vec<SysFileEntry>, Vec<SysFileEntry>) needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let own: Vec<SysFileEntry> = []
+    let seeds: Vec<SysFileEntry> = []
+    for f in files {
+        if (f.path == "var" || f.path.starts_with("var/")) {
+            let e = f.clone()
+            if (e.kind == "hardlink") {
+                e.kind = "file"
+                e.link = .None
+            }
+            seeds.push(e)
+        } else {
+            own.push(f.clone())
+        }
+    }
+    (own, seeds)
 }
 
 fn sp_graph_visit(
@@ -401,6 +411,10 @@ pub fn sys_produce_item(
             resolved.push((stem.clone(), name.clone()))
             continue
         }
+        let system = d.needs.outputs.contains("system")
+        let host_libc = detect_host_libc_in(resolve_host_root(host_root))
+        let account_lines: Vec<str> = []
+        for line in d.accounts { if (line.0 == host_libc) { account_lines.push(line.1.clone()) } }
         let recipe_abs = d.recipe_path.clone()
         let file_sha = d.file_sha256.clone()
         let needs_pretty = sp_needs_pretty(d.needs)
@@ -411,13 +425,20 @@ pub fn sys_produce_item(
         remove_tree(dl_dir)
         remove_tree(unpack_dir)
         let files = sys_payload_files_from_dir(out_dir.clone())?
+        remove_tree(gr_meta_path(out_dir))
+        let seeds: Vec<SysFileEntry> = []
+        if (system) {
+            let (own, state) = sp_split_seeds(files)
+            files = own
+            seeds = state
+        }
         payloads.push(SysPayload {
             pkg: SysPkg {
                 name: name.clone(), version: version, recipe: recipe_abs,
                 recipe_digest: digest.clone(), architecture: "x86_64".clone(),
                 target: target_kind.clone(), deps: pkg_deps, files: files, accounts: [],
             },
-            dir: out_dir,
+            dir: out_dir, seeds: seeds, account_lines: account_lines,
         })
         resolved.push((stem.clone(), name.clone()))
         records.push(SysRecipeRecord { digest: digest.clone(), file_sha256: file_sha, needs_pretty: needs_pretty })
@@ -425,19 +446,112 @@ pub fn sys_produce_item(
     .Ok(SysProducedItem { named: named.clone(), name: main_name.clone(), payloads: payloads, present: present, records: records, freed: freed_total })
 }
 
-fn sp_plan_observe(root: str, paths: [str], old_prior: [Option<SysFileEntry>], root_user: bool) -> Vec<Option<SysFileEntry>> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
-    let vals: Vec<Option<SysFileEntry>> = []
-    for i in 0u64..paths.len() {
-        vals.push(ap_observe(root.clone(), paths[i].clone(), old_prior[i].clone(), root_user))
+/// Give every entry the ids its owner names have in the root after the change.
+fn sp_resolve_owners(mut files: Vec<SysFileEntry>, users: Map<str, u32>, groups: Map<str, u32>, pkg: str, root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for i in 0u64..files.len() {
+        if (files[i].user is .Some(un)) {
+            let .Some(id) = users.lookup(un) else {
+                return .Err("${files[i].path} of $pkg belongs to user $un, which $root does not have and which no sysusers.d file of the change creates")
+            }
+            files[i].uid = id
+            files[i].user = .None
+        }
+        if (files[i].group is .Some(gn)) {
+            let .Some(id) = groups.lookup(gn) else {
+                return .Err("${files[i].path} of $pkg belongs to group $gn, which $root does not have and which no sysusers.d file of the change creates")
+            }
+            files[i].gid = id
+            files[i].group = .None
+        }
     }
-    vals
+    .Ok(())
+}
+
+fn sp_id_map(text: str) -> Map<str, u32> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Map<str, u32> = Map.new()
+    for pair in acct_ids(text) { let _ = out.insert(pair.0.clone(), pair.1) }
+    out
+}
+
+fn sp_plain_dir(e: SysFileEntry) -> bool {
+    (e.mode & 0o7777u32) == 0o755u32 && e.uid == 0u32 && e.gid == 0u32 && e.user.is_none() && e.group.is_none() && e.xattrs.is_empty()
+}
+
+struct SpAccounts {
+    entries: Vec<(str, str)>,
+    modes: Vec<u32>,
+    created: Vec<(u64, Vec<AcctCreated>)>,
+    after: AcctFiles,
+}
+
+/// The accounts the payloads bring: their sysusers.d files in the order of the
+/// file names, then what their recipes declare.
+fn sp_plan_accounts(root: str, payloads: Vec<SysPayload>) -> Result<SpAccounts, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let old = AcctFiles {
+        passwd: read_file_str(path_join(root, "etc/passwd")).ok() ?? "",
+        group: read_file_str(path_join(root, "etc/group")).ok() ?? "",
+        shadow: read_file_str(path_join(root, "etc/shadow")).ok() ?? "",
+        gshadow: read_file_str(path_join(root, "etc/gshadow")).ok() ?? "",
+    }
+    let confs: Vec<(str, u64, str)> = []
+    let lines: Vec<(u64, str)> = []
+    let names: Vec<str> = ["etc/passwd", "etc/group", "etc/shadow", "etc/gshadow"]
+    let carried: str = ""
+    for pi in 0u64..payloads.len() {
+        for f in payloads[pi].pkg.files {
+            if (sp_str_has(names.view_of(), f.path)) { carried = "${payloads[pi].pkg.name} carries /${f.path}" }
+            if (!f.path.starts_with("usr/lib/sysusers.d/") || !f.path.ends_with(".conf") || f.kind == "dir") { continue }
+            let rest = f.path["usr/lib/sysusers.d/".len()..f.path.len()].clone()
+            if (rest.contains("/")) { continue }
+            confs.push((rest, pi, read_file_str(path_join(payloads[pi].dir, f.path)).ok() ?? ""))
+        }
+    }
+    confs.sort_by { a, b => if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else { .Equal } }
+    for c in confs { for line in c.2.lines() { lines.push((c.1, line.clone())) } }
+    for pi in 0u64..payloads.len() { for line in payloads[pi].account_lines { lines.push((pi, line.clone())) } }
+    if (lines.is_empty()) { return .Ok(SpAccounts { entries: [], modes: [], created: [], after: old }) }
+    if (!carried.is_empty()) { return .Err("$carried while this change creates accounts") }
+    let (after, created) = acct_create_avoiding(old.clone(), lines, [])?
+    let entries: Vec<(str, str)> = []
+    let modes: Vec<u32> = []
+    if (!ap_acct_eq(after.clone(), old.clone())) {
+        let all: Vec<(str, str, u32)> = [
+            ("etc/group", after.group.clone(), 0o644u32), ("etc/gshadow", after.gshadow.clone(), 0o600u32),
+            ("etc/passwd", after.passwd.clone(), 0o644u32), ("etc/shadow", after.shadow.clone(), 0o600u32),
+        ]
+        for a in all {
+            modes.push(match lstat_path(path_join(root, a.0)) { .Some(st) => st.perm().to_u32(), .None => a.2 })
+            entries.push((a.0.clone(), a.1.clone()))
+        }
+    }
+    .Ok(SpAccounts { entries: entries, modes: modes, created: created, after: after })
 }
 
 /// Plan writing `payloads` and/or removing `remove_name` in `root`.
 pub fn sys_plan_packages(
     root: str, old_in: SysReceipt,
-    payloads: Vec<SysPayload>, remove_name: Option<str>,
+    payloads_in: Vec<SysPayload>, remove_name: Option<str>,
 ) -> Result<SysPlanResult, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let payloads = payloads_in.clone()
+    let accounts = sp_plan_accounts(root, payloads)?
+    let users = sp_id_map(accounts.after.passwd)
+    let groups = sp_id_map(accounts.after.group)
+    // Of several packages with the same folder, the one that says more than
+    // root:root 0755 decides.
+    let stated: Map<str, SysFileEntry> = Map.new()
+    for i in 0u64..payloads.len() {
+        let who = payloads[i].pkg.name.clone()
+        sp_resolve_owners(mut payloads[i].pkg.files, users, groups, who, root)?
+        sp_resolve_owners(mut payloads[i].seeds, users, groups, who, root)?
+        for f in payloads[i].pkg.files {
+            if (f.kind != "dir" || sp_plain_dir(f)) { continue }
+            if (stated.get_view(f.path) is .Some(other)) {
+                if (!ap_entries_equal(other, f)) { return .Err("incompatible incoming ownership at ${f.path}") }
+            } else {
+                let _ = stated.insert(f.path.clone(), f.clone())
+            }
+        }
+    }
     let changed_names: Vec<str> = []
     for i in 0u64..payloads.len() { changed_names.push(payloads[i].pkg.name.clone()) }
     if (remove_name is .Some(rn0)) { changed_names.push(rn0.clone()) }
@@ -460,47 +574,34 @@ pub fn sys_plan_packages(
         }
     }
     // Affected paths: every file of a changed package and every incoming file.
-    let affected: Vec<str> = []
-    let affected_priors: Vec<Option<SysFileEntry>> = []
-    for ci in 0u64..changed_names.len() {
-        let nm = changed_names[ci].clone()
-        match sp_pkg_find(old_in.packages.view_of(), nm) {
-            .Some(op) => {
-                for fi in 0u64..op.files.len() {
-                    let fp = op.files[fi].path.clone()
-                    if (!sp_str_has(affected.view_of(), fp.clone())) {
-                        affected.push(fp.clone())
-                        affected_priors.push(sp_old_prior(old_in.clone(), fp.clone()))
-                    }
-                }
-            }
-            .None => {}
+    // Who has a path now: any package, and a package that stays as it is.
+    let owned_old: Map<str, (u64, u64)> = Map.new()
+    let owned_other: Map<str, (u64, u64)> = Map.new()
+    for i in 0u64..old_in.packages.len() {
+        let stays = !sp_names_has(changed_names.view_of(), old_in.packages[i].name)
+        for j in 0u64..old_in.packages[i].files.len() {
+            let fp = old_in.packages[i].files[j].path.clone()
+            if (stays && !owned_other.contains(fp)) { let _ = owned_other.insert(fp.clone(), (i, j)) }
+            if (!owned_old.contains(fp)) { let _ = owned_old.insert(fp, (i, j)) }
         }
     }
-    for pi in 0u64..payloads.len() {
-        let pkg = payloads[pi].pkg
-        for fi in 0u64..pkg.files.len() {
-            let fp = pkg.files[fi].path.clone()
-            if (!sp_str_has(affected.view_of(), fp.clone())) {
-                affected.push(fp.clone())
-                affected_priors.push(sp_old_prior(old_in.clone(), fp.clone()))
-            }
-        }
+    let affected: Set<str> = Set.new()
+    for i in 0u64..old_in.packages.len() {
+        if (!sp_names_has(changed_names.view_of(), old_in.packages[i].name)) { continue }
+        for f in old_in.packages[i].files { let _ = affected.insert(f.path.clone()) }
     }
-    let order: Vec<u64> = []
-    for i in 0u64..affected.len() { order.push(i) }
-    order.sort_by { a, b =>
-        if (affected[a].clone() < affected[b].clone()) { .Less } else if (affected[a].clone() > affected[b].clone()) { .Greater } else { .Equal }
-    }
-    let obs_paths: Vec<str> = []
-    let obs_priors: Vec<Option<SysFileEntry>> = []
-    for oi in 0u64..order.len() {
-        let idx = order[oi]
-        obs_paths.push(affected[idx].clone())
-        obs_priors.push(affected_priors[idx].clone())
+    for i in 0u64..payloads.len() {
+        for f in payloads[i].pkg.files { let _ = affected.insert(f.path.clone()) }
     }
     let root_user = RecipeSys.rr_geteuid() == 0u32
-    let obs_vals = sp_plan_observe(root.clone(), obs_paths.view_of(), obs_priors.view_of(), root_user)
+    let observed: Map<str, SysFileEntry> = Map.new()
+    affected.for_each { p =>
+        let prior: Option<SysFileEntry> = match owned_old.lookup(p) {
+            .Some(at) => .Some(old_in.packages[at.0].files[at.1].clone())
+            .None => .None
+        }
+        if (ap_observe(root, p, prior, root_user) is .Some(e)) { let _ = observed.insert(p.clone(), e) }
+    }
 
     // Remove old packages that this change replaces or removes.
     let receipt_pkgs: Vec<SysPkg> = []
@@ -520,6 +621,7 @@ pub fn sys_plan_packages(
     let beside_s: Set<str> = Set.new()
     let untouched_s: Set<str> = Set.new()
     let wanted_s: Set<str> = Set.new()
+    let wanted_at: Map<str, u64> = Map.new()
     for ci in 0u64..changed_names.len() {
         let nm = changed_names[ci].clone()
         let .Some(op) = sp_pkg_find(old_in.packages.view_of(), nm.clone()) else { continue }
@@ -527,7 +629,7 @@ pub fn sys_plan_packages(
             let path = op.files[fi].path.clone()
             let prior = op.files[fi].clone()
             // A path another incoming payload supplies is handled below.
-            let cur_opt = ap_obs_at(obs_paths.view_of(), obs_vals.view_of(), path.clone())
+            let cur_opt = observed.lookup(path)
             let same_cur = match cur_opt.clone() {
                 .Some(c) => ap_entries_equal(c, prior.clone())
                 .None => false
@@ -549,7 +651,7 @@ pub fn sys_plan_packages(
             if (prior.kind == "dir") {
                 dirs_rm.push(path)
             } else {
-                if (!sp_str_has(removals.view_of(), path.clone())) { removals.push(path) }
+                removals.push(path)
             }
         }
     }
@@ -575,30 +677,36 @@ pub fn sys_plan_packages(
             }
             if (!has) { pkg_accounts.push(na) }
         }
+        for made in accounts.created {
+            if (made.0 != pi) { continue }
+            for a in made.1 {
+                pkg_accounts.push(SysAccount { kind: a.kind.clone(), name: a.name.clone(), id: a.id, group: a.group.clone() })
+            }
+        }
         for fi in 0u64..pkg_files.len() {
             let entry = pkg_files[fi].clone()
             let path = entry.path.clone()
-            let cur_opt = ap_obs_at(obs_paths.view_of(), obs_vals.view_of(), path.clone())
-            let owned_old = sp_old_owns(old_in.clone(), path.clone())
+            let cur_opt = observed.lookup(path)
+            let owned = owned_old.contains(path)
             let write_it = true
             if (entry.kind == "dir") {
+                if (stated.lookup(path) is .Some(e)) { entry = e }
                 match cur_opt.clone() {
                     .Some(cur) => {
                         if (cur.kind == "dir") {
-                            if (!owned_old) {
+                            if (!owned) {
                                 // The root already had this folder; it is not the package's.
                                 continue
                             }
-                            let plain = (entry.mode & 0o7777u32) == 0o755u32 && entry.uid == 0u32 && entry.gid == 0u32
-                                && entry.user.is_none() && entry.group.is_none() && entry.xattrs.is_empty()
-                            let other_owns = sp_other_unchanged_owns(old_in.clone(), changed_names.view_of(), path.clone())
+                            let plain = sp_plain_dir(entry)
+                            let other_owns = owned_other.contains(path)
                             if (plain || ap_entries_equal(cur.clone(), entry.clone()) || other_owns) {
                                 entry = cur.clone()
                                 if (untouched_s.insert(path.clone())) { untouched.push(path.clone()) }
                                 write_it = false
                             }
                         } else {
-                            if (!sp_old_owns(old_in.clone(), path.clone())) {
+                            if (!owned) {
                                 return .Err("directory conflicts with an unowned path: $path")
                             }
                         }
@@ -608,7 +716,7 @@ pub fn sys_plan_packages(
             } else {
                 let existing = cur_opt.clone()
                 if (existing is .Some(ex)) {
-                    if (!owned_old && path.starts_with("etc/") && ex.kind != "dir") {
+                    if (!owned && path.starts_with("etc/") && ex.kind != "dir") {
                         if (!ap_entries_equal(ex.clone(), entry.clone())) {
                             if (kept_s.insert(path.clone())) { kept.push(path.clone()) }
                             if (beside_s.insert(path.clone())) { beside.push(path.clone()) }
@@ -617,7 +725,7 @@ pub fn sys_plan_packages(
                             write_it = false
                         }
                     } else {
-                        if (!owned_old) {
+                        if (!owned) {
                             return .Err("unowned administrator/base file conflict at $path")
                         }
                         if (kept_s.contains(path.clone()) && !ap_entries_equal(ex.clone(), entry.clone())) {
@@ -645,25 +753,19 @@ pub fn sys_plan_packages(
                 }
             }
             // Ownership conflicts with packages remaining in the receipt.
-            for ri in 0u64..receipt_pkgs.len() {
-                let rp = receipt_pkgs[ri]
-                for rfi in 0u64..rp.files.len() {
-                    if (rp.files[rfi].path == path) {
-                        if (!ap_entries_equal(rp.files[rfi].clone(), entry.clone())) {
-                            return .Err("incompatible system package ownership at $path")
-                        }
-                    }
+            if (owned_other.lookup(path) is .Some(at)) {
+                if (!ap_entries_equal(old_in.packages[at.0].files[at.1], entry)) {
+                    return .Err("incompatible system package ownership at $path")
                 }
             }
-            for wi in 0u64..wanted_paths.len() {
-                if (wanted_paths[wi] == path) {
-                    if (!ap_entries_equal(wanted_entries[wi].clone(), entry.clone())) {
-                        return .Err("incompatible incoming ownership at $path")
-                    }
+            if (wanted_at.lookup(path) is .Some(wi)) {
+                if (!ap_entries_equal(wanted_entries[wi], entry)) {
+                    return .Err("incompatible incoming ownership at $path")
                 }
             }
             out_files.push(entry.clone())
             if (wanted_s.insert(path.clone())) {
+                let _ = wanted_at.insert(path.clone(), wanted_paths.len())
                 wanted_paths.push(path.clone())
                 wanted_entries.push(entry.clone())
                 wanted_sources.push(src_dir.clone())
@@ -678,36 +780,16 @@ pub fn sys_plan_packages(
     }
     // Prune removals and directory removals still owned by any final package.
     let removals2: Vec<str> = []
-    for i in 0u64..removals.len() {
-        let path = removals[i].clone()
-        let owned = false
-        for ri in 0u64..receipt_pkgs.len() {
-            for fi in 0u64..receipt_pkgs[ri].files.len() {
-                if (receipt_pkgs[ri].files[fi].path == path) { owned = true; break }
-            }
-            if (owned) { break }
-        }
-        if (!owned) { removals2.push(path) }
-    }
+    for p in removals { if (!wanted_s.contains(p) && !owned_other.contains(p)) { removals2.push(p.clone()) } }
     let dirs2: Vec<str> = []
-    for i in 0u64..dirs_rm.len() {
-        let path = dirs_rm[i].clone()
-        let owned = false
-        for ri in 0u64..receipt_pkgs.len() {
-            for fi in 0u64..receipt_pkgs[ri].files.len() {
-                if (receipt_pkgs[ri].files[fi].path == path) { owned = true; break }
-            }
-            if (owned) { break }
-        }
-        if (!owned) { dirs2.push(path) }
-    }
+    for p in dirs_rm { if (!wanted_s.contains(p) && !owned_other.contains(p)) { dirs2.push(p.clone()) } }
     // Kept configuration files that are wanted again belong to the package.
     let kept2: Vec<str> = []
     for i in 0u64..kept.len() {
         let p = kept[i].clone()
         let wanted = wanted_s.contains(p.clone())
         if (!wanted || beside_s.contains(p.clone()) || untouched_s.contains(p.clone())) {
-            if (!sp_str_has(kept2.view_of(), p.clone())) { kept2.push(p) }
+            kept2.push(p)
         }
     }
     kept2.sort()
@@ -736,12 +818,31 @@ pub fn sys_plan_packages(
             }
         }
     }
-    let plan = ApPlan {
-        writes: writes, removals: removals2, dirs: dirs2, stale: [], accounts: [], account_modes: [],
-        seeds: [], new_dirs: [], kept: kept2, beside: beside2, untouched: untouched,
-        adopted: [], left_to_others: [], created: [], seeded: [],
+    // State the root does not have yet.
+    let seeds: Vec<ApWrite> = []
+    let seeded: Vec<str> = []
+    let seeded_s: Set<str> = Set.new()
+    for pi in 0u64..payloads.len() {
+        for f in payloads[pi].seeds {
+            if (lstat_path(path_join(root, f.path)).is_some() || !seeded_s.insert(f.path.clone())) { continue }
+            seeded.push(f.path.clone())
+            seeds.push(ApWrite { dest: f.path.clone(), temp: ap_temp_of(f.path), entry: f.clone(), source: path_join(payloads[pi].dir, f.path) })
+        }
     }
-    .Ok(SysPlanResult { plan: plan, receipt: receipt, changes: changes })
+    let created: Vec<AcctCreated> = []
+    let created_by: Vec<(str, AcctCreated)> = []
+    for made in accounts.created {
+        for a in made.1 {
+            created.push(a.clone())
+            created_by.push((payloads[made.0].pkg.name.clone(), a.clone()))
+        }
+    }
+    let plan = ApPlan {
+        writes: writes, removals: removals2, dirs: dirs2, stale: [], accounts: accounts.entries, account_modes: accounts.modes,
+        seeds: seeds, new_dirs: [], kept: kept2, beside: beside2, untouched: untouched,
+        adopted: [], left_to_others: [], created: created, seeded: seeded,
+    }
+    .Ok(SysPlanResult { plan: plan, receipt: receipt, changes: changes, created: created_by })
 }
 
 pub fn sys_plan_effects_writes(
@@ -760,7 +861,7 @@ pub fn sys_plan_effects_writes(
         created: [], seeded: [],
     }
     let changes: Vec<SysChange> = []
-    .Ok(SysPlanResult { plan: plan, receipt: receipt, changes: changes })
+    .Ok(SysPlanResult { plan: plan, receipt: receipt, changes: changes, created: [] })
 }
 
 pub fn sys_plan_source(recipe_path: str, recipes_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
@@ -769,6 +870,10 @@ pub fn sys_plan_source(recipe_path: str, recipes_path: str) -> Option<str> needs
         return .Some("system".clone())
     }
     let dir = path_parent(abs)
+    // The recipes of the install medium are the release's too.
+    if (dir.ends_with("/usr/lib/recsetup/default-set/recipes") || path_parent(dir).ends_with("/recipe/release")) {
+        return .Some("system".clone())
+    }
     let rp = path_abs(recipes_path.clone())
     if (dir == rp || dir.starts_with("$rp/")) { return .Some("local".clone()) }
     .None
@@ -844,7 +949,7 @@ pub fn sys_write_batch(
             let pkg = sys_pkg_clone(items[ii].payloads[pi].pkg)
             expects.push((pkg.name.clone(), pkg.recipe_digest.clone()))
             if (seen_names.insert(pkg.name.clone())) {
-                combined.push(SysPayload { pkg: sys_pkg_clone(pkg), dir: items[ii].payloads[pi].dir.clone() })
+                combined.push(SysPayload { pkg: sys_pkg_clone(pkg), dir: items[ii].payloads[pi].dir.clone(), seeds: items[ii].payloads[pi].seeds.clone(), account_lines: items[ii].payloads[pi].account_lines.clone() })
             }
         }
         item_expects.push(expects)
@@ -854,7 +959,7 @@ pub fn sys_write_batch(
         for ii in 0u64..items.len() {
             outs.push((items[ii].named.clone(), SysWriteOutcome {
                 name: items[ii].name.clone(), expects: [], kept: [], beside: [],
-                present: items[ii].present.clone(), receipt: .None, freed: 0u64,
+                present: items[ii].present.clone(), receipt: .None, freed: 0u64, accounts: [], seeded: [],
             }))
         }
         return .Ok((outs, old_in.clone()))
@@ -897,6 +1002,8 @@ pub fn sys_write_batch(
             present: present2,
             receipt: if (ii + 1u64 == items.len()) { .Some(planned.receipt.clone()) } else { .None },
             freed: freed_item + freed_dirs,
+            accounts: if (ii == 0u64) { planned.created.clone() } else { [] },
+            seeded: if (ii == 0u64) { planned.plan.seeded.clone() } else { [] },
         }))
     }
     .Ok((outs, planned.receipt))
@@ -934,6 +1041,6 @@ pub fn sys_write_remove(
     ap_written(root.clone(), effects_due, ldconfig_due)?
     .Ok((SysWriteOutcome {
         name: name.clone(), expects: [], kept: planned.plan.kept.clone(), beside: planned.plan.beside.clone(),
-        present: [], receipt: .Some(planned.receipt.clone()), freed: 0u64,
+        present: [], receipt: .Some(planned.receipt.clone()), freed: 0u64, accounts: [], seeded: [],
     }, planned.receipt))
 }

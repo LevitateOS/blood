@@ -684,6 +684,8 @@ pub struct RhaiEnv {
     pub steps: u64,
     pub max_steps: u64,
     pub depth: u64,
+    /// The module whose function runs: its own functions are found by name.
+    pub cur_mod: str,
 }
 
 pub fn rhai_env_new(move prog: RhaiProgram, move ctx: HostCtx) -> RhaiEnv {
@@ -698,6 +700,7 @@ pub fn rhai_env_new(move prog: RhaiProgram, move ctx: HostCtx) -> RhaiEnv {
         steps: 0u64,
         max_steps: 2000000u64,
         depth: 0u64,
+        cur_mod: "",
     }
 }
 
@@ -805,6 +808,14 @@ priv fn find_fn_idx(prog: RhaiProgram, module: str, name: str, arity: u64) -> Op
         }
     }
     fallback
+}
+
+/// The module that has `name` for a call from the running function: its own
+/// first, then the recipe's.
+priv fn module_of_fn(env: RhaiEnv, name: str, arity: u64) -> Option<str> {
+    if (find_fn_idx(env.prog, env.cur_mod, name, arity).is_some()) { return .Some(env.cur_mod.clone()) }
+    if (find_fn_idx(env.prog, "", name, arity).is_some()) { return .Some("") }
+    .None
 }
 
 /// Load a recipe file, recursively parsing `//! extends:` and `import ".." as alias;`.
@@ -967,6 +978,8 @@ pub fn rhai_call_fn(mut env: RhaiEnv, module: str, name: str, args: Vec<RhaiVal>
     let body: Vec<u64> = []
     for s in env.prog.fns[fid].body { body.push(s) }
 
+    let caller_mod = env.cur_mod.clone()
+    env.cur_mod = module.clone()
     env.scopes.push([])
     for i in 0u64..params.len() {
         let v: RhaiVal = if (i < args.len()) { rhai_val_clone(args[i]) } else { RhaiVal.Unit }
@@ -992,6 +1005,7 @@ pub fn rhai_call_fn(mut env: RhaiEnv, module: str, name: str, args: Vec<RhaiVal>
     }
     let _ = (try env.scopes.pop())
     env.depth -= 1u64
+    env.cur_mod = caller_mod
     if (thrown is .Some(msg)) {
         return .Err(msg)
     }
@@ -1246,7 +1260,73 @@ priv fn eval_interp_str(mut env: RhaiEnv, tpl: str) -> Result<str, str> needs { 
     .Ok(out.to_str() ?? "")
 }
 
+/// A map's entries by name, the order in which Rhai goes through a map.
+priv fn map_in_order(entries: Vec<(str, RhaiVal)>) -> Vec<(str, RhaiVal)> {
+    let out: Vec<(str, RhaiVal)> = []
+    for kv in entries { out.push((kv.0.clone(), rhai_val_clone(kv.1))) }
+    out.sort_by { a, b => if (a.0 < b.0) { .Less } else if (a.0 > b.0) { .Greater } else { .Equal } }
+    out
+}
+
+/// The number in a float or an integer.
+priv fn as_f64(v: RhaiVal) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64())
+        .Float(t) => {
+            let f = std.num.parse_f64(t) catch { _ => return .None }
+            .Some(f)
+        }
+        _ => .None
+    }
+}
+
+/// A float value, written with its point as Rhai writes it.
+priv fn float_val(f: f64) -> RhaiVal {
+    let t = "$f"
+    if (!t.contains(".") && !t.contains("e") && !t.contains("n")) { t.push(".0") }
+    .Float(t)
+}
+
+/// To the nearest whole number, halves away from zero.
+priv fn f64_round(f: f64) -> i64 {
+    if (f < 0.0) { (f - 0.5).to_i64() } else { (f + 0.5).to_i64() }
+}
+
+/// A whole number written in base 2 to 36.
+priv fn parse_radix(text: str, radix: i64) -> Option<i64> {
+    let t = text.trim()
+    if (radix < 2i64 || radix > 36i64) { return .None }
+    let negative = t.starts_with("-")
+    let from = if (negative || t.starts_with("+")) { 1u64 } else { 0u64 }
+    if (t.len() <= from) { return .None }
+    let out = 0i64
+    for i in from..t.len() {
+        let c = t.byte(i).to_i64()
+        let d = if (c >= 48i64 && c <= 57i64) { c - 48i64 }
+            else if (c >= 97i64 && c <= 122i64) { c - 87i64 }
+            else if (c >= 65i64 && c <= 90i64) { c - 55i64 }
+            else { 99i64 }
+        if (d >= radix || out > (9223372036854775807i64 - d) / radix) { return .None }
+        out = out * radix + d
+    }
+    .Some(if (negative) { 0i64 - out } else { out })
+}
+
 priv fn apply_bin_op(op: str, l: RhaiVal, r: RhaiVal) -> Result<RhaiVal, str> {
+    if (l is .Float(_) || r is .Float(_)) {
+        if (as_f64(l) is .Some(x) && as_f64(r) is .Some(y)) {
+            if (op == "==") { return .Ok(.Bool(x == y)) }
+            if (op == "!=") { return .Ok(.Bool(x != y)) }
+            if (op == "<") { return .Ok(.Bool(x < y)) }
+            if (op == "<=") { return .Ok(.Bool(x <= y)) }
+            if (op == ">") { return .Ok(.Bool(x > y)) }
+            if (op == ">=") { return .Ok(.Bool(x >= y)) }
+            if (op == "+") { return .Ok(float_val(x + y)) }
+            if (op == "-") { return .Ok(float_val(x - y)) }
+            if (op == "*") { return .Ok(float_val(x * y)) }
+            if (op == "/") { return .Ok(float_val(x / y)) }
+        }
+    }
     if (op == "==") { return .Ok(.Bool(rhai_val_eq(l, r))) }
     if (op == "!=") { return .Ok(.Bool(!rhai_val_eq(l, r))) }
     if (op == "+") {
@@ -1440,6 +1520,7 @@ priv fn eval_expr(mut env: RhaiEnv, eid: u64) -> Result<RhaiVal, str> needs { st
             let v = eval_expr(mut env, inner)?
             if (op == "!") { return .Ok(.Bool(!rhai_val_truthy(v))) }
             if (op == "-") {
+                if (v is .Float(_) && as_f64(v) is .Some(f)) { return .Ok(float_val(0.0 - f)) }
                 let .Some(n) = v.as_int() else { return .Err("unary '-' expects int") }
                 return .Ok(.Int(0i64 - n))
             }
@@ -1623,6 +1704,10 @@ priv fn eval_expr(mut env: RhaiEnv, eid: u64) -> Result<RhaiVal, str> needs { st
             if (name == "parse_int") {
                 if (vals.is_empty()) { return .Err("parse_int expects 1 argument") }
                 let s = rhai_val_to_display(vals[0]).trim()
+                if (vals.len() > 1u64) {
+                    let .Some(n) = parse_radix(s, vals[1].as_int() ?? 10i64) else { return .Err("parse_int: invalid integer '$s'") }
+                    return .Ok(.Int(n))
+                }
                 let n = std.num.parse_i64(s) catch { _ => return .Err("parse_int: invalid integer '$s'") }
                 return .Ok(.Int(n))
             }
@@ -1632,8 +1717,8 @@ priv fn eval_expr(mut env: RhaiEnv, eid: u64) -> Result<RhaiVal, str> needs { st
             if (call_recipe_helper(env.ctx, name, vals.view_of())? is .Some(rv)) {
                 return .Ok(rv)
             }
-            if (find_fn_idx(env.prog, "", name, vals.len()).is_some()) {
-                return rhai_call_fn(mut env, "", name, vals)
+            if (module_of_fn(env, name, vals.len()) is .Some(home)) {
+                return rhai_call_fn(mut env, home, name, vals)
             }
             .Err("function not found: '$name'")
         }
@@ -1959,12 +2044,12 @@ priv fn eval_method(mut env: RhaiEnv, obj: RhaiVal, mname: str, args: Vec<RhaiVa
             if (mname == "is_empty") { return .Ok(.Bool(entries.is_empty())) }
             if (mname == "keys") {
                 let out: Vec<RhaiVal> = []
-                for kv in entries { out.push(.Str(kv.0.clone())) }
+                for kv in map_in_order(entries) { out.push(.Str(kv.0.clone())) }
                 return .Ok(.Arr(out))
             }
             if (mname == "values") {
                 let out: Vec<RhaiVal> = []
-                for kv in entries { out.push(rhai_val_clone(kv.1)) }
+                for kv in map_in_order(entries) { out.push(rhai_val_clone(kv.1)) }
                 return .Ok(.Arr(out))
             }
             if (mname == "contains") {
@@ -1979,9 +2064,18 @@ priv fn eval_method(mut env: RhaiEnv, obj: RhaiVal, mname: str, args: Vec<RhaiVa
             }
             .Err("unsupported map method '$mname'")
         }
+        .Float(t) => {
+            let f = as_f64(obj) ?? return .Err("not a number: '$t'")
+            if (mname == "to_float") { return .Ok(rhai_val_clone(obj)) }
+            if (mname == "to_int") { return .Ok(.Int(f.to_i64())) }
+            if (mname == "round") { return .Ok(float_val(f64_round(f).to_f64())) }
+            if (mname == "abs") { return .Ok(float_val(if (f < 0.0) { 0.0 - f } else { f })) }
+            .Err("unsupported float method '$mname'")
+        }
         .Int(n) => {
             if (mname == "abs") { return .Ok(.Int(if (n < 0i64) { 0i64 - n } else { n })) }
             if (mname == "to_int") { return .Ok(.Int(n)) }
+            if (mname == "to_float") { return .Ok(float_val(n.to_f64())) }
             .Err("unsupported int method '$mname'")
         }
         _ => .Err("cannot call method '$mname' on '${rhai_val_type(obj)}'")

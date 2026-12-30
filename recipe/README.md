@@ -62,6 +62,7 @@ Earlier 0.5.1 checks against `target/release/recipe` and `target/release/recipe-
 | `rhai_eval.blood` | Flat arena-indexed Rhai parser and tree-walking evaluator (`let`/`const`, control flow, arrays/maps/ranges, closures with value capture, `.map`/`.filter`/etc., `str`/`Array`/`Map`/`int` methods, `import ".." as alias`, `//! extends: ..`) |
 | `helpers.blood` | Host-mode path confinement (`Read`/`Look`/`Write`/`Entry`, symlink escape & `..` refusal), globbing, all pure recipe helpers, and gated `PROGRAM_HELPERS` |
 | `pkg_extract.blood` | Native RPM (lead + sig/main headers + CPIO `newc` with hardlink sets and preserved `mtime`), DEB (`ar` + `data.tar.*`), and APK extractors |
+| `groups.blood` | Package groups: fetches the pinned RPMs (cache, address, mirrors), unpacks them into one tree and keeps each path's owner, mode and capabilities beside it |
 | `publication.blood` | Export archive validator & safe extractor enforcing Linux path limits (4096-byte path, 255-byte component; GNU longname/longlink & PAX headers) |
 | `worker.blood` | `--__recipe-worker` (`RECORDS_VERSION = 15`, atomic `result.json`, `LineRecord` stdout) and Ginux coordinator launcher (`run_ginux_operation`) |
 | `sources.blood` | Source registry (`source list|add|remove`, `refresh`, `index`, `SOURCE:NAME` resolution) |

@@ -14,7 +14,7 @@ const RPM_TAG_PAYLOADCOMPRESSOR: u32 = 1125u32
 const RPM_TAG_FILECAPS: u32 = 5010u32
 const RPM_MAX_INDEX: u32 = 1048576u32
 const RPM_MAX_HEADER_DATA: u32 = 1073741824u32
-const TARGET_MANIFEST_NAME: str = ".recipe-target-manifest.json"
+const TARGET_MANIFEST_NAME: str = ".recipe-target-metadata.json"
 
 pub struct RpmHeader {
     pub files: Vec<str>,
@@ -40,7 +40,7 @@ priv fn be32_at(data: [u8], off: u64) -> u32 {
         | data[off + 3u64].to_u32()
 }
 
-priv fn slice_to_str(data: [u8], start: u64, end: u64) -> Result<str, str> {
+fn slice_to_str(data: [u8], start: u64, end: u64) -> Result<str, str> {
     let out: Vec<u8> = Vec.with_capacity<u8>(end - start)
     for i in start..end { out.push(data[i]) }
     match (try std.text.from_utf8(out)) {
@@ -212,7 +212,7 @@ pub fn parse_rpm_header(data: [u8]) -> Result<RpmHeader, str> {
     })
 }
 
-priv fn parse_hex_u32(data: [u8], start: u64, len: u64) -> Result<u32, str> {
+fn parse_hex_u32(data: [u8], start: u64, len: u64) -> Result<u32, str> {
     let val: u32 = 0u32
     for i in 0u64..len {
         let b = data[start + i]
@@ -225,7 +225,7 @@ priv fn parse_hex_u32(data: [u8], start: u64, len: u64) -> Result<u32, str> {
     .Ok(val)
 }
 
-priv fn strip_leading_dot_slash(p: str) -> str {
+fn strip_leading_dot_slash(p: str) -> str {
     let s = p.clone()
     while (s.starts_with("./")) {
         s = s[2u64..s.len()].clone()
@@ -237,25 +237,25 @@ priv fn strip_leading_dot_slash(p: str) -> str {
     s
 }
 
-/// Decompress a payload file using the matching standard decompressor.
-priv fn decompress_payload_to_file(comp_path: str, compressor: str, out_path: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
-    if (compressor.is_empty() || compressor == "identity") {
-        copy_file_bytes(comp_path, out_path, 0o644u32)?
+/// The uncompressed payload of an RPM as a file.
+fn rpm_payload_to_file(archive: str, hdr: RpmHeader, out_path: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (hdr.compressor == "bzip2") {
+        let res = run_capture("/bin/sh", ["-eu", "-c", "tail -c +$3 -- \"$1\" | bzip2 -dc > \"$2\"", "sh", archive.clone(), out_path.clone(), "${hdr.payload_offset + 1u64}"], ".")?
+        if (res.code != 0i32) { return .Err("failed to decompress bzip2 payload: ${res.stderr.trim()}") }
         return .Ok(())
     }
-    let cmd = match compressor {
-        "gzip" => "gzip -dc -- \"$1\" > \"$2\""
-        "xz" => "xz -dc -- \"$1\" > \"$2\""
-        "lzma" => "xz --format=lzma -dc -- \"$1\" > \"$2\""
-        "bzip2" => "bzip2 -dc -- \"$1\" > \"$2\""
-        "zstd" => "zstd -dc -q -- \"$1\" > \"$2\""
-        other => return .Err("unsupported RPM payload compressor: '$other'")
+    unpack_file(archive, hdr.payload_offset, out_path)
+}
+
+/// Unpack the zstd, xz, lzma or gzip stream at `offset` of `src` into `dst`.
+pub fn unpack_file(src: str, offset: u64, dst: str) -> Result<(), str> needs { RecipeSys, std.mem.Arena } {
+    provide { std.mem.Arena } {
+        let .Some(sc) = cstr_of(src) else { return .Err("invalid path $src") }
+        let .Some(dc) = cstr_of(dst) else { return .Err("invalid path $dst") }
+        let rc = RecipeSys.rr_unpack_file(sc, offset, dc)
+        if (rc != 0i32) { return .Err("cannot unpack $src: ${errno_str(rc)}") }
+        .Ok(())
     }
-    let res = run_capture("/bin/sh", ["-eu", "-c", cmd, "sh", comp_path.clone(), out_path.clone()], ".")?
-    if (res.code != 0i32) {
-        return .Err("failed to decompress $compressor payload: ${res.stderr.trim()}")
-    }
-    .Ok(())
 }
 
 /// Extract a CPIO `newc` (`070701`/`070702`) stream into `out_root` with path
@@ -395,20 +395,10 @@ pub fn extract_rpm_safe(archive_path: str, out_root: str) -> Result<RpmHeader, s
     if (hdr.format != "cpio") {
         return .Err("RPM payload format '${hdr.format}' is not cpio")
     }
-    let tmp_comp = "$out_root.__rpm_payload"
     let tmp_cpio = "$out_root.__rpm_cpio"
-    remove_tree(tmp_comp)
     remove_tree(tmp_cpio)
-    let plen = raw.len() - hdr.payload_offset
-    let payload_bytes: Vec<u8> = Vec.with_capacity<u8>(plen)
-    for i in hdr.payload_offset..raw.len() {
-        payload_bytes.push(raw[i])
-    }
-    mkdir_p(path_parent(tmp_comp), 0o755u32)?
-    write_file_bytes(tmp_comp, payload_bytes)?
-    let dec = decompress_payload_to_file(tmp_comp, hdr.compressor, tmp_cpio)
-    remove_tree(tmp_comp)
-    dec?
+    mkdir_p(path_parent(tmp_cpio), 0o755u32)?
+    rpm_payload_to_file(archive_path, hdr, tmp_cpio)?
     let cpio_bytes = read_file_bytes(tmp_cpio)?
     remove_tree(tmp_cpio)
     let _ = extract_cpio_newc(cpio_bytes.view_of(), out_root)?

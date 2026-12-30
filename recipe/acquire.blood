@@ -88,6 +88,11 @@ pub fn acquire_sources_for(
                 let _ = RecipeSys.rr_unlink(cs)
             }
         }
+        if (gr_cached(src.sha256) is .Some(at)) {
+            copy_file_bytes(at, dst, 0o644u32)?
+            out.push((src.key.clone(), dst))
+            continue
+        }
         if (network_disabled) {
             return .Err("network disabled: missing cached source $fname (${src.sha256})")
         }
@@ -103,11 +108,15 @@ pub fn acquire_sources_for(
             "-o", tmp.clone(),
             src.url.clone(),
         ]
-        if (d.needs.network_max_bytes > 0u64) {
-            curl_args.push("--max-filesize")
-            curl_args.push("${d.needs.network_max_bytes}")
-        }
+        curl_args.push("--max-filesize")
+        curl_args.push("${if (d.needs.network_max_bytes > 0u64) { d.needs.network_max_bytes } else { 8589934592u64 }}")
         let res = run_capture("curl", curl_args.view_of(), ".")?
+        for url in gr_mirror_urls(src.sha256) {
+            if (res.code == 0i32) { break }
+            let again: Vec<str> = []
+            for arg in curl_args { again.push(if (arg == src.url) { url.clone() } else { arg.clone() }) }
+            res = run_capture("curl", again.view_of(), ".")?
+        }
         if (res.code != 0i32) {
             if (cstr_of(tmp) is .Some(cs)) { let _ = RecipeSys.rr_unlink(cs) }
             return .Err("download failed for ${src.url}: ${res.stderr.trim()}")
@@ -178,18 +187,15 @@ pub fn extract_archive_safe(archive: str, fmt: str, out_dir: str, strip_top: boo
     mkdir_p(stage, 0o755u32)?
 
     if (fmt == "tar.gz" || fmt == "tar.xz" || fmt == "tar.bz2" || fmt == "tar.zst") {
+        // zstd and xz are unpacked here: the system need not have those programs.
+        let tar_file = archive.clone()
+        let own = fmt != "tar.bz2"
+        if (own) {
+            tar_file = "$stage.tar"
+            unpack_file(archive, 0u64, tar_file)?
+        }
         // Check archive member paths before extracting to prevent path traversal.
-        let list_flag = match fmt {
-            "tar.gz" => "-tzf"
-            "tar.xz" => "-tJf"
-            "tar.bz2" => "-tjf"
-            _ => "--zstd"
-        }
-        let list_res = if (fmt == "tar.zst") {
-            run_capture("tar", ["--zstd", "-tf", archive.clone()], ".")?
-        } else {
-            run_capture("tar", [list_flag, archive.clone()], ".")?
-        }
+        let list_res = run_capture("tar", ["-tf", tar_file.clone()], ".")?
         if (list_res.code != 0i32) {
             remove_tree(stage)
             return .Err("failed to list archive $archive: ${list_res.stderr.trim()}")
@@ -200,16 +206,8 @@ pub fn extract_archive_safe(archive: str, fmt: str, out_dir: str, strip_top: boo
                 return .Err("refused unsafe archive member path: $line")
             }
         }
-        let xres = if (fmt == "tar.zst") {
-            run_capture("tar", ["--zstd", "-xf", archive.clone(), "-C", stage.clone(), "--no-same-owner"], ".")?
-        } else {
-            let xflag = match fmt {
-                "tar.gz" => "-xzf"
-                "tar.xz" => "-xJf"
-                _ => "-xjf"
-            }
-            run_capture("tar", [xflag, archive.clone(), "-C", stage.clone(), "--no-same-owner"], ".")?
-        }
+        let xres = run_capture("tar", ["-xf", tar_file.clone(), "-C", stage.clone(), "--no-same-owner"], ".")?
+        if (own) { remove_tree(tar_file) }
         if (xres.code != 0i32) {
             remove_tree(stage)
             return .Err("failed to extract $archive: ${xres.stderr.trim()}")
@@ -239,7 +237,7 @@ pub fn extract_archive_safe(archive: str, fmt: str, out_dir: str, strip_top: boo
             src_root = sole
         }
     }
-    copy_tree_recursive(src_root, out_dir)?
+    move_tree(src_root, out_dir)?
     remove_tree(stage)
     .Ok(())
 }
@@ -273,8 +271,10 @@ pub fn place_declared_files_for(
     selected_keys: [str],
 ) -> Result<(), str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
     mkdir_p(out_pkg_dir, 0o755u32)?
+    // What each earlier entry named, and where it stands now.
+    let placed: Vec<(str, str)> = []
     for rule in d.files {
-        if (!is_safe_archive_member(rule.src) || !is_safe_archive_member(rule.dst)) {
+        if (!is_safe_archive_member(rule.src) || (!rule.dst.is_empty() && !is_safe_archive_member(rule.dst))) {
             return .Err("unsafe FILES path: ${rule.src} -> ${rule.dst}")
         }
         if (rule.source_name is .Some(sname)) {
@@ -282,24 +282,79 @@ pub fn place_declared_files_for(
                 continue
             }
         }
-        let from = path_join(unpacked_root, rule.src)
+        let key = rule.src.clone()
+        while (key.ends_with("/")) { key = key[0u64..(key.len() - 1u64)].clone() }
+        let from = path_join(unpacked_root, key)
         if (rule.source_name.is_none() && selected_keys.len == 1u64 && !path_exists(from)) {
-            let scoped = path_join(path_join(unpacked_root, selected_keys[0]), rule.src)
+            let scoped = path_join(path_join(unpacked_root, selected_keys[0]), key)
             if (path_exists(scoped)) {
                 from = scoped
             }
         }
-        let to = path_join(out_pkg_dir, rule.dst)
-        if (rule.src.ends_with("/") || path_is_dir(from)) {
-            copy_tree_recursive(from, to)?
-        } else {
-            let parent = path_parent(to)
-            mkdir_p(parent, 0o755u32)?
-            let mode = rule.mode ?? 0o644u32
-            copy_file_bytes(from, to, mode)?
+        let folder = rule.src.ends_with("/")
+        // An earlier entry moved it: it is taken from where that put it.
+        let again = false
+        if (!path_exists(from) && lstat_path(from).is_none()) {
+            for p in placed {
+                if (key == p.0) {
+                    from = p.1.clone()
+                    again = true
+                } else if (key.starts_with("${p.0}/")) {
+                    from = path_join(p.1, key[(p.0.len() + 1u64)..key.len()].clone())
+                }
+            }
         }
+        // A source that is one plain file is held in a folder of its own.
+        let plain = !folder && rule.source_name == .Some(key.clone()) && path_is_dir(from)
+        if (plain) {
+            let held = listdir(from)
+            if (held.len() != 1u64) { return .Err("FILES: ${rule.src} is a folder; end it with / to place all of it") }
+            from = path_join(from, held[0])
+        }
+        let to = if (rule.dst.is_empty()) { out_pkg_dir.clone() } else { path_join(out_pkg_dir, rule.dst) }
+        while (to.ends_with("/")) { to = to[0u64..(to.len() - 1u64)].clone() }
+        if (folder) {
+            // Moved, so that hard links stay; a git checkout is the download itself.
+            let is_git = false
+            for src in d.sources { if (rule.source_name == .Some(src.key.clone()) && src.is_git) { is_git = true } }
+            if (is_git || again) { copy_tree_recursive(from, to)? } else { move_tree(from, to)? }
+            for p in placed {
+                if (!p.0.starts_with("$key/")) { continue }
+                let old = path_join(to, p.0[(key.len() + 1u64)..p.0.len()].clone())
+                if (old != p.1) { remove_tree(old) }
+            }
+            placed.push((key, to))
+            continue
+        }
+        if (!plain && path_is_dir(from)) { return .Err("FILES: ${rule.src} is a folder; end it with / to place all of it") }
+        if (rule.dst.is_empty() || rule.dst.ends_with("/")) { to = path_join(to, path_basename(from).clone()) }
+        copy_tree_recursive(from, to)?
+        if (lstat_path(to) is .Some(st) && !st.is_symlink()) {
+            if (cstr_of(to) is .Some(tc)) { let _ = RecipeSys.rr_chmod(tc, rule.mode ?? 0o644u32) }
+        }
+        // Named by a folder entry too: it stands only at its new place.
+        for p in placed {
+            if (!key.starts_with("${p.0}/")) { continue }
+            let old = path_join(p.1, key[(p.0.len() + 1u64)..key.len()].clone())
+            if (old != to) { remove_tree(old) }
+        }
+        placed.push((key, to))
     }
     .Ok(())
+}
+
+/// Move a tree into `dst`, into the folders that are there already.
+pub fn move_tree(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let .Some(st) = lstat_path(src) else { return .Err("missing path: $src") }
+    if (st.is_dir() && lstat_path(dst) is .Some(there) && there.is_dir()) {
+        for name in listdir(src) { move_tree(path_join(src, name), path_join(dst, name))? }
+        return .Ok(())
+    }
+    mkdir_p(path_parent(dst), 0o755u32)?
+    let .Some(from) = cstr_of(src) else { return .Err("invalid path $src") }
+    let .Some(to) = cstr_of(dst) else { return .Err("invalid path $dst") }
+    if (RecipeSys.rr_rename(from, to) == 0i32) { return .Ok(()) }
+    copy_tree_recursive(src, dst)
 }
 
 pub fn copy_tree_recursive(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys , std.mem.Arena} {
