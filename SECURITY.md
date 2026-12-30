@@ -58,7 +58,7 @@ constant-time comparison (`CRYPTO_memcmp`), and memory cleansing
   `[u8; 16]`) and immutable `str` temporaries cannot all be reliably zeroized
   in place after use.
 
-BLOODLOSS `1.0` ships the Blood tools (excluding `release-key`). LevitateOS,
+BLOODLOSS `1.4` ships the Blood tools (excluding `release-key`). LevitateOS,
 EmberOS, and AcornOS ship the Rust tools until each port is promoted to
 `Backend::Blood`. See [docs/parity.md](docs/parity.md).
 

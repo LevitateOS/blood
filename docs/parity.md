@@ -57,4 +57,4 @@ Full historical logs and `i5-1240P` measurements live in
    - `blood/release-key`: withheld from builds/images until Blood's ownership checker is audited and immutable `str` temporaries can be zeroized in place.
    - `blood/boot` (`init-boot`): dynamic glibc only (AcornOS stays on `Backend::Rust` until Blood supports static musl linking).
    - `blood/mcp`: internal `/var/lib/mcp*` state paths and single-threaded cooperative polling (`events/stream` returns `-32601`).
-   - `blood/desktop/`, `init`/`iso`/`login`/`ab`/`strap`/`install-split` full end-to-end verification waits for the first BLOODLOSS 1.0 image build and install (no build started until the owner approves).
+   - `blood/desktop/`, `init`/`iso`/`login`/`ab`/`strap`/`install-split` full end-to-end verification waits for the first BLOODLOSS 1.4 image build and install (no build started until the owner approves).
