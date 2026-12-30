@@ -38,7 +38,7 @@ Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed
 
 ## Architecture
 
-- `package.blood` — package manifest (`name: "login"`, `entry: "logind.main"`, `version: "0.7.0"`, `c_sources: ["sys_shim.c"]`, `symbols: ["rl_*"]`).
+- `package.blood` — package manifest (`name: "login"`, `entry: "logind.main"`, `version: "0.7.1"`, `c_sources: ["sys_shim.c"]`, `symbols: ["rl_*"]`).
 - `sys_shim.c` / `sys.blood` — thin Linux syscall/ABI + `dlopen` shim with zero business logic.
 - `json.blood`, `brand.blood`, `config.blood`, `protocol.blood`, `wire.blood` — shared protocol v3 types, `SOCK_SEQPACKET` + `SCM_RIGHTS` framing, zeroized raw secret packets, `/etc/reclogin.conf`, and `brand.json`.
 - `page_diag.blood`, `page_rules.blood`, `page_edits.blood`, `page_html.blood`, `page_css.blood`, `page_storage.blood`, `page_presets.blood`, `page_render.blood`, `page_main.blood` — Agent Page Standard `0.1` implementation (named `page_rules.blood` instead of `page_spec.blood` because Blood's build loader treats `*_spec.blood` as spec/test files).
@@ -59,7 +59,7 @@ Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed
 | Standalone stdio MCP (`login-page mcp`) | Implemented | JSON-RPC 2.0 `initialize`, `tools/list` (7 Standard §6 tools), `tools/call` including base64 PNG image content. |
 | `login-greeter --render-png` | Implemented | Renders shipped default Agent Page, custom `--page-dir`, `--second-screen`, `--state`, `--at`, `--typed`, `--size`. |
 | `login-greeter` live KMS / libinput / xkbcommon / seccomp | Implemented (unverified on live VT7 hardware) | Compiles cleanly with `dlopen` shims; requires live VT7/DRM/evdev session under `logind` to test end-to-end. Does not implement `xkb_compose` dead-key tables, hardware cursor image upload (uses `drmModeMoveCursor` only), or `watch.rs` lost-screen exit timeout. |
-| `logind` VT7 / PAM / login1 D-Bus / guest cleanup / Landlock | Implemented (unverified as root on live VT7) | Compiles cleanly; implements `SOCK_SEQPACKET` + `SCM_RIGHTS`, zeroized raw secret packets, Landlock ABI 1–6 + netns + caps + rlimits, PAM conversation bridge over worker fd 3, D-Bus `org.freedesktop.login1` helper, `EVIOCREVOKE`, `guest.lock` + tmpfs + cleanup. Simplifications vs Rust: omits `nosetid` LD_PRELOAD helper, full per-disk set-id crawl (`SETID_CHECKED_MARK`), X11 direct `Xorg` spawner (uses `startx`), `pidfd` orphan desktop reaper, `autologin` startup trigger (`PAM_SERVICE_AUTO` worker path is implemented), and `last_resort` signal handler arming. |
+| `logind` VT7 / PAM / login1 D-Bus / guest cleanup / Landlock | Implemented (unverified as root on live VT7) | Compiles cleanly; implements `SOCK_SEQPACKET` + `SCM_RIGHTS`, zeroized raw secret packets, Landlock ABI 1–6 + netns + caps + rlimits, PAM conversation bridge over worker fd 3, D-Bus `org.freedesktop.login1` helper, `EVIOCREVOKE`, `guest.lock` + tmpfs + cleanup. Simplifications vs Rust: omits `nosetid` LD_PRELOAD helper, full per-disk set-id crawl (`SETID_CHECKED_MARK`), X11 direct `Xorg` spawner (uses `startx`), `pidfd` orphan desktop reaper, and `last_resort` signal handler arming. |
 
 ## Verification & Known Gaps
 

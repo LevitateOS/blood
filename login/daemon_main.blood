@@ -16,6 +16,18 @@ const PAM_DELETE_CRED: i32 = 4i32
 const PAM_CHANGE_EXPIRED_AUTHTOK: i32 = 32i32
 const PAM_TTY_ITEM: i32 = 3i32
 
+/// Created once per boot, before the first automatic login.
+const AUTO_DONE_MARK: str = "/run/reclogin/autologin-done"
+const AUTO_PREFIX: str = "Automatic login did not work."
+const AUTO_NOT_LISTED: str = "That account is not on the list of users, so it cannot log in this way."
+const AUTO_REFUSED: str = "The account was refused."
+const AUTO_EXPIRED: str = "The account's password has expired. Log in below to change it."
+const AUTO_NO_MARK: str = "It could not be recorded that it was tried."
+const MSG_AUTH_FAILED: str = "Authentication failed."
+const MSG_NO_SESSION: str = "No desktop session is installed."
+const MSG_NO_CONSOLE: str = "There is no free console for the session."
+const MSG_TRY_AGAIN: str = "Try again in a moment."
+
 const DAEMON_USAGE: str = "usage: reclogind [--console N] [--greeter PATH] [--greeter-user NAME]
               [--config FILE] [--brand-dir DIR] [--no-sandbox]
        logind --reset-console N
@@ -87,10 +99,17 @@ fn run_session_worker() -> u8 needs { LoginSys, std.mem.Arena } {
     let sess_kind = session_kind_parse(jget_str(req, "session_kind") ?? "wayland") ?? .Wayland
     let vt_num = (jget_i64(req, "console") ?? 8i64).to_u32()
     let rules_check = jget_bool(req, "rules_check") ?? true
+    let wait_for_lock = jget_bool(req, "wait") ?? false
+    // The daemon looked at the list too; nobody else gets in without a password.
+    if is_auto && !user_listed(user) {
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(AUTO_NOT_LISTED))]))}\n", [])
+        return 1u8
+    }
 
     let lock_fd = -1i32
     if is_guest {
-        lock_fd = guest_lock_acquire(false)
+        // The automatic login comes while the cleanup of the start runs: it waits.
+        lock_fd = guest_lock_acquire(wait_for_lock)
         if lock_fd < 0i32 {
             let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(GUEST_STILL_CLEARING))]))}\n", [])
             return 1u8
@@ -125,15 +144,21 @@ fn run_session_worker() -> u8 needs { LoginSys, std.mem.Arena } {
     }
     let h = pam_h[0]
     let _ = LoginSys.rl_pam_set_item_str(h, PAM_TTY_ITEM, cstr_of("/dev/tty$vt_num"))
-    if !is_guest && !is_auto {
+    let refused = if is_auto { AUTO_REFUSED } else { MSG_AUTH_FAILED }
+    if !is_guest {
         let arc = LoginSys.rl_pam_authenticate(h)
         if arc != PAM_SUCCESS {
             let _ = LoginSys.rl_pam_end(h, arc)
-            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr("Authentication failed."))]))}\n", [])
+            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(refused))]))}\n", [])
             return 1u8
         }
     }
     let acrc = LoginSys.rl_pam_acct_mgmt(h)
+    if acrc == PAM_NEW_AUTHTOK_REQD && is_auto {
+        let _ = LoginSys.rl_pam_end(h, acrc)
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(AUTO_EXPIRED))]))}\n", [])
+        return 1u8
+    }
     if acrc == PAM_NEW_AUTHTOK_REQD {
         let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("message")), ("kind", jstr("success")), ("text", jstr("Current password accepted."))]))}\n", [])
         let chrc = LoginSys.rl_pam_chauthtok(h, PAM_CHANGE_EXPIRED_AUTHTOK)
@@ -144,13 +169,42 @@ fn run_session_worker() -> u8 needs { LoginSys, std.mem.Arena } {
         }
     } else if acrc != PAM_SUCCESS {
         let _ = LoginSys.rl_pam_end(h, acrc)
-        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr("Authentication failed."))]))}\n", [])
+        if is_guest { let _ = guest_cleanup_locked(false); let _ = LoginSys.rl_close(lock_fd) }
+        let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(refused))]))}\n", [])
         return 1u8
+    }
+    if is_auto {
+        // A module may change the name: this service is for the one account.
+        let ubuf = std.Vec.filled(256u64, 0u8)
+        let un = LoginSys.rl_pam_get_user(h, mut ubuf, 256u64)
+        let now_user = if un > 0i32 { std.text.from_utf8_slice(ubuf[0u64..un.to_u64()]) catch { _ => "" } } else { "" }
+        if now_user != user {
+            log_msg(DAEMON_WHO, "$PAM_SERVICE_AUTO changed the user; refused")
+            let _ = LoginSys.rl_pam_end(h, acrc)
+            let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("failed")), ("text", jstr(AUTO_REFUSED))]))}\n", [])
+            return 1u8
+        }
+    }
+    let _ = channel_send_raw(ch, "${jencode(jobj([("type", jstr("accepted"))]))}\n", [])
+
+    // The chosen desktop: its command, and the name the login service knows it by.
+    let specs = discover_sessions()
+    let exec_cmd = ""
+    let dnames = ""
+    let desktop = sess_id.clone()
+    for i in 0..specs.len() {
+        if specs[i].id == sess_id && specs[i].kind == sess_kind {
+            exec_cmd = specs[i].exec_cmd.clone()
+            dnames = specs[i].desktop_names.clone()
+            desktop = session_registration_name(specs[i])
+            break
+        }
     }
     let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_SESSION_TYPE=${session_kind_str(sess_kind)}"))
     let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_VTNR=$vt_num"))
     let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_SEAT=seat0"))
     let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_SESSION_CLASS=user"))
+    let _ = LoginSys.rl_pam_putenv(h, cstr_of("XDG_SESSION_DESKTOP=$desktop"))
     let _ = LoginSys.rl_pam_setcred(h, PAM_ESTABLISH_CRED)
     let orc = LoginSys.rl_pam_open_session(h)
     if orc != PAM_SUCCESS {
@@ -161,17 +215,6 @@ fn run_session_worker() -> u8 needs { LoginSys, std.mem.Arena } {
         return 1u8
     }
 
-    // Resolve chosen desktop session Exec
-    let specs = discover_sessions()
-    let exec_cmd = ""
-    let dnames = ""
-    for i in 0..specs.len() {
-        if specs[i].id == sess_id {
-            exec_cmd = specs[i].exec_cmd.clone()
-            dnames = specs[i].desktop_names.clone()
-            break
-        }
-    }
     let .Some(pw) = getpwnam(user) else {
         let _ = LoginSys.rl_pam_close_session(h)
         let _ = LoginSys.rl_pam_end(h, 1i32)
@@ -204,7 +247,7 @@ fn run_session_worker() -> u8 needs { LoginSys, std.mem.Arena } {
             "USER=${pw.name}", "LOGNAME=${pw.name}", "HOME=${pw.home}", "SHELL=${pw.shell}",
             "PATH=/usr/local/bin:/usr/bin:/bin",
             "XDG_SESSION_TYPE=${session_kind_str(sess_kind)}",
-            "XDG_SESSION_DESKTOP=$sess_id",
+            "XDG_SESSION_DESKTOP=$desktop",
             "XDG_VTNR=$vt_num", "XDG_SEAT=seat0",
         ]
         if !dnames.is_empty() { envs.push("XDG_CURRENT_DESKTOP=$dnames") }
@@ -370,7 +413,7 @@ fn build_state(cfg: Config, guest_set: GuestSetting, view: LoginView) -> State n
     for i in 0..view.sessions.len() {
         let s = view.sessions[i]
         if seat_is_local(s) {
-            running.push(RunningSession { user: s.user.clone(), name: s.desktop.clone(), console: s.console, since: s.since })
+            running.push(RunningSession { user: s.user.clone(), name: session_label(s.kind, s.desktop, specs.view_of()), console: s.console, since: s.since })
         }
     }
     State {
@@ -411,6 +454,88 @@ fn spawn_session_worker() -> Result<(i32, Channel), str> needs { LoginSys, std.m
     channel_close(c_ch)
     let _ = channel_set_nonblocking(p_ch)
     .Ok((pid, p_ch))
+}
+
+/// Remember, for this boot, that automatic login was tried. `.Ok(false)`: it
+/// was already (this is a restarted daemon).
+fn claim_autologin() -> Result<bool, str> needs { LoginSys, std.mem.Arena } {
+    mkdir_all("/run/reclogin", 493u32)?
+    let fd = LoginSys.rl_open(cstr_of(AUTO_DONE_MARK), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 384u32)
+    if fd < 0i32 {
+        let e = LoginSys.rl_errno()
+        if e == EEXIST { return .Ok(false) }
+        return .Err("$AUTO_DONE_MARK: ${errno_str(e)}")
+    }
+    let _ = LoginSys.rl_close(fd)
+    .Ok(true)
+}
+
+/// The desktop of the automatic login: `autologin_session` when installed; else
+/// the user's last one when installed; else the first installed one.
+fn autologin_session(cfg: Config, user: str, specs: [SessionSpec]) -> Option<SessionSpec> needs { LoginSys, std.mem.Arena } {
+    if cfg.autologin_session is .Some(raw) {
+        let id = raw.trim()
+        if !id.is_empty() {
+            for i in 0..specs.len() { if specs[i].id == id { return .Some(specs[i].clone()) } }
+            log_msg(DAEMON_WHO, "autologin_session '$id' is not installed; choosing another")
+        }
+    }
+    let lc = last_load()
+    if lc.last_session_for.lookup(user) is .Some(id) {
+        for i in 0..specs.len() { if specs[i].id == id { return .Some(specs[i].clone()) } }
+    }
+    if specs.is_empty() { return .None }
+    .Some(specs[0].clone())
+}
+
+/// A worker for a login on a free console: its process, its channel and the console.
+fn start_worker(kind: str, user: str, spec: SessionSpec, console: Console, rules_check: bool, wait: bool) -> Result<(i32, Channel, u32), str> needs { LoginSys, std.mem.Arena } {
+    let qvt = LoginSys.rl_vt_openqry(console.tty0_fd)
+    if qvt <= 0i32 { return .Err(MSG_NO_CONSOLE) }
+    let (wp, wc) = match spawn_session_worker() {
+        .Ok(pair) => pair,
+        .Err(e) => { log_msg(DAEMON_WHO, e); return .Err(MSG_NOT_STARTED) },
+    }
+    let req = jobj([
+        ("type", jstr(kind)),
+        ("user", jstr(user)),
+        ("session_id", jstr(spec.id)),
+        ("session_kind", jstr(session_kind_str(spec.kind))),
+        ("console", jint(qvt.to_i64())),
+        ("rules_check", jbool(rules_check)),
+        ("wait", jbool(wait)),
+    ])
+    let _ = channel_send_raw(wc, "${jencode(req)}\n", [])
+    .Ok((wp, wc, qvt.to_u32()))
+}
+
+/// Why no guest may start now, if none may.
+fn guest_refusal(setting: GuestSetting) -> Option<str> needs { LoginSys, std.mem.Arena } {
+    match setting {
+        .On => if path_exists(GUEST_FAILED_MARK) { .Some(GUEST_STILL_CLEARING) } else { .None },
+        .Off => .Some(GUEST_OFF),
+        .Unknown => .Some(GUEST_UNAVAILABLE),
+        .Unavailable => .Some(GUEST_UNAVAILABLE),
+    }
+}
+
+/// The failure `reason` of a login as the screen says it: the automatic login's
+/// own sentence stands before it when it was one.
+fn entry_line(is_auto: bool, reason: str) -> str {
+    if !is_auto { return reason.clone() }
+    if reason.is_empty() { AUTO_PREFIX } else { "$AUTO_PREFIX $reason" }
+}
+
+/// `told` as the person hears it of an automatic login.
+fn told_of(is_auto: bool, told: Told) -> Told {
+    match told {
+        .Answer(text) => .Answer(entry_line(is_auto, text)),
+        .Line(text) => .Line(entry_line(is_auto, text)),
+        .Nothing => .Nothing,
+        .Ignored => .Ignored,
+        .AnswerEnded => .AnswerEnded,
+        .AboutDesktop(text) => .AboutDesktop(text.clone()),
+    }
 }
 
 fn first_attempt_for_gen(generation: u64) -> u64 {
@@ -505,6 +630,13 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
     let attempt_id = 0u64
     let attempt_is_auto = false
     let attempt_console = 0u32
+    let attempt_user = ""
+    let attempt_session = ""
+    // The automatic login, until it was tried or somebody was first.
+    let auto_user: Option<str> = match cfg.autologin {
+        .Some(raw) => { let n = raw.trim(); if n.is_empty() { .None } else { .Some(n) } },
+        .None => .None,
+    }
     let hold_since: Option<u64> = .None
     let pending_notice: Option<(MessageKind, str)> = .None
     let guest_end_wait: Option<(u64, u64)> = .None
@@ -515,8 +647,9 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
     let chosen_session = ""
     let awaiting_secret = false
     let ping_seq = 1u64
-    let last_ping_ms = LoginSys.rl_now_mono_ms()
-    let last_pong_ms = last_ping_ms
+    let next_ping_ms = LoginSys.rl_now_mono_ms() + PING_EVERY_MS
+    // The ping not answered yet, and when it was sent.
+    let open_ping: Option<(u64, u64)> = .None
     let stop = false
     let exit_code = 0u8
     let q_action: Option<PowerAction> = .None
@@ -548,8 +681,8 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                         greeter_stopped_pid = -1i32
                         greeter_ch = gc
                         greeter_gen += 1u64
-                        last_ping_ms = loop_now_ms
-                        last_pong_ms = loop_now_ms
+                        next_ping_ms = loop_now_ms + PING_EVERY_MS
+                        open_ping = .None
                         send_greeter_hello(greeter_ch, opts, greeter_gen)
                         send_greeter_display_and_state(greeter_ch, disp, st)
                         program = .Starting(.Some(loop_now_ms))
@@ -700,7 +833,7 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                         if told is .AboutDesktop(dt) {
                             pending_notice = .Some((.Error, dt.clone()))
                         } else {
-                            send_told(greeter_ch, attempt_id, told)
+                            send_told(greeter_ch, attempt_id, told_of(attempt_is_auto, told))
                         }
                         if was_guest { cleaner_pid = guest_spawn_cleanup_child() }
                         if holder_is_session(holder) {
@@ -832,18 +965,19 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                             let dpid = (jget_i64(wv, "pid") ?? 0i64).to_i32()
                             let (np, _) = progress_started(progress, group_from_pid(dpid), now_ms)
                             progress = np
+                            if !worker_guest { last_save(attempt_user, attempt_session) }
                         } else if wt == "failed" {
                             let ft = jget_str(wv, "text") ?? "Authentication failed."
                             let (np, told) = progress_failed(progress, ft, now_ms)
                             progress = np
-                            send_told(greeter_ch, attempt_id, told)
+                            send_told(greeter_ch, attempt_id, told_of(attempt_is_auto, told))
                         } else if wt == "ended" {
                             let wst = (jget_i64(wv, "status") ?? -1i64).to_i32()
                             let (np, told) = progress_ended(progress, wst, now_ms)
                             progress = np
                             match told {
                                 .AboutDesktop(dt) => { pending_notice = .Some((.Error, dt.clone())) },
-                                _ => send_told(greeter_ch, attempt_id, told),
+                                _ => send_told(greeter_ch, attempt_id, told_of(attempt_is_auto, told)),
                             }
                         } else if wt == "ready_to_start" {
                             let (np, _) = progress_ready(progress, .None, now_ms)
@@ -883,8 +1017,13 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                             match dm {
                                 .Ready => {
                                     program = .Ready
-                                    last_pong_ms = now_ms
-                                    last_ping_ms = now_ms
+                                    next_ping_ms = now_ms + PING_EVERY_MS
+                                    open_ping = .None
+                                    // One that replaced the greeter of an automatic login hears of it.
+                                    if attempt_is_auto && progress_with_screen(progress) {
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AutoLogin(attempt_user.clone())), [])
+                                        if progress is .Opening { let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Accepted(attempt_id)), []) }
+                                    }
                                 },
                                 .OpenDevice(rid, path) => match inputs_open(mut inputs, greeter_gen, rid, path) {
                                     .Ok(fd) => {
@@ -898,7 +1037,12 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                                 .CloseDevice(rid) => inputs_close(mut inputs, rid),
                                 .ChooseSession(sid) => chosen_session = sid,
                                 .SwitchConsole(vt) => console_switch_to(console, vt),
-                                .Pong(_) => last_pong_ms = now_ms,
+                                .Pong(seq) => {
+                                    if open_ping is .Some((sent_seq, _)) && sent_seq == seq {
+                                        open_ping = .None
+                                        next_ping_ms = now_ms + PING_EVERY_MS
+                                    }
+                                },
                                 .Answer(pid) => {
                                     let (np, ok_a) = progress_answer(progress, pid)
                                     progress = np
@@ -955,46 +1099,49 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
                                 },
                                 .Begin(att, who) => {
                                     if !progress_free(progress, now_ms) {
-                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "Try again in a moment.")), [])
+                                        let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, MSG_TRY_AGAIN)), [])
                                     } else {
+                                        // Somebody was first: no automatic login after them.
+                                        auto_user = .None
+                                        let is_guest_login = who is .Guest
+                                        let login_name = match who { .Guest => GUEST_NAME, .User(u) | .TypedUser(u) => u.clone() }
+                                        // Typing `guest` never starts a guest session, and fails like a wrong password.
+                                        let refusal: Option<str> = match who {
+                                            .Guest => guest_refusal(guest_set),
+                                            .User(u) => if user_listed(u) { .None } else { .Some(MSG_AUTH_FAILED) },
+                                            .TypedUser(u) => if u.is_empty() || u == GUEST_NAME { .Some(MSG_AUTH_FAILED) } else { .None },
+                                        }
                                         let specs = discover_sessions()
                                         let chosen_spec: Option<SessionSpec> = .None
                                         for i in 0..specs.len() {
                                             if specs[i].id == chosen_session { chosen_spec = .Some(specs[i].clone()); break }
                                         }
                                         if chosen_spec.is_none() && !specs.is_empty() { chosen_spec = .Some(specs[0].clone()) }
-                                        let .Some(spec) = chosen_spec else {
-                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "No desktop session is installed.")), [])
-                                            continue
-                                        }
-                                        let qvt = LoginSys.rl_vt_openqry(console.tty0_fd)
-                                        if qvt <= 0i32 {
-                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, "There is no free console for the session.")), [])
-                                            continue
-                                        }
-                                        let (np, _) = progress_begin(progress)
-                                        progress = np
-                                        attempt_id = att
-                                        attempt_is_auto = false
-                                        attempt_console = qvt.to_u32()
-                                        hold_since = .None
-                                        if spawn_session_worker() is .Ok((wp, wc)) {
-                                            worker_pid = wp
-                                            worker_ch = wc
-                                            match who {
-                                                .Guest => {
-                                                    worker_guest = true
-                                                    let _ = channel_send_raw(worker_ch, "${jencode(jobj([("type", jstr("start_guest")), ("session_id", jstr(spec.id)), ("session_kind", jstr(session_kind_str(spec.kind))), ("console", jint(attempt_console.to_i64())), ("rules_check", jbool(cfg.guest_rules_check))]))}\n", [])
-                                                },
-                                                .User(u) | .TypedUser(u) => {
-                                                    worker_guest = false
-                                                    last_save(u, spec.id)
-                                                    let _ = channel_send_raw(worker_ch, "${jencode(jobj([("type", jstr("start")), ("user", jstr(u)), ("session_id", jstr(spec.id)), ("session_kind", jstr(session_kind_str(spec.kind))), ("console", jint(attempt_console.to_i64()))]))}\n", [])
-                                                },
-                                            }
+                                        let kind = if is_guest_login { "start_guest" } else { "start" }
+                                        let begun: Result<(i32, Channel, u32), str> = if refusal is .Some(why) {
+                                            .Err(why)
+                                        } else if chosen_spec is .Some(spec) {
+                                            start_worker(kind, login_name, spec, console, cfg.guest_rules_check, false)
                                         } else {
-                                            progress = progress_default()
-                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, MSG_NOT_STARTED)), [])
+                                            .Err(MSG_NO_SESSION)
+                                        }
+                                        match begun {
+                                            .Ok((wp, wc, vt)) => {
+                                                let (np, _) = progress_begin(progress)
+                                                progress = np
+                                                worker_pid = wp
+                                                worker_ch = wc
+                                                worker_guest = is_guest_login
+                                                attempt_id = att
+                                                attempt_is_auto = false
+                                                attempt_console = vt
+                                                attempt_user = login_name.clone()
+                                                attempt_session = match chosen_spec { .Some(spec) => spec.id.clone(), .None => "" }
+                                                hold_since = .None
+                                            },
+                                            .Err(why) => {
+                                                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AuthResult(att, false, why)), [])
+                                            },
                                         }
                                     }
                                 },
@@ -1093,18 +1240,85 @@ fn run_daemon(opts: DaemonOpts) -> Result<u8, str> needs { LoginSys, std.mem.Are
             }
         }
 
+        // Automatic login, once: when the first greeter is up to show a failure.
+        if auto_user is .Some(wanted) {
+            let name = wanted.clone()
+            let taken = false
+            for i in 0..view.sessions.len() { if seat_is_local(view.sessions[i]) { taken = true; break } }
+            let ready = holder_is_login(holder) && program_is_ready(program) && progress_free(progress, now_ms)
+            if taken || ready {
+                auto_user = .None
+                let is_guest_auto = name == GUEST_NAME
+                let trouble: Option<str> = .None
+                match claim_autologin() {
+                    .Err(e) => { log_msg(DAEMON_WHO, e); trouble = .Some(AUTO_NO_MARK) },
+                    .Ok(false) => log_msg(DAEMON_WHO, "automatic login was already tried since the system started; not again"),
+                    .Ok(true) => {
+                        if taken {
+                            log_msg(DAEMON_WHO, "a session is in front already; no automatic login")
+                        } else if !is_guest_auto && !user_listed(name) {
+                            log_msg(DAEMON_WHO, "autologin = $name: not on the user list; refused")
+                            trouble = .Some(AUTO_NOT_LISTED)
+                        } else if is_guest_auto && guest_refusal(guest_set).is_some() {
+                            trouble = guest_refusal(guest_set)
+                        } else {
+                            let specs = discover_sessions()
+                            match autologin_session(cfg, name, specs.view_of()) {
+                                .None => trouble = .Some(MSG_NO_SESSION),
+                                .Some(spec) => {
+                                    log_msg(DAEMON_WHO, "starting ${spec.id} for $name, without a password")
+                                    let kind = if is_guest_auto { "start_guest" } else { "start_auto" }
+                                    match start_worker(kind, name, spec, console, cfg.guest_rules_check, true) {
+                                        .Ok((wp, wc, vt)) => {
+                                            let (np, _) = progress_begin(progress)
+                                            progress = np
+                                            worker_pid = wp
+                                            worker_ch = wc
+                                            worker_guest = is_guest_auto
+                                            attempt_id = AUTOMATIC
+                                            attempt_is_auto = true
+                                            attempt_console = vt
+                                            attempt_user = name.clone()
+                                            attempt_session = spec.id.clone()
+                                            hold_since = .None
+                                            let _ = channel_send_raw(greeter_ch, to_greeter_encode(.AutoLogin(name.clone())), [])
+                                        },
+                                        .Err(e) => trouble = .Some(e),
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+                if trouble is .Some(t) {
+                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Notice(.Error, entry_line(true, t))), [])
+                }
+            }
+        }
+
         // Greeter startup timeout (60s) & ping/pong watchdog (3s / 10s)
+        if !holder_is_login(holder) {
+            // Paused: nothing is asked of it, and the ten seconds start again
+            // when the login screen is back.
+            open_ping = .None
+            next_ping_ms = now_ms + PING_EVERY_MS
+        }
         if greeter_pid > 0i32 && greeter_ch.fd >= 0i32 {
             if program_start_timed_out(program, now_ms) {
                 log_msg(DAEMON_WHO, "greeter did not become ready within 60s; terminating")
                 let _ = LoginSys.rl_kill(greeter_pid, SIGKILL)
-            } else if program_is_ready(program) && holder_is_login(holder) && now_ms - last_ping_ms >= PING_EVERY_MS {
-                last_ping_ms = now_ms
-                let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Ping(ping_seq)), [])
-                ping_seq += 1u64
-                if now_ms - last_pong_ms >= PONG_WITHIN_MS {
-                    log_msg(DAEMON_WHO, "greeter stopped answering pings; terminating")
-                    let _ = LoginSys.rl_kill(greeter_pid, SIGKILL)
+            } else if program_is_ready(program) && holder_is_login(holder) {
+                if open_ping is .Some((_, sent_ms)) {
+                    if now_ms - sent_ms >= PONG_WITHIN_MS {
+                        log_msg(DAEMON_WHO, "greeter did not answer a ping within ten seconds; terminating")
+                        let _ = LoginSys.rl_kill(greeter_pid, SIGKILL)
+                        open_ping = .None
+                        next_ping_ms = now_ms + PING_EVERY_MS
+                    }
+                } else if now_ms >= next_ping_ms {
+                    let _ = channel_send_raw(greeter_ch, to_greeter_encode(.Ping(ping_seq)), [])
+                    open_ping = .Some((ping_seq, now_ms))
+                    ping_seq += 1u64
                 }
             }
         }
