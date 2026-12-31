@@ -1966,6 +1966,8 @@ typedef struct {
     int (*switch_get_switch)(void *);
     int (*switch_get_state)(void *);
     void (*unref)(void *);
+    void (*suspend)(void *);
+    int (*resume)(void *);
 } rl_input_api_t;
 
 static rl_input_api_t g_inp;
@@ -2074,6 +2076,8 @@ static int rl_inp_load(void) {
     g_inp.switch_get_switch = dlsym(lib, "libinput_event_switch_get_switch");
     g_inp.switch_get_state = dlsym(lib, "libinput_event_switch_get_switch_state");
     g_inp.unref = dlsym(lib, "libinput_unref");
+    g_inp.suspend = dlsym(lib, "libinput_suspend");
+    g_inp.resume = dlsym(lib, "libinput_resume");
     if (!g_inp.path_create_context || !g_inp.dispatch || !g_inp.get_event) {
         dlclose(lib);
         return -1;
@@ -2103,6 +2107,14 @@ int32_t rl_input_add_device(uint64_t li, const char *path) {
     if (!g_inp.path_add_device || !li) return -1;
     void *dev = g_inp.path_add_device((void *)(uintptr_t)li, path);
     return dev ? 0 : -1;
+}
+
+void rl_input_suspend(uint64_t li) {
+    if (g_inp.suspend && li) g_inp.suspend((void *)(uintptr_t)li);
+}
+
+int32_t rl_input_resume(uint64_t li) {
+    return (g_inp.resume && li) ? g_inp.resume((void *)(uintptr_t)li) : -1;
 }
 
 int32_t rl_input_fd(uint64_t li) {

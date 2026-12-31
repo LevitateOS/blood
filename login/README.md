@@ -63,7 +63,7 @@ Note: `libpangocairo-1.0.so.0` is loaded directly (no `pango` dev package needed
 
 ## Verification & Known Gaps
 
-- Run in a BLOODLOSS 1.4 virtual machine (0.7.1): boot, automatic login, log out, a wrong and the right password, Ctrl+Alt+F keys, more than ten seconds on another console, and the return page.
+- Run in a BLOODLOSS 1.4 virtual machine (0.7.1): boot, automatic login, log out, a wrong and the right password, Ctrl+Alt+F keys, more than ten seconds on another console and then signing in, and the return page.
 - Not run: the guest session, X11 sessions, an expired password, no monitor and several monitors, and OpenRC with elogind.
 - All non-root CLI, validation, preview PNG rendering, storage/publish/versioning/remove, and MCP checks were run against `tools/reclogin/assets/`.
 
