@@ -1,0 +1,807 @@
+/// Carrying shared libraries with a package: `carry_libraries` copies the loader
+/// and every library a package's programs load into its `lib/`, and writes into
+/// each file where the package will live, so nothing comes from the host's own
+/// library folders. Mirrors tools/recipe/src/helpers/install/carry.rs and
+/// carry/rewrite.rs; the same input gives the same bytes.
+///
+/// A file linked with `carry_link_flags` has room reserved and is settled in
+/// place. A file somebody else linked is rewritten: one loadable part is added at
+/// its end with the program headers, the loader's path and the string table, and
+/// nothing already in the file moves. The closure check proves the result.
+namespace recipe
+
+/// The longest package folder whose paths fit in the stand-in's room.
+const CARRY_PREFIX_LENGTH: u64 = 220u64
+/// The stand-in's length: room for the library folder and the loader's path.
+const CARRY_STAND_IN_LENGTH: u64 = 512u64
+/// The loader the C library comes with, on x86_64.
+const CARRY_GLIBC_LOADER: str = "ld-linux-x86-64.so.2"
+
+const PT_LOAD: u32 = 1u32
+const PT_DYNAMIC: u32 = 2u32
+const PT_INTERP: u32 = 3u32
+const PT_PHDR: u32 = 6u32
+const DT_RPATH: u64 = 15u64
+const DT_RUNPATH: u64 = 29u64
+const CARRY_PAGE: u64 = 4096u64
+
+struct CarrySegment {
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    paddr: u64,
+    filesz: u64,
+    memsz: u64,
+    align: u64,
+}
+
+/// What an ELF file says about loading it, and where in the file it says so.
+struct CarryElf {
+    dynamic: bool,
+    interpreter: Option<str>,
+    /// The program header that names the loader.
+    interpreter_header: u64,
+    needed: Vec<str>,
+    /// DT_RPATH: for the file's own needs and for what those need.
+    rpath: Vec<str>,
+    /// DT_RUNPATH: for the file's own needs only, and hides DT_RPATH.
+    runpath: Vec<str>,
+    /// Per DT_RPATH or DT_RUNPATH entry: the tag, the entry, and its text.
+    paths_at: Vec<(u64, u64, u64)>,
+    loads: Vec<CarrySegment>,
+    /// The symbol versions needed: library, version (weak ones left out).
+    versions_needed: Vec<(str, str)>,
+    versions_defined: Vec<str>,
+}
+
+/// One carry step: the package, where it will live, and where libraries are looked for.
+struct Carry {
+    package: str,
+    library: str,
+    prefix: str,
+    folders: Vec<str>,
+    /// The folder the C library and its loader come from, once known.
+    glibc: Option<str>,
+    /// What was carried: name, where from.
+    carried: Vec<(str, str)>,
+}
+
+/// The build image's own library folders, after the ones a recipe names.
+fn carry_image_folders() -> Vec<str> { ["/lib64", "/usr/lib64", "/lib", "/usr/lib"] }
+
+/// The stand-in for a package's library folder: the same text in every build, so
+/// that a library one recipe built is recognised by the recipe that carries it.
+fn carry_stand_in() -> str {
+    let text: str = "/recipe-carry-stand-in"
+    while (text.len() + 4u64 < CARRY_STAND_IN_LENGTH) {
+        text.push(if (text.len() % 16u64 == 0u64) { "/" } else { "p" })
+    }
+    text.push("/lib")
+    text
+}
+
+pub fn carry_link_flags() -> str {
+    "-Wl,--disable-new-dtags -Wl,-rpath,${carry_stand_in()}"
+}
+
+fn carry_join(parts: Vec<str>, between: str) -> str {
+    let out: str = ""
+    for i in 0u64..parts.len() {
+        if (i > 0u64) { out.push(between) }
+        out.push(parts[i])
+    }
+    out
+}
+
+// ---- Reading ----
+
+fn carry_segment(b: [u8], at: u64) -> Option<CarrySegment> {
+    .Some(CarrySegment {
+        kind: lib_u32(b, at)?,
+        flags: lib_u32(b, at + 4u64)?,
+        offset: lib_u64(b, at + 8u64)?,
+        vaddr: lib_u64(b, at + 16u64)?,
+        paddr: lib_u64(b, at + 24u64)?,
+        filesz: lib_u64(b, at + 32u64)?,
+        memsz: lib_u64(b, at + 40u64)?,
+        align: lib_u64(b, at + 48u64)?,
+    })
+}
+
+/// Where in the file the loaded address is.
+fn carry_file_at(loads: Vec<CarrySegment>, address: u64) -> Option<u64> {
+    for l in loads {
+        if (address >= l.vaddr && address - l.vaddr < l.filesz) { return .Some(address - l.vaddr + l.offset) }
+    }
+    .None
+}
+
+/// A table that is damaged leaves the versions unchecked.
+fn carry_versions_needed(b: [u8], start: u64, count: u64, strings: u64) -> Option<Vec<(str, str)>> {
+    let found: Vec<(str, str)> = []
+    let at = start
+    for _ in 0u64..(if (count > 4096u64) { 4096u64 } else { count }) {
+        let file = lib_text_at(b, strings + lib_u32(b, at + 4u64)?.to_u64())?
+        let aux = at + lib_u32(b, at + 8u64)?.to_u64()
+        let versions = lib_u16(b, at + 2u64)?
+        for _ in 0u16..versions {
+            if ((lib_u16(b, aux + 4u64)? & 2u16) == 0u16) {
+                found.push((file.clone(), lib_text_at(b, strings + lib_u32(b, aux + 8u64)?.to_u64())?))
+            }
+            let next = lib_u32(b, aux + 12u64)?.to_u64()
+            if (next == 0u64) { break }
+            aux += next
+        }
+        let next = lib_u32(b, at + 12u64)?.to_u64()
+        if (next == 0u64) { break }
+        at += next
+    }
+    .Some(found)
+}
+
+fn carry_versions_defined(b: [u8], start: u64, count: u64, strings: u64) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    let at = start
+    for _ in 0u64..(if (count > 65536u64) { 65536u64 } else { count }) {
+        let aux = at + lib_u32(b, at + 12u64)?.to_u64()
+        found.push(lib_text_at(b, strings + lib_u32(b, aux)?.to_u64())?)
+        let next = lib_u32(b, at + 16u64)?.to_u64()
+        if (next == 0u64) { break }
+        at += next
+    }
+    .Some(found)
+}
+
+fn carry_parse(b: [u8]) -> Option<CarryElf> {
+    if (b.len() < 64u64 || b[0] != 127u8 || b[1] != 69u8 || b[2] != 76u8 || b[3] != 70u8 || b[4] != 2u8 || b[5] != 1u8) { return .None }
+    let elf = CarryElf {
+        dynamic: false, interpreter: .None, interpreter_header: 0u64, needed: [], rpath: [], runpath: [],
+        paths_at: [], loads: [], versions_needed: [], versions_defined: [],
+    }
+    let phoff = lib_u64(b, 32u64)?
+    let phent = lib_u16(b, 54u64)?.to_u64()
+    let phnum = lib_u16(b, 56u64)?.to_u64()
+    if (phoff > b.len()) { return .None }
+    let dyn_start = 0u64
+    let dyn_len = 0u64
+    for i in 0u64..phnum {
+        let at = phoff + i * phent
+        let seg = carry_segment(b, at)?
+        if (seg.kind == PT_LOAD) {
+            elf.loads.push(seg)
+        } else if (seg.kind == PT_DYNAMIC) {
+            elf.dynamic = true
+            dyn_start = seg.offset
+            dyn_len = seg.filesz
+        } else if (seg.kind == PT_INTERP) {
+            elf.interpreter = lib_text_at(b, seg.offset)
+            elf.interpreter_header = at
+        }
+    }
+    if (!elf.dynamic) { return .Some(elf) }
+    if (dyn_start > b.len() || dyn_len > b.len()) { return .None }
+    let tags: Vec<u64> = []
+    let vals: Vec<u64> = []
+    let places: Vec<u64> = []
+    let at = dyn_start
+    while (at < dyn_start + dyn_len) {
+        let tag = lib_u64(b, at)?
+        if (tag == 0u64) { break }
+        tags.push(tag)
+        vals.push(lib_u64(b, at + 8u64)?)
+        places.push(at)
+        at += 16u64
+    }
+    let strings = carry_file_at(elf.loads, lib_value_of(tags.view_of(), vals.view_of(), 5u64)?)?
+    if (lib_value_of(tags.view_of(), vals.view_of(), 0x6ffffffeu64) is .Some(table)
+        && lib_value_of(tags.view_of(), vals.view_of(), 0x6fffffffu64) is .Some(count)) {
+        if (carry_file_at(elf.loads, table) is .Some(from)) {
+            elf.versions_needed = carry_versions_needed(b, from, count, strings) ?? []
+        }
+    }
+    if (lib_value_of(tags.view_of(), vals.view_of(), 0x6ffffffcu64) is .Some(table)
+        && lib_value_of(tags.view_of(), vals.view_of(), 0x6ffffffdu64) is .Some(count)) {
+        if (carry_file_at(elf.loads, table) is .Some(from)) {
+            elf.versions_defined = carry_versions_defined(b, from, count, strings) ?? []
+        }
+    }
+    for i in 0u64..tags.len() {
+        let tag = tags[i]
+        if (tag != 1u64 && tag != DT_RPATH && tag != DT_RUNPATH) { continue }
+        if (vals[i] > b.len()) { return .None }
+        let text_at = strings + vals[i]
+        let text = lib_text_at(b, text_at)?
+        if (tag == 1u64) { elf.needed.push(text); continue }
+        let folders: Vec<str> = []
+        for f in text.split(":") { folders.push(f.clone()) }
+        if (tag == DT_RPATH) { elf.rpath = folders } else { elf.runpath = folders }
+        elf.paths_at.push((tag, places[i], text_at))
+    }
+    .Some(elf)
+}
+
+/// The first `size` bytes of a file, or all of a shorter one.
+fn carry_head(path: str, size: u64) -> Option<Vec<u8>> needs { RecipeSys, std.mem.Arena } {
+    let length = stat_path(path)?.size
+    lib_pread(path, 0u64, if (length < size) { length } else { size })
+}
+
+/// What the start of a file says it is: "other" (a script, data), "native" (a
+/// 64-bit x86_64 program or library), or why this package's loader cannot load it.
+fn carry_kind(path: str) -> str needs { RecipeSys, std.mem.Arena } {
+    let .Some(h) = carry_head(path, 64u64) else { return "other" }
+    if (h.len() < 4u64 || h[0] != 127u8 || h[1] != 69u8 || h[2] != 76u8 || h[3] != 70u8) { return "other" }
+    if (h.len() < 64u64) { return "has a cut ELF header" }
+    if (h[4] == 1u8) { return "is a 32-bit ELF file" }
+    if (h[5] == 2u8) { return "is a big-endian ELF file" }
+    if (h[4] != 2u8 || h[5] != 1u8) { return "has an unknown ELF class" }
+    let machine = lib_u16(h.view_of(), 18u64) ?? 0u16
+    if (machine != 62u16) { return "is for ELF machine $machine, not x86_64" }
+    let kind = lib_u16(h.view_of(), 16u64) ?? 0u16
+    if (kind != 2u16 && kind != 3u16) { return "is ELF type $kind, not a program or library" }
+    if (lib_u16(h.view_of(), 54u64) != .Some(56u16)) { return "has program headers of an unexpected size" }
+    "native"
+}
+
+/// Whether this package's loader can load `path`. A name that is not there is not opened.
+fn carry_loadable(path: str) -> bool needs { RecipeSys, std.mem.Arena } {
+    path_is_file(path) && carry_kind(path) == "native"
+}
+
+// ---- Writing ----
+
+fn carry_put(mut b: Vec<u8>, at: u64, value: u64, size: u64) {
+    for i in 0u64..size { b[at + i] = ((value >> (i * 8u64)) & 255u64).to_u8() }
+}
+
+fn carry_push(mut b: Vec<u8>, value: u64, size: u64) {
+    for i in 0u64..size { b.push(((value >> (i * 8u64)) & 255u64).to_u8()) }
+}
+
+fn carry_put_str(mut b: Vec<u8>, at: u64, text: str) {
+    for i in 0u64..text.len() { b[at + i] = text.byte(i) }
+}
+
+/// Writes the package's real folder in the room the stand-in took. The library
+/// folder ends where the stand-in ended, so a name that shares its end stays; a
+/// program's loader path goes at the start of the same room. Says whether the file
+/// had the stand-in.
+fn carry_settle(mut b: Vec<u8>, mut elf: CarryElf, prefix: str) -> Result<bool, str> {
+    let room = carry_stand_in()
+    let real = "$prefix/lib"
+    for i in 0u64..elf.paths_at.len() {
+        let tag = elf.paths_at[i].0
+        let entry = elf.paths_at[i].1
+        let text = elf.paths_at[i].2
+        if (lib_text_at(b.view_of(), text) != .Some(room.clone())) { continue }
+        let end = text + room.len()
+        let start = end - real.len()
+        let loader_path: Option<str> = match elf.interpreter {
+            .Some(old) => .Some("$real/${path_basename(old)}")
+            .None => .None
+        }
+        if (loader_path is .Some(loader)) {
+            if (text + loader.len() + 1u64 > start) { return .Err("$loader and $real do not fit in the stand-in's room") }
+            let found: Option<u64> = .None
+            for l in elf.loads {
+                if (text >= l.offset && text - l.offset < l.filesz) { found = .Some(l.vaddr + (text - l.offset)); break }
+            }
+            let .Some(at) = found else { return .Err("the stand-in is not in a loaded part of the file") }
+            carry_put_str(mut b, text, loader)
+            b[text + loader.len()] = 0u8
+            let header = elf.interpreter_header
+            carry_put(mut b, header + 8u64, text, 8u64)
+            carry_put(mut b, header + 16u64, at, 8u64)
+            carry_put(mut b, header + 24u64, at, 8u64)
+            carry_put(mut b, header + 32u64, loader.len() + 1u64, 8u64)
+            carry_put(mut b, header + 40u64, loader.len() + 1u64, 8u64)
+            elf.interpreter = .Some(loader.clone())
+        }
+        carry_put_str(mut b, start, real)
+        let value = lib_u64(b.view_of(), entry + 8u64) ?? 0u64
+        carry_put(mut b, entry + 8u64, value + (start - text), 8u64)
+        carry_put(mut b, entry, DT_RPATH, 8u64)
+        elf.rpath = [real.clone()]
+        if (tag == DT_RUNPATH) { elf.runpath = [] }
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+fn carry_up(value: u64, to: u64) -> u64 { (value + to - 1u64) / to * to }
+
+/// Changes `b` so that its loader is `loader` (a program; None for a library) and
+/// its only library folders are `folders`, and returns the part to add at its end.
+/// DT_RPATH and not DT_RUNPATH: it comes before LD_LIBRARY_PATH and also serves
+/// what the file's libraries load in turn.
+fn carry_rewrite(mut b: Vec<u8>, loader: Option<str>, folders: str) -> Result<Vec<u8>, str> {
+    let cut = "the file is cut short"
+    let length = b.len()
+    let phoff = lib_u64(b.view_of(), 32u64) ?? length
+    let phnum = (lib_u16(b.view_of(), 56u64) ?? 0u16).to_u64()
+    if (phoff > length) { return .Err(cut) }
+    let segments: Vec<CarrySegment> = []
+    let loads: Vec<CarrySegment> = []
+    let interp: Option<u64> = .None
+    let dyn_index: Option<u64> = .None
+    let has_phdr = false
+    let last_load = 0u64
+    let top = 0u64
+    for i in 0u64..phnum {
+        let .Some(seg) = carry_segment(b.view_of(), phoff + i * 56u64) else { return .Err(cut) }
+        if (seg.kind == PT_LOAD) {
+            last_load = i
+            if (seg.vaddr + seg.memsz > top) { top = seg.vaddr + seg.memsz }
+            loads.push(seg.clone())
+        }
+        if (seg.kind == PT_INTERP && interp.is_none()) { interp = .Some(i) }
+        if (seg.kind == PT_DYNAMIC && dyn_index.is_none()) { dyn_index = .Some(i) }
+        if (seg.kind == PT_PHDR) { has_phdr = true }
+        segments.push(seg)
+    }
+    if (loads.is_empty()) { return .Err("has no loadable part") }
+    if (loader.is_some() && interp.is_none()) { return .Err("names no loader, so it has none to replace") }
+    let .Some(di) = dyn_index else { return .Err("has no dynamic table (a static program needs no rewriting)") }
+
+    // The dynamic table, up to its end marker, and how many entries fit.
+    let dyn_at = segments[di].offset
+    let capacity = segments[di].filesz / 16u64
+    if (dyn_at > length || capacity * 16u64 > length - dyn_at) { return .Err(cut) }
+    let tags: Vec<u64> = []
+    let vals: Vec<u64> = []
+    for i in 0u64..capacity {
+        let tag = lib_u64(b.view_of(), dyn_at + i * 16u64) ?? 0u64
+        if (tag == 0u64) { break }
+        tags.push(tag)
+        vals.push(lib_u64(b.view_of(), dyn_at + i * 16u64 + 8u64) ?? 0u64)
+    }
+    let .Some(strtab) = lib_value_of(tags.view_of(), vals.view_of(), 5u64) else { return .Err("its dynamic table names no string table") }
+    let .Some(strsz) = lib_value_of(tags.view_of(), vals.view_of(), 10u64) else { return .Err("its dynamic table gives no string table size") }
+    let .Some(strings_from) = carry_file_at(loads, strtab) else { return .Err("its string table is not loaded") }
+    if (strings_from > length || strsz > length - strings_from) { return .Err(cut) }
+    let strings_len = strsz + folders.len() + 1u64
+
+    // One DT_RPATH where the first library folder entry was, or last.
+    let new_tags: Vec<u64> = []
+    let new_vals: Vec<u64> = []
+    let placed = false
+    for i in 0u64..tags.len() {
+        if (tags[i] == DT_RPATH || tags[i] == DT_RUNPATH) {
+            if (!placed) { new_tags.push(DT_RPATH); new_vals.push(strsz); placed = true }
+        } else {
+            new_tags.push(tags[i])
+            new_vals.push(vals[i])
+        }
+    }
+    if (!placed) { new_tags.push(DT_RPATH); new_vals.push(strsz) }
+    let moves_dynamic = new_tags.len() + 1u64 > capacity
+
+    // The new part: program headers, loader path, strings, dynamic table.
+    let adds_phdr = loader.is_some() && !has_phdr
+    let count = phnum + 1u64 + (if (adds_phdr) { 1u64 } else { 0u64 })
+    if (count >= 65535u64) { return .Err("has too many program headers to add one") }
+    let offset = carry_up(length, CARRY_PAGE)
+    let vaddr = carry_up(top, CARRY_PAGE)
+    let interp_at = count * 56u64
+    let interp_size = match loader { .Some(l) => l.len() + 1u64, .None => 0u64 }
+    let strings_at = interp_at + interp_size
+    let dynamic_at = carry_up(strings_at + strings_len, 8u64)
+    let dynamic_size = if (moves_dynamic) { (new_tags.len() + 1u64) * 16u64 } else { 0u64 }
+    let part_size = if (moves_dynamic) { dynamic_at + dynamic_size } else { strings_at + strings_len }
+
+    let old_interp: Option<u64> = match interp { .Some(i) => .Some(segments[i].vaddr), .None => .None }
+    let part: Vec<u8> = []
+    for _ in length..offset { part.push(0u8) }
+    if (adds_phdr) { carry_push_segment(mut part, PT_PHDR, 4u32, offset, vaddr, vaddr, interp_at, interp_at, 8u64) }
+    for i in 0u64..segments.len() {
+        let s = segments[i].clone()
+        let moved: Option<(u64, u64)> = .None
+        if (interp == .Some(i)) { moved = .Some((interp_at, interp_size)) }
+        if (moves_dynamic && i == di) { moved = .Some((dynamic_at, dynamic_size)) }
+        if (s.kind == PT_PHDR) { moved = .Some((0u64, interp_at)) }
+        if (moved is .Some(m)) {
+            carry_push_segment(mut part, s.kind, s.flags, offset + m.0, vaddr + m.0, vaddr + m.0, m.1, m.1, s.align)
+        } else {
+            carry_push_segment(mut part, s.kind, s.flags, s.offset, s.vaddr, s.paddr, s.filesz, s.memsz, s.align)
+        }
+        if (i == last_load) {
+            // Writable when it holds the dynamic table: the loader writes into DT_DEBUG.
+            carry_push_segment(mut part, PT_LOAD, if (moves_dynamic) { 6u32 } else { 4u32 }, offset, vaddr, vaddr, part_size, part_size, CARRY_PAGE)
+        }
+    }
+    if (loader is .Some(l)) {
+        for i in 0u64..l.len() { part.push(l.byte(i)) }
+        part.push(0u8)
+    }
+    for i in 0u64..strsz { part.push(b[strings_from + i]) }
+    for i in 0u64..folders.len() { part.push(folders.byte(i)) }
+    part.push(0u8)
+
+    let table: Vec<u8> = []
+    for i in 0u64..new_tags.len() {
+        carry_push(mut table, new_tags[i], 8u64)
+        carry_push(mut table, if (new_tags[i] == 5u64) { vaddr + strings_at } else if (new_tags[i] == 10u64) { strings_len } else { new_vals[i] }, 8u64)
+    }
+    if (moves_dynamic) {
+        while (part.len() < offset - length + dynamic_at) { part.push(0u8) }
+        for i in 0u64..table.len() { part.push(table[i]) }
+        carry_push(mut part, 0u64, 8u64)
+        carry_push(mut part, 0u64, 8u64)
+    } else {
+        // Written over the old table; what is left of it becomes end markers.
+        for i in 0u64..(capacity * 16u64) { b[dyn_at + i] = if (i < table.len()) { table[i] } else { 0u8 } }
+    }
+
+    // The ELF header names the new table; section headers follow what moved.
+    let shoff = lib_u64(b.view_of(), 40u64) ?? 0u64
+    let shent = lib_u16(b.view_of(), 58u64) ?? 0u16
+    let shnum = (lib_u16(b.view_of(), 60u64) ?? 0u16).to_u64()
+    carry_put(mut b, 32u64, offset, 8u64)
+    carry_put(mut b, 56u64, count, 2u64)
+    if (shoff == 0u64 || shoff > length || shent != 64u16) { return .Ok(part) }
+    if (shnum == 0u64) { shnum = lib_u64(b.view_of(), shoff + 32u64) ?? 0u64 }
+    if (shnum > (length - shoff) / 64u64) { return .Ok(part) }
+    for i in 0u64..shnum {
+        let at = shoff + i * 64u64
+        let kind = lib_u32(b.view_of(), at + 4u64) ?? 0u32
+        let address = lib_u64(b.view_of(), at + 16u64) ?? 0u64
+        let moved: Option<(u64, u64)> = .None
+        if (kind == 1u32 && loader.is_some() && address != 0u64 && old_interp == .Some(address)) {
+            moved = .Some((interp_at, interp_size))
+        } else if (kind == 3u32 && address != 0u64 && address == strtab) {
+            moved = .Some((strings_at, strings_len))
+        } else if (kind == 6u32 && moves_dynamic) {
+            moved = .Some((dynamic_at, dynamic_size))
+        }
+        if (moved is .Some(m)) {
+            carry_put(mut b, at + 16u64, vaddr + m.0, 8u64)
+            carry_put(mut b, at + 24u64, offset + m.0, 8u64)
+            carry_put(mut b, at + 32u64, m.1, 8u64)
+        }
+    }
+    .Ok(part)
+}
+
+fn carry_push_segment(mut b: Vec<u8>, kind: u32, flags: u32, offset: u64, vaddr: u64, paddr: u64, filesz: u64, memsz: u64, align: u64) {
+    carry_push(mut b, kind.to_u64(), 4u64)
+    carry_push(mut b, flags.to_u64(), 4u64)
+    carry_push(mut b, offset, 8u64)
+    carry_push(mut b, vaddr, 8u64)
+    carry_push(mut b, paddr, 8u64)
+    carry_push(mut b, filesz, 8u64)
+    carry_push(mut b, memsz, 8u64)
+    carry_push(mut b, align, 8u64)
+}
+
+// ---- Placing ----
+
+/// What follows `$ORIGIN` in a library folder entry, or None.
+fn carry_after_origin(entry: str) -> Option<str> {
+    match strip_prefix_str(entry, "$$ORIGIN") {
+        .Some(rest) => .Some(rest)
+        .None => strip_prefix_str(entry, "$${ORIGIN}")
+    }
+}
+
+/// `$ORIGIN` followed by the way from `from`, a folder in the package, to its `lib/`.
+fn carry_origin_path(package: str, from: str) -> str {
+    let out: str = "$$ORIGIN"
+    let parts: Vec<str> = []
+    for p in (strip_prefix_str(from, package) ?? "").split("/") { if (!p.is_empty()) { parts.push(p.clone()) } }
+    let in_lib = !parts.is_empty() && parts[0] == "lib"
+    for _ in (if (in_lib) { 1u64 } else { 0u64 })..parts.len() { out.push("/..") }
+    if (!in_lib) { out.push("/lib") }
+    out
+}
+
+/// The folder a library folder entry of a file in `from` means, or None outside the package.
+fn carry_inside(package: str, prefix: str, from: str, entry: str) -> Option<str> {
+    let (base, rest) = match carry_after_origin(entry) {
+        .Some(r) => (from.clone(), r)
+        .None => (package.clone(), strip_prefix_str(entry, prefix)?)
+    }
+    if (!rest.is_empty() && !rest.starts_with("/")) { return .None }
+    let folder = path_normalize("$base$rest")
+    if (is_under(folder, package)) { .Some(folder) } else { .None }
+}
+
+/// The folders a file looks in, as the loader would. An entry outside the package is an error.
+fn carry_search_folders(package: str, prefix: str, from: str, elf: CarryElf) -> Result<Vec<str>, str> {
+    let folders: Vec<str> = []
+    let own = if (elf.runpath.is_empty()) { elf.rpath.clone() } else { elf.runpath.clone() }
+    for entry in own {
+        if (entry.is_empty()) { continue }
+        let .Some(folder) = carry_inside(package, prefix, from, entry) else {
+            return .Err("would look for libraries in $entry, outside the package")
+        }
+        folders.push(folder)
+    }
+    if (elf.runpath.is_empty()) { folders.push("$package/lib") }
+    .Ok(folders)
+}
+
+/// Tells the file `from`, which is to stand at `to` in the package, where its loader
+/// and libraries are, and writes it there. Returns what it says afterwards.
+fn carry_place(c: Carry, from: str, to: str) -> Result<CarryElf, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let b = read_file_bytes(from)?
+    let .Some(elf) = carry_parse(b.view_of()) else { return .Err("$from: cannot be read as a 64-bit ELF file") }
+    if (!elf.dynamic && from == to) { return .Ok(elf) }
+    let part: Vec<u8> = []
+    let changed = false
+    if (c.prefix.len() <= CARRY_PREFIX_LENGTH) {
+        changed = match carry_settle(mut b, mut elf, c.prefix) { .Ok(s) => s, .Err(e) => return .Err("$from: $e") }
+    }
+    if (!changed) {
+        let at = path_parent(to)
+        let loader: Option<str> = match elf.interpreter {
+            .Some(old) => .Some("${c.prefix}/lib/${path_basename(old)}")
+            .None => .None
+        }
+        let own = if (elf.runpath.is_empty()) { elf.rpath.clone() } else { elf.runpath.clone() }
+        // The `$ORIGIN` folders it had that stay inside the package; for a library
+        // under lib/ its own folder, where a bundle keeps its companions; then lib/.
+        let wanted: Vec<str> = []
+        for entry in own {
+            if (carry_after_origin(entry) is .Some(rest) && carry_inside(c.package, c.prefix, at, entry).is_some()) {
+                let folder = "$$ORIGIN$rest"
+                if (!wanted.contains(folder)) { wanted.push(folder) }
+            }
+        }
+        let reach = carry_origin_path(c.package, at)
+        let bare: str = "$$ORIGIN"
+        if (elf.interpreter.is_none() && is_under(at, c.library) && !wanted.contains(bare)) { wanted.push(bare) }
+        if (!wanted.contains(reach)) { wanted.push(reach.clone()) }
+        let needs_paths = !elf.needed.is_empty() || !own.is_empty()
+        if (elf.interpreter != loader || (needs_paths && own != wanted)) {
+            let folders = if (needs_paths) { carry_join(wanted, ":") } else { reach.clone() }
+            part = match carry_rewrite(mut b, loader, folders) { .Ok(p) => p, .Err(e) => return .Err("$from: $e") }
+            changed = true
+            elf.interpreter = loader
+            elf.rpath = if (needs_paths) { wanted } else { [reach] }
+            elf.runpath = []
+        }
+    }
+    if (changed || from != to) {
+        write_file_bytes(to, b)?
+        if (!part.is_empty()) {
+            let .Some(tc) = cstr_of(to) else { return .Err("invalid path $to") }
+            let rc = RecipeSys.rr_append_file(tc, part.view_of(), part.len())
+            if (rc != 0i32) { return .Err("cannot write $to: ${errno_str(rc)}") }
+        }
+    }
+    .Ok(elf)
+}
+
+// ---- Finding ----
+
+/// Whether `name` is one of the C library's own files, which must come from the same
+/// build as its loader.
+fn carry_glibc_member(name: str) -> bool {
+    let stem = name.split(".so")[0].clone()
+    name == CARRY_GLIBC_LOADER || stem.starts_with("libnss_")
+        || stem == "libc" || stem == "libm" || stem == "libmvec" || stem == "libpthread" || stem == "libdl"
+        || stem == "librt" || stem == "libutil" || stem == "libresolv" || stem == "libanl" || stem == "libnsl"
+        || stem == "libBrokenLocale" || stem == "libthread_db" || stem == "libc_malloc_debug"
+}
+
+/// Where library `name` is taken from. The C library comes whole from one place: the
+/// first folder the recipe names that holds its loader, else the build image's.
+fn carry_find(mut c: Carry, name: str, image_loader: Option<str>) -> Result<str, str> needs { RecipeSys, std.mem.Arena } {
+    let folders = c.folders.clone()
+    if (carry_glibc_member(name)) {
+        if (image_loader is .Some(l) && c.glibc.is_none()) { folders.push(path_parent(l)) }
+        for f in carry_image_folders() { folders.push(f.clone()) }
+        if (c.glibc.is_none()) {
+            for f in folders {
+                if (carry_loadable(path_join(f, CARRY_GLIBC_LOADER))) { c.glibc = .Some(f.clone()); break }
+            }
+        }
+        let .Some(home) = c.glibc.clone() else { return .Err("no folder holds the C library's loader $CARRY_GLIBC_LOADER") }
+        let candidate = path_join(home, name)
+        if (carry_loadable(candidate)) { return .Ok(candidate) }
+        return .Err("$name belongs to the C library, which comes whole from $home with its loader, and is not there")
+    }
+    for f in carry_image_folders() { if (!folders.contains(f)) { folders.push(f.clone()) } }
+    for f in folders {
+        let candidate = path_join(f, name)
+        if (carry_loadable(candidate)) { return .Ok(candidate) }
+    }
+    .Err("$name, which is in none of: ${carry_join(folders, ", ")}")
+}
+
+fn carry_copy(mut c: Carry, name: str, from: str) -> Result<CarryElf, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    mkdir_p(c.library, 0o755u32)?
+    let to = path_join(c.library, name)
+    let elf = carry_place(c, from, to)?
+    if (cstr_of(to) is .Some(tc)) { let _ = RecipeSys.rr_chmod(tc, 0o755u32) }
+    c.carried.push((name.clone(), from.clone()))
+    .Ok(elf)
+}
+
+/// Every plain file under `folder`, sorted.
+fn carry_files_under(folder: str) -> Vec<str> needs { RecipeSys, std.mem.Arena } {
+    let files: Vec<str> = []
+    let left: Vec<str> = [folder.clone()]
+    let i = 0u64
+    while (i < left.len()) {
+        let here = left[i].clone()
+        i += 1u64
+        let .Some(own) = lstat_path(here) else { continue }
+        if (!own.is_dir()) { continue }
+        for name in listdir(here) {
+            let path = path_join(here, name)
+            let .Some(st) = lstat_path(path) else { continue }
+            if (st.is_dir()) { left.push(path) } else if (st.is_file()) { files.push(path) }
+        }
+    }
+    files.sort()
+    files
+}
+
+/// Copies into `package/lib/` the loader and every shared library the package's
+/// programs and plug-ins load, tells each file the paths it will have under `prefix`,
+/// and checks that everything each loads is inside. Returns name and source of what
+/// was carried.
+pub fn carry_libraries(package_path: str, prefix: str, search: Vec<str>) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    if (!prefix.starts_with("/") || prefix.len() < 2u64 || prefix.ends_with("/") || prefix.contains(":") || prefix.contains("\n")) {
+        return .Err("the package's folder must be an absolute path without ':' or a final '/', got \"$prefix\"\nNext: pass PREFIX, which is set when the package will be activated (not with --no-activate)")
+    }
+    let package = strip_trailing_slashes(package_path).clone()
+    let c = Carry {
+        package: package.clone(), library: "$package/lib", prefix: prefix.clone(), folders: search.clone(),
+        glibc: .None, carried: [],
+    }
+
+    // What the recipe put in the package is told its place first.
+    let pending: Vec<(str, CarryElf)> = []
+    let loaders: Map<str, str> = Map.new()
+    let own = carry_files_under("$package/bin")
+    for f in carry_files_under(c.library) { own.push(f.clone()) }
+    for path in own {
+        let kind = carry_kind(path)
+        if (kind == "other") { continue }
+        if (kind != "native") {
+            if (is_under(path, c.library)) { continue } // not loadable here; left as it is
+            return .Err("$path $kind; a package's programs must be 64-bit x86_64")
+        }
+        let before = carry_interpreter(path)
+        let elf = carry_place(c, path, path)?
+        if (!elf.dynamic) { continue } // a static program loads nothing
+        if (before is .Some(old)) {
+            let name = path_basename(old).clone()
+            if (loaders.get_view(name).is_none()) { let _ = loaders.insert(name, old.clone()) }
+        }
+        pending.push((path.clone(), elf))
+    }
+
+    // The loaders first, so that the C library follows the loader's folder.
+    let names: Vec<str> = []
+    loaders.for_each { k, _ => names.push(k.clone()) }
+    names.sort()
+    for name in names {
+        if (path_is_file(path_join(c.library, name))) { continue }
+        let old = loaders.lookup(name) ?? ""
+        let from = match carry_find(mut c, name, .Some(old.clone())) {
+            .Ok(f) => f
+            // Another loader than the C library's may come from its own path.
+            .Err(e) => if (name == CARRY_GLIBC_LOADER) { return .Err(e) } else { old }
+        }
+        let _ = carry_copy(mut c, name, from)?
+    }
+    let image_loader = loaders.lookup(CARRY_GLIBC_LOADER)
+
+    // What each file loads, and what that loads in turn.
+    let not_found: Vec<str> = []
+    let i = 0u64
+    while (i < pending.len()) {
+        let file = pending[i].0.clone()
+        let needed = pending[i].1.needed.clone()
+        let folders = carry_search_folders(package, prefix, path_parent(file), pending[i].1).ok() ?? []
+        i += 1u64
+        for name in needed {
+            let target = path_join(c.library, name)
+            if (path_is_file(target)) { continue }
+            let beside = false
+            for f in folders { if (carry_loadable(path_join(f, name))) { beside = true; break } }
+            if (beside) { continue }
+            match carry_find(mut c, name, image_loader.clone()) {
+                .Ok(from) => {
+                    let elf = carry_copy(mut c, name, from)?
+                    pending.push((target, elf))
+                }
+                .Err(e) => {
+                    let line = "$file needs $e"
+                    if (!not_found.contains(line)) { not_found.push(line) }
+                }
+            }
+        }
+    }
+    if (!not_found.is_empty()) {
+        not_found.sort()
+        return .Err("libraries the package loads were not found:\n  ${carry_join(not_found, "\n  ")}")
+    }
+    carry_check_closure(package, prefix)?
+    c.carried.sort_by { a, b => a.0.cmp(b.0) }
+    .Ok(c.carried)
+}
+
+/// The loader a file names now.
+fn carry_interpreter(path: str) -> Option<str> needs { RecipeSys, std.mem.Arena } {
+    let head = carry_head(path, 65536u64)?
+    let phoff = lib_u64(head.view_of(), 32u64)?
+    let phnum = lib_u16(head.view_of(), 56u64)?.to_u64()
+    if (phoff > head.len()) { return .None }
+    for i in 0u64..phnum {
+        let seg = carry_segment(head.view_of(), phoff + i * 56u64)?
+        if (seg.kind != PT_INTERP) { continue }
+        return lib_text_at(lib_pread(path, seg.offset, seg.filesz)?.view_of(), 0u64)
+    }
+    .None
+}
+
+/// The closure check: every program starts with the package's own loader, and every
+/// file finds each library it loads inside the package, with the symbol versions it
+/// asks for. Nothing can be run in the sandbox to prove it, so this is the proof.
+fn carry_check_closure(package: str, prefix: str) -> Result<(), str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    let library = "$package/lib"
+    let files = carry_files_under("$package/bin")
+    for f in carry_files_under(library) { files.push(f.clone()) }
+    let missing: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let defines: Map<str, Vec<str>> = Map.new()
+    for path in files {
+        if (carry_kind(path) != "native") { continue }
+        let b = read_file_bytes(path)?
+        let .Some(elf) = carry_parse(b.view_of()) else { continue }
+        if (!elf.dynamic) { continue }
+        if (elf.interpreter is .Some(loader)) {
+            let name = path_basename(loader).clone()
+            if (loader != "$prefix/lib/$name" || !path_is_file(path_join(library, name))) {
+                missing.push("$path starts with the loader $loader, not the package's own")
+            }
+        }
+        let folders = match carry_search_folders(package, prefix, path_parent(path), elf) {
+            .Ok(f) => f
+            .Err(e) => { missing.push("$path $e"); continue }
+        }
+        for name in elf.needed {
+            let found: Option<str> = .None
+            for f in folders {
+                if (name.contains("/")) { break }
+                let candidate = path_join(f, name)
+                let known = seen.lookup(candidate)
+                let ok = match known { .Some(k) => k, .None => carry_loadable(candidate) }
+                if (known.is_none()) { let _ = seen.insert(candidate.clone(), ok) }
+                if (ok) { found = .Some(candidate); break }
+            }
+            let .Some(at) = found else {
+                missing.push("$path needs $name, which is not in ${carry_join(folders, " or ")}")
+                continue
+            }
+            // The loader refuses a library that lacks a symbol version asked of it.
+            if (defines.get_view(at).is_none()) {
+                let other = read_file_bytes(at)?
+                let has: Vec<str> = match carry_parse(other.view_of()) { .Some(e) => e.versions_defined.clone(), .None => [] }
+                let _ = defines.insert(at.clone(), has)
+            }
+            let lacking: Vec<str> = []
+            if (defines.get_view(at) is .Some(has)) {
+                for v in elf.versions_needed {
+                    if (v.0 == name && !has.contains(v.1)) { lacking.push(v.1.clone()) }
+                }
+            }
+            if (!lacking.is_empty()) {
+                missing.push("$path needs ${carry_join(lacking, ", ")} of $name, which $at does not define")
+            }
+        }
+    }
+    if (missing.is_empty()) { return .Ok(()) }
+    let shown = missing.len()
+    let more: str = ""
+    if (shown > 40u64) {
+        more = "\n  ... and ${shown - 40u64} more"
+        missing.truncate(40u64)
+    }
+    .Err("the package does not hold everything it loads:\n  ${carry_join(missing, "\n  ")}$more")
+}

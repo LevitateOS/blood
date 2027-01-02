@@ -8,7 +8,7 @@ Blood `v0.0.25` port of `tools/recipe` (`levitate-recipe` `0.6.0`).
 
 | File | Responsibility |
 |---|---|
-| `package.blood` | Manifest (`name: "recipe"`, `version: "0.6.2"`, `entry: "recipe.main"`, `rr_*` symbols) |
+| `package.blood` | Manifest (`name: "recipe"`, `version: "0.6.3"`, `entry: "recipe.main"`, `rr_*` symbols) |
 | `entry_guard.blood` | `recipe_guard.main` entry point for `recipe-ginux-guard` |
 | `sys_shim.c` | Thin Linux syscall/ABI shim (`rr_*`): dynamic heap buffers, `stat`/`lstat`/`fstat`/`statvfs`, `open` (`O_NOFOLLOW`), `flock`, `readlink`, `realpath`, `listdir`, `isatty`, `getrandom`, `getpwnam`, `rr_harden_process` (`close_range`, signal reset, `umask`, `rlimit`), `rr_read_as_caller_dyn` (fork + `setgroups(0, NULL)` + `setresgid`/`setresuid`), `rr_exec_clean_replace` / `rr_exec_clean_wait_fwd` (cleared env + signal forwarding), `rr_exec_capture_dyn`, optional `dlopen("libzstd.so.1")` probe |
 | `sys.blood` | `RecipeSys` extern service + path, JSON, hex, env, and subprocess wrappers |
@@ -60,6 +60,7 @@ Earlier 0.5.1 checks against `target/release/recipe` and `target/release/recipe-
 | File | Responsibility |
 |---|---|
 | `rhai_eval.blood` | Flat arena-indexed Rhai parser and tree-walking evaluator (`let`/`const`, control flow, arrays/maps/ranges, closures with value capture, `.map`/`.filter`/etc., `str`/`Array`/`Map`/`int` methods, `import ".." as alias`, `//! extends: ..`) |
+| `carry.blood` | `carry_libraries` and `carry_link_flags`: a package's own loader and libraries, ELF rewriting and the closure check; same bytes as the Rust helper |
 | `helpers.blood` | Host-mode path confinement (`Read`/`Look`/`Write`/`Entry`, symlink escape & `..` refusal), globbing, all pure recipe helpers, and gated `PROGRAM_HELPERS` |
 | `pkg_extract.blood` | Native RPM (lead + sig/main headers + CPIO `newc` with hardlink sets and preserved `mtime`), DEB (`ar` + `data.tar.*`), and APK extractors |
 | `groups.blood` | Package groups: fetches the pinned RPMs (cache, address, mirrors), unpacks them into one tree and keeps each path's owner, mode and capabilities beside it |
