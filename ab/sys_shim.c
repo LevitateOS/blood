@@ -485,9 +485,75 @@ void rab_stop_arm_stdin(void) {
     }
 }
 
+int32_t rab_stop_is_armed(void) {
+    int armed;
+    pthread_mutex_lock(&g_stop_mu);
+    armed = g_stdin_armed;
+    pthread_mutex_unlock(&g_stop_mu);
+    return armed ? 1 : 0;
+}
+
 int32_t rab_stop_requested(void) { return g_stopped ? 1 : 0; }
 void rab_stop_set(void) { rab_latch_stop(); }
 void rab_stop_set_child(int32_t pid) { g_child_pid = (sig_atomic_t)pid; }
+
+/* ---- systemd-inhibit guard for recab update ---- */
+
+static pid_t g_inhibit_pid = -1;
+static int g_inhibit_fd = -1;
+
+void rab_inhibit_stop(void) {
+    if (g_inhibit_fd >= 0) {
+        close(g_inhibit_fd);
+        g_inhibit_fd = -1;
+    }
+    if (g_inhibit_pid > 0) {
+        kill(g_inhibit_pid, SIGKILL);
+        int status = 0;
+        while (waitpid(g_inhibit_pid, &status, 0) < 0 && errno == EINTR) {}
+        g_inhibit_pid = -1;
+    }
+}
+
+void rab_inhibit_start(const char *why) {
+    rab_inhibit_stop();
+    if (access("/run/systemd/system", F_OK) != 0) return;
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) != 0) return;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
+    if (pid == 0) {
+        dup2(pfd[0], STDIN_FILENO);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        close(pfd[0]);
+        close(pfd[1]);
+        char why_arg[512];
+        snprintf(why_arg, sizeof(why_arg), "--why=%s", why ? why : "Updating root");
+        char *argv[] = {
+            "systemd-inhibit",
+            "--what=shutdown:sleep:idle",
+            "--who=recab",
+            why_arg,
+            "--mode=block",
+            "cat",
+            NULL
+        };
+        execvp("systemd-inhibit", argv);
+        _exit(127);
+    }
+    close(pfd[0]);
+    g_inhibit_pid = pid;
+    g_inhibit_fd = pfd[1];
+}
 
 /* ---- Health assessment cancel signals & self-pipe ---- */
 
