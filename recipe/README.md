@@ -64,7 +64,7 @@ Earlier 0.5.1 checks against `target/release/recipe` and `target/release/recipe-
 | `pkg_extract.blood` | Native RPM (lead + sig/main headers + CPIO `newc` with hardlink sets and preserved `mtime`), DEB (`ar` + `data.tar.*`), and APK extractors |
 | `groups.blood` | Package groups: fetches the pinned RPMs (cache, address, mirrors), unpacks them into one tree and keeps each path's owner, mode and capabilities beside it |
 | `publication.blood` | Export archive validator & safe extractor enforcing Linux path limits (4096-byte path, 255-byte component; GNU longname/longlink & PAX headers) |
-| `worker.blood` | `--__recipe-worker` (`RECORDS_VERSION = 15`, atomic `result.json`, `LineRecord` stdout) and Ginux coordinator launcher (`run_ginux_operation`) |
+| `worker.blood` | Running a recipe in Ginux: `run_in_ginux` (build dependencies, downloads, files, network names, then `import`, `inject`, `start`, `extract`, `delete` through the guard) and the worker inside (`--__recipe-worker`) |
 | `sources.blood` | Source registry (`source list|add|remove`, `refresh`, `index`, `SOURCE:NAME` resolution) |
 | `updates.blood` | Local & `--upstream` update checks (`fn latest()` / GitHub) and `recipe update` |
 | `system.blood` | `--system` commands (`install`, `update`, `remove`, `installed`, `state`, `updates`, `history`, `record-base`, `release-state`, `check-libraries`, `recover`, `repair-modes`, `apply-release`, `replay`), schema-2 receipt with compact `file_records`, own-program split/merge, recab/ab locking and root resolution, release base application, and icon-cache timestamp refresh |

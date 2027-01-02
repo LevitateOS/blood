@@ -23,7 +23,7 @@ pub fn main() -> u8 {
 priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, RecipeSys , std.mem.Arena} {
     let args = std.os.args()
     if (args.len() >= 1u64 && args[0] == "--__recipe-worker") {
-        return run_worker_main(args.view_of())
+        return run_worker_main()
     }
     let opts = match cli_parse(args.view_of()) {
         .Ok(o) => o
@@ -488,7 +488,8 @@ priv fn source_map(d: Declaration, stage_root: str, packages: Vec<RhaiVal>) -> R
     .MapVal(out)
 }
 
-priv fn run_host_rhai_phases(
+/// Run the recipe's own functions, on the host or (with `inside`) as the worker of a Ginux run.
+pub fn run_rhai_phases(
     d: Declaration,
     recipes_path: str,
     dl_dir: str,
@@ -499,6 +500,7 @@ priv fn run_host_rhai_phases(
     host_os_id: Option<str>,
     no_network: bool,
     packages: Vec<RhaiVal>,
+    inside: Option<GinuxInside>,
 ) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
     let prog = rhai_load_program(d.recipe_path, .Some(recipes_path.clone()))?
     let has_build = false
@@ -522,12 +524,21 @@ priv fn run_host_rhai_phases(
         return .Ok(())
     }
     let host_root = path_parent(stage_root)
-    let ctx = host_ctx_confined(host_root, dl_dir, stage_root, out_pkg, path_parent(d.recipe_path), false, no_network)
+    let ctx = if (inside.is_some()) {
+        host_ctx_unconfined(path_parent(d.recipe_path), true, no_network)
+    } else {
+        host_ctx_confined(host_root, dl_dir, stage_root, out_pkg, path_parent(d.recipe_path), false, no_network)
+    }
     let env = rhai_env_new(move prog, move ctx)
     rhai_env_set_global(mut env, "WORK", .Str(stage_root.clone()))
     rhai_env_set_global(mut env, "INPUTS", .Str(dl_dir.clone()))
     rhai_env_set_global(mut env, "OUT", .Str(out_pkg.clone()))
-    rhai_env_set_global(mut env, "DEPS", .Arr([]))
+    let deps: Vec<(str, RhaiVal)> = []
+    if (inside is .Some(g)) {
+        for dep in g.deps { deps.push((dep.0.clone(), .Str(dep.1.clone()))) }
+        rhai_env_set_global(mut env, "JOBS", .Int(g.jobs.to_i64()))
+    }
+    rhai_env_set_global(mut env, "DEPS", .MapVal(deps))
     rhai_env_set_global(mut env, "NAME", .Str(d.name.clone()))
     rhai_env_set_global(mut env, "VERSION", .Str((d.version ?? "0.0.0").clone()))
     rhai_env_set_host_consts(mut env, host_libc, host_os_id, package_format_of(d.pins_path, host_libc, host_os_id)?)
@@ -557,10 +568,15 @@ priv fn run_host_rhai_phases(
 /// Build one recipe into its package output folder, for a system change.
 /// It produces no report itself; the caller writes the outputs into a root.
 pub fn sys_build_recipe_output(d: Declaration, recipes_path: str, state_dir: str, host_root_in: Option<str>, no_network: bool, approvals: [(str, str)]) -> Result<str, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
+    build_recipe_output(d, recipes_path, state_dir, host_root_in, no_network, approvals, [])
+}
+
+/// [`sys_build_recipe_output`] for a recipe or a build dependency; `chain` holds the recipes that wait for it.
+pub fn build_recipe_output(d: Declaration, recipes_path: str, state_dir: str, host_root_in: Option<str>, no_network: bool, approvals: [(str, str)], chain: [str]) -> Result<str, str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
     approve_check(approvals, d)?
     let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
     if (decl_runs_in(d) == "ginux") {
-        run_ginux_operation(d, "build", state_dir, out_pkg.clone())?
+        run_in_ginux(d, recipes_path, state_dir, out_pkg, .None, host_root_in, no_network, approvals, chain)?
         return .Ok(out_pkg)
     }
     let dl_dir = path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name)
@@ -582,7 +598,7 @@ pub fn sys_build_recipe_output(d: Declaration, recipes_path: str, state_dir: str
         place_declared_files_for(d, stage_root, out_pkg, unpacked_keys.view_of())?
     }
     let prefix: Option<str> = .None
-    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, host_libc, host_os, no_network, packages)?
+    run_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, host_libc, host_os, no_network, packages, .None)?
     .Ok(out_pkg)
 }
 
@@ -593,7 +609,8 @@ priv fn run_build_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_di
     approve_check(opts.approvals.view_of(), d)?
     if (decl_runs_in(d) == "ginux") {
         let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
-        run_ginux_operation(d, "build", state_dir, out_pkg)?
+        let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
+        run_in_ginux(d, recipes_path, state_dir, out_pkg, prefix, opts.root, opts.no_network, opts.approvals.view_of(), [])?
         let ver = d.version ?? "0.0.0"
         let j = "{\"activation\":null,\"dependencies\":[],\"freed_bytes\":0,\"kept\":true,\"name\":${json_quote(d.name)},\"operation\":\"build\",\"outputs\":{\"out\":${json_quote(out_pkg)}},\"schema_version\":1,\"state\":\"built\",\"steps\":[{\"status\":\"done\",\"step\":\"build\"}],\"version\":${json_quote(ver)}}"
         if (want_json(opts)) { return emit_json_out(j, opts) }
@@ -615,7 +632,7 @@ priv fn run_build_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_di
         place_declared_files_for(d, stage_root, out_pkg, unpacked_keys.view_of())?
     }
     let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
-    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, host_libc, host_os, opts.no_network, [])?
+    run_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, host_libc, host_os, opts.no_network, [], .None)?
     let ver = d.version ?? "0.0.0"
     let j = "{\"activation\":null,\"dependencies\":[],\"freed_bytes\":0,\"kept\":true,\"name\":${json_quote(d.name)},\"operation\":\"build\",\"outputs\":{\"out\":${json_quote(out_pkg)}},\"schema_version\":1,\"state\":\"built\",\"steps\":[{\"status\":\"done\",\"step\":\"build\"}],\"version\":${json_quote(ver)}}"
     if (want_json(opts)) {
@@ -635,14 +652,20 @@ priv fn run_install_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_
     let host_os = detect_host_os_id_in(target_root)
     if (decl_runs_in(d) == "ginux") {
         let out_pkg = path_join(path_join(state_dir, BUILT_STATE_DIR), "${d.name}.pkg")
-        run_ginux_operation(d, "install", state_dir, out_pkg)?
         let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
+        run_in_ginux(d, recipes_path, state_dir, out_pkg, prefix, opts.root, opts.no_network, opts.approvals.view_of(), [])?
         let skey = decl_state_key(d, prefix, host_libc, host_os)?
         let ver = d.version ?? "0.0.0"
         let rec: Option<InstalledPkg> = if (!opts.no_activate) {
             .Some(store_activate_tree(pkg_root, d.name, ver, d.recipe_path, d.file_sha256, skey, out_pkg)?)
         } else {
             .None
+        }
+        if (opts.keep) {
+            let _ = state_set_keep(state_dir, d.name, true)
+        } else if (!opts.no_activate) {
+            remove_tree(path_join(path_join(state_dir, DOWNLOADS_STATE_DIR), d.name))
+            remove_tree(out_pkg)
         }
         let activated = rec.is_some()
         let prof = store_profile_path(pkg_root)
@@ -670,7 +693,7 @@ priv fn run_install_host(opts: CliOpts, recipes_path: str, pkg_root: str, state_
         place_declared_files_for(d, stage_root, out_pkg, unpacked_keys.view_of())?
     }
     let prefix: Option<str> = if (!opts.no_activate) { .Some(store_package_prefix(pkg_root, d.name)) } else { .None }
-    run_host_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, host_libc, host_os, opts.no_network, [])?
+    run_rhai_phases(d, recipes_path, dl_dir, stage_root, out_pkg, prefix, host_libc, host_os, opts.no_network, [], .None)?
     let skey = decl_state_key(d, prefix, host_libc, host_os)?
     let ver = d.version ?? "0.0.0"
     let rec: Option<InstalledPkg> = if (!opts.no_activate) {

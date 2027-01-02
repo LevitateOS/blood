@@ -128,8 +128,14 @@ pub fn pub_unpack_export_tar(tar_path: str, dest_dir: str, max_entries: u64) -> 
     let off: u64 = 0u64
     let long_name: Option<str> = .None
     let long_link: Option<str> = .None
-    let seen_paths: Vec<str> = []
-    let seen_is_dir: Vec<bool> = []
+    let seen: Set<str> = Set.new()    // every entry
+    let folders: Set<str> = Set.new() // every entry that is a folder, and every folder above an entry
+    let files: Set<str> = Set.new()
+    let modes: Vec<(str, u32)> = []
+    let .Some(tar_cs) = cstr_of(tar_path) else { return .Err("invalid path $tar_path") }
+    let tar_fd = RecipeSys.rr_open_read(tar_cs)
+    if (tar_fd < 0i32) { return .Err("cannot open $tar_path: ${errno_str(tar_fd)}") }
+    defer { let _ = RecipeSys.rr_close(tar_fd) }
     let extracted: u64 = 0u64
 
     while (off + 512u64 <= raw.len()) {
@@ -208,34 +214,37 @@ pub fn pub_unpack_export_tar(tar_path: str, dest_dir: str, max_entries: u64) -> 
         if (name == "." || name.is_empty()) { continue }
         pub_validate_export_path(name)?
 
-        if (max_entries > 0u64 && seen_paths.len() >= max_entries) {
+        if (max_entries > 0u64 && extracted >= max_entries) {
             return .Err("export exceeds max_entries limit ($max_entries)")
         }
         // Reject duplicates and non-directory parent/child conflicts.
         let is_dir = typeflag == 53u8 // '5'
-        for i in 0u64..seen_paths.len() {
-            let sp = seen_paths[i]
-            if (sp == name) {
-                return .Err("duplicate export entry: '$name'")
-            }
-            if (!seen_is_dir[i] && name.starts_with("$sp/")) {
-                return .Err("export traverses a non-directory parent: '$sp' for '$name'")
-            }
-            if (!is_dir && sp.starts_with("$name/")) {
-                return .Err("export has child under non-directory entry: '$name'")
-            }
+        if (!seen.insert(name.clone())) {
+            return .Err("duplicate export entry: '$name'")
         }
-        seen_paths.push(name.clone())
-        seen_is_dir.push(is_dir)
+        if (!is_dir && folders.contains(name)) {
+            return .Err("export has child under non-directory entry: '$name'")
+        }
+        let above = path_parent(name)
+        while (!above.is_empty() && above != "." && above != "/") {
+            if (files.contains(above)) {
+                return .Err("export traverses a non-directory parent: '$above' for '$name'")
+            }
+            if (!folders.insert(above.clone())) { break }
+            above = path_parent(above)
+        }
+        if (is_dir) { let _ = folders.insert(name.clone()) } else { let _ = files.insert(name.clone()) }
 
         let dst = path_join(dest_dir, name)
         if (is_dir) {
-            mkdir_p(dst, if (mode == 0u64) { 0o755u32 } else { (mode & 0o7777u64).to_u32() })?
+            // Its own mode comes last: a folder may be closed to writing and still have entries.
+            mkdir_p(dst, 0o755u32)?
+            if (mode != 0u64) { modes.push((dst.clone(), (mode & 0o7777u64).to_u32())) }
         } else if (typeflag == 48u8 || typeflag == 0u8) { // regular file ('0' or '\0')
             mkdir_p(path_parent(dst), 0o755u32)?
-            let fbytes: Vec<u8> = Vec.with_capacity<u8>(size)
-            for i in body_start..body_end { fbytes.push(raw[i]) }
-            write_file_mode_nofollow(dst, fbytes.view_of(), (mode & 0o7777u64).to_u32())?
+            let .Some(fc) = cstr_of(dst) else { return .Err("file path has NUL") }
+            let wrc = RecipeSys.rr_write_range(tar_fd, body_start, size, fc, (mode & 0o7777u64).to_u32(), 0i64)
+            if (wrc != 0i32) { return .Err("cannot write '$dst': ${errno_str(wrc)}") }
         } else if (typeflag == 50u8) { // symlink ('2')
             if (linkname.is_empty() || linkname.len() > PUB_MAX_LONG_NAME || has_nul(linkname)) {
                 return .Err("invalid symlink target for '$name'")
@@ -248,6 +257,8 @@ pub fn pub_unpack_export_tar(tar_path: str, dest_dir: str, max_entries: u64) -> 
             if (rc != 0i32) { return .Err("cannot create symlink '$dst': ${errno_str(rc)}") }
         } else if (typeflag == 49u8) { // hardlink ('1')
             pub_validate_export_path(linkname)?
+            // Only a file of this archive: a path through one of its links could name a file of the host.
+            if (!files.contains(linkname)) { return .Err("hardlink '$name' names no earlier file: '$linkname'") }
             let src = path_join(dest_dir, linkname)
             mkdir_p(path_parent(dst), 0o755u32)?
             if (cstr_of(dst) is .Some(dc)) { let _ = RecipeSys.rr_unlink(dc) }
@@ -259,6 +270,11 @@ pub fn pub_unpack_export_tar(tar_path: str, dest_dir: str, max_entries: u64) -> 
             return .Err("unsupported export entry kind ($typeflag) at '$name'")
         }
         extracted += 1u64
+    }
+    let m = modes.len()
+    while (m > 0u64) {
+        m -= 1u64
+        if (cstr_of(modes[m].0) is .Some(mc)) { let _ = RecipeSys.rr_chmod(mc, modes[m].1) }
     }
     .Ok(extracted)
 }

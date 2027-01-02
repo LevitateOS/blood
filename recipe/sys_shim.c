@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
@@ -924,36 +925,44 @@ void rr_reraise_signal(int32_t sig) {
  * out_meta4[0] = exit_code (or 128+sig), out_meta4[1] = stderr slot (or -1),
  * out_meta4[2] = stdout len, out_meta4[3] = stderr len.
  */
-static int32_t read_all_pipe_dyn(int fd, uint64_t *out_len) {
-    size_t cap = 4096;
-    uint64_t len = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) {
-        *out_len = 0;
-        return -ENOMEM;
-    }
-    for (;;) {
-        if (len + 4096 > cap) {
-            size_t ncap = cap * 2;
-            uint8_t *nbuf = (uint8_t *)realloc(buf, ncap);
-            if (!nbuf) {
-                free(buf);
-                *out_len = 0;
-                return -ENOMEM;
-            }
-            buf = nbuf;
-            cap = ncap;
-        }
-        ssize_t n = read(fd, buf + len, cap - len);
-        if (n < 0) {
+/* Read both pipes until both end. A program that fills one while the other is
+ * still open would wait for ever if they were read one after the other. */
+static void read_pipes_dyn(const int fds[2], int32_t slots[2], uint64_t lens[2]) {
+    uint8_t *buf[2] = { NULL, NULL };
+    size_t cap[2] = { 0, 0 };
+    struct pollfd p[2] = { { fds[0], POLLIN, 0 }, { fds[1], POLLIN, 0 } };
+    int failed[2] = { 0, 0 };
+    lens[0] = lens[1] = 0;
+    while (p[0].fd >= 0 || p[1].fd >= 0) {
+        if (poll(p, 2, -1) < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (n == 0) break;
-        len += (uint64_t)n;
+        for (int i = 0; i < 2; i++) {
+            if (p[i].fd < 0 || p[i].revents == 0) continue;
+            if (lens[i] + 4096 > cap[i]) {
+                size_t ncap = cap[i] ? cap[i] * 2 : 8192;
+                uint8_t *nbuf = (uint8_t *)realloc(buf[i], ncap);
+                if (!nbuf) { failed[i] = 1; p[i].fd = -1; continue; }
+                buf[i] = nbuf;
+                cap[i] = ncap;
+            }
+            ssize_t n = read(p[i].fd, buf[i] + lens[i], cap[i] - lens[i]);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { p[i].fd = -1; continue; }
+            lens[i] += (uint64_t)n;
+        }
     }
-    *out_len = len;
-    return rr_buf_alloc_take(buf, len);
+    for (int i = 0; i < 2; i++) {
+        if (!buf[i]) buf[i] = (uint8_t *)malloc(1);
+        if (failed[i] || !buf[i]) {
+            free(buf[i]);
+            lens[i] = 0;
+            slots[i] = -ENOMEM;
+        } else {
+            slots[i] = rr_buf_alloc_take(buf[i], lens[i]);
+        }
+    }
 }
 
 int32_t rr_exec_capture_dyn(
@@ -1033,10 +1042,11 @@ int32_t rr_exec_capture_dyn(
         waitpid(pid, &st, 0);
         return -child_errno;
     }
-    /* Read stdout and stderr concurrently-safe via simple sequential drain (small tool output) */
-    uint64_t out_len = 0, err_len = 0;
-    int32_t out_slot = read_all_pipe_dyn(outp[0], &out_len);
-    int32_t err_slot = read_all_pipe_dyn(errp[0], &err_len);
+    int32_t slots[2];
+    uint64_t lens[2];
+    read_pipes_dyn((const int[2]){ outp[0], errp[0] }, slots, lens);
+    int32_t out_slot = slots[0], err_slot = slots[1];
+    uint64_t out_len = lens[0], err_len = lens[1];
     close(outp[0]);
     close(errp[0]);
     int status = 0;
