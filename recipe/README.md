@@ -8,7 +8,7 @@ Blood `v0.0.25` port of `tools/recipe` (`levitate-recipe` `0.6.0`).
 
 | File | Responsibility |
 |---|---|
-| `package.blood` | Manifest (`name: "recipe"`, `version: "0.6.1"`, `entry: "recipe.main"`, `rr_*` symbols) |
+| `package.blood` | Manifest (`name: "recipe"`, `version: "0.6.2"`, `entry: "recipe.main"`, `rr_*` symbols) |
 | `entry_guard.blood` | `recipe_guard.main` entry point for `recipe-ginux-guard` |
 | `sys_shim.c` | Thin Linux syscall/ABI shim (`rr_*`): dynamic heap buffers, `stat`/`lstat`/`fstat`/`statvfs`, `open` (`O_NOFOLLOW`), `flock`, `readlink`, `realpath`, `listdir`, `isatty`, `getrandom`, `getpwnam`, `rr_harden_process` (`close_range`, signal reset, `umask`, `rlimit`), `rr_read_as_caller_dyn` (fork + `setgroups(0, NULL)` + `setresgid`/`setresuid`), `rr_exec_clean_replace` / `rr_exec_clean_wait_fwd` (cleared env + signal forwarding), `rr_exec_capture_dyn`, optional `dlopen("libzstd.so.1")` probe |
 | `sys.blood` | `RecipeSys` extern service + path, JSON, hex, env, and subprocess wrappers |
