@@ -132,6 +132,7 @@ pub fn source_add(pkg_root: str, name: str, url_or_path: str, is_path: bool, bra
         }
         "path = ${json_quote(abs)}\n"
     } else {
+        let _ = source_address(SourceDef { name: name.clone(), path: .None, files: .Some(url_or_path.clone()), branch: branch.clone(), shipped: false, copy_dir: .None }, branch, SOURCES_INDEX_FILE)?
         "files = ${json_quote(url_or_path)}\nbranch = ${json_quote(branch)}\n"
     }
     write_file_str(path_join(udir, "$name.toml"), body)
@@ -178,88 +179,342 @@ pub fn source_build_index(recipes_dir: str) -> Result<str, str> needs { std.sys.
     .Ok(out)
 }
 
-pub fn source_refresh(pkg_root: str, state_dir: str, only_name: Option<str>, no_network: bool) -> Result<u64, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
-    let all = load_all_sources(pkg_root)
-    let count: u64 = 0u64
-    for s in all {
-        if (only_name is .Some(want) && s.name != want) { continue }
-        if (s.path is .Some(p)) {
-            if (!path_is_dir(p)) {
-                return .Err("source '${s.name}' folder missing: $p")
-            }
-            let idx = source_build_index(p)?
-            let dest = path_join(state_sources_dir(state_dir), s.name)
-            mkdir_p(dest, 0o755u32)?
-            write_file_str(path_join(dest, SOURCES_INDEX_FILE), idx)?
-            count += 1u64
-        } else if (s.files is .Some(base_url)) {
-            if (no_network) {
-                return .Err("network disabled: cannot refresh remote source '${s.name}'")
-            }
-            let url = if (base_url.ends_with("/")) { "$base_url$SOURCES_INDEX_FILE" } else { "$base_url/$SOURCES_INDEX_FILE" }
-            let dest = path_join(state_sources_dir(state_dir), s.name)
-            mkdir_p(dest, 0o755u32)?
-            let tmp = path_join(dest, "$SOURCES_INDEX_FILE.part")
-            let res = run_capture("curl", ["--fail", "--silent", "--show-error", "--location", "--proto", "=https,http,file", "--max-time", "60", "-o", tmp.clone(), url], ".")?
-            if (res.code != 0i32) {
-                remove_tree(tmp)
-                return .Err("failed to fetch index for '${s.name}': ${res.stderr.trim()}")
-            }
-            let .Some(tc) = cstr_of(tmp) else { return .Err("invalid temp path") }
-            let .Some(dc) = cstr_of(path_join(dest, SOURCES_INDEX_FILE)) else { return .Err("invalid index path") }
-            let rc = RecipeSys.rr_rename(tc, dc)
-            if (rc != 0i32) { return .Err("cannot save index for '${s.name}': ${errno_str(rc)}") }
-            count += 1u64
-        }
-    }
-    .Ok(count)
+/// What a remote source publishes: its commit and its recipes, each with the
+/// files it is made of and their checksums.
+pub struct SourceIndex {
+    pub commit: str,
+    pub title: str,
+    pub about: str,
+    pub address: str,
+    pub keeper: str,
+    pub uses: Vec<str>,
+    pub recipes: Vec<std.json.Value>,
 }
 
-/// Resolve `SOURCE:NAME` to a local `.rhai` file path (downloading into state cache if remote).
-pub fn source_resolve_recipe(pkg_root: str, state_dir: str, src_name: str, recipe_name: str, no_network: bool) -> Result<str, str> needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
-    if (!is_file_name(recipe_name)) {
-        return .Err("invalid recipe name '$recipe_name'")
+/// Reads an index. All that a download relies on is checked here: the names that
+/// go into addresses, and the checksums.
+fn source_parse_index(text: str, name: str) -> Result<SourceIndex, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let doc = match (try std.json.decode<std.json.Value>(text)) {
+        .Ok(v) => v
+        .Err(e) => return .Err("not an index of recipes: $e")
     }
-    let fname = if (recipe_name.ends_with(".rhai")) { recipe_name.clone() } else { "$recipe_name.rhai" }
+    if (json_v_u64(doc, "schema_version") != .Some(1u64)) { return .Err("the index is not version 1") }
+    let commit = json_v_str(doc, "commit") ?? ""
+    if (!is_hex_any(commit, 40u64) && !is_hex_any(commit, 64u64)) { return .Err("the index names no commit") }
+    let .Some(about) = json_v_get(doc, "source") else { return .Err("the index does not say whose it is") }
+    let named = json_v_str(about, "name") ?? ""
+    if (named != name) { return .Err("it calls itself \"$named\", not $name") }
+    let recipes: Vec<std.json.Value> = []
+    if (json_v_get(doc, "recipes") is .Some(list)) { recipes = json_value_arr(list) ?? [] }
+    for r in recipes {
+        let rn = json_v_str(r, "name") ?? ""
+        let files = source_entry_files(r)
+        if (!is_file_name(rn) || files.is_empty() || files[0].0 != "$rn.rhai") {
+            return .Err("the index does not list \"$rn.rhai\" first among the files of \"$rn\"")
+        }
+        for f in files {
+            if (!is_file_name(f.0) || !is_hex_any(f.1, 64u64)) { return .Err("the index lists a file of $rn without a usable name or SHA-256") }
+        }
+    }
+    .Ok(SourceIndex {
+        commit: commit, title: json_v_str(about, "title") ?? name, about: json_v_str(about, "about") ?? "",
+        address: json_v_str(about, "address") ?? "", keeper: json_v_str(about, "keeper") ?? "",
+        uses: source_strs(about, "uses"), recipes: recipes,
+    })
+}
+
+fn source_strs(v: std.json.Value, key: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<str> = []
+    if (json_v_get(v, key) is .Some(list)) {
+        for x in json_value_arr(list) ?? [] { if (json_value_str(x) is .Some(t)) { out.push(t) } }
+    }
+    out
+}
+
+/// The files of an entry: name, SHA-256, size.
+fn source_entry_files(entry: std.json.Value) -> Vec<(str, str, u64)> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<(str, str, u64)> = []
+    if (json_v_get(entry, "files") is .Some(list)) {
+        for f in json_value_arr(list) ?? [] {
+            out.push((json_v_str(f, "path") ?? "", to_ascii_lower(json_v_str(f, "sha256") ?? ""), json_v_u64(f, "bytes") ?? 0u64))
+        }
+    }
+    out
+}
+
+pub fn source_entry(index: SourceIndex, recipe: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    for r in index.recipes { if (json_v_str(r, "name") == .Some(recipe.clone())) { return .Some(json_v_clone(r)) } }
+    .None
+}
+
+/// Where the index of a remote source is kept. Its address is part of the name, so
+/// that another source of the same name does not find it.
+fn source_index_file(state_dir: str, s: SourceDef) -> Result<str, str> needs { RecipeSys, std.mem.Arena } {
+    let key = sha256_hex_str("${s.files ?? ""}\n${s.branch}")?
+    .Ok(path_join(path_join(state_sources_dir(state_dir), "${s.name}-${key[0u64..12u64]}"), SOURCES_INDEX_FILE))
+}
+
+/// The address of a file of a remote source: `{rev}` and `{path}` in `files`.
+fn source_address(s: SourceDef, rev: str, file: str) -> Result<str, str> {
+    let files = s.files ?? ""
+    if (!files.contains("{rev}") || !files.contains("{path}")) {
+        return .Err("the address of source '${s.name}' must hold {rev} and {path}, as in https://example.org/recipes/raw/{rev}/{path}; got $files")
+    }
+    if (!files.starts_with("https://")) {
+        return .Err("a source is fetched over https, got $files")
+    }
+    .Ok(files.replace("{rev}", rev).replace("{path}", file))
+}
+
+fn source_fetch(address: str, to: str, limit: u64) -> Result<(), str> needs { RecipeSys, std.mem.Arena } {
+    let res = run_capture("curl", ["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", "120", "--max-filesize", "$limit", "-o", to.clone(), address.clone()], ".")?
+    if (res.code != 0i32) {
+        remove_tree(to)
+        return .Err("cannot fetch $address: ${res.stderr.trim()}")
+    }
+    .Ok(())
+}
+
+fn source_rename(from: str, to: str) -> Result<(), str> needs { RecipeSys, std.mem.Arena } {
+    let .Some(fc) = cstr_of(from) else { return .Err("invalid path $from") }
+    let .Some(tc) = cstr_of(to) else { return .Err("invalid path $to") }
+    let rc = RecipeSys.rr_rename(fc, tc)
+    if (rc != 0i32) { return .Err("cannot write $to: ${errno_str(rc)}") }
+    .Ok(())
+}
+
+/// Fetches the index of a remote source. When that fails, the one kept stays in use.
+fn source_refresh_one(state_dir: str, s: SourceDef) -> Result<SourceIndex, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let address = source_address(s, s.branch, SOURCES_INDEX_FILE)?
+    let kept = source_index_file(state_dir, s)?
+    mkdir_p(path_parent(kept), 0o755u32)?
+    let fresh = "$kept.${RecipeSys.rr_getpid()}.new"
+    source_fetch(address, fresh, 33554432u64)?
+    let index = match source_parse_index(read_file_str(fresh)?, s.name) {
+        .Ok(i) => i
+        .Err(e) => { remove_tree(fresh); return .Err("$address is not usable: $e") }
+    }
+    if (cstr_of(fresh) is .Some(fc)) { let _ = RecipeSys.rr_chmod(fc, 0o644u32) }
+    source_rename(fresh, kept)?
+    .Ok(index)
+}
+
+/// The index last fetched, or else the copy the image ships.
+pub fn source_kept_index(state_dir: str, s: SourceDef) -> Option<SourceIndex> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let places: Vec<str> = []
+    if (source_index_file(state_dir, s) is .Ok(p)) { places.push(p) }
+    if (s.copy_dir is .Some(cd)) { places.push(path_join(cd, SOURCES_INDEX_FILE)) }
+    for p in places {
+        if (!path_is_file(p)) { continue }
+        if (read_file_str(p) is .Ok(text)) {
+            if (source_parse_index(text, s.name) is .Ok(index)) { return .Some(index) }
+        }
+    }
+    .None
+}
+
+/// The index to use: fetched now when `fresh` or when none is kept, and the kept one
+/// when the source cannot be reached.
+fn source_index(state_dir: str, s: SourceDef, fresh: bool, no_network: bool) -> Result<SourceIndex, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let kept = source_kept_index(state_dir, s)
+    if (no_network || (!fresh && kept.is_some())) {
+        let .Some(k) = kept else { return .Err("${s.name}: no index fetched yet, and the network is off") }
+        return .Ok(k)
+    }
+    match source_refresh_one(state_dir, s) {
+        .Ok(i) => .Ok(i)
+        .Err(e) => {
+            let .Some(k) = kept else { return .Err(e) }
+            write_stderr("Warning: ${s.name}: $e; using the list already here")
+            .Ok(k)
+        }
+    }
+}
+
+/// `recipe refresh [NAME]`: what was fetched, a line per source.
+pub fn source_refresh(pkg_root: str, state_dir: str, only_name: Option<str>, no_network: bool) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let done: Vec<str> = []
+    let failed: Vec<str> = []
+    let known = false
+    for s in load_all_sources(pkg_root) {
+        if (only_name is .Some(want) && s.name != want) { continue }
+        known = true
+        if (s.files.is_none()) {
+            if (only_name.is_some()) { return .Err("${s.name} is a folder; recipe reads it as it is") }
+            continue
+        }
+        if (no_network) { return .Err("network disabled: cannot refresh remote source '${s.name}'") }
+        match source_refresh_one(state_dir, s) {
+            .Ok(i) => done.push("${s.name}: ${i.recipes.len()} recipes at commit ${i.commit[0u64..12u64]}")
+            .Err(e) => failed.push("${s.name}: $e")
+        }
+    }
+    if (only_name is .Some(want) && !known) { return .Err("no source named $want\nNext: 'recipe source list' shows the sources.") }
+    if (!failed.is_empty()) { return .Err(carry_join(failed, "\n")) }
+    .Ok(done)
+}
+
+/// The sources that have a recipe of this name.
+pub fn source_find(pkg_root: str, state_dir: str, recipe: str, no_network: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let out: Vec<str> = []
+    for s in load_all_sources(pkg_root) {
+        if (s.path is .Some(p)) {
+            if (path_is_file(path_join(p, "$recipe.rhai"))) { out.push(s.name.clone()) }
+        } else if (source_index(state_dir, s, false, no_network) is .Ok(index)) {
+            if (source_entry(index, recipe).is_some()) { out.push(s.name.clone()) }
+        }
+    }
+    out
+}
+
+fn source_named(all: Vec<SourceDef>, name: str) -> Option<u64> {
+    for i in 0u64..all.len() { if (all[i].name == name) { return .Some(i) } }
+    .None
+}
+
+/// The recipe file `SOURCE:NAME` means. A remote source's recipe and every recipe it
+/// needs are put in one folder, each file checked against the index; files the image
+/// ships or an earlier run fetched are not downloaded again. `fresh`: look for a newer
+/// index first.
+pub fn source_resolve_recipe(pkg_root: str, state_dir: str, src_name: str, recipe_in: str, no_network: bool, fresh: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let recipe = if (recipe_in.ends_with(".rhai")) { recipe_in[0u64..(recipe_in.len() - 5u64)].clone() } else { recipe_in.clone() }
+    if (!is_file_name(recipe)) { return .Err("invalid recipe name '$recipe'") }
     let all = load_all_sources(pkg_root)
-    let found_idx: Option<u64> = .None
-    for i in 0u64..all.len() {
-        if (all[i].name == src_name) {
-            found_idx = .Some(i)
-            break
+    let .Some(si) = source_named(all, src_name) else { return .Err("no source named $src_name\nNext: 'recipe source list' shows the sources.") }
+    if (all[si].path is .Some(p)) {
+        let cand = path_join(p, "$recipe.rhai")
+        if (path_is_file(cand)) { return .Ok(path_abs(cand)) }
+        return .Err("$src_name has no recipe named $recipe ($cand is missing)")
+    }
+
+    // Every file needed: name, SHA-256, size, address. The folder is flat, as a source is.
+    let wanted: Vec<(str, str, u64, str)> = []
+    let indexes: Map<str, SourceIndex> = Map.new()
+    let _ = indexes.insert(src_name.clone(), source_index(state_dir, all[si], fresh, no_network)?)
+    let pending: Vec<(str, str)> = [(recipe.clone(), src_name.clone())]
+    let at = 0u64
+    while (at < pending.len()) {
+        let name = pending[at].0.clone()
+        let from = pending[at].1.clone()
+        at += 1u64
+        let .Some(fi) = source_named(all, from) else { return .Err("no source named $from") }
+        let uses: Vec<str> = [from.clone()]
+        let needs: Vec<str> = []
+        if (indexes.get_view(from) is .Some(index)) {
+            let .Some(entry) = source_entry(index, name) else {
+                return .Err("$from has no recipe named $name\nNext: 'recipe list' shows the recipes it holds.")
+            }
+            for f in source_entry_files(entry) {
+                let known = false
+                for w in wanted {
+                    if (w.0 != f.0) { continue }
+                    if (w.1 != f.1) { return .Err("${f.0} is needed from two sources with different contents") }
+                    known = true
+                }
+                if (!known) { wanted.push((f.0.clone(), f.1.clone(), f.2, source_address(all[fi], index.commit, f.0)?)) }
+            }
+            for u in index.uses { uses.push(u.clone()) }
+            for n in source_strs(entry, "deps") { needs.push(n.clone()) }
+            for n in source_strs(entry, "build_deps") { needs.push(n.clone()) }
+        }
+        for need in needs {
+            let queued = false
+            for q in pending { if (q.0 == need) { queued = true; break } }
+            for u in uses {
+                if (queued) { break }
+                if (indexes.get_view(u).is_none()) {
+                    let .Some(ui) = source_named(all, u) else { return .Err("$from uses the source $u, which is not added here") }
+                    let _ = indexes.insert(u.clone(), source_index(state_dir, all[ui], fresh, no_network)?)
+                }
+                if (indexes.get_view(u) is .Some(other)) {
+                    if (source_entry(other, need).is_some()) { pending.push((need.clone(), u.clone())); queued = true }
+                }
+            }
+            if (!queued) { return .Err("$name needs $need, which $from does not have") }
         }
     }
-    let .Some(si) = found_idx else {
-        return .Err("unknown recipe source '$src_name'")
+
+    // The folder is named by what is in it, so an installed recipe is never rewritten.
+    wanted.sort_by { a, b => a.0.cmp(b.0) }
+    let contents: str = ""
+    for w in wanted { contents.push("${w.0} ${w.1}\n") }
+    let base = path_join(path_join(pkg_root, "fetched"), src_name)
+    let folder = path_join(base, "$recipe-${sha256_hex_str(contents)?[0u64..12u64]}")
+    mkdir_p(folder, 0o755u32)?
+    for w in wanted {
+        let target = path_join(folder, w.0)
+        if (source_right(target, w.1)) { continue }
+        let fresh_file = "$target.${RecipeSys.rr_getpid()}.new"
+        let shipped = path_join(all[si].copy_dir ?? "/nonexistent", w.0)
+        if (source_right(shipped, w.1)) {
+            copy_file_bytes(shipped, fresh_file, 0o644u32)?
+        } else {
+            if (no_network) { return .Err("network disabled: ${w.0} of $src_name is not here") }
+            source_fetch(w.3, fresh_file, w.2)?
+            if (!source_right(fresh_file, w.1)) {
+                remove_tree(fresh_file)
+                return .Err("${w.3} is not the file the index of $src_name lists (its SHA-256 differs); nothing was run\nNext: 'recipe refresh $src_name' and try again; if it stays, the source's index is out of date.")
+            }
+            if (cstr_of(fresh_file) is .Some(fc)) { let _ = RecipeSys.rr_chmod(fc, 0o644u32) }
+        }
+        source_rename(fresh_file, target)?
     }
-    let s = all[si]
+    .Ok(path_join(folder, "$recipe.rhai"))
+}
+
+fn source_right(path: str, sha256: str) -> bool needs { std.sys.Fs, RecipeSys, std.mem.Arena } {
+    path_is_file(path) && (sha256_file(path).ok() ?? "") == sha256
+}
+
+/// Removes the copies fetched of a recipe, except the one that holds `keep`.
+pub fn source_forget(pkg_root: str, recipe: str, keep: str) needs { RecipeSys, std.mem.Arena } {
+    let base = path_join(pkg_root, "fetched")
+    for src in listdir(base) {
+        for copy in listdir(path_join(base, src)) {
+            let folder = path_join(path_join(base, src), copy)
+            if (copy.starts_with("$recipe-") && copy.len() == recipe.len() + 13u64 && !is_under(keep, folder)) { remove_tree(folder) }
+        }
+    }
+}
+
+/// Whether the sources count beside this folder: not when the person named a folder.
+pub fn sources_apply(recipes_path: str) -> bool needs { RecipeSys, std.mem.Arena } {
+    env_get("RECIPE_PATH").is_none() && recipes_path == default_recipes_path()
+}
+
+/// Whether a recipe is a system group, which comes only with a system release.
+pub fn source_is_system_group(d: Declaration) -> bool needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let .Ok(about) = (try std.json.decode<std.json.Value>(d.about_json)) else { return false }
+    let kind = json_v_str(about, "kind") ?? ""
+    kind == "system" || (kind == "library" && d.needs.outputs.contains("system"))
+}
+
+/// One recipe of a source for `recipe list`: its index entry, and its state here.
+pub fn source_list_entry(entry: std.json.Value, source: str, installed_ver: Option<str>, keep: bool, libc: str) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
+    let text = json_v_clone(entry).encode()
+    let libcs: Vec<str> = []
+    if (json_v_get(entry, "about") is .Some(about)) { libcs = source_strs(about, "libc") }
+    let runs = libcs.is_empty() || libcs.contains(libc)
+    let reason = if (runs) { "null" } else { json_quote("it is not made for this system's C library ($libc)") }
+    let files = source_entry_files(entry)
+    let sha = if (files.is_empty()) { "" } else { files[0].1.clone() }
+    let state = if (installed_ver.is_some()) { "installed" } else { "none" }
+    "${text[0u64..(text.len() - 1u64)]},\"account_reason\":null,\"installed_version\":${json_opt_str(installed_ver)},\"keep\":$keep,\"not_runnable_reason\":$reason,\"runs_here\":$runs,\"sha256\":${json_quote(sha)},\"source\":${json_quote(source)},\"state\":${json_quote(state)}}"
+}
+
+/// A source as `recipe list --json` shows it.
+pub fn source_about_json(state_dir: str, s: SourceDef, kept: Option<SourceIndex>) -> str needs { std.sys.Fs, std.sys.Stdio, RecipeSys, std.mem.Arena } {
     if (s.path is .Some(p)) {
-        let cand = path_join(p, fname)
-        if (path_is_file(cand)) { return .Ok(path_abs(cand)) }
-        return .Err("recipe '$recipe_name' not found in source '$src_name' ($p)")
+        return "{\"checked\":null,\"kind\":\"folder\",\"name\":${json_quote(s.name)},\"path\":${json_quote(p)},\"problem\":null,\"title\":null}"
     }
-    if (s.copy_dir is .Some(cd)) {
-        let cand = path_join(cd, fname)
-        if (path_is_file(cand)) { return .Ok(path_abs(cand)) }
+    let checked: Option<u64> = .None
+    if (source_index_file(state_dir, s) is .Ok(f)) {
+        if (stat_path(f) is .Some(st)) { checked = .Some(st.mtime) }
     }
-    let cached = path_join(path_join(state_sources_dir(state_dir), s.name), "recipes/$fname")
-    if (path_is_file(cached)) {
-        return .Ok(cached)
+    let .Some(i) = kept else {
+        return "{\"branch\":${json_quote(s.branch)},\"checked\":null,\"commit\":null,\"files\":${json_opt_str(s.files)},\"kind\":\"remote\",\"name\":${json_quote(s.name)},\"problem\":${json_quote("no index fetched yet; run 'recipe refresh ${s.name}'")},\"title\":null}"
     }
-    if (s.files is .Some(base_url)) {
-        if (no_network) {
-            return .Err("network disabled: recipe '$src_name:$recipe_name' not cached")
-        }
-        mkdir_p(path_parent(cached), 0o755u32)?
-        let url = if (base_url.ends_with("/")) { "$base_url$fname" } else { "$base_url/$fname" }
-        let res = run_capture("curl", ["--fail", "--silent", "--show-error", "--location", "--proto", "=https,http,file", "--max-time", "60", "-o", cached.clone(), url], ".")?
-        if (res.code != 0i32) {
-            remove_tree(cached)
-            return .Err("failed to fetch '$src_name:$recipe_name': ${res.stderr.trim()}")
-        }
-        return .Ok(cached)
-    }
-    .Err("recipe '$src_name:$recipe_name' not found")
+    "{\"about\":${json_quote(i.about)},\"address\":${json_quote(i.address)},\"branch\":${json_quote(s.branch)},\"checked\":${json_opt_u64(checked)},\"commit\":${json_quote(i.commit)},\"files\":${json_opt_str(s.files)},\"keeper\":${json_quote(i.keeper)},\"kind\":\"remote\",\"name\":${json_quote(s.name)},\"problem\":null,\"title\":${json_quote(i.title)}}"
 }
 
 pub fn run_source_cmd(opts: CliOpts, pkg_root: str) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, RecipeSys, std.mem.Arena } {
