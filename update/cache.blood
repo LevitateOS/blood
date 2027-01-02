@@ -1,0 +1,162 @@
+/// `recupdate cache status|clean`: inspect and safely prune downloaded release
+/// folders in /var/cache/recupdate.
+namespace update
+
+fn cache_dir_stats(dir: str) -> (u64, Vec<str>) needs { UpdSys, std.mem.Arena } {
+    let total = 0u64
+    let files: Vec<str> = []
+    if sys_listdir(dir) is .Ok(names) {
+        for nm in names {
+            let p = path_join(dir, nm)
+            if sys_stat(p) is .Ok(st) {
+                if st.is_dir() {
+                    let (sub, _) = cache_dir_stats(p)
+                    total += sub
+                    files.push("$nm/")
+                } else {
+                    total += st.size
+                    files.push(nm.clone())
+                }
+            }
+        }
+    }
+    (total, files)
+}
+
+pub fn run_cache_status(json_mode: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    let cache = cache_dir()
+    let intent_dir: Option<str> = match read_intent() {
+        .Ok(.Some(i)) => .Some(i.folder.clone()),
+        _ => .None,
+    }
+    let inst_serial: Option<u64> = match installed() {
+        .Ok(i) => .Some(i.serial),
+        .Err(_) => .None,
+    }
+    let incomplete_serial: Option<u64> = match installed() {
+        .Ok(i) => if !state(i.clone()).unfinished.is_empty() { .Some(i.serial) } else { .None },
+        .Err(_) => .None,
+    }
+    let total_bytes = 0u64
+    let free_bytes = match sys_free_bytes(cache) {
+        .Ok(b) => b,
+        .Err(_) => 0u64,
+    }
+    let busy = recab_busy_elsewhere()
+    let entries_j: Vec<JVal> = []
+    let lines: Vec<str> = []
+    if sys_listdir(cache) is .Ok(names) {
+        for nm in names {
+            if !is_all_ascii_digits(nm) { continue }
+            let .Some(serial) = parse_u64_strict(nm) else { continue }
+            let p = path_join(cache, nm)
+            if sys_stat(p) is .Ok(st) {
+                if !st.is_dir() { continue }
+                let (bytes, files) = cache_dir_stats(p)
+                total_bytes += bytes
+                let is_intent = intent_dir == .Some(p.clone())
+                let is_inc = incomplete_serial == .Some(serial)
+                let is_inst = inst_serial == .Some(serial)
+                let status_s = if is_intent { "interrupted_apply" } else if is_inc { "partly_installed" } else if is_inst { "installed" } else { "cached" }
+                let removable = !is_intent && !is_inc
+                entries_j.push(.Obj([
+                    ("serial", .Num("$serial")),
+                    ("path", .Str(p)),
+                    ("bytes", .Num("$bytes")),
+                    ("files", jval_str_arr(files)),
+                    ("status", .Str(status_s.clone())),
+                    ("removable", .Bool(removable)),
+                ]))
+                let rem_lbl = if removable { "removable" } else { "kept" }
+                lines.push("  serial $serial: ${bytes / 1048576u64} MiB [$status_s] ($rem_lbl)")
+            }
+        }
+    }
+    if json_mode {
+        let doc: JVal = .Obj([
+            ("schema", .Num("1")),
+            ("cache_dir", .Str(cache)),
+            ("total_bytes", .Num("$total_bytes")),
+            ("free_bytes", .Num("$free_bytes")),
+            ("recab_busy", .Bool(busy)),
+            ("entries", .Arr(move entries_j)),
+        ])
+        println_out(jval_to_string(doc))
+        return .Ok(())
+    }
+    println_out("Cache: $cache (${total_bytes / 1048576u64} MiB used, ${free_bytes / 1048576u64} MiB free)")
+    if busy { println_out("recab is currently using the cache.") }
+    if lines.is_empty() {
+        println_out("No cached release folders.")
+    } else {
+        for l in lines { println_out(l) }
+    }
+    .Ok(())
+}
+
+pub fn run_cache_clean(json_mode: bool) -> Result<(), UpdErr> needs { UpdSys, std.sys.Stdio, std.mem.Arena } {
+    if UpdSys.ru_geteuid() != 0u32 {
+        return .Err(err_msg("recupdate cache clean must run as root"))
+    }
+    let cache = cache_dir()
+    if !sys_exists(cache) {
+        if json_mode {
+            println_out("{\"schema\":1,\"cache_dir\":${jval_escape_str(cache)},\"removed_serials\":[],\"kept_serials\":[],\"freed_bytes\":0}")
+        } else {
+            println_out("Cache is empty ($cache).")
+        }
+        return .Ok(())
+    }
+    let lock_fd = lock_cache()?
+    if recab_busy_elsewhere() {
+        let _ = UpdSys.ru_close(lock_fd)
+        return .Err(err_msg("another program (recab) holds its lock and may be reading the release cache; wait for it to finish and run `recupdate cache clean` again"))
+    }
+    let intent_dir: Option<str> = match read_intent() {
+        .Ok(.Some(i)) => .Some(i.folder.clone()),
+        _ => .None,
+    }
+    let incomplete_serial: Option<u64> = match installed() {
+        .Ok(i) => if !state(i.clone()).unfinished.is_empty() { .Some(i.serial) } else { .None },
+        .Err(_) => .None,
+    }
+    let removed_j: Vec<JVal> = []
+    let kept_j: Vec<JVal> = []
+    let removed_n = 0u64
+    let freed = 0u64
+    if sys_listdir(cache) is .Ok(names) {
+        for nm in names {
+            if !is_all_ascii_digits(nm) { continue }
+            let .Some(serial) = parse_u64_strict(nm) else { continue }
+            let p = path_join(cache, nm)
+            if sys_stat(p) is .Ok(st) {
+                if !st.is_dir() { continue }
+                let protect = intent_dir == .Some(p.clone()) || incomplete_serial == .Some(serial)
+                if protect {
+                    kept_j.push(.Num("$serial"))
+                } else {
+                    let (bytes, _) = cache_dir_stats(p)
+                    if remove_dir_all(p) is .Ok(()) {
+                        removed_j.push(.Num("$serial"))
+                        removed_n += 1u64
+                        freed += bytes
+                    }
+                }
+            }
+        }
+    }
+    let _ = UpdSys.ru_close(lock_fd)
+    if json_mode {
+        let doc: JVal = .Obj([
+            ("schema", .Num("1")),
+            ("cache_dir", .Str(cache)),
+            ("removed_serials", .Arr(move removed_j)),
+            ("kept_serials", .Arr(move kept_j)),
+            ("freed_bytes", .Num("$freed")),
+        ])
+        println_out(jval_to_string(doc))
+    } else {
+        println_out("Removed $removed_n folder(s), freed ${freed / 1048576u64} MiB.")
+    }
+    .Ok(())
+}

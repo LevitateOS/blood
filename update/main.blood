@@ -3,7 +3,7 @@
 /// Blood port of tools/recupdate/src/main.rs.
 namespace update
 
-const VERSION: str = "0.5.0"
+const VERSION: str = "0.6.0"
 
 const HELP_TEXT: str = "Checks the signed release channel and fetches releases
 
@@ -16,12 +16,15 @@ Commands:
   notice        Run the check and write available.json (root; run daily by a timer)
   notify-user   Send one desktop notification per new serial (run at session start for each user)
   after-update  Once per installed release, at boot: list the installed packages whose programs need libraries the system no longer has, into /var/lib/recupdate/after-update.json (root; run by the after-update service, never fails the boot)
+  report        Show the after-update library report, fallback-kernel state, and support status
+  cache         Inspect or clean cached release folders in /var/cache/recupdate
   apply         Install the release on this mutable installation and make its kernel the default boot entry (root; A/B installations use `recab update`)
   help          Print this message or the help of the given subcommand(s)
 
 Options:
       --skip-revocation-check     Go on when the online list of withdrawn release keys cannot be checked, with the list this computer last saw (also RECUPDATE_SKIP_REVOCATION_CHECK=1)
       --trust-revoked-key <NAME>  Accept signatures of this one withdrawn release key, with a warning on every use (also RECUPDATE_TRUST_REVOKED_KEY=NAME)
+      --stop-on-stdin-close       Stop cleanly at the next safe point when stdin closes (fetch, apply, fetch-parts with --json)
   -h, --help                      Print help
   -V, --version                   Print version"
 
@@ -62,6 +65,7 @@ fn usage_err(msg: str) -> u8 needs { std.sys.Stdio } {
 fn run_update_cli() -> u8 needs { UpdSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.mem.Arena } {
     let args = std.os.args()
     let skip_revocation = false
+    let stop_on_stdin = false
     let trust_revoked: Option<str> = .None
     let cmd: Option<str> = .None
     let rest: Vec<str> = []
@@ -72,6 +76,9 @@ fn run_update_cli() -> u8 needs { UpdSys, std.sys.Fs, std.sys.Env, std.sys.Stdio
         let a = args[i]
         if a == "--skip-revocation-check" {
             skip_revocation = true
+            i += 1u64
+        } else if a == "--stop-on-stdin-close" {
+            stop_on_stdin = true
             i += 1u64
         } else if a == "--trust-revoked-key" {
             if i + 1u64 >= n {
@@ -143,12 +150,36 @@ fn run_update_cli() -> u8 needs { UpdSys, std.sys.Fs, std.sys.Env, std.sys.Stdio
     } else if sub == "fetch" {
         let json_mode = false
         let reinstall_flag = false
-        for a in rest {
-            if a == "--json" { json_mode = true }
-            else if a == "--reinstall" { reinstall_flag = true }
-            else { return usage_err("unexpected argument '$a' found") }
+        let full_flag = false
+        let expected_serial: Option<u64> = .None
+        let j = 0u64
+        while j < rest.len() {
+            let a = rest[j]
+            if a == "--json" { json_mode = true; j += 1u64 }
+            else if a == "--reinstall" { reinstall_flag = true; j += 1u64 }
+            else if a == "--full" { full_flag = true; j += 1u64 }
+            else if a == "--serial" {
+                if j + 1u64 >= rest.len() {
+                    return usage_err("a value is required for '--serial <N>' but none was supplied")
+                }
+                let .Some(s) = parse_u64_strict(rest[j + 1u64]) else {
+                    return usage_err("invalid value '${rest[j + 1u64]}' for '--serial <N>'")
+                }
+                expected_serial = .Some(s)
+                j += 2u64
+            } else if strip_prefix(a, "--serial=") is .Some(v) {
+                let .Some(s) = parse_u64_strict(v) else {
+                    return usage_err("invalid value '$v' for '--serial <N>'")
+                }
+                expected_serial = .Some(s)
+                j += 1u64
+            } else { return usage_err("unexpected argument '$a' found") }
         }
-        run_fetch(json_mode, reinstall_flag || env_reinstall())
+        if stop_on_stdin && !json_mode {
+            eprintln_err("recupdate: --stop-on-stdin-close is only valid on `fetch`, `apply` or `fetch-parts` with --json")
+            return 21u8
+        }
+        run_fetch(json_mode, reinstall_flag || env_reinstall(), expected_serial, full_flag)
     } else if sub == "fetch-parts" {
         let json_mode = false
         let list_mode = false
@@ -210,16 +241,44 @@ fn run_update_cli() -> u8 needs { UpdSys, std.sys.Fs, std.sys.Env, std.sys.Stdio
             return usage_err("unexpected argument '${rest[0]}' found")
         }
         run_after_update()
+    } else if sub == "report" {
+        let json_mode = false
+        for a in rest {
+            if a == "--json" { json_mode = true }
+            else { return usage_err("unexpected argument '$a' found") }
+        }
+        run_report(json_mode)
+    } else if sub == "cache" {
+        if rest.is_empty() {
+            return usage_err("expected subcommand 'status' or 'clean' for 'cache'")
+        }
+        let act = rest[0]
+        let json_mode = false
+        let j = 1u64
+        while j < rest.len() {
+            if rest[j] == "--json" { json_mode = true; j += 1u64 }
+            else { return usage_err("unexpected argument '${rest[j]}' found") }
+        }
+        if act == "status" { run_cache_status(json_mode) }
+        else if act == "clean" { run_cache_clean(json_mode) }
+        else { return usage_err("unrecognized cache subcommand '$act'") }
     } else if sub == "apply" {
         let json_mode = false
+        let dry_run = false
         let reinstall_flag = false
         let allow_without_unlock = false
         for a in rest {
             if a == "--json" { json_mode = true }
+            else if a == "--dry-run" { dry_run = true }
             else if a == "--reinstall" { reinstall_flag = true }
             else if a == "--allow-initramfs-without-unlock" { allow_without_unlock = true }
             else { return usage_err("unexpected argument '$a' found") }
         }
+        if stop_on_stdin && (!json_mode || dry_run) {
+            eprintln_err("recupdate: --stop-on-stdin-close is only valid on `fetch`, `apply` or `fetch-parts` with --json")
+            return 21u8
+        }
+        let _ = dry_run
         run_apply(json_mode, reinstall_flag || env_reinstall(), allow_without_unlock)
     } else {
         return usage_err("unrecognized subcommand '$sub'")
