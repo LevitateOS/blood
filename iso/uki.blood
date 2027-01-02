@@ -160,7 +160,43 @@ fn utf8_lossy(data: [u8]) -> str {
     out.to_str() catch { _ => "" }
 }
 
-pub fn spawn_uki(config: UkiConfig, scratch_dir: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { IsoErr } {
+const MAX_STDERR_BYTES: u64 = 262144u64
+
+pub fn make_tmp_uki_path(final_output: str) -> str needs { IsoLibc } fails { IsoErr } {
+    let dir = parent_dir(final_output)
+    let suffix = random_hex16()?
+    if dir == "/" {
+        "/.recuki-$suffix.efi"
+    } else if dir == "." {
+        ".recuki-$suffix.efi"
+    } else {
+        "$dir/.recuki-$suffix.efi"
+    }
+}
+
+fn read_capped_file(path: str, max_bytes: u64) -> Vec<u8> needs { IsoLibc, std.mem.Arena } {
+    let c_path = std.ffi.CStr.from_str(path) catch { _ => return [] }
+    let fd = IsoLibc.open(c_path, O_RDONLY | O_CLOEXEC, 0u32) catch { _ => return [] }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = [0u8; 4096]
+    let total = 0u64
+    while total < max_bytes {
+        let rem = max_bytes - total
+        let want = if rem < 4096u64 { rem } else { 4096u64 }
+        let n = IsoLibc.read(fd, mut chunk[0..want]) catch { e => {
+            if e.code == EINTR { continue }
+            break
+        } }
+        if n <= 0i64 { break }
+        let nu = n.to_u64()
+        out.push_bytes(chunk[0..nu])
+        total += nu
+    }
+    let _ = IsoLibc.close(fd) catch { _ => 0i32 }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn spawn_uki(config: UkiConfig, scratch_dir: str, tmp_output: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, IsoLibc, std.mem.Arena } fails { IsoErr } {
     if config.secure_boot is .Some(sign) {
         if !is_regular_file(sign.private_key) {
             fail IsoErr { msg: "cannot sign the UKI: the private key ${sign.private_key} does not exist" }
@@ -179,6 +215,11 @@ pub fn spawn_uki(config: UkiConfig, scratch_dir: str) -> std.sys.IoChild needs {
         fail IsoErr { msg: "the EFI stub ${config.stub} does not exist, so the UKI ${config.output} cannot be built. The stub comes from the rootfs the image is built from: systemd-boot-unsigned on LevitateOS, systemd-efistub on AcornOS. Add that package to the variant's rootfs and rebuild it, or pass the path of a linuxx64.efi.stub that exists" }
     }
 
+    let os_content: Option<str> = match config.os_release {
+        .Some(os_rel) => .Some(os_rel.to_content()?),
+        .None => .None,
+    }
+
     let parent = parent_dir(config.output)
     if !parent.is_empty() && parent != "." {
         std.sys.Fs.make_dir_all(parent) catch { e => {
@@ -186,12 +227,21 @@ pub fn spawn_uki(config: UkiConfig, scratch_dir: str) -> std.sys.IoChild needs {
         } }
     }
 
+    // Reserve sibling temp output with O_EXCL | O_NOFOLLOW | O_CLOEXEC.
+    let c_tmp = std.ffi.CStr.from_str(tmp_output) catch { _ => fail IsoErr { msg: "invalid temporary UKI path: $tmp_output" } }
+    let tfd = IsoLibc.open(c_tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 420u32) catch { e => {
+        fail IsoErr { msg: "creating temporary UKI file $tmp_output: ${e.message()}" }
+    } }
+    let _ = IsoLibc.close(tfd) catch { _ => 0i32 }
+
     std.sys.Fs.make_dir_all(scratch_dir) catch { e => {
+        let _ = IsoLibc.unlink(c_tmp) catch { _ => 0i32 }
         fail IsoErr { msg: "creating ukify scratch directory $scratch_dir: ${e.kind}" }
     } }
 
     let cmdline_file = "$scratch_dir/cmdline"
     std.sys.write_text(cmdline_file, config.cmdline) catch { e => {
+        let _ = IsoLibc.unlink(c_tmp) catch { _ => 0i32 }
         std.sys.Fs.remove_tree(scratch_dir) catch { _ => () }
         fail IsoErr { msg: "Failed to write cmdline file $cmdline_file: ${e.kind}" }
     } }
@@ -204,15 +254,12 @@ pub fn spawn_uki(config: UkiConfig, scratch_dir: str) -> std.sys.IoChild needs {
     std.sys.arg(mut cmd, "--initrd=${config.initrd}")
     std.sys.arg(mut cmd, "--stub=${config.stub}")
     std.sys.arg(mut cmd, "--cmdline=@$cmdline_file")
-    std.sys.arg(mut cmd, "--output=${config.output}")
+    std.sys.arg(mut cmd, "--output=$tmp_output")
 
-    if config.os_release is .Some(os_rel) {
+    if os_content is .Some(content) {
         let os_file = "$scratch_dir/os-release"
-        let content = os_rel.to_content() catch { IsoErr { msg } => {
-            std.sys.Fs.remove_tree(scratch_dir) catch { _ => () }
-            fail IsoErr { msg }
-        } }
         std.sys.write_text(os_file, content) catch { e => {
+            let _ = IsoLibc.unlink(c_tmp) catch { _ => 0i32 }
             std.sys.Fs.remove_tree(scratch_dir) catch { _ => () }
             fail IsoErr { msg: "Failed to write os-release file $os_file: ${e.kind}" }
         } }
@@ -240,31 +287,54 @@ pub fn spawn_uki(config: UkiConfig, scratch_dir: str) -> std.sys.IoChild needs {
         detached: false,
     }
     std.sys.spawn_io(cmd, opts) catch { e => {
+        let _ = IsoLibc.unlink(c_tmp) catch { _ => 0i32 }
         std.sys.Fs.remove_tree(scratch_dir) catch { _ => () }
         fail IsoErr { msg: "Failed to execute 'ukify' (systemd's UKI builder); is it installed?: ${e.kind}" }
     } }
 }
 
-pub fn finish_uki(move child: std.sys.IoChild, scratch_dir: str) needs { std.sys.Fs, std.sys.Process } fails { IsoErr } {
+pub fn finish_uki(move child: std.sys.IoChild, scratch_dir: str, tmp_output: str, final_output: str) needs { std.sys.Fs, std.sys.Process, IsoLibc, std.mem.Arena } fails { IsoErr } {
     defer {
         std.sys.Fs.remove_tree(scratch_dir) catch { _ => () }
     }
     let status = std.sys.IoChild.wait(move child) catch { e => {
+        std.sys.Fs.remove(tmp_output) catch { _ => () }
         fail IsoErr { msg: "Failed waiting for 'ukify': ${e.kind}" }
     } }
     match status {
         .Code { code: 0u8 } => (),
         st => {
-            let err_bytes = std.sys.Fs.read("$scratch_dir/stderr") catch { _ => [] }
+            std.sys.Fs.remove(tmp_output) catch { _ => () }
+            let err_bytes = read_capped_file("$scratch_dir/stderr", MAX_STDERR_BYTES)
             let err_text = utf8_lossy(err_bytes.view_of())
             fail IsoErr { msg: "ukify failed (${format_exit(st)}):\n$err_text" }
         },
     }
+    let c_tmp = std.ffi.CStr.from_str(tmp_output) catch { _ => {
+        std.sys.Fs.remove(tmp_output) catch { _ => () }
+        fail IsoErr { msg: "invalid temporary UKI path: $tmp_output" }
+    } }
+    let tfd = IsoLibc.open(c_tmp, O_RDONLY | O_CLOEXEC, 0u32) catch { e => {
+        let _ = IsoLibc.unlink(c_tmp) catch { _ => 0i32 }
+        fail IsoErr { msg: "syncing temporary UKI $tmp_output: ${e.message()}" }
+    } }
+    let _ = IsoLibc.fsync(tfd) catch { e => {
+        let _ = IsoLibc.close(tfd) catch { _ => 0i32 }
+        let _ = IsoLibc.unlink(c_tmp) catch { _ => 0i32 }
+        fail IsoErr { msg: "syncing temporary UKI $tmp_output: ${e.message()}" }
+    } }
+    let _ = IsoLibc.close(tfd) catch { _ => 0i32 }
+    std.sys.Fs.rename(tmp_output, final_output) catch { e => {
+        let _ = IsoLibc.unlink(c_tmp) catch { _ => 0i32 }
+        fail IsoErr { msg: "moving UKI to $final_output: ${e.kind}" }
+    } }
+    sync_dir(parent_dir(final_output))?
 }
 
-pub fn build_uki(config: UkiConfig, scratch_dir: str) needs { std.sys.Fs, std.sys.Process } fails { IsoErr } {
-    let child = spawn_uki(config, scratch_dir)?
-    finish_uki(move child, scratch_dir)?
+pub fn build_uki(config: UkiConfig, scratch_dir: str) needs { std.sys.Fs, std.sys.Process, IsoLibc, std.mem.Arena } fails { IsoErr } {
+    let tmp_output = make_tmp_uki_path(config.output)?
+    let child = spawn_uki(config, scratch_dir, tmp_output.clone())?
+    finish_uki(move child, scratch_dir, tmp_output, config.output)?
 }
 
 pub fn sign_efi(input: str, output: str, key: SecureBootSign) needs { std.sys.Fs, std.sys.Process } fails { IsoErr } {
@@ -346,20 +416,28 @@ fn read_u32_le(data: [u8], at: u64) -> Option<u64> {
     )
 }
 
-pub fn read_section(uki_path: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { IsoErr } {
-    let data = std.sys.Fs.read(uki_path) catch { e => {
-        fail IsoErr { msg: "reading $uki_path: ${e.kind}" }
+fn read_exact_at(fd: i32, file_len: u64, at: u64, mut buf: [u8], uki_path: str) needs { IsoLibc } fails { IsoErr } {
+    let want = buf.len()
+    if at > file_len || want > file_len - at {
+        fail IsoErr { msg: "$uki_path is not a PE image" }
+    }
+    let _ = IsoLibc.lseek(fd, at.to_i64(), SEEK_SET) catch { _ => {
+        fail IsoErr { msg: "$uki_path is not a PE image" }
     } }
-    let view = data.view_of()
-    if view.len() < 64u64 || view[0] != 77u8 || view[1] != 90u8 { // "MZ"
-        fail IsoErr { msg: "$uki_path is not a PE image" }
+    loop (off: u64 = 0u64) {
+        if off >= want { break }
+        let n = IsoLibc.read(fd, mut buf[off..want]) catch { e => {
+            if e.code == EINTR { continue(off) }
+            fail IsoErr { msg: "$uki_path is not a PE image" }
+        } }
+        if n <= 0i64 {
+            fail IsoErr { msg: "$uki_path is not a PE image" }
+        }
+        continue(off + n.to_u64())
     }
-    let .Some(pe) = read_u32_le(view, 60u64) else {
-        fail IsoErr { msg: "$uki_path is not a PE image" }
-    }
-    if pe + 24u64 > view.len() || view[pe] != 80u8 || view[pe + 1u64] != 69u8 || view[pe + 2u64] != 0u8 || view[pe + 3u64] != 0u8 {
-        fail IsoErr { msg: "$uki_path is not a PE image" }
-    }
+}
+
+pub fn read_section(uki_path: str, name: str) -> Option<Vec<u8>> needs { IsoLibc, std.mem.Arena } fails { IsoErr } {
     if name.len() > 8u64 {
         fail IsoErr { msg: "PE section names have at most 8 bytes; '$name' has ${name.len()}" }
     }
@@ -367,31 +445,80 @@ pub fn read_section(uki_path: str, name: str) -> Option<Vec<u8>> needs { std.sys
     for i in 0..name.len() {
         wanted[i] = name.byte(i)
     }
-    let .Some(sections) = read_u16_le(view, pe + 6u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
-    let .Some(opt_sz) = read_u16_le(view, pe + 20u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
+    let c_path = std.ffi.CStr.from_str(uki_path) catch { _ => {
+        fail IsoErr { msg: "reading $uki_path: invalid path" }
+    } }
+    let fd = IsoLibc.open(c_path, O_RDONLY | O_CLOEXEC, 0u32) catch { e => {
+        fail IsoErr { msg: "reading $uki_path: ${e.message()}" }
+    } }
+    defer {
+        let _ = IsoLibc.close(fd) catch { _ => 0i32 }
+    }
+    let end_i = IsoLibc.lseek(fd, 0i64, SEEK_END) catch { e => {
+        fail IsoErr { msg: "reading $uki_path: ${e.message()}" }
+    } }
+    if end_i < 0i64 {
+        fail IsoErr { msg: "$uki_path is not a PE image" }
+    }
+    let file_len = end_i.to_u64()
+
+    let mz = [0u8; 2]
+    read_exact_at(fd, file_len, 0u64, mut mz, uki_path)?
+    if mz[0] != 77u8 || mz[1] != 90u8 { // "MZ"
+        fail IsoErr { msg: "$uki_path is not a PE image" }
+    }
+    let pe_buf = [0u8; 4]
+    read_exact_at(fd, file_len, 60u64, mut pe_buf, uki_path)?
+    let .Some(pe) = read_u32_le(pe_buf, 0u64) else {
+        fail IsoErr { msg: "$uki_path is not a PE image" }
+    }
+    let coff = [0u8; 24]
+    read_exact_at(fd, file_len, pe, mut coff, uki_path)?
+    if coff[0] != 80u8 || coff[1] != 69u8 || coff[2] != 0u8 || coff[3] != 0u8 {
+        fail IsoErr { msg: "$uki_path is not a PE image" }
+    }
+    let .Some(sections) = read_u16_le(coff, 6u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
+    let .Some(opt_sz) = read_u16_le(coff, 20u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
     let table = pe + 24u64 + opt_sz
 
+    let hdr = [0u8; 40]
     for idx in 0..sections {
-        let hdr = table + idx * 40u64
-        if hdr + 40u64 > view.len() { fail IsoErr { msg: "$uki_path is not a PE image" } }
+        let off = table + idx * 40u64
+        read_exact_at(fd, file_len, off, mut hdr, uki_path)?
         let matched = true
         for j in 0..8u64 {
-            if view[hdr + j] != wanted[j] { matched = false; break }
+            if hdr[j] != wanted[j] { matched = false; break }
         }
         if !matched { continue }
-        let .Some(vsize) = read_u32_le(view, hdr + 8u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
-        let .Some(rsize) = read_u32_le(view, hdr + 16u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
-        let .Some(start) = read_u32_le(view, hdr + 20u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
+        let .Some(vsize) = read_u32_le(hdr, 8u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
+        let .Some(rsize) = read_u32_le(hdr, 16u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
+        let .Some(start) = read_u32_le(hdr, 20u64) else { fail IsoErr { msg: "$uki_path is not a PE image" } }
         let sz = if vsize < rsize { vsize } else { rsize }
-        if start + sz > view.len() { fail IsoErr { msg: "$uki_path is not a PE image" } }
+        if start > file_len || sz > file_len - start { fail IsoErr { msg: "$uki_path is not a PE image" } }
+        let _ = IsoLibc.lseek(fd, start.to_i64(), SEEK_SET) catch { _ => {
+            fail IsoErr { msg: "$uki_path is not a PE image" }
+        } }
         let out = std.bytes.Bytes.with_capacity(sz)
-        out.push_bytes(view[start..start + sz])
+        let chunk = [0u8; 4096]
+        loop (got: u64 = 0u64) {
+            if got >= sz { break }
+            let rem = sz - got
+            let want = if rem < 4096u64 { rem } else { 4096u64 }
+            let n = IsoLibc.read(fd, mut chunk[0..want]) catch { e => {
+                if e.code == EINTR { continue(got) }
+                fail IsoErr { msg: "$uki_path is not a PE image" }
+            } }
+            if n <= 0i64 { fail IsoErr { msg: "$uki_path is not a PE image" } }
+            let nu = n.to_u64()
+            out.push_bytes(chunk[0..nu])
+            continue(got + nu)
+        }
         return .Some(std.bytes.Bytes.into_vec(move out))
     }
     .None
 }
 
-pub fn read_cmdline(uki_path: str) -> str needs { std.sys.Fs } fails { IsoErr } {
+pub fn read_cmdline(uki_path: str) -> str needs { IsoLibc, std.mem.Arena } fails { IsoErr } {
     let .Some(raw) = read_section(uki_path, ".cmdline")? else { return "" }
     let decoded = utf8_lossy(raw.view_of())
     let end = loop (n: u64 = decoded.len()) {

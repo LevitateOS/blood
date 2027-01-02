@@ -15,6 +15,9 @@ const BUFFER_SHRINK_THRESHOLD: u64 = 4096u64
 const BUFFER_BASE_CAP: u64 = 256u64
 
 const EINTR: i32 = 4i32
+const ENXIO: i32 = 6i32
+const EAGAIN: i32 = 11i32
+const EPIPE: i32 = 32i32
 const O_RDWR: i32 = 2i32
 const O_NOCTTY: i32 = 256i32
 const O_CLOEXEC: i32 = 524288i32
@@ -78,17 +81,20 @@ fn Port.close(p: Port) needs { std.os.Libc } {
     std.os.close_quiet(move fd)
 }
 
-fn open_port(path: str) -> Port needs { std.os.Libc } fails { std.os.Errno } {
-    // Try Unix domain socket connect first.
-    let sock_res = std.os.unix_connect(path) catch { _ => { return open_port_file(path)? } }
+fn open_port(path: str) -> Port needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    // Try Unix domain socket connect first. On Linux, open(O_RDWR) on a socket
+    // fails with ENXIO, so if connect failed and open returns ENXIO, propagate
+    // the original connect error instead of masking it.
+    let sock_res = std.os.unix_connect(path) catch { connect_err => {
+        let raw_fd = std.os.Libc.open(path, O_RDWR | O_NOCTTY | O_CLOEXEC, 0u32) catch { open_err => {
+            if open_err.code == ENXIO {
+                fail connect_err
+            }
+            fail open_err
+        } }
+        return Port.File { raw_fd }
+    } }
     Port.Unix { raw_fd: std.os.into_raw(move sock_res) }
-}
-
-fn open_port_file(path: str) -> Port needs { std.os.Libc } fails { std.os.Errno } {
-    // Allow symlinks since /dev/virtio-ports/... is a udev symlink, but prevent
-    // the character device from becoming a controlling terminal.
-    let raw_fd = std.os.Libc.open(path, O_RDWR | O_NOCTTY | O_CLOEXEC, 0u32)?
-    Port.File { raw_fd }
 }
 
 fn json_err(class_name: str, desc: str) -> str {
@@ -392,14 +398,20 @@ fn poweroff() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-fn send(p: Port, mut out: std.bytes.Bytes, delimited: bool, body: str) needs { std.os.Libc } fails { std.os.Errno } {
+fn send(p: Port, mut out: std.bytes.Bytes, delimited: bool, body: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     out.clear()
     if delimited {
         out.push_byte(255u8)
     }
     out.push_str(body)
     out.push_byte(10u8)
-    p.write_all_bytes(out.view_of())?
+    p.write_all_bytes(out.view_of()) catch { e => {
+        if p.is_file() && (e.code == EPIPE || e.code == EAGAIN) {
+            return false
+        }
+        fail e
+    } }
+    true
 }
 
 fn clear_line_buf(mut line_buf: std.bytes.Bytes) {
@@ -434,7 +446,9 @@ fn serve(p: Port, dry_run_shutdown: bool) needs { std.os.Libc, std.sys.Fs, std.s
                 if too_long {
                     too_long = false
                     clear_line_buf(mut line_buf)
-                    send(p, mut out, false, json_err("InvalidParameter", "line too long"))?
+                    if !send(p, mut out, false, json_err("InvalidParameter", "line too long"))? {
+                        std.time.sleep(std.time.millis(50i64))
+                    }
                     continue
                 }
                 let raw = utf8_lossy(line_buf.view_of())
@@ -449,11 +463,13 @@ fn serve(p: Port, dry_run_shutdown: bool) needs { std.os.Libc, std.sys.Fs, std.s
                             let err_opt = poweroff()
                             if err_opt is .Some(msg) {
                                 std.sys.Stdio.eprintln("recguest: $msg")
-                                send(p, mut out, false, json_err("GenericError", msg))?
+                                let _ = send(p, mut out, false, json_err("GenericError", msg))?
                             }
                         }
                     } else {
-                        send(p, mut out, resp.delimited, resp.body)?
+                        if !send(p, mut out, resp.delimited, resp.body)? {
+                            std.time.sleep(std.time.millis(50i64))
+                        }
                     }
                 }
             } else if too_long {
@@ -476,7 +492,7 @@ fn print_out(line: str) needs { std.sys.Stdio } {
 fn run_main() -> u8 needs { GuestLibc, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let _ = GuestLibc.signal(SIGPIPE, SIG_IGN)
     let args = std.os.args()
-    let port_path = DEFAULT_PORT
+    let port_path = DEFAULT_PORT.clone()
     let explicit_port = false
     let dry_run_shutdown = false
 
@@ -488,9 +504,18 @@ fn run_main() -> u8 needs { GuestLibc, std.os.Libc, std.sys.Fs, std.sys.Env, std
                 std.sys.Stdio.eprintln("recguest: --port needs a path")
                 return 2u8
             }
-            port_path = args[i + 1u64]
+            port_path = args[i + 1u64].clone()
             explicit_port = true
             continue(i + 2u64)
+        } else if arg.starts_with("--port=") {
+            let val = arg[7..arg.len()].clone()
+            if val.is_empty() {
+                std.sys.Stdio.eprintln("recguest: --port needs a path")
+                return 2u8
+            }
+            port_path = val
+            explicit_port = true
+            continue(i + 1u64)
         } else if arg == "--dry-run-shutdown" {
             dry_run_shutdown = true
             continue(i + 1u64)

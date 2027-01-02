@@ -11,7 +11,9 @@ extern service IsoLibc {
     fn mkdtemp(@ptr mut template: [u8]) -> u64 = "mkdtemp"
     fn getrandom(mut buf: [u8], flags: u32) -> i64 fails { std.os.Errno } = "getrandom"
     fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
@@ -166,8 +168,29 @@ fn has_line_break_or_nul(s: str) -> bool {
     false
 }
 
+fn is_core_iso_path(dst: str) -> bool {
+    let trimmed = dst.clone()
+    while trimmed.starts_with("/") {
+        trimmed = trimmed[1..trimmed.len()].clone()
+    }
+    let norm = to_ascii_lower(trimmed)
+    if norm == to_ascii_lower(KERNEL_ISO_PATH)
+        || norm == to_ascii_lower(INITRAMFS_LIVE_ISO_PATH)
+        || norm == to_ascii_lower(ROOTFS_ISO_PATH)
+        || norm == to_ascii_lower(LIVE_OVERLAYFS_ISO_PATH)
+        || norm == to_ascii_lower(EFIBOOT_FILENAME)
+        || norm == to_ascii_lower("$ISO_EFI_DIR/$EFI_BOOTLOADER")
+        || norm == to_ascii_lower("$LOADER_ENTRIES_DIR/$LOADER_CONF_FILENAME")
+        || norm.starts_with(to_ascii_lower("$LOADER_ENTRIES_DIR/$ENTRIES_SUBDIR/"))
+        || norm.starts_with(to_ascii_lower("$UKI_EFI_DIR/"))
+    {
+        return true
+    }
+    false
+}
+
 fn is_valid_uki_filename(filename: str) -> bool {
-    if filename.is_empty() || filename == "." { return false }
+    if filename.is_empty() || filename == "." || filename.starts_with("-") { return false }
     let prev_dot = false
     for i in 0..filename.len() {
         let b = filename.byte(i)
@@ -179,12 +202,20 @@ fn is_valid_uki_filename(filename: str) -> bool {
             prev_dot = false
         }
     }
-    true
+    to_ascii_lower(filename).ends_with(".efi") && filename.len() > 4u64
+}
+
+fn has_slash_or_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b < 32u8 || b == 127u8 { return true }
+    }
+    false
 }
 
 fn validate_inputs(config: IsoConfig) needs { std.sys.Fs } fails { IsoErr } {
-    if has_line_break_or_nul(config.label) {
-        fail IsoErr { msg: "ISO label must not contain newline, carriage return, or NUL characters" }
+    if config.label.is_empty() || config.label.len() > 32u64 || has_slash_or_ctrl(config.label) {
+        fail IsoErr { msg: "ISO label must be 1..=32 bytes without '/' or control characters" }
     }
     if !is_regular_file(config.kernel) {
         fail IsoErr { msg: "the kernel ${config.kernel} is not a file" }
@@ -207,6 +238,9 @@ fn validate_inputs(config: IsoConfig) needs { std.sys.Fs } fails { IsoErr } {
         if !is_safe_relative(ef.dst) {
             fail IsoErr { msg: "extra file destination '${ef.dst}' must be a path inside the ISO, without '..' or a leading '/'" }
         }
+        if is_core_iso_path(ef.dst) {
+            fail IsoErr { msg: "extra file destination '${ef.dst}' collides with a core ISO path" }
+        }
     }
     if config.ukis.is_empty() {
         fail IsoErr { msg: "the ISO needs at least one UKI to boot" }
@@ -221,6 +255,16 @@ fn validate_inputs(config: IsoConfig) needs { std.sys.Fs } fails { IsoErr } {
         if has_line_break_or_nul(uki.extra_cmdline) {
             fail IsoErr { msg: "UKI extra cmdline for '${uki.filename}' must not contain newline, carriage return, or NUL characters" }
         }
+    }
+    let seen_ukis: Vec<str> = []
+    for uki in config.ukis {
+        let low = to_ascii_lower(uki.filename)
+        for prev in seen_ukis {
+            if prev == low {
+                fail IsoErr { msg: "duplicate UKI filename ${uki.filename} in the ISO configuration" }
+            }
+        }
+        seen_ukis.push(move low)
     }
     if config.os_release is .Some(os) {
         let _ = os.to_content()?
@@ -242,7 +286,7 @@ fn validate_inputs(config: IsoConfig) needs { std.sys.Fs } fails { IsoErr } {
 }
 
 fn entry_stem(filename: str) -> str {
-    if filename.ends_with(".efi") {
+    if to_ascii_lower(filename).ends_with(".efi") {
         filename[0..filename.len() - 4u64].clone()
     } else {
         filename.clone()
@@ -302,6 +346,9 @@ fn build_efi_boot_image(iso_root: str, uki_entries: Vec<UkiMenuEntry>, quiet: bo
     }
     let calc = payload * 12u64 / 10u64 / (1024u64 * 1024u64) + 8u64
     let size_mib = if calc < 16u64 { 16u64 } else { calc }
+    if size_mib < 4u64 || size_mib > 2047u64 {
+        fail IsoErr { msg: "EFI boot image size $size_mib MiB is outside FAT16 range (4..=2047 MiB)" }
+    }
 
     let image = "$iso_root/$EFIBOOT_FILENAME"
     create_fat16_image(image, size_mib)?
@@ -319,7 +366,7 @@ fn build_efi_boot_image(iso_root: str, uki_entries: Vec<UkiMenuEntry>, quiet: bo
     }
 }
 
-fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { IsoErr } {
+fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, IsoLibc, std.mem.Arena } fails { IsoErr } {
     if !quiet { print_out("Setting up UEFI boot...") }
     let uki_dir = "$iso_root/$UKI_EFI_DIR"
     std.sys.Fs.make_dir_all(uki_dir) catch { e => {
@@ -351,6 +398,7 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
     // Launch all ukify children concurrently via non-blocking spawn_io, then wait for all.
     let children = Vec.new_linear<std.sys.IoChild>()
     let scratches: Vec<str> = []
+    let tmp_outputs: Vec<str> = []
     let uki_entries: Vec<UkiMenuEntry> = []
     let spawn_err: Option<str> = .None
 
@@ -363,6 +411,10 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
         }
         let output = "$uki_dir/${uki.filename}"
         let scratch = "$work_dir/ukify-$idx"
+        let tmp_output = make_tmp_uki_path(output) catch { IsoErr { msg } => {
+            spawn_err = .Some(msg)
+            break
+        } }
         let uc = UkiConfig {
             kernel: kernel.clone(),
             initrd: initrd.clone(),
@@ -372,12 +424,13 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
             secure_boot: sb.clone(),
             os_release: os_rel.clone(),
         }
-        let spawned = spawn_uki(uc, scratch.clone()) catch { IsoErr { msg } => {
+        let spawned = spawn_uki(uc, scratch.clone(), tmp_output.clone()) catch { IsoErr { msg } => {
             spawn_err = .Some(msg)
             break
         } }
         children.push_linear(move spawned)
         scratches.push(move scratch)
+        tmp_outputs.push(move tmp_output)
         uki_entries.push(UkiMenuEntry { title: uki.name.clone(), filename: uki.filename.clone(), path: output, cmdline })
     }
 
@@ -385,6 +438,9 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
         Vec.drain_with(move children) { move c => {
             std.sys.IoChild.abort(move c)
         } }
+        for t in tmp_outputs {
+            std.sys.Fs.remove(t) catch { _ => () }
+        }
         for s in scratches {
             std.sys.Fs.remove_tree(s) catch { _ => () }
         }
@@ -395,8 +451,10 @@ fn setup_uefi_boot(config: IsoConfig, iso_root: str, work_dir: str, quiet: bool)
     let cur_idx = 0u64
     Vec.drain_with(move children) { move c => {
         let scratch = scratches[cur_idx].clone()
+        let tmp_output = tmp_outputs[cur_idx].clone()
+        let final_output = uki_entries[cur_idx].path.clone()
         cur_idx += 1u64
-        finish_uki(move c, scratch) catch { IsoErr { msg } => {
+        finish_uki(move c, scratch, tmp_output, final_output) catch { IsoErr { msg } => {
             if finish_err is .None {
                 finish_err = .Some(msg)
             }
@@ -478,6 +536,7 @@ fn create_iso(config: IsoConfig, quiet: bool) needs { std.sys.Fs, std.sys.Proces
     std.sys.Fs.rename(built, config.output) catch { e => {
         fail IsoErr { msg: "moving the ISO to ${config.output}: ${e.kind}" }
     } }
+    sync_dir(out_dir)?
 
     if config.generate_checksum {
         if !quiet { print_out("Generating checksum...") }
