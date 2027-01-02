@@ -8,7 +8,7 @@ Blood `v0.0.25` port of `tools/recipe` (`levitate-recipe` `0.6.0`).
 
 | File | Responsibility |
 |---|---|
-| `package.blood` | Manifest (`name: "recipe"`, `version: "0.6.3"`, `entry: "recipe.main"`, `rr_*` symbols) |
+| `package.blood` | Manifest (`name: "recipe"`, `version: "0.7.1"`, `entry: "recipe.main"`, `rr_*` symbols) |
 | `entry_guard.blood` | `recipe_guard.main` entry point for `recipe-ginux-guard` |
 | `sys_shim.c` | Thin Linux syscall/ABI shim (`rr_*`): dynamic heap buffers, `stat`/`lstat`/`fstat`/`statvfs`, `open` (`O_NOFOLLOW`), `flock`, `readlink`, `realpath`, `listdir`, `isatty`, `getrandom`, `getpwnam`, `rr_harden_process` (`close_range`, signal reset, `umask`, `rlimit`), `rr_read_as_caller_dyn` (fork + `setgroups(0, NULL)` + `setresgid`/`setresuid`), `rr_exec_clean_replace` / `rr_exec_clean_wait_fwd` (cleared env + signal forwarding), `rr_exec_capture_dyn`, optional `dlopen("libzstd.so.1")` probe |
 | `sys.blood` | `RecipeSys` extern service + path, JSON, hex, env, and subprocess wrappers |
@@ -82,6 +82,6 @@ Earlier 0.5.1 checks against `target/release/recipe` and `target/release/recipe-
 
 **Not yet run on an installed system:**
 - Live BLOODLOSS install/default-set installation and A/B `--system` writes against `/run/recab/other`.
-- Journaled `apply-release` recovery after a real power cut, account remapping/xattr preservation, effects recipe execution, and an ELF `DT_NEEDED` check (current `check-libraries` uses host `ldd` as an approximation).
+- Journaled `apply-release` recovery after a real power cut, account remapping/xattr preservation, and effects recipe execution (`check-libraries` already reads ELF `DT_NEEDED` directly without host `ldd`).
 - Live Ginux domain execution through the real `recipe-ginux-guard` (0.6.0) and runtime image.
 - Remote OCI image download in `runtime fetch` (`RECIPE_RUNTIME_IMAGE_URL`).
