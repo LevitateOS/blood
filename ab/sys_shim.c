@@ -3711,3 +3711,168 @@ int32_t rab_kill_zero_esrch(int32_t pid) {
     }
     return 0;
 }
+
+static void rab_enter_write_err(const char *msg) {
+    (void)write(STDERR_FILENO, msg, strlen(msg));
+}
+
+static int rab_enter_mount(const char *src, const char *tgt, const char *fstype, unsigned long flags, const void *data, const char *err_msg) {
+    if (mount(src, tgt, fstype, flags, data) != 0) {
+        rab_enter_write_err(err_msg);
+        return -1;
+    }
+    return 0;
+}
+
+static char **rab_unpack_cstrs(const uint8_t *buf, uint64_t len, uint64_t count) {
+    char **arr = (char **)calloc((size_t)count + 1, sizeof(char *));
+    if (!arr) return NULL;
+    uint64_t pos = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        if (pos >= len) { free(arr); return NULL; }
+        arr[i] = (char *)(buf + pos);
+        size_t slen = strnlen(arr[i], (size_t)(len - pos));
+        if (pos + slen >= len) { free(arr); return NULL; }
+        pos += (uint64_t)slen + 1;
+    }
+    arr[count] = NULL;
+    return arr;
+}
+
+/*
+ * Run a program inside the already-mounted other root in a private mount
+ * namespace (`CLONE_NEWNS` + `MS_REC | MS_PRIVATE`). Parent ignores
+ * SIGINT/SIGQUIT/SIGTERM while waiting so recab.lock is never dropped early.
+ * `resolv_mode`: 0=none, 1=RunNm (/run/NetworkManager/resolv.conf), 2=EtcFile.
+ * Returns child exit code (or 128 + sig), or negative errno on fork/wait failure.
+ */
+int32_t rab_enter_run(
+    const char *other,
+    int32_t read_only,
+    int32_t resolv_mode,
+    const char *program,
+    const uint8_t *argv_buf, uint64_t argv_len, uint64_t argv_n,
+    const uint8_t *envp_buf, uint64_t envp_len, uint64_t envp_n
+) {
+    if (argv_n >= 256 || envp_n >= 256) return -EINVAL;
+    char other_dev[4096], other_proc[4096], other_sys[4096];
+    char other_run[4096], other_tmp[4096], other_run_nm[4096];
+    char other_run_nm_resolv[4096], other_etc_resolv[4096];
+    if (snprintf(other_dev, sizeof(other_dev), "%s/dev", other) >= (int)sizeof(other_dev) ||
+        snprintf(other_proc, sizeof(other_proc), "%s/proc", other) >= (int)sizeof(other_proc) ||
+        snprintf(other_sys, sizeof(other_sys), "%s/sys", other) >= (int)sizeof(other_sys) ||
+        snprintf(other_run, sizeof(other_run), "%s/run", other) >= (int)sizeof(other_run) ||
+        snprintf(other_tmp, sizeof(other_tmp), "%s/tmp", other) >= (int)sizeof(other_tmp) ||
+        snprintf(other_run_nm, sizeof(other_run_nm), "%s/run/NetworkManager", other) >= (int)sizeof(other_run_nm) ||
+        snprintf(other_run_nm_resolv, sizeof(other_run_nm_resolv), "%s/run/NetworkManager/resolv.conf", other) >= (int)sizeof(other_run_nm_resolv) ||
+        snprintf(other_etc_resolv, sizeof(other_etc_resolv), "%s/etc/resolv.conf", other) >= (int)sizeof(other_etc_resolv)) {
+        return -ENAMETOOLONG;
+    }
+    pid_t parent_pid = getpid();
+    sighandler_t old_int = signal(SIGINT, SIG_IGN);
+    sighandler_t old_quit = signal(SIGQUIT, SIG_IGN);
+    sighandler_t old_term = signal(SIGTERM, SIG_IGN);
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        signal(SIGINT, old_int);
+        signal(SIGQUIT, old_quit);
+        signal(SIGTERM, old_term);
+        return -e;
+    }
+    if (pid == 0) {
+        signal(SIGINT, old_int);
+        signal(SIGQUIT, old_quit);
+        signal(SIGTERM, old_term);
+        (void)prctl(PR_SET_PDEATHSIG, (unsigned long)SIGKILL, 0UL, 0UL, 0UL);
+        if (getppid() != parent_pid) _exit(126);
+        if (unshare(CLONE_NEWNS) != 0) {
+            rab_enter_write_err("recab enter: unshare(CLONE_NEWNS) failed\n");
+            _exit(126);
+        }
+        if (rab_enter_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL, "recab enter: making mount tree private failed\n") != 0 ||
+            rab_enter_mount(other, other, NULL, MS_BIND, NULL, "recab enter: binding the other root onto itself failed\n") != 0) {
+            _exit(126);
+        }
+        if (read_only && rab_enter_mount(NULL, other, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL, "recab enter: remounting the private bind read-only failed\n") != 0) {
+            _exit(126);
+        }
+        if (rab_enter_mount("/dev", other_dev, NULL, MS_BIND | MS_REC, NULL, "recab enter: binding /dev failed\n") != 0 ||
+            rab_enter_mount("/proc", other_proc, NULL, MS_BIND | MS_REC, NULL, "recab enter: binding /proc failed\n") != 0 ||
+            rab_enter_mount("/sys", other_sys, NULL, MS_BIND | MS_REC, NULL, "recab enter: binding /sys failed\n") != 0) {
+            _exit(126);
+        }
+        (void)mount(NULL, other_sys, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+        if (rab_enter_mount("tmpfs", other_run, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755", "recab enter: mounting private /run tmpfs failed\n") != 0 ||
+            rab_enter_mount("tmpfs", other_tmp, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777", "recab enter: mounting private /tmp tmpfs failed\n") != 0) {
+            _exit(126);
+        }
+        if (resolv_mode == 1) {
+            if (mkdir(other_run_nm, 0755) != 0) {
+                rab_enter_write_err("recab enter: creating /run/NetworkManager failed\n");
+                _exit(126);
+            }
+            int fd = open(other_run_nm_resolv, O_CREAT | O_WRONLY, 0644);
+            if (fd < 0) {
+                rab_enter_write_err("recab enter: creating /run/NetworkManager/resolv.conf failed\n");
+                _exit(126);
+            }
+            close(fd);
+            if (rab_enter_mount("/etc/resolv.conf", other_run_nm_resolv, NULL, MS_BIND, NULL, "recab enter: binding /etc/resolv.conf into /run/NetworkManager failed\n") != 0 ||
+                rab_enter_mount(NULL, other_run_nm_resolv, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL, "recab enter: making bound resolv.conf read-only failed\n") != 0) {
+                _exit(126);
+            }
+        } else if (resolv_mode == 2) {
+            if (rab_enter_mount("/etc/resolv.conf", other_etc_resolv, NULL, MS_BIND, NULL, "recab enter: binding /etc/resolv.conf failed\n") != 0 ||
+                rab_enter_mount(NULL, other_etc_resolv, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL, "recab enter: making bound resolv.conf read-only failed\n") != 0) {
+                _exit(126);
+            }
+        }
+        if (chroot(other) != 0) {
+            rab_enter_write_err("recab enter: chroot failed\n");
+            _exit(126);
+        }
+        if (chdir("/") != 0) {
+            rab_enter_write_err("recab enter: chdir(/) failed\n");
+            _exit(126);
+        }
+        char *argv_ptrs[256];
+        char *envp_ptrs[256];
+        uint64_t pos = 0;
+        for (uint64_t i = 0; i < argv_n; i++) {
+            if (pos >= argv_len) _exit(126);
+            argv_ptrs[i] = (char *)(argv_buf + pos);
+            size_t slen = strnlen(argv_ptrs[i], (size_t)(argv_len - pos));
+            if (pos + slen >= argv_len) _exit(126);
+            pos += (uint64_t)slen + 1;
+        }
+        argv_ptrs[argv_n] = NULL;
+        pos = 0;
+        for (uint64_t i = 0; i < envp_n; i++) {
+            if (pos >= envp_len) _exit(126);
+            envp_ptrs[i] = (char *)(envp_buf + pos);
+            size_t slen = strnlen(envp_ptrs[i], (size_t)(envp_len - pos));
+            if (pos + slen >= envp_len) _exit(126);
+            pos += (uint64_t)slen + 1;
+        }
+        envp_ptrs[envp_n] = NULL;
+        execve(program, argv_ptrs, envp_ptrs);
+        rab_enter_write_err("recab enter: exec failed\n");
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        int e = errno;
+        signal(SIGINT, old_int);
+        signal(SIGQUIT, old_quit);
+        signal(SIGTERM, old_term);
+        return -e;
+    }
+    signal(SIGINT, old_int);
+    signal(SIGQUIT, old_quit);
+    signal(SIGTERM, old_term);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}

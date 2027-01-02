@@ -572,6 +572,7 @@ int32_t rb_copy_xattrs(const char *src, const char *dst) {
 static int g_wake_r = -1;
 static _Atomic int g_wake_w = -1;
 static int g_wake_inotify = -1;
+static int g_wake_parent = 0;
 
 static void rb_on_shutdown_signal(int sig) {
     (void)sig;
@@ -598,9 +599,14 @@ int32_t rb_wake_init(void) {
         int wd = inotify_add_watch(ifd, "/run/recab", IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
         if (wd >= 0) {
             g_wake_inotify = ifd;
+            g_wake_parent = 0;
+        } else if (inotify_add_watch(ifd, "/run", IN_CREATE | IN_MOVED_TO) >= 0) {
+            g_wake_inotify = ifd;
+            g_wake_parent = 1;
         } else {
             close(ifd);
             g_wake_inotify = -1;
+            g_wake_parent = 0;
         }
     }
     return 0;
@@ -626,6 +632,9 @@ int32_t rb_wake_wait(uint32_t timeout_ms) {
     if (rc > 0 && nfds == 2 && (pfds[1].revents & POLLIN) != 0) {
         uint8_t drain[512];
         while (read(g_wake_inotify, drain, sizeof(drain)) > 0) {}
+        if (g_wake_parent && inotify_add_watch(g_wake_inotify, "/run/recab", IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE) >= 0) {
+            g_wake_parent = 0;
+        }
     }
     return 0;
 }
@@ -641,6 +650,7 @@ void rb_wake_close(void) {
     if (wfd >= 0) close(wfd);
     if (g_wake_r >= 0) { close(g_wake_r); g_wake_r = -1; }
     if (g_wake_inotify >= 0) { close(g_wake_inotify); g_wake_inotify = -1; }
+    g_wake_parent = 0;
 }
 
 static char **rb_unpack_argv(const uint8_t *args_buf, uint64_t args_len, uint64_t args_n) {

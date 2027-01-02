@@ -37,6 +37,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -930,6 +931,20 @@ int32_t ra_spawn_packed(
             if (unshare(CLONE_NEWNS) < 0) _exit(125);
             if (ra_mount_private_root() < 0) _exit(125);
             if (ra_mount_setattr_ro_root() < 0) _exit(125);
+            if (ro_mount_ns == 1) {
+                /* ProtectHome=yes equivalent for without_rights(). */
+                const char *homes[2] = { "/var/home", "/home" };
+                for (int hi = 0; hi < 2; hi++) {
+                    struct stat hst;
+                    if (lstat(homes[hi], &hst) == 0 && S_ISDIR(hst.st_mode)) {
+                        (void)mount("tmpfs", homes[hi], "tmpfs",
+                                    MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, "mode=0000");
+                    }
+                }
+            } else if (ro_mount_ns == 2) {
+                /* as_account_isolated() fresh /tmp for recmcp events. */
+                (void)mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
+            }
         }
         if (drop_caps) {
             if (ra_drop_bounding_capabilities() < 0) _exit(125);
@@ -1322,4 +1337,37 @@ int32_t ra_sha256(const uint8_t *data, uint64_t len, uint8_t *out32) {
         return -1;
     }
     return 0;
+}
+
+int32_t ra_statvfs(const char *path, uint64_t *out4) {
+    struct statvfs st;
+    if (statvfs(path, &st) != 0) return -1;
+    out4[0] = (uint64_t)st.f_blocks;
+    out4[1] = (uint64_t)st.f_bfree;
+    out4[2] = (uint64_t)st.f_bavail;
+    out4[3] = (uint64_t)st.f_frsize;
+    return 0;
+}
+
+int32_t ra_lstat_entry(const char *path, uint64_t *out5) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    out5[0] = S_ISDIR(st.st_mode) ? 1ULL : 0ULL;
+    out5[1] = (uint64_t)st.st_dev;
+    out5[2] = (uint64_t)st.st_ino;
+    out5[3] = (uint64_t)st.st_nlink;
+    out5[4] = (uint64_t)st.st_blocks;
+    return 0;
+}
+
+int64_t ra_pread_at(int32_t fd, uint8_t *buf, uint64_t len, int64_t off) {
+    return (int64_t)pread(fd, buf, (size_t)len, (off_t)off);
+}
+
+int64_t ra_pwrite_at(int32_t fd, const uint8_t *buf, uint64_t len, int64_t off) {
+    return (int64_t)pwrite(fd, buf, (size_t)len, (off_t)off);
+}
+
+int32_t ra_ftruncate(int32_t fd, int64_t len) {
+    return ftruncate(fd, (off_t)len);
 }

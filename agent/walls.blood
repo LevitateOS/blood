@@ -24,6 +24,56 @@ fn mount_tmpfs_checked(at: str, flags: u64, opts: str) -> Result<(), str> needs 
     .Ok(())
 }
 
+fn is_loopback_ip(addr: str) -> bool {
+    let ip = std.sys.IpAddr.parse(addr) catch { _ => return false }
+    match ip {
+        .V4(v4) => (v4.addr >> 24u32) == 127u32,
+        .V6(v6) => (v6.hi == 0u64 && v6.lo == 1u64)
+            || (v6.hi == 0u64 && (v6.lo >> 32u64) == 0xffffu64 && ((v6.lo >> 24u64) & 0xffu64) == 127u64),
+    }
+}
+
+fn only_loopback_dns(text: str) -> bool {
+    let saw_any = false
+    for line in text.lines() {
+        let parts = split_ws(line)
+        if parts.len() >= 2u64 && parts[0] == "nameserver" {
+            saw_any = true
+            if !is_loopback_ip(parts[1]) {
+                return false
+            }
+        }
+    }
+    saw_any
+}
+
+fn upstream_resolv(canonical: str) -> Option<str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
+    if canonical.ends_with("stub-resolv.conf") {
+        let sibling = "${parent_dir(canonical)}/resolv.conf"
+        if path_is_file(sibling) {
+            return .Some(sibling)
+        }
+    }
+    let text = std.sys.Fs.read_text(canonical) catch { _ => return .None }
+    if !only_loopback_dns(text) {
+        return .None
+    }
+    let candidates = [
+        "/run/NetworkManager/no-stub-resolv.conf",
+        "/run/NetworkManager/resolv.conf",
+        "/run/systemd/resolve/resolv.conf",
+    ]
+    for cand in candidates {
+        if path_is_file(cand) {
+            let ct = std.sys.Fs.read_text(cand) catch { _ => continue }
+            if !ct.trim().is_empty() && !only_loopback_dns(ct) {
+                return .Some(cand.clone())
+            }
+        }
+    }
+    .None
+}
+
 pub fn walls_build(acc: Account, uid: u32) -> Result<(), str> needs { std.sys.Fs, AgentSys, std.mem.Arena } {
     if AgentSys.ra_mount_private_root() < 0i32 {
         return .Err("mount private /: ${errno_text(AgentSys.ra_errno())}")
@@ -42,18 +92,29 @@ pub fn walls_build(acc: Account, uid: u32) -> Result<(), str> needs { std.sys.Fs
 
     let resolv_pair: Option<(str, i32)> = .None
     let resolv_real = real_path("/etc/resolv.conf") catch { _ => "" }
-    if resolv_real.starts_with("/run") {
-        let .Some(cr) = cstr_of(resolv_real) else {
+    let resolv_target = ""
+    let resolv_source = ""
+    if !resolv_real.is_empty() {
+        if upstream_resolv(resolv_real) is .Some(up) {
+            resolv_target = "/etc/resolv.conf"
+            resolv_source = up
+        } else if resolv_real.starts_with("/run") {
+            resolv_target = resolv_real.clone()
+            resolv_source = resolv_real.clone()
+        }
+    }
+    if !resolv_source.is_empty() {
+        let .Some(cr) = cstr_of(resolv_source) else {
             for dfd in dev_fds { if dfd >= 0i32 { let _ = AgentSys.ra_close(dfd) } }
-            return .Err("invalid path: $resolv_real")
+            return .Err("invalid path: $resolv_source")
         }
         let rfd = AgentSys.ra_open_tree_clone(cr)
         if rfd < 0i32 {
             let err = errno_text(AgentSys.ra_errno())
             for dfd in dev_fds { if dfd >= 0i32 { let _ = AgentSys.ra_close(dfd) } }
-            return .Err("open_tree $resolv_real: $err")
+            return .Err("open_tree $resolv_source: $err")
         }
-        resolv_pair = .Some((resolv_real, rfd))
+        resolv_pair = .Some((resolv_target, rfd))
     }
 
     if mount_tmpfs_checked("/dev", MS_NOSUID | MS_NOEXEC, "mode=0755,size=64k") is .Err(e) {
@@ -116,13 +177,15 @@ pub fn walls_build(acc: Account, uid: u32) -> Result<(), str> needs { std.sys.Fs
         return .Err(e)
     }
     if resolv_pair is .Some((rf, rfd)) {
-        std.sys.Fs.make_dir_all(parent_dir(rf)) catch { e => {
-            let _ = AgentSys.ra_close(rfd)
-            return .Err("$rf: ${e.kind}")
-        } }
-        if !write_file_mode(rf, [], 420u32) {
-            let _ = AgentSys.ra_close(rfd)
-            return .Err("$rf: create failed")
+        if rf.starts_with("/run") {
+            std.sys.Fs.make_dir_all(parent_dir(rf)) catch { e => {
+                let _ = AgentSys.ra_close(rfd)
+                return .Err("$rf: ${e.kind}")
+            } }
+            if !write_file_mode(rf, [], 420u32) {
+                let _ = AgentSys.ra_close(rfd)
+                return .Err("$rf: create failed")
+            }
         }
         let .Some(crf) = cstr_of(rf) else {
             let _ = AgentSys.ra_close(rfd)

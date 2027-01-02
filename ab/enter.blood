@@ -1,0 +1,202 @@
+/// `recab enter`: run a shell or command inside the already-mounted other root
+/// (`/run/recab/other`) using a private mount namespace.
+/// Ported from tools/recab/src/enter.rs.
+namespace ab
+
+fn enter_is_exec_in_root(opened: Root, rel: str) -> bool needs { AbSys, std.mem.Arena } {
+    match root_open_resolved(opened, rel) {
+        .Ok(.Some(fd)) => {
+            let ok = match sys_fstat(fd) {
+                .Ok(st) => st.is_file() && (st.perm() & 0o111u32) != 0u32,
+                .Err(_) => false,
+            }
+            let _ = AbSys.rab_close(fd)
+            ok
+        },
+        _ => false,
+    }
+}
+
+fn enter_resolve_program(other_point: str, name: str) -> Result<str, AbErr> needs { AbSys, std.mem.Arena } {
+    if str_contains(name, "/") {
+        return .Ok(name.clone())
+    }
+    let opened = root_open(other_point)?
+    let dirs = ["usr/sbin", "usr/bin", "sbin", "bin"]
+    for d in dirs {
+        if enter_is_exec_in_root(opened.clone(), "$d/$name") {
+            root_close(opened)
+            return .Ok("/$d/$name")
+        }
+    }
+    root_close(opened)
+    .Err(err_refuse("command '$name' was not found in /usr/sbin, /usr/bin, /sbin or /bin of the other root"))
+}
+
+fn enter_pick_shell(other_point: str) -> str needs { AbSys, std.mem.Arena } {
+    let opened = match root_open(other_point) {
+        .Ok(r) => r,
+        .Err(_) => return "/bin/sh".clone(),
+    }
+    let has_bash = enter_is_exec_in_root(opened.clone(), "bin/bash")
+    root_close(opened)
+    if has_bash { "/bin/bash".clone() } else { "/bin/sh".clone() }
+}
+
+fn enter_detect_resolv(other_point: str) -> i32 needs { AbSys, std.mem.Arena, std.sys.Stdio } {
+    if sys_stat("/etc/resolv.conf") is .Err(_) {
+        eprintln_err("recab: warning: --net requested, but /etc/resolv.conf does not exist on the host")
+        return 0i32
+    }
+    let opened = match root_open(other_point) {
+        .Ok(r) => r,
+        .Err(_) => return 0i32,
+    }
+    let rel = "etc/resolv.conf"
+    let mode = match root_file_type(opened.clone(), rel) {
+        .Ok(.Some(m)) if m == S_IFLNK => {
+            let res = 0i32
+            if root_entry(opened.clone(), rel, false) is .Ok(e) {
+                if entry_read_link(e.clone()) is .Ok(target) {
+                    if target == NM_RESOLV || names_target(target, "/etc", NM_RESOLV) {
+                        res = 1i32
+                    } else {
+                        eprintln_err("recab: warning: --net: /etc/resolv.conf in the other root links to '$target', not '$NM_RESOLV'; leaving it unchanged")
+                    }
+                }
+                entry_close(e)
+            }
+            res
+        },
+        .Ok(.Some(m)) if m == S_IFREG => 2i32,
+        .Ok(.Some(_)) => {
+            eprintln_err("recab: warning: --net: /etc/resolv.conf in the other root is not a regular file or supported symlink; leaving it unchanged")
+            0i32
+        },
+        .Ok(.None) => {
+            eprintln_err("recab: warning: --net: /etc/resolv.conf does not exist in the other root; leaving it unchanged")
+            0i32
+        },
+        .Err(err) => {
+            eprintln_err("recab: warning: --net: could not inspect /etc/resolv.conf in the other root: ${err.message}")
+            0i32
+        },
+    }
+    root_close(opened)
+    mode
+}
+
+fn enter_refuse_if_under_way(r: Running) -> Result<(), AbErr> needs { AbSys, std.mem.Arena } {
+    let rec = other_rec_read(r.target.state_dir, r.booted.other())?
+    if other_rec_under_way(r.clone(), rec) is .Some(w) {
+        let what = match w.what {
+            .Copy => "copy",
+            .Update => "update",
+            .Recipe => "Recipe change",
+        }
+        let state = match w.running {
+            .Some(true) => "is running",
+            .Some(false) => "did not finish",
+            .None => "is not recorded as finished",
+        }
+        return .Err(err_refuse("cannot enter root ${r.booted.other().as_str()}: a $what into it $state. Wait for it to finish or complete it first"))
+    }
+    .Ok(())
+}
+
+fn enter_pack_cstrs(xs: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in xs {
+        for b in std.bytes.of_str(s) { out.push(b) }
+        out.push(0u8)
+    }
+    out
+}
+
+pub fn enter_cmd(read_only: bool, net: bool, command: Vec<str>, cmdline: str) -> Result<u8, AbErr> needs { std.sys.Fs, AbSys, std.sys.Env, std.mem.Arena, std.sys.Stdio } {
+    target_require_root("enter")?
+    let r = running_read()?
+    let other_point = match running_other_mount(r.clone())? {
+        .Some(pt) => pt,
+        .None => return .Err(err_refuse("root ${r.booted.other().as_str()} is not mounted at $OTHER_MOUNT; 'recab enter' only enters an already-mounted other root")),
+    }
+    let lock_opt: Option<Lock> = if read_only {
+        enter_refuse_if_under_way(r.clone())?
+        .None
+    } else {
+        let lk = target_lock(r.target.clone(), cmdline)?
+        if enter_refuse_if_under_way(r.clone()) is .Err(e) {
+            lock_release(lk)
+            return .Err(e)
+        }
+        .Some(lk)
+    }
+    let before_mark: Option<Mark> = if read_only { .None } else { mark_take(other_point) }
+    let resolv_mode = if net { enter_detect_resolv(other_point) } else { 0i32 }
+    let prog = ""
+    let argv: Vec<str> = []
+    if command.is_empty() {
+        let sh = enter_pick_shell(other_point)
+        prog = sh.clone()
+        argv.push(sh)
+    } else {
+        let resolved = match enter_resolve_program(other_point, command[0]) {
+            .Ok(p) => p,
+            .Err(e) => {
+                if lock_opt is .Some(lk) { lock_release(lk) }
+                return .Err(e)
+            },
+        }
+        prog = resolved
+        for a in command { argv.push(a.clone()) }
+    }
+    if argv.len() >= 256u64 {
+        if lock_opt is .Some(lk) { lock_release(lk) }
+        return .Err(err_refuse("too many arguments for 'recab enter' (max 255)".clone()))
+    }
+    let envp: Vec<str> = [
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/root",
+        "HISTFILE=/dev/null",
+        "LESSHISTFILE=-",
+        "RECAB_ENTER_ROOT=${r.booted.other().as_str()}",
+    ]
+    if std.sys.Env.var("TERM") is .Some(t) { envp.push("TERM=$t") }
+    if std.sys.Env.var("LANG") is .Some(l) { envp.push("LANG=$l") }
+
+    if !read_only {
+        proven_forget_health()
+    }
+    let ab = enter_pack_cstrs(argv)
+    let eb = enter_pack_cstrs(envp)
+    let .Some(ocs) = cstr_of(other_point) else {
+        if lock_opt is .Some(lk) { lock_release(lk) }
+        return .Err(err_refuse("invalid path".clone()))
+    }
+    let .Some(pcs) = cstr_of(prog) else {
+        if lock_opt is .Some(lk) { lock_release(lk) }
+        return .Err(err_refuse("invalid program".clone()))
+    }
+    let rc = AbSys.rab_enter_run(
+        ocs,
+        if read_only { 1i32 } else { 0i32 },
+        resolv_mode,
+        pcs,
+        ab.view_of(), ab.len(), argv.len(),
+        eb.view_of(), eb.len(), envp.len(),
+    )
+    if !read_only {
+        let wrote = match before_mark {
+            .Some(m) => !mark_holds(m, other_point),
+            .None => true,
+        }
+        if wrote {
+            proven_note_write(r)
+        }
+    }
+    if lock_opt is .Some(lk) { lock_release(lk) }
+    if rc < 0i32 {
+        return .Err(err_io("running 'recab enter'", -rc))
+    }
+    .Ok(if rc > 255i32 { 255u8 } else { rc.to_u8() })
+}
